@@ -22,7 +22,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    private const string ProductVersion = "3.2.3";
+    private const string ProductVersion = "3.2.4";
     private static volatile string SessionScope = Guid.NewGuid().ToString("N");
     private static string LoginFingerprint;
     private static int SessionGeneration;
@@ -2970,9 +2970,13 @@ internal static class CodexNativeQuotaPatch
     private static class ModelDialReferences
     {
         private const string SourceUrl = "https://modeldial.com/subscriptions?period=week&view=insights";
+        private const string SnapshotUrl = "https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/main/data/modeldial-weekly-v1.json";
         private const int MaximumResponse = 524288;
+        private const int MaximumPageResponse = 1048576;
         private const int MaximumScriptResponse = 1572864;
+        private const int MaximumAssets = 16;
         private static readonly int[] CheckIntervalsHours = { 24, 1, 3, 6 };
+        private static readonly string[] CatalogTiers = { "plus", "100", "200", "500" };
         private static readonly string[] LegacyAnchors = { "gpt-6-astra", "gpt-6.1-sol" };
         private static readonly string[] Gpt62Models = { "gpt-6.2-astra", "gpt-6.2-sol" };
         private static readonly object Gate = new object();
@@ -2980,7 +2984,7 @@ internal static class CodexNativeQuotaPatch
 
         private static Dictionary<string, object> Empty()
         {
-            return new Dictionary<string, object> { { "plans", null }, { "apiPlans", null }, { "legacy", null }, { "legacyErrorCode", null }, { "lastAttemptAt", null }, { "lastSuccessAt", null }, { "errorCode", null }, { "failureCount", 0 } };
+            return new Dictionary<string, object> { { "plans", null }, { "apiPlans", null }, { "catalogSourceUrl", null }, { "legacy", null }, { "legacyErrorCode", null }, { "lastAttemptAt", null }, { "lastSuccessAt", null }, { "errorCode", null }, { "failureCount", 0 } };
         }
 
         private static DateTimeOffset? Stamp(object raw, DateTimeOffset now)
@@ -2998,10 +3002,10 @@ internal static class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Parse(string html, bool api = false)
         {
-            if (html == null || html.Length > MaximumResponse || !Regex.IsMatch(html, @"Token\s*(?:单位\s*)?[：:]\s*亿"))
+            if (html == null || html.Length > MaximumPageResponse || !Regex.IsMatch(html, @"Token\s*(?:单位\s*)?[：:]\s*亿"))
                 throw new InvalidDataException("ModelDial token unit missing");
             var plans = new Dictionary<string, object>();
-            foreach (var tier in new[] { "plus", "100", "200", "500" }) plans[tier] = new Dictionary<string, object>();
+            foreach (var tier in CatalogTiers) plans[tier] = new Dictionary<string, object>();
             foreach (Match anchor in Regex.Matches(html, @"<a\b(?<attrs>[^>]*\bhref\s*=\s*""[^""]*calc_row=[^""]*""[^>]*)>(?<body>[\s\S]*?)</a>", RegexOptions.IgnoreCase))
             {
                 var quota = Regex.Match(anchor.Groups["body"].Value, @"<span\b[^>]*class\s*=\s*""[^""]*" + (api ? "apiValue" : "quotaNumber") + @"[^""]*""[^>]*>(?<value>[\s\S]*?)</span>", RegexOptions.IgnoreCase);
@@ -3028,7 +3032,64 @@ internal static class CodexNativeQuotaPatch
             return plans;
         }
 
-        private static Dictionary<string, object> ParseLegacy(string script)
+        private static string RowLiteral(string script, int start)
+        {
+            int depth = 0;
+            bool quoted = false, escaped = false;
+            for (var index = start; index < script.Length; index++)
+            {
+                var value = script[index];
+                if (quoted) { if (escaped) escaped = false; else if (value == '\\') escaped = true; else if (value == '"') quoted = false; }
+                else if (value == '"') quoted = true;
+                else if (value == '{') depth++;
+                else if (value == '}' && --depth == 0) return script.Substring(start, index + 1 - start);
+            }
+            throw new InvalidDataException("Incomplete ModelDial row");
+        }
+
+        private static void ReadWeeklyAmounts(Dictionary<string, object> row, out double tokens, out double usd)
+        {
+            if (!NumberValue(row, "weekly_tokens", out tokens) || tokens <= 0 || tokens > 10000000000000 ||
+                !NumberValue(row, "weekly_api_equivalent_usd", out usd) || usd <= 0 || usd > 10000000)
+                throw new InvalidDataException("Invalid ModelDial weekly amounts");
+        }
+
+        private static void ParseWeeklyCatalog(string script, Dictionary<string, object> result)
+        {
+            var plans = CatalogTiers.ToDictionary(tier => tier, tier => (object)new Dictionary<string, object>());
+            var apiPlans = CatalogTiers.ToDictionary(tier => tier, tier => (object)new Dictionary<string, object>());
+            var rows = new Dictionary<string, string>();
+            foreach (Match match in Regex.Matches(script, @"\{\s*""id""\s*:\s*""(?<id>openai-(?<tier>plus|pro-100|pro-200|pro-500)-(?<model>gpt-[0-9]+(?:\.[0-9]+)?-(?:astra|sol)))"""))
+            {
+                var id = match.Groups["id"].Value;
+                var literal = RowLiteral(script, match.Index);
+                string existing;
+                if (rows.TryGetValue(id, out existing))
+                {
+                    if (existing != literal) throw new InvalidDataException("Conflicting ModelDial catalog row");
+                    continue;
+                }
+                rows.Add(id, literal);
+                var row = Json.DeserializeObject(literal) as Dictionary<string, object>;
+                var key = match.Groups["tier"].Value;
+                var tier = key == "plus" ? "plus" : key.Substring(4);
+                double price, tokens, usd;
+                if (row == null || StringValue(row, "provider") != "openai" || StringValue(row, "currency") != "USD" ||
+                    StringValue(row, "plan") != (tier == "plus" ? "Plus" : "Pro " + tier) || StringValue(row, "record_status") != "current" ||
+                    !Object.Equals(row.ContainsKey("archive") ? row["archive"] : null, false) || !Object.Equals(row.ContainsKey("conflict") ? row["conflict"] : null, false) ||
+                    !NumberValue(row, "monthly_price", out price) || price != (tier == "plus" ? 20 : Int32.Parse(tier, CultureInfo.InvariantCulture)))
+                    throw new InvalidDataException("Invalid ModelDial catalog identity");
+                ReadWeeklyAmounts(row, out tokens, out usd);
+                var model = match.Groups["model"].Value;
+                ((Dictionary<string, object>)plans[tier])[model] = tokens;
+                ((Dictionary<string, object>)apiPlans[tier])[model] = usd;
+            }
+            if (!plans.Values.Cast<Dictionary<string, object>>().All(HasCatalogModels))
+                throw new InvalidDataException("Incomplete ModelDial weekly catalog");
+            result["plans"] = plans; result["apiPlans"] = apiPlans;
+        }
+
+        public static Dictionary<string, object> ParseLegacy(string script)
         {
             // Read literal row objects only; downloaded JavaScript is never executed.
             if (script == null || script.Length > MaximumScriptResponse) throw new InvalidDataException("ModelDial script too large");
@@ -3046,17 +3107,7 @@ internal static class CodexNativeQuotaPatch
                 string literal = null;
                 foreach (Match match in matches)
                 {
-                    var start = match.Index; int depth = 0, end = -1; bool quoted = false, escaped = false;
-                    for (var index = start; index < script.Length; index++)
-                    {
-                        var value = script[index];
-                        if (quoted) { if (escaped) escaped = false; else if (value == '\\') escaped = true; else if (value == '"') quoted = false; }
-                        else if (value == '"') quoted = true;
-                        else if (value == '{') depth++;
-                        else if (value == '}' && --depth == 0) { end = index + 1; break; }
-                    }
-                    if (end < 0) throw new InvalidDataException("Incomplete legacy object");
-                    var candidate = script.Substring(start, end - start);
+                    var candidate = RowLiteral(script, match.Index);
                     if (literal != null && candidate != literal) throw new InvalidDataException("Conflicting canonical reference");
                     literal = candidate;
                 }
@@ -3064,9 +3115,9 @@ internal static class CodexNativeQuotaPatch
                 double tokens, usd, price;
                 if (row == null || StringValue(row, "provider") != "openai" || StringValue(row, "currency") != "USD" ||
                     StringValue(row, "plan") != (canonical ? "Pro 200" : "Pro 20x") || StringValue(row, "record_status") != (canonical ? "current" : "historical") ||
-                    !NumberValue(row, "monthly_price", out price) || price != 200 || !NumberValue(row, "weekly_tokens", out tokens) || tokens <= 0 || tokens > 10000000000000 ||
-                    !NumberValue(row, "weekly_api_equivalent_usd", out usd) || usd <= 0 || usd > 10000000)
+                    !NumberValue(row, "monthly_price", out price) || price != 200)
                     throw new InvalidDataException("Invalid legacy weekly reference");
+                ReadWeeklyAmounts(row, out tokens, out usd);
                 if (canonical)
                 {
                     object raw; var calculation = row.TryGetValue("calculation", out raw) ? raw as Dictionary<string, object> : null;
@@ -3086,35 +3137,88 @@ internal static class CodexNativeQuotaPatch
             return new Dictionary<string, object> { { "models", models }, { "apiModels", apiModels } };
         }
 
-        public static Dictionary<string, object> ReadLegacy(string html, Func<string, string> fetchAsset)
+        public static Tuple<string, string> ReadWeeklyAsset(string html, Func<string, string> fetchAsset)
         {
-            if (html == null || html.Length > MaximumResponse) throw new InvalidDataException("ModelDial HTML too large");
+            if (html == null || html.Length > MaximumPageResponse) throw new InvalidDataException("ModelDial HTML too large");
+            if (fetchAsset == null) throw new InvalidDataException("ModelDial asset fetch unavailable");
+            const string pathPattern = @"""(?<path>/_next/static/chunks/[A-Za-z0-9_-]+\.js)""";
             var references = Regex.Matches(html.Replace("\\\"", "\""), @"\[(?<assets>[^\[\]]{1,4096})\],""SubscriptionPage""");
-            if (references.Count != 1 || fetchAsset == null) throw new InvalidDataException("Legacy source asset unavailable");
-            var paths = new List<string>();
-            foreach (Match match in Regex.Matches(references[0].Groups["assets"].Value, @"""(?<path>/_next/static/chunks/[A-Za-z0-9_-]+\.js)"""))
-                if (!paths.Contains(match.Groups["path"].Value)) paths.Add(match.Groups["path"].Value);
-            if (paths.Count == 0 || paths.Count > 8) throw new InvalidDataException("Legacy asset list changed");
-            for (var index = paths.Count - 1; index >= 0; index--)
+            var manifest = references.Cast<Match>().SelectMany(reference => Regex.Matches(reference.Groups["assets"].Value, pathPattern).Cast<Match>());
+            var scripts = Regex.Matches(html, @"<script\b[^>]*\bsrc\s*=\s*" + pathPattern, RegexOptions.IgnoreCase).Cast<Match>();
+            var paths = manifest.Reverse().Concat(scripts.Reverse()).Select(match => match.Groups["path"].Value).Distinct(StringComparer.Ordinal).Take(MaximumAssets);
+            var timer = Stopwatch.StartNew();
+            foreach (var path in paths)
             {
-                var url = "https://modeldial.com" + paths[index];
-                var script = fetchAsset(url);
-                if (script == null || script.Length > MaximumScriptResponse) throw new InvalidDataException("ModelDial script too large");
-                if (!script.Contains("openai-pro-20x-gpt-6-astra") && !(script.Contains("openai-pro-200-gpt-6-astra") &&
-                    Regex.IsMatch(script, @"""weekly_tokens""\s*:") && Regex.IsMatch(script, @"""weekly_api_equivalent_usd""\s*:"))) continue;
-                var legacy = ParseLegacy(script); legacy["sourceUrl"] = url; return legacy;
+                if (timer.ElapsedMilliseconds >= 2 * IoDeadlineMilliseconds) break;
+                var url = "https://modeldial.com" + path;
+                string script;
+                try { script = fetchAsset(url); }
+                catch (Exception error) when (error is WebException || error is InvalidDataException) { continue; }
+                if (script == null || script.Length > MaximumScriptResponse) continue;
+                if (script.Contains("\"weekly_tokens\"") && script.Contains("\"weekly_api_equivalent_usd\"") &&
+                    (script.Contains("openai-pro-20x-gpt-6-astra") || script.Contains("openai-pro-200-gpt-6-astra") || script.Contains("openai-pro-200-gpt-6.2-astra")))
+                    return Tuple.Create(url, script);
             }
-            throw new InvalidDataException("Legacy weekly reference not found");
+            throw new InvalidDataException("ModelDial weekly data asset unavailable");
+        }
+
+        public static Dictionary<string, object> CollectWeekly(string html, Func<string, string> fetchAsset, DateTimeOffset now)
+        {
+            var collected = new Dictionary<string, object> { { "schemaVersion", 1 }, { "period", "week" }, { "source", "modeldial" } };
+            var checkedAt = now.ToString("o", CultureInfo.InvariantCulture);
+            Tuple<string, string> asset = null;
+            try { asset = ReadWeeklyAsset(html, fetchAsset); }
+            catch (InvalidDataException) { }
+            if (asset != null)
+            {
+                try
+                {
+                    ParseWeeklyCatalog(asset.Item2, collected);
+                    collected["catalogSourceUrl"] = asset.Item1;
+                    collected["lastSuccessAt"] = checkedAt;
+                }
+                catch (Exception error) when (error is InvalidDataException || error is ArgumentException || error is InvalidOperationException) { }
+                try
+                {
+                    var legacy = ParseLegacy(asset.Item2);
+                    legacy["sourceUrl"] = asset.Item1; legacy["checkedAt"] = checkedAt;
+                    collected["legacy"] = legacy;
+                }
+                catch (Exception error) when (error is InvalidDataException || error is ArgumentException || error is InvalidOperationException) { }
+            }
+            if (!collected.ContainsKey("plans"))
+            {
+                try
+                {
+                    var plans = Parse(html); var apiPlans = Parse(html, true);
+                    collected["plans"] = plans; collected["apiPlans"] = apiPlans;
+                    collected["catalogSourceUrl"] = SourceUrl;
+                    collected["lastSuccessAt"] = checkedAt;
+                }
+                catch (InvalidDataException) { }
+            }
+            if (!collected.ContainsKey("plans") && !collected.ContainsKey("legacy")) throw new InvalidDataException("No verified ModelDial weekly references");
+            return collected;
         }
 
         private static Dictionary<string, object> Load(string path, DateTimeOffset now)
         {
-            var state = Empty();
-            if (!File.Exists(path) || new FileInfo(path).Length > MaximumResponse) return state;
+            if (!File.Exists(path) || new FileInfo(path).Length > MaximumResponse) return Empty();
             Dictionary<string, object> saved;
             try { saved = Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>; }
-            catch (ArgumentException) { return state; }
-            catch (InvalidOperationException) { return state; }
+            catch (ArgumentException) { return Empty(); }
+            catch (InvalidOperationException) { return Empty(); }
+            return ValidateState(saved, now);
+        }
+
+        private static bool IsSourceAsset(string url)
+        {
+            return Regex.IsMatch(url ?? "", @"\Ahttps://modeldial\.com/_next/static/chunks/[A-Za-z0-9_-]+\.js\z");
+        }
+
+        private static Dictionary<string, object> ValidateState(Dictionary<string, object> saved, DateTimeOffset now)
+        {
+            var state = Empty();
             if (saved == null) return state;
             foreach (var key in new[] { "lastAttemptAt", "lastSuccessAt" })
             {
@@ -3127,7 +3231,7 @@ internal static class CodexNativeQuotaPatch
             if (plans != null && state["lastSuccessAt"] != null)
             {
                 var validated = new Dictionary<string, object>();
-                foreach (var tier in new[] { "plus", "100", "200", "500" })
+                foreach (var tier in CatalogTiers)
                 {
                     object rawModels;
                     var models = plans.TryGetValue(tier, out rawModels) ? rawModels as Dictionary<string, object> : null;
@@ -3146,12 +3250,15 @@ internal static class CodexNativeQuotaPatch
                 if (validated.Count == 4) state["plans"] = validated;
             }
             if (state["plans"] == null) state["lastSuccessAt"] = null;
+            var catalogSource = StringValue(saved, "catalogSourceUrl");
+            if (state["plans"] != null && (catalogSource == SourceUrl || IsSourceAsset(catalogSource))) state["catalogSourceUrl"] = catalogSource;
             object rawApiPlans;
             var apiPlans = saved.TryGetValue("apiPlans", out rawApiPlans) ? rawApiPlans as Dictionary<string, object> : null;
-            if (apiPlans != null)
+            var tokenPlans = state["plans"] as Dictionary<string, object>;
+            if (apiPlans != null && tokenPlans != null)
             {
                 var validated = new Dictionary<string, object>();
-                foreach (var tier in new[] { "plus", "100", "200", "500" })
+                foreach (var tier in CatalogTiers)
                 {
                     object rawModels; var models = apiPlans.TryGetValue(tier, out rawModels) ? rawModels as Dictionary<string, object> : null;
                     if (models == null) { validated.Clear(); break; }
@@ -3159,7 +3266,7 @@ internal static class CodexNativeQuotaPatch
                     foreach (var item in models)
                     {
                         double value;
-                        if (!Regex.IsMatch(item.Key, @"\Agpt-[0-9]+(?:\.[0-9]+)?-(?:astra|sol)\z") || !NumberValue(models, item.Key, out value) || value <= 0 || value > 10000000) { values.Clear(); break; }
+                        if (!((Dictionary<string, object>)tokenPlans[tier]).ContainsKey(item.Key) || !NumberValue(models, item.Key, out value) || value <= 0 || value > 10000000) { values.Clear(); break; }
                         values[item.Key] = value;
                     }
                     if (values.Count != models.Count) { validated.Clear(); break; }
@@ -3170,7 +3277,7 @@ internal static class CodexNativeQuotaPatch
             object rawLegacy;
             var legacy = saved.TryGetValue("legacy", out rawLegacy) ? rawLegacy as Dictionary<string, object> : null;
             if (legacy != null && legacy.ContainsKey("checkedAt") && Stamp(legacy["checkedAt"], now).HasValue &&
-                Regex.IsMatch(StringValue(legacy, "sourceUrl") ?? "", @"\Ahttps://modeldial\.com/_next/static/chunks/[A-Za-z0-9_-]+\.js\z"))
+                IsSourceAsset(StringValue(legacy, "sourceUrl")))
             {
                 bool valid = true; var validated = new Dictionary<string, object>();
                 foreach (var key in new[] { "models", "apiModels" })
@@ -3213,7 +3320,45 @@ internal static class CodexNativeQuotaPatch
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
         }
 
-        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null)
+        public static Dictionary<string, object> ReadPublishedSnapshot(string json, DateTimeOffset now)
+        {
+            if (String.IsNullOrEmpty(json) || json.Length > MaximumResponse) throw new InvalidDataException("ModelDial snapshot too large or empty");
+            var saved = Json.DeserializeObject(json) as Dictionary<string, object>;
+            object version;
+            if (saved == null || !saved.TryGetValue("schemaVersion", out version) || !Object.Equals(version, 1) ||
+                StringValue(saved, "period") != "week" || StringValue(saved, "source") != "modeldial")
+                throw new InvalidDataException("Invalid ModelDial snapshot contract");
+            var clean = ValidateState(saved, now);
+            if (clean["catalogSourceUrl"] == null || (saved.ContainsKey("apiPlans") && clean["apiPlans"] == null))
+            {
+                clean["plans"] = null; clean["apiPlans"] = null; clean["lastSuccessAt"] = null;
+            }
+            return clean;
+        }
+
+        private static void ApplyWeekly(Dictionary<string, object> state, Dictionary<string, object> incoming, DateTimeOffset now)
+        {
+            var oldest = now.AddDays(-2);
+            var verified = Stamp(incoming["lastSuccessAt"], now);
+            if (state["errorCode"] != null && incoming["plans"] != null && verified.HasValue && verified.Value >= oldest &&
+                verified.Value >= (Stamp(state["lastSuccessAt"], now) ?? DateTimeOffset.MinValue))
+            {
+                foreach (var key in new[] { "plans", "apiPlans", "catalogSourceUrl", "lastSuccessAt" }) state[key] = incoming[key];
+                state["errorCode"] = null;
+            }
+            var previous = state["legacy"] as Dictionary<string, object>;
+            var legacy = incoming["legacy"] as Dictionary<string, object>;
+            if (state["legacyErrorCode"] != null && legacy != null)
+            {
+                verified = Stamp(legacy["checkedAt"], now);
+                if (verified.HasValue && verified.Value >= oldest && (previous == null || verified.Value >= Stamp(previous["checkedAt"], now)))
+                {
+                    state["legacy"] = legacy; state["legacyErrorCode"] = null;
+                }
+            }
+        }
+
+        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null, Func<string> fetchSnapshot = null)
         {
             lock (Gate)
             {
@@ -3230,25 +3375,20 @@ internal static class CodexNativeQuotaPatch
                         state["legacyErrorCode"] = "REFERENCE_CHECK_FAILED";
                         state["failureCount"] = Math.Min(3, (int)state["failureCount"] + 1);
                         Save(path, state);
-                        var html = fetch();
-                        try
+                        if (fetchSnapshot != null)
                         {
-                            var plans = Parse(html); var apiPlans = Parse(html, true);
-                            state["plans"] = plans; state["apiPlans"] = apiPlans; state["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture); state["errorCode"] = null;
+                            try { ApplyWeekly(state, ReadPublishedSnapshot(fetchSnapshot(), now), now); }
+                            catch (Exception error) when (error is WebException || error is IOException || error is InvalidDataException || error is ArgumentException || error is InvalidOperationException) { }
                         }
-                        catch (Exception error)
+                        if (state["errorCode"] != null || state["legacyErrorCode"] != null)
                         {
-                            if (!(error is InvalidDataException || error is ArgumentException || error is FormatException || error is InvalidOperationException)) throw;
-                        }
-                        try
-                        {
-                            var legacy = ReadLegacy(html, fetchAsset); legacy["checkedAt"] = now.ToString("o", CultureInfo.InvariantCulture);
-                            state["legacy"] = legacy; state["legacyErrorCode"] = null;
-                        }
-                        catch (Exception error)
-                        {
-                            if (!(error is WebException || error is IOException || error is InvalidDataException || error is ArgumentException || error is FormatException || error is InvalidOperationException ||
-                                error is CryptographicException || error is System.Security.SecurityException || error is NetworkConfigurationException)) throw;
+                            try
+                            {
+                                var snapshot = CollectWeekly(fetch(), fetchAsset, now);
+                                ApplyWeekly(state, ReadPublishedSnapshot(Json.Serialize(snapshot), now), now);
+                            }
+                            catch (Exception error) when (error is WebException || error is IOException || error is InvalidDataException || error is ArgumentException || error is FormatException || error is InvalidOperationException ||
+                                error is CryptographicException || error is System.Security.SecurityException || error is NetworkConfigurationException) { }
                         }
                         if (state["errorCode"] == null && state["legacyErrorCode"] == null) state["failureCount"] = 0;
                         Save(path, state);
@@ -3292,7 +3432,7 @@ internal static class CodexNativeQuotaPatch
             var apiPlans = state["apiPlans"] as Dictionary<string, object>;
             var catalogTier = tier == "200-current" ? "200" : tier;
             return new Dictionary<string, object> { { "planName", planName }, { "selectedPlan", tier == null ? null : tier == "plus" ? "plus" : "pro" + tier }, { "models", catalogTier != null && plans != null ? plans[catalogTier] : null },
-                { "apiModels", catalogTier != null && apiPlans != null ? apiPlans[catalogTier] : null }, { "referenceKind", "current" }, { "referenceSnapshotAt", state["lastSuccessAt"] != null ? ((string)state["lastSuccessAt"]).Substring(0, 10) : null }, { "referenceSourceUrl", SourceUrl },
+                { "apiModels", catalogTier != null && apiPlans != null ? apiPlans[catalogTier] : null }, { "referenceKind", "current" }, { "referenceSnapshotAt", state["lastSuccessAt"] != null ? ((string)state["lastSuccessAt"]).Substring(0, 10) : null }, { "referenceSourceUrl", state["catalogSourceUrl"] ?? SourceUrl },
                 { "status", tier == null ? String.Equals(planName, "pro", StringComparison.OrdinalIgnoreCase) ? "needs_plan" : "unavailable" : plans == null ? "unavailable" : state["errorCode"] != null ? "stale" : "ok" },
                 { "lastSuccessAt", state["lastSuccessAt"] }, { "lastAttemptAt", state["lastAttemptAt"] },
                 { "nextCheckAt", state.ContainsKey("nextCheckAt") ? state["nextCheckAt"] : null }, { "sourceUrl", SourceUrl } };
@@ -3305,12 +3445,17 @@ internal static class CodexNativeQuotaPatch
 
         private static string FetchPublic(string url)
         {
+            return FetchReference(url, SettingsProxy(ReadNetworkSettings(), null));
+        }
+
+        public static string FetchReference(string url, IWebProxy proxy)
+        {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET"; request.AllowAutoRedirect = false;
-            request.Proxy = SettingsProxy(ReadNetworkSettings(), null);
+            request.Proxy = proxy;
             request.Timeout = 10000; request.ReadWriteTimeout = 10000;
             request.UserAgent = "Mozilla/5.0 (compatible; CodexUsageCard/" + ProductVersion + ")";
-            request.Accept = "text/html";
+            request.Accept = url == SnapshotUrl ? "application/json" : "text/html";
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
             using (deadline.Token.Register(request.Abort))
@@ -3318,7 +3463,7 @@ internal static class CodexNativeQuotaPatch
             using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
             {
                 if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("ModelDial request failed");
-                var maximum = url == SourceUrl ? MaximumResponse : MaximumScriptResponse;
+                var maximum = url == SnapshotUrl ? MaximumResponse : url == SourceUrl ? MaximumPageResponse : MaximumScriptResponse;
                 var buffer = new char[4096]; var text = new StringBuilder(); int count;
                 while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
                 {
@@ -3333,7 +3478,7 @@ internal static class CodexNativeQuotaPatch
         {
             while (true)
             {
-                var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic);
+                var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl));
                 var next = DateTimeOffset.Parse((string)state["nextCheckAt"], CultureInfo.InvariantCulture);
                 var delay = next - DateTimeOffset.UtcNow;
                 await Task.Delay(delay > TimeSpan.Zero ? delay : TimeSpan.FromSeconds(1));

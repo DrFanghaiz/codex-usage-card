@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.3 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页默认打开「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.4 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页默认打开「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.3。
+以下安装命令对应 v3.2.4。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.3 在官方额度图标上方提供本机用量分析入�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.3/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.4/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -23,6 +23,10 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.4 ModelDial 同步兼容
+
+- 从当前网页的数据资源读取周额度，兼容月视图、资源改名和数量变化。支持版本化 JSON 和缓存回退。安装包校验值见 [v3.2.4 发布记录](docs/releases/v3.2.4.md)。
 
 ## v3.2.3 跨周期账号变化
 
@@ -261,7 +265,7 @@ node --check native-patch\native_patch.js
 
 周额度估算采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)：Plus 自动匹配；Pro $100／$200／$500 在“详情 → 估算依据”选择，通用 Pro 标签不能证明价格档位。$200 现使用旧 20x 参考，严格取源数据的周字段，不能将图表月值当周值。Token 与 API 分别按同一批模型的“用量 ÷ 对应周参考”相加，显示两口径的最小至最大参考范围；不平均、不叠加两者。范围不是置信区间，不保证真实扣量在内。缺少可比 API 基准时明确显示仅 Token 口径；无基准模型仅统计，无记录不伪造零。
 
-Helper 匿名检查 ModelDial，成功后每 24 小时复核，失败按 1／3／6 小时退避；尝试和失败次数先持久保存，重启不提前重试，不上传账户或日志。当前套餐与旧 20x 独立更新，分别保留真实成功时间。旧 20x 兼容来源明示的 Pro 200 迁移，仅读取同站有界静态数据的明确周 Token／USD；只校验来源提供的倍率关系，不自行乘倍数生成新基准，也不执行下载脚本。失败保留上次成功参考；没有成功缓存时明确使用参考快照。来源链接在失败时明示“更新失败”，悬停显示上次成功、尝试和下次检查时间。计算边界见[旧 Pro 20x](docs/legacy-pro20x-20261030.md)，改版兼容与验证见[ModelDial 同步修复](docs/modeldial-sync-20261103.md)。官方额度卡与账号实测保持独立。
+Helper 优先读取固定格式的周参考 JSON，缺少合适快照时从 ModelDial 当前页面发现公开数据资源，读取显式的周 Token／USD 字段。成功后每 24 小时复核，失败按 1／3／6 小时退避。当前套餐和旧 20x 分别保留真实核对时间，失败时继续使用上次成功值。计算边界见[旧 Pro 20x](docs/legacy-pro20x-20261030.md)，采集、发布和校验见[参考数据维护](docs/modeldial-reference-feed.md)。官方额度卡与账号实测保持独立。
 
 “区间”页支持任意起止日期时间（精确到秒）：开始／结束分别提供自绘日历、独立时间输入和独立滑轨。滑轨下方提供 `5min / 10min / 30min / 1h` 快捷切换，填写截至当前的最近时段；当前时长和“查询”单独一行，保留任意区间编辑。默认最近一小时只是初值，可改为日志覆盖内的任意区间；本机按 `(开始,结束]` 汇总，并显示周额度估算、token 和 API 等值。快捷切换、日期、时间、拖动及键盘调整均先修改草稿，统一点击“查询”提交；读取时按钮显示“读取中…”，保留上次结果及其区间，同一区间的重复在途点击不再排队。首次进入读取一次，此后切页复用结果，不增加官方请求。本机仍复用现有增量扫描，实际采样覆盖时间在比较结果下方单独展示。
 
