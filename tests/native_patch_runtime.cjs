@@ -394,16 +394,27 @@ test('account sampling shows one compact readout and preserves missing and parti
     assert.equal(await row.locator('strong').innerText(),value);
     assert.equal(await row.locator('.cq-account-partial').count(),Number(partial));
     const measured=value.endsWith('百分点');
+    const coverage=page.locator('.cq-account-coverage');
+    assert.equal(await coverage.count(),Number(measured));
+    assert.equal(await row.locator('.cq-account-cycle').count(),Number(measured && account?.crossReset===true));
+    if(measured){
+      assert.equal(await coverage.isVisible(),false);
+      await row.press('Enter');
+      assert.equal(await coverage.isVisible(),true);
+      assert.match(await coverage.innerText(),/采样首末时间[\s\S]*含其他设备/);
+      if(account.hasGaps)assert.match(await coverage.innerText(),/采样有间断/);
+      await row.press('Space');
+      assert.equal(await coverage.isVisible(),false);
+    }
     assert.equal(await row.locator(':scope > *').count(),2);
-    assert.match(await row.locator('.cq-local-metric-label').innerText(),/^账号变化/);
-    if(measured)assert.equal(await row.getAttribute('aria-label'),'含其他设备');
+    assert.match(await row.locator('.cq-local-metric-label').innerText(),/^账号周额度/);
     assert.deepEqual(await row.evaluate(el=>{
       const value=el.querySelector('strong'),label=el.firstElementChild, box=el.getBoundingClientRect(), end=value.getBoundingClientRect(), shell=el.closest('#codex-quota-popover');
       return {sameRow:Math.abs(label.getBoundingClientRect().top-end.top)<1,aligned:Math.abs(box.right-end.right)<1&&getComputedStyle(label).textAlign==='left',
         neutral:!value.hasAttribute('data-cq-measured')||getComputedStyle(value).color===getComputedStyle(document.querySelector('#cq-local-usage')).color,
         hostSurface:getComputedStyle(shell).backgroundColor===getComputedStyle(document.querySelector('#profile-menu')).backgroundColor};
     }),{sameRow:true,aligned:true,neutral:true,hostSurface:true});
-    if(measured)assert.doesNotMatch(await row.innerText(),/跨周期|有间断/);
+    assert.doesNotMatch(await row.innerText(),/有间断|采样首末时间/);
     const rows=await page.locator('.cq-local-highlights > div').evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size);
     assert.equal(rows,1,'token and API equivalents fit together');
   }
@@ -1344,5 +1355,38 @@ test('preview panes follow their content and keep the full date editor reachable
   assert.ok(await scroller.evaluate(el=>el.scrollHeight>el.clientHeight&&getComputedStyle(el).scrollbarWidth==='none'));
   await page.locator('.cq-local-calendar [data-close]').click();await page.locator('.cq-interval-actions [type=submit]').click();
   assert.notEqual((await localUsageRequest(page)).id,id);
+ }finally{await close(page);}
+});
+
+test('local Standard credit equivalents stay separate from account charges and weekly sampling',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const astra={model:'gpt-6.2-astra',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
+  const sol={...astra,model:'gpt-6.2-sol',cacheWriteInputTokens:0,cacheWriteKnown:false};
+  const review={...astra,model:'codex-auto-review'};
+  const unpriced={...astra,model:'unknown-model'};
+  const rows=page.locator('.cq-local-credit-row');
+  const render=async(models,partial=false)=>{
+    const data=localUsagePayload(range,{models,partial,eventCount:models.length});
+    data.interval.account={status:'ok',usedPercent:2,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    await updateLocalUsage(page,data,id);
+  };
+  for(const [models,partial,expected] of [
+    [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
+    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'], [[],false,'无记录'],
+  ]){
+    await render(models,partial);
+    assert.equal(await rows.nth(0).locator('strong').innerText(),expected);
+    assert.match(await rows.nth(1).innerText(),/账号实扣 Credits\s+查看官方明细/);
+    assert.match(await page.locator('.cq-local-recent-account').innerText(),/账号周额度\s+\+2百分点/);
+  }
+  const link=rows.nth(1).getByRole('link',{name:'查看官方明细'});
+  const officialUsage='https://chatgpt.com/codex/settings/usage';
+  assert.equal(await link.getAttribute('href'),officialUsage);
+  assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
+  await page.context().route(officialUsage,route=>route.fulfill({body:'Official usage fixture'}));
+  const [destination]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
+  await destination.waitForURL(officialUsage);
+  await destination.close();
  }finally{await close(page);}
 });
