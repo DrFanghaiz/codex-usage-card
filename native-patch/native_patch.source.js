@@ -932,6 +932,14 @@
     return [(common + write * rates[3]) / 1e6, (common + write * rates[4]) / 1e6];
   };
   const quotaExemptModel = 'codex-auto-review';
+  // Codex purchased-credit Standard rates per million tokens, checked 2026-12-04.
+  const localCreditRates = new Map([
+    ["gpt-6.2-astra", [200, 10, 1000]], ["gpt-6-astra", [250, 25, 1250]],
+    ["gpt-6.2-sol", [50, 2.5, 250]], ["gpt-6.1-sol", [50, 2.5, 250]],
+    ["gpt-6.1-terra", [25, 1.25, 125]], ["gpt-6-sol", [50, 5, 250]], ["gpt-6-luna", [2.5, .25, 12.5]],
+    ["gpt-5.6-sol", [125, 12.5, 750]], ["gpt-5.6-terra", [50, 5, 300]], ["gpt-5.6-luna", [5, .5, 30]],
+    [quotaExemptModel, [0, 0, 0]],
+  ]);
   const localQuotaEstimate = (models, baselines = localUsageBaselines, apiBaselines = localApiBaselines) => {
     const exempt=models.filter(row=>row.model===quotaExemptModel);
     const covered=models.filter(row=>row.model!==quotaExemptModel && baselines.has(row.model));
@@ -1140,7 +1148,8 @@
       placeholder.setAttribute("aria-label",words("正在读取本机日志…","Reading local logs…"));
       const skeleton=document.createElement("div");skeleton.className="cq-local-skeleton";skeleton.setAttribute("aria-hidden","true");
       const reading='<span class="cq-local-metric-label">&nbsp;</span><strong>&nbsp;</strong>';
-      skeleton.innerHTML=`<section class="cq-local-recent"><div class="cq-local-recent-row"><div class="cq-local-recent-local">${reading}</div><div class="cq-local-recent-account">${reading}</div></div></section>
+      skeleton.innerHTML=`<section class="cq-local-recent"><div class="cq-local-recent-row"><div class="cq-local-recent-local">${reading}</div><div class="cq-local-recent-account">${reading}</div></div>
+        <div class="cq-local-credit-row">${reading}</div><div class="cq-local-credit-row">${reading}</div></section>
         <i class="cq-local-skeleton-meta"></i>
         ${panel.cqPeriod==="week" ? '<i class="cq-local-skeleton-chart"></i>' : panel.cqPeriod!=="hour" ? '<i class="cq-local-skeleton-mix"></i>' : ""}`;
       placeholder.append(skeleton);
@@ -1564,16 +1573,25 @@
       (account.crossReset===true || segments?.length
         ? account.status==="partial" && account.fullWindow!==true && validSegments && Math.abs(sum-used)<=1e-8*Math.max(1,sum)
         : used<=100);
-    const accountRow=addText("div","cq-local-recent-account","",values);
-    const accountLabel=addText("span","cq-local-metric-label",words("账号变化","Account change"),accountRow);
+    const coverage=accountAvailable ? addText("details","cq-account-sampling","",values) : null;
+    if (coverage) coverage.open=foldStates.get("cq-account-sampling") ?? false;
+    const accountRow=addText(coverage ? "summary" : "div","cq-local-recent-account","",coverage || values);
+    const accountLabel=addText("span","cq-local-metric-label",words("账号周额度","Account weekly quota"),accountRow);
     const measured=addText("strong","",accountAvailable ? `${used>0 ? "+" : ""}${localPercent(used)}` : "",accountRow);
     if (accountAvailable) {
-      if (account.status==="partial" || account.hasGaps)addText("span","cq-account-partial",words("部分","Partial"),accountLabel);
+      const partial=account.status==="partial" || account.hasGaps;
+      if (account.crossReset===true)addText("span","cq-account-cycle",words("跨周期","Cross-cycle"),accountLabel);
+      if (partial)addText("span","cq-account-partial",words("部分","Partial"),accountLabel);
+      accountLabel.append(toolIcon("back","cq-local-detail-arrow"));
       addText("span","cq-account-unit",words("百分点","pp"),measured);
-      accountRow.title=words("含其他设备","Includes other devices");
-      accountRow.setAttribute("role","group");
-      accountRow.setAttribute("aria-label",accountRow.title);
       measured.dataset.cqMeasured="";
+      const sampling=addText("div","cq-account-coverage","",coverage);
+      addText("span","",words("采样首末时间","Sample bounds"),sampling);
+      addText("span","",intervalStamp(account.sampledStartAt,account.sampledEndAt),sampling);
+      const notes=[words("含其他设备","Includes other devices")];
+      if (account.hasGaps)notes.push(words("采样有间断","Sampling gaps"));
+      if (account.crossReset===true)notes.push(words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
+      addText("span","",notes.join(" · "),sampling);
     } else {
       const reason=account?.status==="reset"
         ? words("跨周期采样不足","Insufficient cross-cycle samples")
@@ -1582,6 +1600,26 @@
       measured.title=reason;
       measured.setAttribute("aria-label",reason);
     }
+    let creditTotal=0, creditModels=0;
+    for (const model of data.models) {
+      const rates=localCreditRates.get(model.model);
+      if (!rates) continue;
+      creditModels++;
+      creditTotal+=((model.inputTokens-model.cachedInputTokens)*rates[0]+model.cachedInputTokens*rates[1]+model.outputTokens*rates[2])/1e6;
+    }
+    const creditRow=addText("div","cq-local-credit-row","",recent);
+    addText("span","",words("本机 Credits 等值","Local credit equivalent"),creditRow);
+    const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(creditTotal)}`
+      : !row.local.eventCount && !row.local.partial ? words("无记录","No records") : words("未计价","Not priced");
+    const creditPartial=creditModels && (row.local.partial || creditModels<data.models.length);
+    addText("strong","",creditAmount+(creditPartial ? words("（部分）"," (partial)") : ""),creditRow);
+    creditRow.title=words("按当前官方标准速率计算，适用于比较本机用量。", "Uses current official Standard rates to compare local usage.");
+    const chargedRow=addText("div","cq-local-credit-row","",recent);
+    addText("span","",words("账号实扣 Credits","Account credits charged"),chargedRow);
+    const officialUsage=addText("a","cq-official-usage-link",words("查看官方明细","View official details"),chargedRow);
+    officialUsage.href="https://chatgpt.com/codex/settings/usage";
+    officialUsage.target="_blank";
+    officialUsage.rel="noopener noreferrer";
     let logQuota;
     const observed = row.logQuota;
     if (observed && releaseDate(observed.firstAt) && releaseDate(observed.lastAt) &&
@@ -2396,7 +2434,7 @@
       #cq-local-usage .cq-local-recent-row strong { font-size:24px; line-height:32px; font-weight:650; letter-spacing:-.025em; white-space:nowrap; }
       #cq-local-usage .cq-local-recent-row .cq-local-primary-estimate { display:flex; flex-wrap:wrap; white-space:normal; line-height:24px; }
       #cq-local-usage .cq-local-primary-estimate > span { white-space:nowrap; }
-      #cq-local-usage .cq-account-partial { margin-left:4px; white-space:nowrap; font-size:10px; }
+      #cq-local-usage :is(.cq-account-partial,.cq-account-cycle) { margin-left:4px; white-space:nowrap; font-size:10px; }
       #cq-local-usage .cq-account-unit { margin-left:2px; font-size:11px; line-height:1; font-weight:500; color:var(--cq-muted); letter-spacing:0; }
       #cq-local-usage .cq-local-highlights { padding:12px 0; border-top:1px solid var(--cq-border); margin:0; gap:12px; }
       #cq-local-usage .cq-local-total .cq-local-value-number, #cq-local-usage .cq-local-cost .cq-local-value-number { font-size:16px; }
@@ -2477,10 +2515,20 @@
       #cq-local-usage .cq-local-primary-estimate > span { white-space:nowrap; }
       #cq-local-usage .cq-local-recent-row .cq-local-primary-estimate[data-unavailable] { font-size:16px; font-weight:600; color:var(--cq-muted); }
       #cq-local-usage .cq-local-recent-local small, #cq-local-usage .cq-choose-reference { margin:3px 0 0; padding:0; font-size:10.5px; line-height:15px; }
-      #cq-local-usage .cq-local-recent-row > .cq-local-recent-account { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; margin:6px 0 0; color:var(--cq-muted); line-height:16px; text-align:left; }
+      #cq-local-usage .cq-local-recent-row .cq-local-recent-account { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; margin:6px 0 0; color:var(--cq-muted); line-height:16px; text-align:left; }
       #cq-local-usage .cq-local-recent-account .cq-local-metric-label { display:inline; margin:0; font:inherit; }
       #cq-local-usage .cq-local-recent-row .cq-local-recent-account strong { margin:0; font:inherit; letter-spacing:0; text-align:right; }
       #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:var(--cq-ink); font-weight:600; }
+      #cq-local-usage .cq-account-unit { margin-left:4px; color:inherit; font-size:inherit; }
+      #cq-local-usage .cq-local-recent-row .cq-account-sampling > summary { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:4px; cursor:pointer; text-align:left; }
+      #cq-local-usage .cq-account-sampling > summary::-webkit-details-marker { display:none; }
+      #cq-local-usage .cq-account-sampling .cq-local-detail-arrow { display:inline-block; width:10px; height:10px; margin-left:3px; vertical-align:-1px; }
+      #cq-local-usage .cq-account-sampling strong[data-cq-measured] { white-space:nowrap; text-align:right; }
+      #cq-local-usage .cq-account-coverage { display:grid; gap:2px; padding:6px 0 4px; color:var(--cq-muted); text-align:left; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; }
+      #cq-local-usage .cq-official-usage-link { color:var(--cq-ink); text-decoration:underline; text-underline-offset:2px; }
+      #cq-local-usage .cq-local-credit-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; margin-top:4px; color:var(--cq-muted); font-variant-numeric:tabular-nums; }
+      #cq-local-usage .cq-local-credit-row > :last-child { text-align:right; }
+      #cq-local-usage .cq-local-credit-row strong { color:var(--cq-ink); font-weight:600; }
       #cq-local-usage .cq-account-unit { margin-left:4px; color:inherit; font-size:inherit; }
       #cq-local-usage .cq-local-log-quota { display:flex; flex-wrap:wrap; gap:0 4px; margin-top:8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
       #cq-local-usage .cq-local-log-quota :is(strong,.cq-local-metric-label) { margin:0; font:inherit; }
@@ -2579,6 +2627,7 @@
       #cq-local-usage .cq-local-skeleton :is(.cq-local-metric-label,strong,i) { display:block; width:52%; height:12px; margin:0; background:var(--cq-s4); border-radius:4px; color:transparent; }
       #cq-local-usage .cq-local-skeleton .cq-local-recent-local strong { width:72%; height:29px; margin:4px 0; }
       #cq-local-usage .cq-local-skeleton .cq-local-recent-account strong { width:48px; }
+      #cq-local-usage .cq-local-skeleton .cq-local-credit-row strong { width:42px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-meta { width:68%; margin-top:6px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-mix { width:100%; margin-top:12px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-chart { width:100%; height:72px; margin-top:12px; }
