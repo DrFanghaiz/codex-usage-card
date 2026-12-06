@@ -1,0 +1,32 @@
+name: Deterministic checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Project/Skill mirrors
+        run: npm run test:mirrors
+
+      - name: Release pins
+        run: npm run test:release-pins
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python -m pip install -r requirements.txt pytest
+
+      - name: Pytest
+        run: python -m pytest -q tests

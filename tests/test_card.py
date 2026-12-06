@@ -1,13 +1,16 @@
+import importlib.util
 import unittest
 from unittest.mock import patch
 
-from codex_quota.card import OfficialUsageCard
-from codex_quota.model import OfficialUsageSnapshot, QuotaWindow
-from codex_quota.provider import QuotaProviderError
+_HAS_TK = importlib.util.find_spec("tkinter") is not None
 
 
+@unittest.skipUnless(_HAS_TK, "tkinter is required for OfficialUsageCard tests")
 class CardTests(unittest.TestCase):
     def test_official_track_represents_used_quota(self):
+        from codex_quota.card import OfficialUsageCard
+        from codex_quota.model import OfficialUsageSnapshot, QuotaWindow
+
         for used in (0, 28, 100):
             with self.subTest(used=used), \
                  patch("tkinter.Frame.__init__", return_value=None), \
@@ -22,6 +25,8 @@ class CardTests(unittest.TestCase):
 
     def test_missing_login_keeps_official_card_and_explicit_error(self):
         from codex_quota.__main__ import main
+        from codex_quota.provider import QuotaProviderError
+
         with patch("codex_quota.__main__.OfficialQuotaProvider") as provider, \
              patch("codex_quota.__main__.OfficialUsageCard") as card, \
              patch("codex_quota.__main__.tk.Tk") as root:
