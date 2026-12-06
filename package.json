@@ -3,7 +3,8 @@
   "private": true,
   "scripts": {
     "build": "node scripts/build_ui.mjs",
-    "build:check": "node scripts/build_ui.mjs --check"
+    "build:check": "node scripts/build_ui.mjs --check",
+    "test:mirrors": "node tests/mirror_sync_check.mjs"
   },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.3",
