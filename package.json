@@ -4,7 +4,8 @@
   "scripts": {
     "build": "node scripts/build_ui.mjs",
     "build:check": "node scripts/build_ui.mjs --check",
-    "test:mirrors": "node tests/mirror_sync_check.mjs"
+    "test:mirrors": "node tests/mirror_sync_check.mjs",
+    "test:release-pins": "node tests/release_pin_check.mjs"
   },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.3",
