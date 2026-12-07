@@ -186,7 +186,24 @@
   const failureRetryMs = 60 * 1000;
   const isChinese = /^zh\b/i.test(navigator.language || "");
   const settingsKey = "codex-usage-card.settings.v2";
-  const defaults = {compact:false, alerts:false, thresholds:"20,10", recovery:false, system:false, hour12:false, transparency:"blur",
+  const usageTimeZones = new Map([
+    ["", ["跟随系统", "System time zone"]],
+    ["UTC", ["协调世界时", "UTC"]],
+    ["Asia/Shanghai", ["北京时间", "Beijing"]],
+    ["Asia/Tokyo", ["日本", "Japan"]],
+    ["Asia/Singapore", ["新加坡", "Singapore"]],
+    ["Asia/Kolkata", ["印度", "India"]],
+    ["Europe/London", ["英国", "United Kingdom"]],
+    ["Europe/Paris", ["欧洲中部", "Central Europe"]],
+    ["America/New_York", ["美东", "US Eastern"]],
+    ["America/Chicago", ["美中", "US Central"]],
+    ["America/Denver", ["美国山地", "US Mountain"]],
+    ["America/Phoenix", ["亚利桑那", "Arizona"]],
+    ["America/Los_Angeles", ["美西", "US Pacific"]],
+    ["Australia/Sydney", ["澳东（悉尼）", "Sydney"]],
+    ["Pacific/Auckland", ["新西兰", "New Zealand"]],
+  ]);
+  const defaults = {compact:false, alerts:false, thresholds:"20,10", recovery:false, system:false, hour12:false, timeZone:"", transparency:"blur",
     turnBadges:true, turnUnit:"weekly", budgetPeriod:"off", budgetUnit:"tokens", budgetLimit:0};
   const readSettings = () => {
     try {
@@ -194,6 +211,7 @@
       const saved = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key,
         typeof value?.[key] === typeof fallback ? value[key] : fallback]));
       if (!["weekly","tokens","api"].includes(saved.turnUnit)) saved.turnUnit = defaults.turnUnit;
+      if (!usageTimeZones.has(saved.timeZone)) saved.timeZone = defaults.timeZone;
       if (!["off","today","week"].includes(saved.budgetPeriod)) saved.budgetPeriod = defaults.budgetPeriod;
       if (!["tokens","api"].includes(saved.budgetUnit)) saved.budgetUnit = defaults.budgetUnit;
       return saved;
@@ -743,6 +761,13 @@
     const turnUnit = addChoice(displayOptions, "turnUnit", words("用量单位","Usage unit"),
       [["weekly", localOnly ? words("本机用量","Local usage") : words("周额度 %","Weekly quota %")],
         ["tokens","Token"],["api",words("API 等值","API equivalent")]]);
+    const timeZone = addChoice(displayOptions, "timeZone", words("统计时区", "Statistics time zone"),
+      [...usageTimeZones].map(([id, label]) => [id, words(...label)]));
+    timeZone.onchange = () => {
+      preferences.timeZone = timeZone.value;
+      refreshUsageTimeZone();
+      save();
+    };
     const budget = document.createElement("details"), budgetHeading = document.createElement("summary");
     budget.className = "cq-budget";
     budgetHeading.textContent = words("本机预算","Local budget");
@@ -800,6 +825,7 @@
       system.hidden=!((!localOnly && (preferences.alerts || preferences.recovery)) || preferences.budgetPeriod !== "off");
       testNotification.hidden = system.hidden || !preferences.system;
       turnUnit.value = ["weekly","tokens","api"].includes(preferences.turnUnit) ? preferences.turnUnit : "weekly";
+      timeZone.value = preferences.timeZone;
       turnUnit.parentElement.hidden = !preferences.turnBadges;
       budgetPeriod.value = ["today","week"].includes(preferences.budgetPeriod) ? preferences.budgetPeriod : "off";
       budgetUnit.value = preferences.budgetUnit === "api" ? "api" : "tokens";
@@ -1003,7 +1029,37 @@
     const [low,high]=estimate.range.map(localPercent);return `≈ ${low}${low===high ? "" : `–${high}`}%`;
   };
   const moneyText = value => value > 0 && value < .01 ? "<$0.01" : new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format(value);
-  const localDate = date => `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,"0")}-${String(date.getDate()).padStart(2,"0")}`;
+  let wallFormatter, wallFormatterZone;
+  const localWallStamp = date => {
+    const timeZone = preferences.timeZone;
+    if (!timeZone) {
+      const pad = value => String(value).padStart(2, "0");
+      return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+    }
+    if (wallFormatterZone !== timeZone) {
+      wallFormatter = new Intl.DateTimeFormat("en-GB", {timeZone, year:"numeric", month:"2-digit", day:"2-digit",
+        hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23"});
+      wallFormatterZone = timeZone;
+    }
+    const {year,month,day,hour,minute,second} = Object.fromEntries(
+      wallFormatter.formatToParts(date).map(({type,value}) => [type,value]));
+    return `${year}-${month}-${day}T${hour}:${minute}:${second}`;
+  };
+  const localDate = date => localWallStamp(date).slice(0,10);
+  const usageZoneId = () => preferences.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const localWallTime = stamp => {
+    if (!preferences.timeZone) return new Date(stamp);
+    const utc = Date.parse(stamp + "Z");
+    if (!Number.isFinite(utc)) return null;
+    // Test the offsets on both sides of a DST transition, earlier occurrence first.
+    for (const shift of [-86400000, 86400000]) {
+      const probe = utc + shift;
+      const offset = Date.parse(localWallStamp(new Date(probe)) + "Z") - probe;
+      const date = new Date(utc - offset);
+      if (localWallStamp(date) === stamp) return date;
+    }
+    return null;
+  };
   let localUsageTimer, localUsageRequestId, localUsageSequence = 0;
   const numberText = value => new Intl.NumberFormat(navigator.language, {maximumFractionDigits: 0}).format(value);
   const compactLocalTokens = value => {
@@ -1014,6 +1070,7 @@
   };
   const localDayIndex = key => Date.parse(`${key}T00:00:00Z`) / 86400000;
   const localDayKey = index => new Date(index * 86400000).toISOString().slice(0,10);
+  const localDayStart = index => localWallTime(localDayKey(index) + "T00:00:00");
   const validLocalModels = models => Array.isArray(models) && models.every(row => typeof row?.model === "string" &&
     ["inputTokens","cachedInputTokens","outputTokens","totalTokens"].every(key => Number.isSafeInteger(row[key]) && row[key] >= 0) &&
     (row.cacheWriteInputTokens == null || Number.isSafeInteger(row.cacheWriteInputTokens) && row.cacheWriteInputTokens >= 0) &&
@@ -1165,18 +1222,19 @@
     });
   };
   const localShortStamp = value => {
-    const date=new Date(value),day=localDate(date);
-    const time = preferences.hour12 ? date.toLocaleTimeString(navigator.language,{hour:"numeric",minute:"2-digit",hour12:true}) :
-      `${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`;
-    return `${date.getFullYear()===new Date().getFullYear() ? day.slice(5) : day} ${time}`;
+    const date=new Date(value), wall=localWallStamp(date), day=wall.slice(0,10);
+    const time = preferences.hour12 ? date.toLocaleTimeString(navigator.language,{hour:"numeric",minute:"2-digit",hour12:true,timeZone:preferences.timeZone || undefined}) :
+      wall.slice(11,16);
+    return `${day.slice(0,4)===localDate(new Date()).slice(0,4) ? day.slice(5) : day} ${time}`;
   };
   const syncLocalClock = () => {
     const foot = document.querySelector("#cq-local-usage .cq-local-result-stamp[data-updated-at]");
     if (!foot) return;
     const updated = new Date(foot.dataset.updatedAt);
-    const time = updated.toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",hour12:preferences.hour12});
+    const timeZone = preferences.timeZone || undefined;
+    const time = updated.toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",hour12:preferences.hour12,timeZone});
     foot.textContent = words(`${time} 更新`,`Updated ${time}`);
-    foot.title = `${foot.dataset.appliedInterval} · ${updated.toLocaleString(navigator.language,{hour12:preferences.hour12})}`;
+    foot.title = `${foot.dataset.appliedInterval} · ${updated.toLocaleString(navigator.language,{hour12:preferences.hour12,timeZone})}`;
   };
   const syncLocalPeriod = panel => {
     const selected=panel.querySelector('[data-period][aria-pressed="true"]'),marker=panel.querySelector('.cq-local-period-marker');
@@ -1457,12 +1515,10 @@
   };
   const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false) => {
     if(panel.cqPeriod!=="custom") {
-      const end=new Date(),start=new Date(end);
-      if(panel.cqPeriod==="hour")start.setTime(end.getTime()-600000);
-      else {
-        start.setHours(0,0,0,0);
-        if(panel.cqPeriod==="week")start.setDate(start.getDate()-(start.getDay()+6)%7);
-      }
+      const end=new Date(), today=localDayIndex(localDate(end));
+      const weekday=new Date(today*86400000).getUTCDay();
+      const start=panel.cqPeriod==="hour" ? new Date(end.getTime()-600000) :
+        localDayStart(panel.cqPeriod==="week" ? today-(weekday+6)%7 : today);
       panel.cqAppliedInterval={intervalStart:start.toISOString(),intervalEnd:end.toISOString()};
     }
     const interval=panel.cqAppliedInterval;
@@ -1471,7 +1527,9 @@
     clearTimeout(localUsageTimer);
     localUsageRequestId = `local-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
     if(localReferenceScope!==globalThis.__codexQuotaSessionScope) {localReferencePlan=globalThis.__codexQuotaReferencePlan || "";localReferenceScope=globalThis.__codexQuotaSessionScope;}
-    globalThis.__codexQuotaLocalUsageRange = {start, end, ...interval, referencePlan:localReferencePlan, ...(saveReferencePlan ? {saveReferencePlan:true} : {})};
+    globalThis.__codexQuotaLocalUsageRange = {start, end, ...interval,
+      ...(preferences.timeZone ? {timeZone:preferences.timeZone} : {}),
+      referencePlan:localReferencePlan, ...(saveReferencePlan ? {saveReferencePlan:true} : {})};
     const result = panel.querySelector(".cq-local-result");
     animateLocalLayout(panel,()=>{
       change();
@@ -1584,26 +1642,28 @@
 
     recent.setAttribute("aria-label",words("区间额度摘要", "Interval quota summary"));
     const row = data.interval;
-    const {budgetPeriod,budgetUnit,budgetLimit} = preferences;
+    const {budgetPeriod,budgetUnit,budgetLimit,timeZone} = preferences;
     const budgetAmount = budgetUnit === "api" ? cost[0] : totals.tokens;
     if (["today","week"].includes(budgetPeriod) && panel.cqPeriod === budgetPeriod &&
         localDate(new Date(row.end)) === localDate(new Date()) && budgetLimit > 0 && budgetAmount >= budgetLimit) {
       const label = budgetUnit === "api" ? moneyText(budgetLimit) : `${numberText(budgetLimit)} token`;
       const message = words(`已达到本机预算 ${label}`, `Local budget reached: ${label}`);
       addText("p","cq-local-budget-status",message,recent).setAttribute("role","status");
+      const periodKey = `${budgetPeriod}/${localDate(new Date(row.start))}/${budgetUnit}/${budgetLimit}`;
       if (preferences.system && navigator.locks) void navigator.locks.request("codex-usage-card.local-budget", () => {
-        if (disposed || budgetPeriod !== preferences.budgetPeriod || budgetUnit !== preferences.budgetUnit || budgetLimit !== preferences.budgetLimit) return;
-        const key = "codex-usage-card.local-budget.v1";
-        const periodKey = `${budgetPeriod}/${localDate(new Date(row.start))}/${budgetUnit}/${budgetLimit}`;
+        if (disposed || timeZone !== preferences.timeZone || budgetPeriod !== preferences.budgetPeriod ||
+            budgetUnit !== preferences.budgetUnit || budgetLimit !== preferences.budgetLimit) return;
+        const key = "codex-usage-card.local-budget.v1" + (timeZone ? "/" + timeZone : "");
         try {
           if (localStorage.getItem(key) !== periodKey && notifySystem(message, "codex-usage-card-budget")) localStorage.setItem(key,periodKey);
         } catch { /* The result still displays the budget when cross-window storage is unavailable. */ }
       });
     }
     let partialShown=false;
-    const stamp=value=>new Date(value).toLocaleString(navigator.language,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:preferences.hour12});
-    const intervalStamp=(start,end)=>new Date(start).toDateString()===new Date(end).toDateString()
-      ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:preferences.hour12})}`
+    const timeOptions={hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:preferences.hour12,timeZone:preferences.timeZone || undefined};
+    const stamp=value=>new Date(value).toLocaleString(navigator.language,{year:"numeric",month:"2-digit",day:"2-digit",...timeOptions});
+    const intervalStamp=(start,end)=>localDate(new Date(start))===localDate(new Date(end))
+      ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,timeOptions)}`
       : `${stamp(start)} — ${stamp(end)}`;
     const intervalLabel=addText("p","cq-local-interval-range","",recent);
     const startText=localShortStamp(row.start), endText=localShortStamp(row.end);
@@ -1622,7 +1682,7 @@
     editRange.onclick=()=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end});
     addText("i","cq-range-spinner","",intervalLabel).setAttribute("aria-hidden","true");
     addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
-    intervalLabel.title=`${row.start} — ${row.end}`;
+    intervalLabel.title=`${row.start} — ${row.end} · ${usageZoneId()}`;
     const foot=panel.querySelector('.cq-local-result-stamp');
     foot.dataset.updatedAt = new Date().toISOString();
     foot.dataset.appliedInterval = intervalLabel.title;
@@ -1820,7 +1880,7 @@
       });
       const apiPartial = Boolean(unpriced || priced.some(item=>item.row.cacheWriteKnown===false));
       const createReport = () => ({
-        intervalStart:range.intervalStart, intervalEnd:range.intervalEnd, partial:data.partial,
+        intervalStart:range.intervalStart, intervalEnd:range.intervalEnd, timeZone:usageZoneId(), partial:data.partial,
         apiEquivalentPartial:apiPartial,
         models:data.models.map(modelRecord),
         daily:data.daily?.map(day=>({date:day.date,eventCount:day.eventCount,partial:day.partial,models:day.models.map(modelRecord)})) ?? null
@@ -1829,7 +1889,7 @@
       copy.type = "button";
       copy.onclick = async () => {
         const api = priced.length ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
-        const text = ["# Codex Usage Card", `${range.intervalStart} – ${range.intervalEnd}`,
+        const text = ["# Codex Usage Card", `${range.intervalStart} – ${range.intervalEnd} · ${usageZoneId()}`,
           `- Token: ${numberText(totals.tokens)}${data.partial ? words("（部分）"," (partial)") : ""}`,
           `- ${words("API 等值估算","Estimated API equivalent")}: ${api}${apiPartial && priced.length ? words("（部分）"," (partial)") : ""}`].join("\n");
         try { await navigator.clipboard.writeText(text); feedback.textContent=words("已复制","Copied"); }
@@ -1847,11 +1907,11 @@
               return `"${String(safe ?? "").replaceAll('"','""')}"`;
             };
             const rows = [["start","end","day","model","input_tokens","cached_input_tokens","cache_write_input_tokens",
-              "output_tokens","total_tokens","api_usd_low","api_usd_high","partial","api_equivalent_partial"]];
+              "output_tokens","total_tokens","api_usd_low","api_usd_high","partial","api_equivalent_partial","time_zone"]];
             const append = (date,partial,models) => {
               for (const model of models.length ? models : [{}]) rows.push([report.intervalStart,report.intervalEnd,date,model.model,
                 model.inputTokens,model.cachedInputTokens,model.cacheWriteInputTokens,model.outputTokens,model.totalTokens,
-                model.apiEquivalentUsd?.[0],model.apiEquivalentUsd?.[1],partial,model.apiEquivalentPartial]);
+                model.apiEquivalentUsd?.[0],model.apiEquivalentUsd?.[1],partial,model.apiEquivalentPartial,report.timeZone]);
             };
             append("",report.partial,report.models);
             for (const day of report.daily || []) append(day.date,day.partial,day.models);
@@ -1974,24 +2034,31 @@
   };
   const installIntervalControls = panel => {
     const form=panel.querySelector(".cq-interval-controls"), inputs=[form.elements.intervalStart,form.elements.intervalEnd], times=[form.elements.intervalStartTime,form.elements.intervalEndTime], sliders=[...form.querySelectorAll('[type="range"]')];
-    const format=date=>`${localDate(date)} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
-    const parse=text=>{
+    const format=date=>localWallStamp(date).replace("T"," ");
+    const selectedDates=[];
+    const parse=(text, previous)=>{
       const match=/^(\d{4})-(\d\d)-(\d\d)[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text.trim());
       if(!match)return null;
-      const [,year,month,day,hour,minute,second="00"]=match, date=new Date(+year,+month-1,+day,+hour,+minute,+second);
+      const [,year,month,day,hour,minute,second="00"]=match;
       const time=[hour,minute,second].map(value=>value.padStart(2,"0")).join(":");
-      return format(date)===`${year}-${month}-${day} ${time}` && +year>=2022 ? date : null;
+      const stamp=`${year}-${month}-${day}T${time}`;
+      const date=previous && localWallStamp(previous)===stamp ? previous : localWallTime(stamp);
+      return date && Number.isFinite(date.getTime()) && localWallStamp(date)===stamp && +year>=2022 ? date : null;
     };
     const now=new Date(Math.floor(Date.now()/1000)*1000);
-    const set=(index,date)=>{inputs[index].value=localDate(date);times[index].value=format(date).slice(11);};
+    const set=(index,date)=>{
+      const stamp=localWallStamp(date);
+      selectedDates[index]=new Date(Math.floor(date.getTime()/1000)*1000);
+      inputs[index].value=stamp.slice(0,10);times[index].value=stamp.slice(11);
+    };
     set(0,new Date(now.getTime()-3600000));set(1,now);
     inputs.forEach((input,index)=>{
-      input.min="2022-01-01";input.max=localDate(now);input.title=words("本地日期", "Local date");
+      input.min="2022-01-01";input.max=localDate(now);input.title=words("统计日期", "Statistics date");
       form.querySelector(`label[for="${input.id}"]`).textContent=index ? words("结束", "End") : words("开始", "Start");
       times[index].setAttribute("aria-label",index ? words("结束时间", "End time") : words("开始时间", "Start time"));
     });
     form.querySelector('[type="submit"]').textContent=words("应用", "Apply");
-    form.setAttribute("aria-label",words("本地时间区间", "Interval in local time"));
+    form.setAttribute("aria-label",words("统计时间区间", "Statistics time range"));
     sliders.forEach((slider,index)=>slider.setAttribute("aria-label",index ? words("区间结束", "Interval end") : words("区间开始", "Interval start")));
     const presets=form.querySelector('.cq-interval-presets'), marker=document.createElement('span');
     marker.className='cq-interval-preset-marker';marker.hidden=true;marker.setAttribute('aria-hidden','true');presets.append(marker);
@@ -2007,10 +2074,11 @@
       presets.append(button);return button;
     });
     const read=(report=false)=>{
-      const dates=inputs.map((input,index)=>parse(`${input.value.trim()} ${times[index].value.trim()}`));
+      const dates=inputs.map((input,index)=>parse(`${input.value.trim()} ${times[index].value.trim()}`,selectedDates[index]));
       inputs.forEach((input,index)=>{
         input.setCustomValidity(parse(`${input.value.trim()} 00:00:00`) ? "" : words("请输入有效日期", "Enter a valid date"));
-        times[index].setCustomValidity(dates[index] && dates[index].getTime()<=Date.now() ? "" : words("请输入有效时间，不得晚于现在", "Enter a valid time, no later than now"));
+        times[index].setCustomValidity(dates[index] && dates[index].getTime()<=Date.now() ? "" :
+          words("请输入所选时区内有效的时间，不得晚于现在", "Enter a valid time in the selected time zone, no later than now"));
       });
       if(dates.every(Boolean) && dates[0]>=dates[1])times[1].setCustomValidity(words("结束时间必须晚于开始时间", "End must be later than start"));
       if(![...inputs,...times].every(input=>input.validity.valid)){if(report)form.reportValidity();return null;}
@@ -2034,8 +2102,9 @@
     };
     const sync=(dates=read())=>{
       if(!dates)return;
-      const first=new Date(dates[0]),last=new Date(dates[1]);first.setHours(0,0,0,0);last.setHours(23,59,59,0);
-      lower=first.getTime()/1000;upper=Math.min(Math.floor(Date.now()/1000),last.getTime()/1000);
+      const first=localDayStart(localDayIndex(localDate(dates[0])));
+      const next=localDayStart(localDayIndex(localDate(dates[1]))+1);
+      lower=first.getTime()/1000;upper=Math.min(Math.floor(Date.now()/1000),next.getTime()/1000-1);
       sliders.forEach((slider,index)=>{slider.min=String(lower);slider.max=String(upper);slider.value=String(dates[index].getTime()/1000);});paint();
     };
     const setNow = document.createElement("button");
@@ -2058,18 +2127,20 @@
       const value = calendarPresets.value;
       if (!value) return;
       panel.cqCloseCalendar?.(false);
-      const end = new Date(Math.floor(Date.now()/1000)*1000);
-      const start = new Date(end);
+      let end = new Date(Math.floor(Date.now()/1000)*1000), start;
       if (value === "yesterday") {
-        end.setHours(0,0,-1,0);
-        start.setTime(end.getTime());
-        start.setHours(0,0,0,0);
-      } else start.setTime(end.getTime()-Number(value)*3600000);
+        const today=localDayIndex(localDate(end));
+        end=new Date(localDayStart(today).getTime()-1000);
+        start=localDayStart(today-1);
+      } else start=new Date(end.getTime()-Number(value)*3600000);
       set(0,start);set(1,end);sync();
     };
     presets.after(calendarPresets);
     for(const input of [...inputs,...times]){
-      input.oninput=()=>[...inputs,...times].forEach(field=>field.setCustomValidity(""));
+      input.oninput=()=>{
+        selectedDates[Math.max(inputs.indexOf(input),times.indexOf(input))]=null;
+        [...inputs,...times].forEach(field=>field.setCustomValidity(""));
+      };
       input.onchange=()=>{
         const dates=read();
         if(dates){dates.forEach((date,index)=>set(index,date));sync(dates);}
@@ -2081,7 +2152,11 @@
         set(index,new Date(Number(slider.value)*1000));[...inputs,...times].forEach(input=>input.setCustomValidity(""));paint();
       };
     });
-    panel.cqSetInterval=range=>{calendarPresets.value="";set(0,new Date(range.intervalStart));set(1,new Date(range.intervalEnd));sync();};
+    panel.cqSetInterval=range=>{
+      calendarPresets.value="";
+      for (const input of inputs) input.max=localDate(new Date());
+      set(0,new Date(range.intervalStart));set(1,new Date(range.intervalEnd));sync();
+    };
     panel.cqGetInterval=report=>{const dates=read(report);return dates ? {intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()} : null;};
     form.onsubmit=event=>{
       event.preventDefault();const dates=read(true);if(!dates)return;sync(dates);
@@ -2784,6 +2859,26 @@
       #cq-settings .cq-network :is(input,select) { width:100%; min-width:0; padding:4px 6px; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
       #cq-settings .cq-network p { color:var(--cq-muted); font-size:11px; line-height:16px; }
       #cq-settings .cq-setting-row :is(select,input[type=number]) { max-width:52%; min-width:0; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
+      @supports (appearance:base-select) and selector(::picker(select)) {
+        #codex-quota-popover select,
+        #codex-quota-popover select::picker(select) { appearance:base-select; }
+        #codex-quota-popover :is(#cq-settings,#cq-local-usage) select { align-items:center; gap:8px; min-height:28px; padding:4px 8px; border-radius:8px; font:inherit; cursor:pointer; }
+        #codex-quota-popover select::picker-icon { color:var(--cq-muted); }
+        #codex-quota-popover select:open::picker-icon { rotate:180deg; }
+        #codex-quota-popover select::picker(select) {
+          position-area:block-end span-inline-start;
+          inline-size:max(144px,anchor-size(width)); max-inline-size:calc(100vw - 16px);
+          max-block-size:min(228px,50dvh); box-sizing:border-box;
+          margin-block:4px; padding:4px; overflow:auto; overscroll-behavior:contain;
+          border:1px solid var(--cq-border); border-radius:12px;
+          color:var(--cq-ink); background:var(--cq-solid); box-shadow:0 6px 18px #0003;
+          font:inherit; scrollbar-width:thin; scrollbar-color:var(--cq-border) transparent;
+        }
+        #codex-quota-popover select option { min-height:28px; padding:4px 8px; gap:12px; border-radius:7px; cursor:pointer; }
+        #codex-quota-popover select option:checked { background:var(--cq-track); font-weight:600; }
+        #codex-quota-popover select option:is(:hover,:focus-visible) { background:var(--cq-hover); }
+        #codex-quota-popover select option::checkmark { order:1; margin-inline-start:auto; }
+      }
       #cq-settings .cq-budget { padding:0 8px; }
       #cq-settings .cq-budget > summary { padding:8px 0; cursor:pointer; }
       #cq-local-usage .cq-local-budget-status { color:var(--cq-warning); font-size:11px; margin:0 0 6px; }
@@ -3410,6 +3505,7 @@
       focusFromTrigger = false;
     };
     const onPopupKey = (event) => {
+      if (CSS.supports("selector(select:open)") && event.target.closest("select:open")) return;
       if (event.key === "Escape" && popup.matches(":popover-open")) {
         event.preventDefault();
         event.stopPropagation();
@@ -3538,9 +3634,24 @@
 
   };
   globalThis.__codexQuotaSettingsCleanup?.();
+  const refreshUsageTimeZone = () => {
+    const panel = document.getElementById("cq-local-usage");
+    if (!panel) return;
+    const result = panel.querySelector(".cq-local-result");
+    stopLocalMotions(result);
+    delete result.dataset.loaded;
+    const foot = panel.querySelector(".cq-local-result-stamp");
+    delete foot.dataset.updatedAt;
+    foot.textContent = "";
+    foot.removeAttribute("title");
+    panel.cqSetInterval(panel.cqAppliedInterval);
+    requestLocalUsage(panel);
+  };
   const settingsChanged = (event) => {
     if (event.key === settingsKey || event.key === null) {
+      const priorZone = preferences.timeZone;
       preferences = readSettings();
+      if (priorZone !== preferences.timeZone) refreshUsageTimeZone();
       installLayout();
       renderTurns();
       scheduleTurnScan(0);

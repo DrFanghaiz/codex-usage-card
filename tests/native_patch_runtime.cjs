@@ -1287,6 +1287,56 @@ test('week chart keeps seven local-day slots, distinguishes missing logs and exc
  }finally{await close(page);}
 });
 
+test('statistics time zone sets day and week boundaries and handles DST in custom time',async()=>{
+ const {context,pages:[page]}=await sharedPages(1,{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.setFixedTime(new Date('2026-03-09T02:00:00Z'));
+  await showLocalUsage(page);
+  const system=await localUsageRequest(page);
+  assert.equal(system.range.start,'2026-03-09');
+  await updateLocalUsage(page,localUsagePayload(system.range),system.id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  await page.getByRole('combobox',{name:'统计时区'}).selectOption('America/New_York');
+  const eastern=await localUsageRequest(page);
+  assert.notEqual(eastern.id,system.id);
+  assert.equal(eastern.range.timeZone,'America/New_York');
+  assert.equal(eastern.range.start,'2026-03-08');
+  assert.equal(eastern.range.intervalStart,'2026-03-08T05:00:00.000Z');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')).timeZone),'America/New_York');
+  await page.keyboard.press('Escape');
+  await page.locator('[data-period=week]').click();
+  const weekly=await localUsageRequest(page);
+  assert.equal(weekly.range.intervalStart,'2026-03-02T05:00:00.000Z');
+  await updateLocalUsage(page,localUsagePayload(weekly.range),weekly.id);
+  assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/America\/New_York/);
+  await page.locator('[data-period=custom]').click();
+  const form=page.locator('.cq-interval-controls');
+  await fillInterval(form,'2026-03-08 02:30:00','2026-03-08 03:00:01');
+  await form.getByRole('button',{name:'应用'}).click();
+  assert.equal((await localUsageRequest(page)).id,weekly.id,'the spring gap is invalid');
+  await fillInterval(form,'2026-03-08 01:59:59','2026-03-08 03:00:01');
+  await form.getByRole('button',{name:'应用'}).click();
+  const spring=await localUsageRequest(page);
+  assert.equal(spring.range.intervalStart,'2026-03-08T06:59:59.000Z');
+  assert.equal(spring.range.intervalEnd,'2026-03-08T07:00:01.000Z');
+  await updateLocalUsage(page,localUsagePayload(spring.range),spring.id);
+  await page.clock.setFixedTime(new Date('2026-11-01T07:30:00Z'));
+  await page.locator('[data-period=custom]').click();
+  await form.locator('[data-interval-minutes="60"]').click();
+  await form.getByRole('button',{name:'应用'}).click();
+  const fall=await localUsageRequest(page);
+  assert.equal(fall.range.intervalStart,'2026-11-01T06:30:00.000Z','a preset retains the second occurrence of 01:30');
+  await updateLocalUsage(page,localUsagePayload(fall.range),fall.id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  await page.getByRole('combobox',{name:'统计时区'}).selectOption('UTC');
+  const rebucketed=await localUsageRequest(page);
+  assert.equal(rebucketed.range.timeZone,'UTC');
+  assert.equal(rebucketed.range.intervalStart,fall.range.intervalStart);
+  assert.equal(rebucketed.range.intervalEnd,fall.range.intervalEnd);
+ }finally{await context.close();}
+});
+
 test('first-read skeleton provides content at a comparable height before the result arrives',async()=>{
  for(const period of ['today','week']){const page=await pageFor(officialPayload(),{width:390,height:1000},{timezoneId:'Asia/Shanghai'});try{
   await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});await showLocalUsage(page);
@@ -1300,6 +1350,61 @@ test('first-read skeleton provides content at a comparable height before the res
   assert.ok(before>180&&Math.abs(after-before)<=60,`${period}: skeleton height ${before}, data height ${after}`);
   assert.equal(await page.locator('.cq-local-skeleton').count(),0);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'1,100,000 token');
  }finally{await close(page);}}
+});
+
+test('all usage-card pickers share the theme, fit a short window and dismiss before their panels',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:420});try{
+  const inspectPicker=async picker=>{
+    await picker.click();
+    await picker.waitFor({state:'visible'});
+    const metrics=await picker.evaluate(el=>{
+      const picker=getComputedStyle(el,'::picker(select)'),card=getComputedStyle(el.closest('#codex-quota-popover'));
+      const row=el.selectedOptions[0].getBoundingClientRect();
+      return {open:el.matches(':open'),appearance:picker.appearance,background:picker.backgroundColor,card:card.backgroundColor,
+        radius:picker.borderRadius,height:parseFloat(picker.height),maximum:innerHeight/2,
+        overflow:picker.overflowY,top:row.top,left:row.left,right:row.right,viewport:innerWidth};
+    });
+    assert.equal(metrics.open,true);
+    assert.equal(metrics.appearance,'base-select');
+    assert.equal(metrics.background,metrics.card);
+    assert.equal(metrics.radius,'12px');
+    assert.equal(metrics.overflow,'auto');
+    assert.ok(metrics.height>0&&metrics.height<=metrics.maximum&&metrics.top>=0&&metrics.left>=0&&metrics.right<=metrics.viewport,JSON.stringify(metrics));
+    await page.keyboard.press('Escape');
+    assert.equal(await picker.evaluate(el=>el.matches(':open')),false);
+    assert.equal(await picker.isVisible(),true,'Escape keeps the parent pane open');
+    assert.equal(await picker.evaluate(el=>document.activeElement===el),true);
+  };
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:null,status:'needs_plan',models:null,apiModels:null};
+  await updateLocalUsage(page,localUsagePayload(range,{reference}),id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  const picker=page.getByRole('combobox',{name:'统计时区'});
+  await inspectPicker(picker);
+  await inspectPicker(page.locator('[name=turnUnit]'));
+  await page.locator('[data-settings=alerts]').click();
+  await page.locator('.cq-budget summary').click();
+  const budgetPeriod=page.locator('[name=budgetPeriod]');
+  await inspectPicker(budgetPeriod);
+  await budgetPeriod.selectOption('today');
+  await inspectPicker(page.locator('[name=budgetUnit]'));
+  await page.locator('[data-settings=network]').click();
+  await inspectPicker(page.locator('[name=proxy-mode]'));
+  await page.locator('[data-settings=reference]').click();
+  await inspectPicker(page.locator('.cq-local-reference-plan'));
+  await page.locator('#cq-settings header button').click();
+  await page.locator('[data-period=custom]').click();
+  await inspectPicker(page.locator('.cq-calendar-presets'));
+  await page.locator('[data-period=custom]').click();
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  await picker.click();
+  await picker.getByRole('option',{name:'新西兰',exact:true}).click();
+  assert.equal(await picker.inputValue(),'Pacific/Auckland');
+  assert.equal((await localUsageRequest(page)).range.timeZone,'Pacific/Auckland');
+ }finally{await close(page);}
 });
 
 test('settings body keeps a thin scroll indicator and a fixed header',async()=>{

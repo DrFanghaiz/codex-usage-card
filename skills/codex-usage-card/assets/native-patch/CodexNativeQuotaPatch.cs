@@ -27,7 +27,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.6";
+    internal const string ProductVersion = "3.2.7";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -287,6 +287,7 @@ internal static class CodexNativeQuotaPatch
         var end = range == null ? null : StringValue(range, "end");
         var intervalStart = range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
         var intervalEnd = range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
+        var timeZone = range != null && range.ContainsKey("timeZone") ? StringValue(range, "timeZone") : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
         var proTier = ReferencePlans.Tier(referencePlan);
         var target = socket.Endpoint;
@@ -308,7 +309,8 @@ internal static class CodexNativeQuotaPatch
             Dictionary<string, object> payload;
             try
             {
-                payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd, localOnly: accountKey == null);
+                payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
+                    localOnly: accountKey == null, timeZone: timeZone);
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
                 if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
@@ -544,6 +546,22 @@ internal static class CodexNativeQuotaPatch
         private static string Root;
         private static bool LocalOnly;
         private static TimeZoneInfo LocalZone;
+        private static readonly Dictionary<string, string> WindowsTimeZones = new Dictionary<string, string>(StringComparer.Ordinal) {
+            { "UTC", "UTC" },
+            { "Asia/Shanghai", "China Standard Time" },
+            { "Asia/Tokyo", "Tokyo Standard Time" },
+            { "Asia/Singapore", "Singapore Standard Time" },
+            { "Asia/Kolkata", "India Standard Time" },
+            { "Europe/London", "GMT Standard Time" },
+            { "Europe/Paris", "Romance Standard Time" },
+            { "America/New_York", "Eastern Standard Time" },
+            { "America/Chicago", "Central Standard Time" },
+            { "America/Denver", "Mountain Standard Time" },
+            { "America/Phoenix", "US Mountain Standard Time" },
+            { "America/Los_Angeles", "Pacific Standard Time" },
+            { "Australia/Sydney", "AUS Eastern Standard Time" },
+            { "Pacific/Auckland", "New Zealand Standard Time" },
+        };
         private static readonly Dictionary<string, Log> Logs = new Dictionary<string, Log>(StringComparer.OrdinalIgnoreCase);
         private const int CacheIdleMilliseconds = 5 * 60 * 1000;
         private static int LastReadTick;
@@ -576,10 +594,17 @@ internal static class CodexNativeQuotaPatch
         {
             return Read(root, start, end, DateTimeOffset.UtcNow);
         }
-        public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null, string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false)
+        public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
+            string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null)
         {
             TimeZoneInfo.ClearCachedData();
             var zone = TimeZoneInfo.Local;
+            if (timeZone != null)
+            {
+                string windowsId;
+                if (!WindowsTimeZones.TryGetValue(timeZone, out windowsId)) throw new ArgumentException("Unknown statistics time zone");
+                zone = TimeZoneInfo.FindSystemTimeZoneById(windowsId);
+            }
             var requestedIds = turnIds ?? conversationTurnIds;
             if ((turnIds != null && conversationTurnIds != null) || (requestedIds != null &&
                 (requestedIds.Length == 0 || requestedIds.Length > 50 || requestedIds.Any(id => !ValidTurnId(id)) || requestedIds.Distinct().Count() != requestedIds.Length)))

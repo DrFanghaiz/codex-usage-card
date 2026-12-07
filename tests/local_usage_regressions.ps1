@@ -375,6 +375,18 @@ public static class LocalUsageRegressions
         var early=E(2,45,dayTwo,dayTwoLast,"pro").Replace(Stamp(2,45),new DateTime(2026,9,2,0,0,0,DateTimeKind.Local).ToUniversalTime().ToString("o"));
         File.WriteAllText(dailyFile,Meta("openai")+Model("gpt-6-astra")+late+early,new UTF8Encoding(false));
         Check(Total(Day(Read(dailyRoot),"2026-09-01"))==110 && Total(Day(Read(dailyRoot),"2026-09-02"))==60,"Daily boundaries use machine local dates across midnight");
+        var zonedNow = DateTimeOffset.Parse("2026-03-09T04:05:00Z", CultureInfo.InvariantCulture);
+        File.WriteAllText(dailyFile, Meta("openai")+Model("gpt-6-astra")+
+            late.Replace(new DateTime(2026,9,1,23,59,59,DateTimeKind.Local).ToUniversalTime().ToString("o"), "2026-03-09T03:59:59Z")+
+            early.Replace(new DateTime(2026,9,2,0,0,0,DateTimeKind.Local).ToUniversalTime().ToString("o"), "2026-03-09T04:00:00Z"), new UTF8Encoding(false));
+        var eastern = LocalUsage.Read(dailyRoot, "2026-03-08", "2026-03-09", zonedNow,
+            "2026-03-09T03:59:58Z", "2026-03-09T04:00:01Z", timeZone: "America/New_York");
+        var easternInterval = (Dictionary<string,object>)((Dictionary<string,object>)eastern["interval"])["local"];
+        Check(Total(Day(easternInterval,"2026-03-08")) == 110 && Total(Day(easternInterval,"2026-03-09")) == 60,
+            "Eastern daily buckets use midnight after the spring DST transition");
+        var utc = LocalUsage.Read(dailyRoot, "2026-03-09", "2026-03-09", zonedNow, timeZone: "UTC");
+        Check(Total(Day(utc,"2026-03-09")) == 170, "Changing the zone regroups cached log events by the new day without changing totals");
+        File.WriteAllText(dailyFile, Meta("openai")+Model("gpt-6-astra")+late+early, new UTF8Encoding(false));
         var inheritedDays=Read(bootstrap);
         Check(Total(Day(inheritedDays,"2026-09-02"))==120 && (int)Day(inheritedDays,"2026-09-02")["eventCount"]==2 && !(bool)Day(inheritedDays,"2026-09-02")["partial"],"Daily buckets retain actual independent subagent deltas while suppressing startup copies");DailyMatches(inheritedDays);
         var onlyStartup=Dir(root,"daily-startup-only");var onlyStartupSessions=Dir(onlyStartup,"sessions");
