@@ -39,6 +39,25 @@ Assert ($proxyText -notmatch 'fixture-user|fixture-password|127\.0\.0\.1' -and $
 Assert ($result.BackupPath -and [IO.File]::ReadAllText($result.BackupPath) -ceq $systemText) 'Overwriting configuration did not preserve the previous file.'
 $passed++
 
+$status = & $configure -InstallRoot $testRoot -Status
+Assert ($status.ProxyEndpoint -ceq 'http://127.0.0.1:61823' -and (Config-Text) -ceq $proxyText) 'Status must redact the endpoint and preserve the file.'
+Assert (($status | ConvertTo-Json -Compress) -notmatch 'fixture-user|fixture-password|proxyProtected') 'Status exposed credentials.'
+$passed++
+
+$fixturePassword = 'fixture:pass@word'
+$credential = [PSCredential]::new('fixture@user', (ConvertTo-SecureString $fixturePassword -AsPlainText -Force))
+$result = & $configure -InstallRoot $testRoot -Mode Proxy -ProxyUri 'http://127.0.0.1:61823' -Credential $credential
+$proxyText = Config-Text
+$settings = $proxyText | ConvertFrom-Json
+$decrypted = [Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($settings.proxyProtected), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+try {
+  $uri = [Uri][Text.Encoding]::UTF8.GetString($decrypted)
+  $user,$password = $uri.UserInfo -split ':',2
+  Assert ([Uri]::UnescapeDataString($user) -ceq 'fixture@user' -and [Uri]::UnescapeDataString($password) -ceq $fixturePassword) 'Secure proxy credentials did not round-trip.'
+  Assert (($result | ConvertTo-Json -Compress) -notmatch 'fixture|pass@word') 'Proxy output exposed secure credentials.'
+} finally { [Array]::Clear($decrypted, 0, $decrypted.Length) }
+$passed++
+
 foreach ($invalid in @('', 'not-a-uri', 'socks5://localhost:1080', 'https://localhost:8443', 'http://localhost:0', 'http://localhost:8080/path', 'http://localhost:8080/?key=value', 'http://localhost:8080/#fragment')) {
   Expect-Failure { & $configure -InstallRoot $testRoot -Mode Proxy -ProxyUri $invalid }
   Assert ((Config-Text) -ceq $proxyText) 'Rejected proxy configuration changed the existing file.'

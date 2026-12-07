@@ -1,11 +1,14 @@
 # Run with Windows PowerShell 5.1 to test the helper's .NET Framework runtime.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
+$start = $source.IndexOf('    private sealed class LoginSession')
+$end = $source.IndexOf('    private static int CachedPayloadGeneration', $start)
+$loginState = $source.Substring($start, $end - $start)
 
 # Keep production method bodies; replace only discovery and login test boundaries.
 $start = $source.IndexOf('    private static async Task<List<CdpTarget>> FindTargetsAsync()')
-$end = $source.IndexOf('    private static async Task<HashSet<int>> FindListeningPortsAsync', $start)
-$discovery = $source.Substring($start, $end - $start).Replace('Process.GetProcessesByName("ChatGPT")', 'new[] { Process.GetCurrentProcess() }')
+$end = $source.IndexOf('    private static async Task<HashSet<string>> FindListeningPortsAsync', $start)
+$discovery = $source.Substring($start, $end - $start)
 $start = $source.IndexOf('    private static string ConfigurationRoot()')
 $end = $source.IndexOf('    private static async Task WaitForLoginConfigurationChangeAsync()', $start)
 $configRoot = $source.Substring($start, $end - $start).Replace(
@@ -14,9 +17,9 @@ $configRoot = $source.Substring($start, $end - $start).Replace(
 $start = $source.IndexOf('    private static OfficialConfiguration LoadOfficialConfiguration()')
 $end = $source.IndexOf('    private static Dictionary<string, object> FetchOfficialPayload(', $start)
 $configLoaders = $source.Substring($start, $end - $start).Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()')
-$start = $source.IndexOf('    private static bool TryLoadLoginConfiguration()')
+$start = $source.IndexOf('    private static bool TryLoadLoginConfiguration(')
 $end = $source.IndexOf('    private static FileSystemWatcher WatchLoginConfiguration(', $start)
-$loginSelector = $source.Substring($start, $end - $start).Replace('TryLoadLoginConfiguration()', 'TryLoadLoginConfigurationReal()').Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()')
+$loginSelector = $source.Substring($start, $end - $start).Replace('TryLoadLoginConfiguration(', 'TryLoadLoginConfigurationReal(').Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()')
 $start = $source.IndexOf('    private static async Task WaitForLoginConfigurationChangeAsync()')
 $end = $source.IndexOf('    private static bool TryLoadLoginConfiguration(', $start)
 $loginWait = $source.Substring($start, $end - $start).Replace(
@@ -26,8 +29,8 @@ $start = $source.IndexOf('    private static FileSystemWatcher WatchLoginConfigu
 $end = $source.IndexOf('    private static void KeepSessionOpen(', $start)
 $watcher = $source.Substring($start, $end - $start).Replace(
     'ConfigurationRoot()', 'TestRoot'
-).Replace('new FileSystemWatcher(root)', 'LastWatcher = new FileSystemWatcher(root)')
-$start = $source.IndexOf('    private static bool IsConsoleRequest(')
+).Replace('new FileSystemWatcher(watchPath)', 'LastWatcher = new FileSystemWatcher(watchPath)')
+$start = $source.IndexOf('    private static void QueuePageReply(')
 $end = $source.IndexOf('    private static void PublishDiagnosis(', $start)
 $payloadMethods = $source.Substring($start, $end - $start)
 $start = $source.IndexOf('    private static CdpTarget TargetFromEvent(')
@@ -53,7 +56,10 @@ $end = $source.IndexOf('    private static void LaunchCodex()', $start)
 $httpMethods += $source.Substring($start, $end - $start)
 $start = $source.IndexOf('    private static IWebProxy QuotaProxy()')
 $end = $source.IndexOf('    private static bool NumberValue(', $start)
-$networkMethods = $source.Substring($start, $end - $start).Replace('QuotaProxy()', 'QuotaProxyReal()')
+$networkMethods = $source.Substring($start, $end - $start).Replace('QuotaProxy()', 'QuotaProxyReal()').Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
+$start = $source.IndexOf('    private static FileSystemWatcher WatchNetworkConfiguration(')
+$end = $source.IndexOf('    private static void InstallForCurrentAndFuturePages(', $start)
+$networkWatcher = $source.Substring($start, $end - $start).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
 if ($source -notmatch 'private const int IoDeadlineMilliseconds = 15000;') { throw 'Production I/O deadline changed; review test timing.' }
 $backoff = [regex]::Match($source, 'retrySeconds = Math\.Min\(retrySeconds \* 2, \d+\);').Value
 if (-not $backoff -or $source -notmatch 'if \(await sessions\.Ready\.Task\) retrySeconds = 1;') {
@@ -65,15 +71,19 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Globalization;
+using System.Management;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.Serialization.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
+using System.Xml;
 
 public static class NativeHelperRegressions
 {
@@ -82,12 +92,26 @@ public static class NativeHelperRegressions
     private static int IoDeadlineMilliseconds = 150;
     private static readonly IOException LoginError = new IOException("Synthetic configuration read failure");
     private static string TestRoot, TestUserProfile;
+    private static readonly string TestNetworkRoot = Path.Combine(Path.GetTempPath(), "codex-retry-network-" + Guid.NewGuid().ToString("N"));
     private static FileSystemWatcher LastWatcher;
     private static bool ThrowLoginError = true, LoginAvailable;
     private static int TestPort;
-    private static string SessionScope = "test-session";
-    private static string LoginFingerprint;
-    private static int SessionGeneration;
+    private static bool TestUseFallback;
+__LOGIN_STATE__
+    private static string SessionScope
+    {
+        get { return CurrentLogin.Scope; }
+        set { CurrentLogin = new LoginSession(value, CurrentLogin.AccountKey, CurrentLogin.Generation); }
+    }
+    private static string LoginFingerprint
+    {
+        set { CurrentLogin = new LoginSession(CurrentLogin.Scope, value, CurrentLogin.Generation); }
+    }
+    private static int SessionGeneration
+    {
+        get { return CurrentLogin.Generation; }
+        set { CurrentLogin = new LoginSession(CurrentLogin.Scope, CurrentLogin.AccountKey, value); }
+    }
     private static int CachedPayloadGeneration;
     private sealed class OfficialConfiguration { public string Url, AccessToken, AccountId; }
     private static readonly object PayloadGate = new object();
@@ -95,6 +119,8 @@ public static class NativeHelperRegressions
     private static Dictionary<string, object> CachedPayload;
     private static bool CachedServerCooldown;
     private static int ConsecutivePayloadFailures;
+    private static string CachedNetworkStamp;
+    private static int NetworkGeneration;
     private static volatile Dictionary<string, string> LastPlan;
     private static DateTimeOffset CachedPayloadExpiresAt;
     private static int FetchCount;
@@ -119,19 +145,22 @@ public static class NativeHelperRegressions
     }
     private static readonly ManualResetEventSlim ReleasePages = new ManualResetEventSlim();
     private static readonly ManualResetEventSlim BothPages = new ManualResetEventSlim();
+    private static readonly ManualResetEventSlim EndSecondPage = new ManualResetEventSlim();
     private static int ConnectedPages;
     private sealed class CdpSocket : IDisposable
     {
         public readonly string Url;
+        public string Endpoint { get { return Url; } }
         public string RequestEvent;
-        public readonly string Scope = SessionScope;
-        public readonly int Generation = SessionGeneration;
+        public readonly LoginSession Login = CurrentLogin;
+        public string Scope { get { return Login.Scope; } }
+        public int Generation { get { return Login.Generation; } }
         public Dictionary<string, object> PageState;
         public string LastExpression;
         public bool Stall;
         public bool Closed;
         private readonly ManualResetEventSlim closedSignal = new ManualResetEventSlim();
-        public readonly Queue<string> PendingEvents = new Queue<string>();
+        public readonly Queue<ConsoleRequest> PendingEvents = new Queue<ConsoleRequest>();
         private readonly Queue<string> replies = new Queue<string>();
         public void SendText(string request)
         {
@@ -147,6 +176,17 @@ public static class NativeHelperRegressions
         public void Dispose() { }
     }
     private static void ResetPageSession(CdpSocket socket) { }
+    private static bool TryConsoleRequest(string message, string name, out string requestId)
+    {
+        var request = ReadConsoleRequest(Json.DeserializeObject(message) as Dictionary<string, object>);
+        requestId = request == null ? null : request.Id;
+        return request != null && request.Name == name;
+    }
+    private static bool IsConsoleRequest(string message, string name)
+    {
+        string requestId;
+        return TryConsoleRequest(message, name, out requestId);
+    }
 __SEND_COMMAND__
     private static void InstallForCurrentAndFuturePages(CdpSocket socket) { }
 __PUBLISH_METHODS__
@@ -157,6 +197,7 @@ __PUBLISH_METHODS__
     }
     private static IWebProxy QuotaProxy() { return null; }
 __NETWORK_METHODS__
+__NETWORK_WATCHER__
 __HTTP_METHODS__
     private static void CheckSlowBody()
     {
@@ -230,6 +271,8 @@ __HTTP_METHODS__
             socket.OnEvent(created);
             socket.OnEvent(created);
         }
+        if (socket.Url.EndsWith("/second") && WaitHandle.WaitAny(new[] { EndSecondPage.WaitHandle, ReleasePages.WaitHandle }) == 0)
+            throw new IOException("Synthetic second window closed");
         ReleasePages.Wait();
     }
     private sealed class CdpTarget { public string Type, Title, Url, WebSocketDebuggerUrl; }
@@ -237,11 +280,19 @@ __HTTP_METHODS__
     {
         return value.ContainsKey(key) && value[key] != null ? Convert.ToString(value[key]) : "";
     }
-    private static Task<HashSet<int>> FindListeningPortsAsync(HashSet<int> ignored)
+    private sealed class CodexProcessInfo { public int ProcessId; }
+    private static CodexProcessInfo[] FindCodexRootProcesses() { return new[] { new CodexProcessInfo { ProcessId = 42 } }; }
+    private static string TestListener { get { return (TestIPv6 ? "[::1]:" : "127.0.0.1:") + TestPort; } }
+    private static bool TestIPv6;
+    private static Task<HashSet<string>> FindListeningPortsAsync(HashSet<int> ignored)
     {
-        return Task.FromResult(new HashSet<int> { TestPort });
+        return Task.FromResult(TestUseFallback ? new HashSet<string>() : new HashSet<string> { TestListener });
     }
-    private static bool TryLoadLoginConfiguration()
+    private static HashSet<string> FindUnreportedPorts(HashSet<int> ignored)
+    {
+        return TestUseFallback ? new HashSet<string> { TestListener } : new HashSet<string>();
+    }
+    private static bool TryLoadLoginConfiguration(bool allowLocal = false)
     {
         if (ThrowLoginError) throw LoginError;
         return LoginAvailable;
@@ -280,14 +331,19 @@ __HTTP_METHODS__
             File.WriteAllText(authPath, "{\"OPENAI_API_KEY\":\"synthetic-only\"}");
             var requestsBefore = FetchCount;
             Check(!TryLoadLoginConfigurationReal(), "API-only login must wait instead of creating a quota session");
+            Check(TryLoadLoginConfigurationReal(true) && CurrentLogin.AccountKey == null, "API-only login can open local statistics");
+            using (var local = new CdpSocket("synthetic")) {
+                PublishOfficialPayload(local,"api-only");
+                Check(local.LastExpression == null, "Local-only sessions must have no official request or callback");
+            }
             File.WriteAllText(authPath, "{\"tokens\":{\"access_token\":\"synthetic-only\"}}");
             Check(!TryLoadLoginConfigurationReal(), "Partial official tokens must wait");
-            foreach (var mode in new[] { "api", "apikey", "APIKEY" })
+            foreach (var mode in new[] { "api", "apikey", "APIKEY", "api_key", "api-key" })
             {
                 File.WriteAllText(authPath, Json.Serialize(new Dictionary<string, object> {
-                    { "auth_mode", mode }, { "tokens", new Dictionary<string, object> {
+                    { "tokens", new Dictionary<string, object> {
                         { "access_token", "synthetic-only" }, { "account_id", "old-account" }
-                    } }
+                    } }, { "auth_mode", mode }
                 }));
                 Check(!TryLoadLoginConfigurationReal(), "Explicit API login must not revive stale official tokens");
             }
@@ -357,7 +413,7 @@ __HTTP_METHODS__
             var oldPath = Path.Combine(TestRoot, names[0]);
             var newPath = Path.Combine(TestRoot, names[1]);
             File.WriteAllText(oldPath, "synthetic");
-            var unrelated = names[0] == "unrelated.tmp";
+            var unrelated = Array.IndexOf(names, "auth.json") < 0;
             var calls = 0;
             var generation = SessionGeneration;
             LoginAvailable = active;
@@ -375,7 +431,7 @@ __HTTP_METHODS__
                 if (active)
                 {
                     Thread.Sleep(30);
-                    Check(calls == 1 && SessionGeneration == generation + 1, "A rename matching both names invalidates the session once");
+                    Check(calls == 1 && SessionGeneration == generation + 1, "A rename involving auth.json invalidates the session once");
                 }
             }
             if (File.Exists(oldPath)) File.Delete(oldPath);
@@ -387,10 +443,30 @@ __HTTP_METHODS__
 
     private static void CheckDiscovery(string mode)
     {
-        var listener = new TcpListener(IPAddress.Loopback, 0);
+        TestIPv6 = mode == "ipv6";
+        var listener = new TcpListener(TestIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0);
         var release = new ManualResetEventSlim();
         listener.Start();
         TestPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        if (TestIPv6)
+        {
+            try
+            {
+                using (var probe = new TcpClient(AddressFamily.InterNetworkV6)) probe.Connect(IPAddress.IPv6Loopback, TestPort);
+                using (listener.AcceptTcpClient()) { }
+            }
+            catch (SocketException error)
+            {
+                listener.Stop();
+                if (error.SocketErrorCode != SocketError.AccessDenied) throw;
+                TestIPv6 = false;
+                release.Dispose();
+                Console.WriteLine("SKIP IPv6 HTTP fixture: Windows denied the IPv6 loopback connection");
+                return;
+            }
+        }
+        TestUseFallback = mode == "fallback" || TestIPv6;
+        var expectSuccess = mode == "success" || mode == "multiple" || TestUseFallback;
         var server = Task.Run(() =>
         {
             using (var peer = listener.AcceptTcpClient())
@@ -398,7 +474,7 @@ __HTTP_METHODS__
                 if (mode != "headers")
                 {
                     var body = mode == "body" || mode == "drip" ? "[" :
-                        "[{\"type\":\"page\",\"title\":\"Task title changed\",\"url\":\"app://-/index.html\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1/test\"}]";
+                        "[{\"type\":\"page\",\"title\":\"Task title changed\",\"url\":\"app://-/index.html?test#route\",\"webSocketDebuggerUrl\":\"ws://" + TestListener + "/test\"}]";
                     if (mode == "multiple") body = body.Substring(0, body.Length - 1) + "," + body.Substring(1).Replace("/test", "/second");
                     if (mode != "body" && mode != "drip") body = body.Substring(0, body.Length - 1) +
                         ",{\"type\":\"page\",\"title\":\"Codex\",\"url\":\"app://-/index.html?initialRoute=overlay\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1/overlay\"}," +
@@ -423,21 +499,24 @@ __HTTP_METHODS__
             try
             {
                 var target = discovery.GetAwaiter().GetResult();
-                Check((mode == "success" || mode == "multiple") && target[0].Title == "Task title changed", mode + ": unexpected success");
+                Check(expectSuccess && target[0].Title == "Task title changed", mode + ": unexpected success");
                 Check(target.Count == (mode == "multiple" ? 2 : 1), "All Codex windows must be discovered");
             }
             catch (InvalidOperationException error)
             {
-                Check(mode != "success" && mode != "multiple" && error.Message == "Codex page target is unavailable", mode + ": wrong failure");
+                Check(!expectSuccess && error.Message == "Codex page target is unavailable", mode + ": wrong failure");
                 Check(timer.ElapsedMilliseconds >= 2500 && timer.ElapsedMilliseconds < 6500, mode + ": wrong timeout");
             }
         }
         finally
         {
             release.Set();
-            server.GetAwaiter().GetResult();
             listener.Stop();
+            try { server.GetAwaiter().GetResult(); }
+            catch (SocketException) { }
             release.Dispose();
+            TestUseFallback = false;
+            TestIPv6 = false;
         }
     }
 
@@ -498,7 +577,7 @@ __HTTP_METHODS__
             SendCommand(replay, "Runtime.enable", new Dictionary<string, object>());
             Check(replay.PendingEvents.Count == 0, "Runtime.enable must not replay historical requests");
             SendCommand(replay, "Runtime.evaluate", new Dictionary<string, object>());
-            Check(replay.PendingEvents.Count == 1 && replay.PendingEvents.Dequeue() == consoleEvent,
+            Check(replay.PendingEvents.Count == 1 && replay.PendingEvents.Dequeue().Name == "__codexQuotaDoctorRequest__",
                 "Live requests during commands must remain queued");
         }
         string requestId;
@@ -507,14 +586,20 @@ __HTTP_METHODS__
         Check(TryConsoleRequest(correlated, "__codexQuotaOfficialRequest__", out requestId) && requestId == "nonce-7", "Quota event preserves original request ID");
         foreach (var invalid in new[] { "", "unsafe_id", "nonce-7\n", new string('a', 81) })
             Check(!TryConsoleRequest(correlated.Replace("nonce-7", invalid.Replace("\n", "\\n")), "__codexQuotaOfficialRequest__", out requestId), "Invalid request ID rejected");
-        Check(!TryConsoleRequest(correlated.Replace("__codexQuotaOfficialRequest__", "__codexQuotaDoctorRequest__"), "__codexQuotaDoctorRequest__", out requestId), "Doctor remains single-argument");
+        Check(TryConsoleRequest(correlated.Replace("__codexQuotaOfficialRequest__", "__codexQuotaDoctorRequest__"), "__codexQuotaDoctorRequest__", out requestId) && requestId == "nonce-7", "Doctor retains its request ID");
+        var localEvent = correlated.Replace("__codexQuotaOfficialRequest__", "__codexQuotaLocalUsageRequest__");
+        Check(!TryConsoleRequest(localEvent, "__codexQuotaLocalUsageRequest__", out requestId), "Local usage requires an inline query");
+        var localRoot = Json.DeserializeObject(localEvent.Replace("}]", "},{\"type\":\"string\",\"value\":\"{\\\"referencePlan\\\":\\\"pro200\\\"}\"}]")) as Dictionary<string, object>;
+        var localRequest = ReadConsoleRequest(localRoot);
+        Check(localRequest != null && localRequest.Id == "nonce-7" && StringValue(localRequest.Query, "referencePlan") == "pro200",
+            "Local usage arguments travel beside their original request ID");
         Check(TryConsoleRequest(quotaEvent, "__codexQuotaOfficialRequest__", out requestId) && requestId == null, "Legacy marker remains supported");
         var releaseEvent = correlated.Replace("__codexQuotaOfficialRequest__", "__codexQuotaReleaseRequest__");
         Check(TryConsoleRequest(releaseEvent, "__codexQuotaReleaseRequest__", out requestId) && requestId == "nonce-7", "Release event retains its request ID");
         Check(!TryConsoleRequest(quotaEvent.Replace("__codexQuotaOfficialRequest__", "__codexQuotaReleaseRequest__"), "__codexQuotaReleaseRequest__", out requestId), "Release requests require a nonce");
         using (var releaseQueue = new CdpSocket("synthetic") { RequestEvent = releaseEvent }) {
             SendCommand(releaseQueue, "Runtime.evaluate", new Dictionary<string, object>());
-            Check(releaseQueue.PendingEvents.Count == 1 && releaseQueue.PendingEvents.Dequeue() == releaseEvent, "Release events survive active CDP commands");
+            Check(releaseQueue.PendingEvents.Count == 1 && releaseQueue.PendingEvents.Dequeue().Id == "nonce-7", "Release events survive active CDP commands");
         }
         var apiEvent = quotaEvent.Replace("__codexQuotaOfficialRequest__", "__codexQuotaApiRequest__");
         Check(!TryConsoleRequest(apiEvent, "__codexQuotaApiRequest__", out requestId), "Removed API request marker must be rejected");
@@ -558,12 +643,31 @@ __HTTP_METHODS__
         diagnosis["ActivationState"] = "secret";
         diagnosis["CardKind"] = "secret";
         Check(!Json.Serialize(SanitizeDiagnosis(diagnosis)).Contains("secret"), "Doctor string fields are allowlisted");
+        var buildHash = new string('a', 64);
+        var bundle = "// UI build: 3.2.0 " + buildHash + "\n";
+        var activeBuild = new Dictionary<string, object> { { "version", "3.2.0" }, { "hash", buildHash } };
+        safe = SanitizeDiagnosis(diagnosis);
+        DescribeUiBuild(safe, bundle, activeBuild, "3.2.0");
+        Check((string)safe["HelperVersion"] == "3.2.0" && (string)safe["UiVersion"] == "3.2.0" &&
+            (bool)safe["UiBuildMatches"], "Doctor verified the actual renderer build");
+        activeBuild["hash"] = new string('b', 64);
+        DescribeUiBuild(safe, bundle, activeBuild, "3.2.0");
+        Check(!(bool)safe["UiBuildMatches"] && ((List<string>)safe["StageCodes"]).Contains("UI_BUILD_MISMATCH"), "Same-version mismatches are reported");
+        activeBuild["version"] = "3.1.2";
+        DescribeUiBuild(safe, bundle, activeBuild, "3.2.0");
+        Check((string)safe["UiVersion"] == "3.1.2" && !(bool)safe["UiBuildMatches"], "Older renderer differs from the helper");
+        activeBuild["version"] = "secret";
+        DescribeUiBuild(safe, bundle, activeBuild, "3.2.0");
+        Check(safe["UiVersion"] == null && safe["UiBuildMatches"] == null &&
+            ((List<string>)safe["StageCodes"]).Contains("UI_BUILD_UNVERIFIED") && !Json.Serialize(safe).Contains("secret"),
+            "Unverified metadata stays unverified and cannot leak arbitrary renderer data");
         diagnosis["Installed"] = "secret";
         try { SanitizeDiagnosis(diagnosis); throw new Exception("Non-boolean diagnosis accepted"); }
         catch (InvalidOperationException) { }
         var targetEvent = "{\"method\":\"Target.targetCreated\",\"params\":{\"targetInfo\":{\"targetId\":\"ABC123\",\"type\":\"page\",\"title\":\"Task title changed\",\"url\":\"app://-/index.html\"}}}";
         Check(TargetFromEvent(targetEvent, "ws://127.0.0.1:123/devtools/page/first").WebSocketDebuggerUrl == "ws://127.0.0.1:123/devtools/page/ABC123", "New Codex window event");
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "app://-/index.html?initialRoute=overlay"), "ws://127.0.0.1:123/devtools/page/first") == null, "Overlay target ignored");
+        Check(!IsCodexPageUrl("app://-/index.html?initialRoute=%2Favatar-overlay"), "Encoded avatar overlay is excluded");
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "app://-/detached-window.html?initialRoute=task"), "ws://127.0.0.1:123/devtools/page/first") == null, "Detached target ignored");
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "https://example.com"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unrelated target ignored");
         Check(TargetFromEvent(targetEvent.Replace("ABC123", "../unsafe"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unsafe target ID ignored");
@@ -604,7 +708,7 @@ __HTTP_METHODS__
             "Config changed before watcher dispatch must not fetch a different account under the old scope");
         CurrentAccountId = "account-a";
         CachedPayload = null;
-        DuringFetch = () => Interlocked.Increment(ref SessionGeneration);
+        DuringFetch = InvalidateLogin;
         try { SharedPayload(SessionScope, SessionGeneration); throw new Exception("Stale in-flight response was published"); }
         catch (IOException) { }
         DuringFetch = null;
@@ -613,7 +717,7 @@ __HTTP_METHODS__
         Check(FetchCount == afterStaleSuccess + 1, "New session must not reuse a stale in-flight success");
         CachedPayload = null;
         FetchLimited = true;
-        DuringFetch = () => Interlocked.Increment(ref SessionGeneration);
+        DuringFetch = InvalidateLogin;
         try { SharedPayload(SessionScope, SessionGeneration); throw new Exception("Stale in-flight cooldown was published"); }
         catch (IOException) { }
         DuringFetch = null;
@@ -639,6 +743,8 @@ __HTTP_METHODS__
             Check(pages.Ready.Task.Wait(3000), "Initial page must attach");
             Check(BothPages.Wait(3000), "Created page must attach without polling");
             Check(ConnectedPages == 2, "Repeated target events must not duplicate connections");
+            EndSecondPage.Set();
+            Check(!ReleasePages.Wait(200), "A secondary disconnect must keep the first page connected");
             pages.Close();
             try { pages.Completion.Task.GetAwaiter().GetResult(); throw new Exception("Closed page group did not trigger rediscovery"); }
             catch (IOException) { }
@@ -694,6 +800,16 @@ __HTTP_METHODS__
         CheckSlowBody();
         CheckDiscovery("success");
         CheckDiscovery("multiple");
+        CheckDiscovery("fallback");
+        CheckDiscovery("ipv6");
+        Check(IsLocalCdpWebSocket("ws://127.0.0.1:1234/devtools/page/test", 1234) &&
+            IsLocalCdpWebSocket("ws://[::1]:1234/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("ws://127.0.0.1:1235/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("ws://localhost:1234/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("ws://127.0.0.2:1234/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("ws://user@127.0.0.1:1234/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("wss://127.0.0.1:1234/devtools/page/test", 1234),
+            "Only the verified loopback endpoint may serve the page WebSocket");
         CheckDiscovery("headers");
         CheckDiscovery("body");
         CheckDiscovery("drip");
@@ -709,6 +825,9 @@ __HTTP_METHODS__
     }
     private static void CheckFailureCooldowns()
     {
+        Directory.CreateDirectory(TestNetworkRoot);
+        var configuration = Path.Combine(TestNetworkRoot, NetworkSettingsName);
+        File.WriteAllText(configuration, "{\"version\":1,\"mode\":\"system\",\"source\":\"default\"}");
         SessionScope = "failure-backoff"; CurrentAccountId = "account-a";
         LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration());
         FetchError = "DNS_FAILED"; FetchLimited = false; FetchStatus = 0; CachedPayload = null;
@@ -728,6 +847,25 @@ __HTTP_METHODS__
         Check(CheckRetry(replay, 24, "Remaining cooldown") == cutoff && FetchCount == before,
             "Cached failure neither fetches nor extends its deadline");
         Console.WriteLine("PASS shared failed requests, bounded 60/120/240/480/900 backoff and unchanged replay deadline");
+        var previousGeneration = NetworkGeneration;
+        var notified = 0;
+        using (var change = new ManualResetEvent(false))
+        using (var watcher = WatchNetworkConfiguration(generation => {
+            if (generation > previousGeneration && Interlocked.Exchange(ref notified,1)==0) change.Set();
+        }))
+        {
+            var replacement = configuration + ".tmp";
+            File.WriteAllText(replacement, "{\"version\":1,\"mode\":\"system\",\"source\":\"explicit\"}");
+            File.Replace(replacement, configuration, null);
+            Check(change.WaitOne(3000), "Atomic configuration replacement wakes the live network watcher");
+        }
+        before = FetchCount;
+        var reconfigured = SharedPayload(SessionScope, SessionGeneration);
+        CheckRetry(reconfigured, 60, "Network change restarts local failure schedule");
+        Check(FetchCount == before+1 && (int)reconfigured["networkGeneration"] == previousGeneration+1, "Changed settings immediately recover ordinary backoff exactly once");
+        before = FetchCount;
+        CheckRetry(SharedPayload(SessionScope, SessionGeneration), 60, "Unchanged network settings");
+        Check(FetchCount == before, "An unchanged settings stamp never makes a second request");
 
         CachedPayloadExpiresAt = DateTimeOffset.UtcNow.AddSeconds(-1); FetchError = null;
         var success = SharedPayload(SessionScope, SessionGeneration);
@@ -778,6 +916,13 @@ __HTTP_METHODS__
         var dated = SharedPayload(SessionScope, SessionGeneration);
         Check(Math.Abs((CheckRetry(dated, 240, "503 HTTP date") - date).TotalSeconds) < 1,
             "503 HTTP-date cutoff stays within rounding precision");
+        File.WriteAllText(configuration, "{\"version\":1,\"mode\":\"system\",\"source\":\"default\"}");
+        before = FetchCount;
+        var preserved = SharedPayload(SessionScope, SessionGeneration);
+        Check((string)dated["retryAt"] == (string)preserved["retryAt"] && FetchCount == before,
+            "A changed network configuration preserves a confirmed 503 Retry-After deadline");
+        File.Delete(configuration);
+        Directory.Delete(TestNetworkRoot);
         SessionScope = "short-503"; FetchRetryAfter = "1";
         CheckRetry(SharedPayload(SessionScope, SessionGeneration), 60, "503 short server header");
         Console.WriteLine("PASS 503 seconds/date Retry-After, minimum delay and generation-preserved server cutoff");
@@ -795,7 +940,7 @@ __SHARED_PAYLOAD__
 __PAGE_SESSIONS__
 }
 '@
-$harness = $harness.Replace('__BACKOFF__', $backoff).Replace('__DISCOVERY__', $discovery).Replace('__WATCHER__', $watcher).Replace('__LOGIN_WAIT__', $loginWait).Replace('__CONFIG_ROOT__', $configRoot).Replace('__CONFIG_LOADERS__', $configLoaders).Replace('__LOGIN_SELECTOR__', $loginSelector).Replace('__PAYLOAD_METHODS__', $payloadMethods).Replace('__TARGET_EVENTS__', $targetEvents).Replace('__SHARED_PAYLOAD__', $sharedPayload).Replace('__PAGE_SESSIONS__', $pageSessions).Replace('__SEND_COMMAND__', $sendCommand).Replace('__PUBLISH_METHODS__', $publishMethods).Replace('__HTTP_METHODS__', $httpMethods).Replace('__NETWORK_METHODS__', $networkMethods)
-Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll, System.Core.dll, System.Security.dll, System.Web.Extensions.dll
+$harness = $harness.Replace('__LOGIN_STATE__', $loginState).Replace('__BACKOFF__', $backoff).Replace('__DISCOVERY__', $discovery).Replace('__WATCHER__', $watcher).Replace('__LOGIN_WAIT__', $loginWait).Replace('__CONFIG_ROOT__', $configRoot).Replace('__CONFIG_LOADERS__', $configLoaders).Replace('__LOGIN_SELECTOR__', $loginSelector).Replace('__PAYLOAD_METHODS__', $payloadMethods).Replace('__TARGET_EVENTS__', $targetEvents).Replace('__SHARED_PAYLOAD__', $sharedPayload).Replace('__PAGE_SESSIONS__', $pageSessions).Replace('__SEND_COMMAND__', $sendCommand).Replace('__PUBLISH_METHODS__', $publishMethods).Replace('__HTTP_METHODS__', $httpMethods).Replace('__NETWORK_METHODS__', $networkMethods).Replace('__NETWORK_WATCHER__', $networkWatcher)
+Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll, System.Core.dll, System.Management.dll, System.Security.dll, System.Web.Extensions.dll, System.Runtime.Serialization.dll, System.Xml.dll
 [NativeHelperRegressions]::Run()
-'Native helper regressions: 30 groups passed, 0 failed (bounded shared failure backoff, absolute deadlines, credential recovery, 429/503 server cooldown, watcher cleanup, login rename boundaries, CODEX_HOME isolation and directory events, official-only login and obsolete API markers, 5 discovery cases, HTTP errors, console requests, diagnosis sanitization, invalid diagnosis, new window events, shared fetch/cache/cooldown, account change race and in-flight invalidation, strict quota number/window types, page session scheduling, console history replay, request IDs, bootstrap and reply correlation, CDP deadline, HTTP whole-body deadlines)'
+'Native helper regressions: 30 groups passed, 0 failed (bounded shared failure backoff, absolute deadlines, credential recovery, 429/503 server cooldown, watcher cleanup, login rename boundaries, CODEX_HOME isolation and directory events, official-only login and obsolete API markers, 6 discovery cases and loopback WebSocket validation, HTTP errors, console requests, diagnosis sanitization, invalid diagnosis, new window events, shared fetch/cache/cooldown, account change race and in-flight invalidation, strict quota number/window types, page session scheduling, console history replay, request IDs, bootstrap and reply correlation, CDP deadline, HTTP whole-body deadlines)'

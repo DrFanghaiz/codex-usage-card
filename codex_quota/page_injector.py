@@ -1,10 +1,13 @@
 import argparse
+import ipaddress
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 from urllib.request import Request, ProxyHandler, build_opener
 
 import websocket
@@ -13,6 +16,35 @@ import websocket
 
 class PageInjectionError(RuntimeError):
     pass
+
+
+_UNREPORTED_CDP_PORTS_PS = (
+    "try { foreach ($row in @(Get-CimInstance -Namespace 'root/StandardCimv2' "
+    "-ClassName 'MSFT_NetTCPConnection' -Filter 'State = 0 AND RemotePort = 0' -ErrorAction Stop)) { "
+    "$state=-1; $remotePort=-1; $localPort=-1; $owner=-1; "
+    "if (-not [int]::TryParse([string]$row.State,[ref]$state) -or $state -ne 0 -or "
+    "-not [int]::TryParse([string]$row.RemotePort,[ref]$remotePort) -or $remotePort -ne 0 -or "
+    "-not [int]::TryParse([string]$row.LocalPort,[ref]$localPort) -or $localPort -lt 1 -or $localPort -gt 65535 -or "
+    "-not [int]::TryParse([string]$row.OwningProcess,[ref]$owner) -or $ids -notcontains $owner) { continue }; "
+    "$localAddress=$null; $remoteAddress=$null; "
+    "if (-not [Net.IPAddress]::TryParse([string]$row.LocalAddress,[ref]$localAddress) -or "
+    "-not [Net.IPAddress]::TryParse([string]$row.RemoteAddress,[ref]$remoteAddress)) { continue }; "
+    "if (($localAddress.Equals([Net.IPAddress]::Loopback) -and $remoteAddress.Equals([Net.IPAddress]::Any)) -or "
+    "($localAddress.Equals([Net.IPAddress]::IPv6Loopback) -and $remoteAddress.Equals([Net.IPAddress]::IPv6Any))) { Write-Output $localPort } "
+    "} } catch {}; $null=$true"
+)
+
+
+def _is_local_cdp_websocket(value: Any, port: int | None = None) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        uri = urlsplit(value)
+        return (uri.scheme == "ws" and uri.hostname is not None
+                and str(ipaddress.ip_address(uri.hostname)) in {"127.0.0.1", "::1"} and uri.port is not None
+                and (port is None or uri.port == port) and uri.username is None and uri.password is None)
+    except ValueError:
+        return False
 
 
 def _discover_debug_port() -> int:
@@ -28,7 +60,7 @@ def _discover_debug_port() -> int:
         "if ($parts.Count -lt 5 -or $parts[0] -ne 'TCP' -or "
         "$parts[3] -ne 'LISTENING' -or $ids -notcontains ([int]$parts[4])) { continue }; "
         "if ($parts[1] -match '^(127\\.0\\.0\\.1|\\[::1\\]):(\\d+)$') { "
-        "Write-Output $Matches[2] } }"
+        "Write-Output $Matches[2] } }; " + _UNREPORTED_CDP_PORTS_PS
     )
     try:
         result = subprocess.run(
@@ -57,7 +89,7 @@ def _discover_debug_port() -> int:
             ]
         except PageInjectionError:
             continue
-        if len(candidates) == 1 and isinstance(candidates[0].get("webSocketDebuggerUrl"), str):
+        if any(_is_local_cdp_websocket(candidate.get("webSocketDebuggerUrl"), port) for candidate in candidates):
             valid_ports.append(port)
     if len(valid_ports) != 1:
         raise PageInjectionError(f"expected one Codex debug port, found {len(valid_ports)}")
@@ -67,17 +99,17 @@ def _discover_debug_port() -> int:
 def resolve_port(port: int | None) -> int:
     if port is None:
         return _discover_debug_port()
-    if not 1 <= port <= 65535:
+    if type(port) is not int or not 1 <= port <= 65535:
         raise PageInjectionError("port must be between 1 and 65535")
     return port
 
 
-NATIVE_QUOTA_SCRIPT = (
-    Path(__file__).resolve().parents[1] / "native-patch" / "native_patch.js"
-).read_text(encoding="utf-8")
+def load_native_quota_script() -> str:
+    return (Path(__file__).resolve().parents[1] / "native-patch" / "native_patch.js").read_text(encoding="utf-8")
 
 
 def _targets(port: int) -> list[dict[str, Any]]:
+    port = resolve_port(port)
     try:
         request = Request(f"http://127.0.0.1:{port}/json/list", method="GET")
         with build_opener(ProxyHandler({})).open(request, timeout=3) as response:
@@ -90,14 +122,22 @@ def _targets(port: int) -> list[dict[str, Any]]:
 
 
 def _is_codex_main_page(value: dict[str, Any]) -> bool:
-    return value.get("url") == "app://-/index.html"
+    url = value.get("url")
+    if not isinstance(url, str) or not re.match(r"\Aapp://-/index\.html(?:\Z|[?#])", url, re.IGNORECASE):
+        return False
+    return not any(name.lower() == "initialroute" and re.search(r"(?:^|[/\-])overlay(?:/|\Z)", route, re.IGNORECASE)
+                   for name, route in parse_qsl(urlsplit(url).query))
+
+
+def _main_page_targets(port: int) -> list[dict[str, Any]]:
+    return [
+        value for value in _targets(port)
+        if _is_codex_main_page(value) and _is_local_cdp_websocket(value.get("webSocketDebuggerUrl"), port)
+    ]
 
 
 def target_info(port: int) -> dict[str, Any]:
-    candidates = [
-        value for value in _targets(port)
-        if _is_codex_main_page(value)
-    ]
+    candidates = _main_page_targets(port)
     if len(candidates) != 1:
         raise PageInjectionError(f"expected one Codex page target, found {len(candidates)}")
     target = candidates[0]
@@ -107,13 +147,15 @@ def target_info(port: int) -> dict[str, Any]:
 
 
 def _connect(target: dict[str, Any]) -> websocket.WebSocket:
+    if not _is_local_cdp_websocket(target.get("webSocketDebuggerUrl")):
+        raise PageInjectionError("target has an invalid local WebSocket debugger URL")
     try:
         return websocket.create_connection(
             target["webSocketDebuggerUrl"],
             timeout=5,
             http_proxy_host=None,
             http_proxy_port=None,
-            http_no_proxy=["127.0.0.1", "localhost"],
+            http_no_proxy=["127.0.0.1", "::1"],
             suppress_origin=True,
         )
     except Exception as exc:
@@ -128,7 +170,8 @@ def _send_command(
 ) -> Any:
     try:
         connection.send(json.dumps({"id": command_id, "method": method, "params": params or {}}))
-        while True:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
             message = json.loads(connection.recv())
             if not isinstance(message, dict):
                 raise PageInjectionError(f"invalid CDP response: {method}")
@@ -140,6 +183,7 @@ def _send_command(
             if not isinstance(result, dict):
                 raise PageInjectionError(f"invalid CDP result: {method}")
             return result
+        raise PageInjectionError(f"CDP command timed out: {method}")
     except (websocket.WebSocketException, OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise PageInjectionError(f"CDP communication failed: {method}") from exc
 
@@ -188,15 +232,16 @@ def native_patch_present(port: int, target: dict[str, Any] | None = None) -> boo
 def _patch_connection(connection: websocket.WebSocket, persist: bool = True, wait_seconds: float = 30.0) -> None:
     if wait_seconds <= 0:
         raise ValueError("wait_seconds must be positive")
+    script = load_native_quota_script()
     if persist:
         _send_command(connection, "Page.enable", {}, 1)
         _send_command(
             connection,
             "Page.addScriptToEvaluateOnNewDocument",
-            {"source": NATIVE_QUOTA_SCRIPT},
+            {"source": script},
             2,
         )
-    _evaluate(connection, NATIVE_QUOTA_SCRIPT, 3)
+    _evaluate(connection, script, 3)
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         if _evaluate(
@@ -210,13 +255,16 @@ def _patch_connection(connection: websocket.WebSocket, persist: bool = True, wai
 
 
 def install_native_patch(port: int, persist: bool = True, wait_seconds: float = 30.0) -> None:
-    """Patch the current page once; a persistent CDP session keeps reload injection alive."""
-    target = target_info(port)
-    connection = _connect(target)
-    try:
-        _patch_connection(connection, persist=persist, wait_seconds=wait_seconds)
-    finally:
-        connection.close()
+    """Patch each main page over its own CDP session."""
+    targets = _main_page_targets(port)
+    if not targets:
+        raise PageInjectionError("no Codex page targets found")
+    for target in targets:
+        connection = _connect(target)
+        try:
+            _patch_connection(connection, persist=persist, wait_seconds=wait_seconds)
+        finally:
+            connection.close()
 
 
 def inject(port: int) -> None:

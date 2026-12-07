@@ -22,3 +22,6 @@ progress.md
 node_modules/
 .runtime-test/
 official-shortcuts/
+/.tmp-edge/
+/backups/
+/native-patch/*.tmp

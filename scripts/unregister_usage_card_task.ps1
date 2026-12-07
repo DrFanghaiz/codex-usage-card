@@ -22,5 +22,16 @@ if ([String]::IsNullOrWhiteSpace($action.Execute) -or
     -not [String]::IsNullOrWhiteSpace($action.Arguments)) {
   throw 'The task action does not match the expected executable, working directory and empty arguments; it was not removed.'
 }
+if ($task.State -in @('Running', 'Queued')) {
+  Stop-ScheduledTask -TaskPath '\' -TaskName $TaskName
+}
+for ($attempt = 0; $attempt -le 20; $attempt++) {
+  $remaining = Get-CimInstance Win32_Process | Where-Object {
+    $_.ExecutablePath -and [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $Helper, [StringComparison]::OrdinalIgnoreCase)
+  }
+  if (-not $remaining) { break }
+  if ($attempt -eq 20) { throw 'The Helper is still running; the matching task was retained.' }
+  Start-Sleep -Milliseconds 250
+}
 Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false
 Write-Output "Task removed: $TaskName"

@@ -124,7 +124,7 @@ namespace CodexUsageCard {
 }
 
 function Get-CodexOfficialAppId {
-  $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop | Sort-Object Version -Descending | Select-Object -First 1
+  $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
   if (-not $package) { return $null }
   $apps = @((Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop).Package.Applications.Application | Where-Object { $_.Executable -and $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' })
   if ($apps.Count -ne 1) { throw 'Registered Codex application is ambiguous; official shortcuts were not changed.' }
@@ -144,8 +144,14 @@ function Get-CodexOfficialShortcutCandidates {
     $pending.Push($location.Path)
     while ($pending.Count) {
       $directory = $pending.Pop()
-      if (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-      foreach ($item in Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop) {
+      try {
+        if (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        $items = @(Get-ChildItem -LiteralPath $directory -Force -ErrorAction Stop)
+      } catch [UnauthorizedAccessException], [IO.DirectoryNotFoundException], [IO.FileNotFoundException] {
+        Write-Warning ('Could not scan shortcut directory; skipped: {0}' -f $directory)
+        continue
+      }
+      foreach ($item in $items) {
         if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
         if ($item.PSIsContainer) { if ($location.Recurse) { $pending.Push($item.FullName) } }
         elseif ($item.Extension -ieq '.lnk' -and $seen.Add($item.FullName)) { $item.FullName }
@@ -251,7 +257,7 @@ function Update-CodexOfficialShortcuts {
     $candidates = if ($CandidatePath) { @($CandidatePath) } else { @(Get-CodexOfficialShortcutCandidates | Select-Object -Unique) }
     foreach ($path in $candidates) {
       $path = [IO.Path]::GetFullPath($path)
-      if (-not [IO.File]::Exists($path) -or [IO.Path]::GetExtension($path) -ine '.lnk' -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { continue }
+      if (-not [IO.File]::Exists($path) -or [IO.Path]::GetExtension($path) -ine '.lnk' -or (Test-CodexShortcutReparsePath $path)) { continue }
       try { $before = [CodexUsageCard.OfficialShortcut]::Read($path) }
       catch { Write-Warning ('Could not inspect shortcut; unchanged: {0}' -f $path); continue }
       if (-not [CodexUsageCard.OfficialShortcut]::IsPackageTarget($before,$appId)) { continue }
@@ -304,7 +310,7 @@ function Update-CodexOfficialShortcuts {
     return $transaction
   } catch {
     $failure = $_
-    try { Undo-CodexOfficialShortcutInstall $transaction }
+    try { Undo-CodexOfficialShortcutUpdate $transaction }
     catch { throw ('Official shortcut configuration failed: {0}. Rollback also failed: {1}. Backup: {2}' -f $failure.Exception.Message,$_.Exception.Message,$BackupDirectory) }
     throw $failure
   }
@@ -322,6 +328,39 @@ function Test-CodexShortcutReparsePath {
         ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint)) { return $true }
   }
   return $false
+}
+
+function Remove-CodexDataTree {
+  param([Parameter(Mandatory=$true)][string]$Path)
+  $root = [IO.Path]::GetFullPath($Path)
+  if (-not [IO.Directory]::Exists($root)) { return }
+  if ($root -eq [IO.Path]::GetPathRoot($root) -or (Test-CodexShortcutReparsePath $root)) { throw 'Unsafe Codex data directory.' }
+  $prefix = $root.TrimEnd('\') + '\'
+  $paths = [System.Collections.Generic.List[System.IO.FileSystemInfo]]::new()
+  $paths.Add([IO.DirectoryInfo]::new($root))
+  for ($i = 0; $i -lt $paths.Count; $i++) {
+    if ($paths[$i] -isnot [IO.DirectoryInfo]) { continue }
+    foreach ($entry in $paths[$i].EnumerateFileSystemInfos()) {
+      if (-not $entry.FullName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
+          ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'A Codex data directory contains a link or an out-of-scope path.' }
+      $paths.Add($entry)
+    }
+  }
+  for ($i = $paths.Count - 1; $i -ge 0; $i--) { $paths[$i].Delete() }
+}
+
+function Limit-CodexBackups {
+  param([string]$InstallRoot, [int]$Keep = 5)
+  $backups = Join-Path $InstallRoot 'backups'
+  if (-not [IO.Directory]::Exists($backups)) { return }
+  if (Test-CodexShortcutReparsePath $backups) { throw 'The backup directory is linked.' }
+  foreach ($network in @($false, $true)) {
+    $owned = @(Get-ChildItem -LiteralPath $backups -Directory -Force | Where-Object {
+      if ($network) { $_.Name -match '\Anetwork-[a-f0-9]{32}\z' -and [IO.File]::Exists((Join-Path $_.FullName 'network-settings.json')) }
+      else { $_.Name -match '\A[a-f0-9]{32}\z' -and ($Keep -eq 0 -or [IO.File]::Exists((Join-Path $_.FullName '.complete'))) }
+    } | Sort-Object CreationTimeUtc,Name -Descending)
+    foreach ($entry in $owned | Select-Object -Skip $Keep) { Remove-CodexDataTree $entry.FullName }
+  }
 }
 
 function Repair-CodexOfficialShortcutState {
@@ -390,7 +429,7 @@ function Restore-CodexOfficialShortcutState {
   $remaining = New-Object 'System.Collections.Generic.List[object]'
   foreach ($entry in $entries) {
     try {
-      if (-not [IO.File]::Exists($entry.Path) -or ([IO.File]::GetAttributes($entry.Path) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Shortcut is missing or replaced.' }
+      if (-not [IO.File]::Exists($entry.Path) -or (Test-CodexShortcutReparsePath $entry.Path)) { throw 'Shortcut is missing or replaced.' }
       $current = [CodexUsageCard.OfficialShortcut]::Read($entry.Path)
       if ($current.IdList -cne $entry.IdList -or -not [CodexUsageCard.OfficialShortcut]::IsPackageTarget($current,$entry.AppId)) { throw 'Shortcut target changed.' }
       $bytes = [IO.File]::ReadAllBytes((Join-Path $directory $entry.BackupName))

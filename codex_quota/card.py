@@ -35,7 +35,14 @@ class OfficialUsageCard(tk.Frame):
     def _row(self, window: QuotaWindow) -> None:
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=12, pady=(1, 0))
-        label = "5h" if window.window_minutes == 300 else "Weekly" if window.window_minutes == 10080 else f"{window.window_minutes:.0f} min"
+        if window.window_minutes is None:
+            label = "Unknown window"
+        elif window.window_minutes == 300:
+            label = "5h"
+        elif window.window_minutes == 10080:
+            label = "Weekly"
+        else:
+            label = f"{window.window_minutes:.0f} min"
         self._label(label, TEXT, 10).pack(in_=top, side="left")
         self._label(f"已用 {window.used_percent:g}%", TEXT, 10).pack(in_=top, side="right")
         track = tk.Frame(self, bg=TRACK, height=5)

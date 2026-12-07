@@ -30,14 +30,23 @@ public static class RecentUsageRegressions
     private static string Key(string account) { using(var hash=SHA256.Create())return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(account))); }
     private static string Folder(string account) { return Path.Combine(Root,"account-usage-history",Key(account).Replace('+','-').Replace('/','_').TrimEnd('=')); }
     private static string Day(string account,DateTimeOffset at) { return Path.Combine(Folder(account),at.UtcDateTime.ToString("yyyy-MM-dd")+".jsonl"); }
-    private static void Sample(string account,string scope,DateTimeOffset at,double used,double reset) {
-        RecentUsage.Record(Root,Key(account),scope,new Dictionary<string,object>{{"windows",new List<object>{new Dictionary<string,object>{{"label","Weekly"},{"usedPercent",used},{"resetAt",reset}}}}},at);
+    private static void Sample(string account,string scope,DateTimeOffset at,double used,double reset,bool observeClock=false) {
+        RecentUsage.Record(Root,Key(account),scope,new Dictionary<string,object>{{"windows",new List<object>{new Dictionary<string,object>{{"label","Weekly"},{"usedPercent",used},{"resetAt",reset}}}}},at,observeClock);
     }
     private static void S(string account,int minutes,double used) {Sample(account,account+"-session",Now.AddMinutes(minutes),used,Reset);}
     private static Dictionary<string,object> Read(string account,DateTimeOffset from,DateTimeOffset to) {return RecentUsage.Read(Root,Key(account),from,to);}
     public static void Main(string[] args) {try{Root=args[0];if(args.Length>1)Restart(args[1]);else Run();}catch(Exception error){Console.WriteLine(error.GetType().Name+": "+error.Message);Environment.ExitCode=1;}}
     private static void Restart(string phase) {
-        if(phase=="seed") {S("restart",-300,10);S("restart",0,14);S("cold-locked",-10,1);Check(File.Exists(Day("restart",Now)),"Seed is durable");Console.WriteLine("PASS separate-process seed");return;}
+        if(phase=="seed") {
+            S("restart",-300,10);S("restart",0,14);S("cold-locked",-10,1);
+            S("clock-restart",-120,1);S("clock-restart",60,18);
+            Sample("clock-restart","clock-restart-session",Now.AddMinutes(-45),3,Reset,true);
+            Check(File.Exists(Day("restart",Now)),"Seed is durable");Console.WriteLine("PASS separate-process seed");return;
+        }
+        Sample("clock-restart","new-helper-session",Now,5,Reset,true);
+        var recovery=Read("clock-restart",Now.AddHours(-2),Now);
+        Check((double)recovery["usedPercent"]==2 && (bool)recovery["clockChanged"],"Restart keeps appending to the post-rollback timeline even when the old sample is still in the future");
+        Console.WriteLine("PASS separate-process clock rollback recovery");
         var saved=Read("restart",Now.AddMinutes(-300),Now);Check((double)saved["usedPercent"]==4 && (string)saved["status"]=="ok","Fresh process restores more than four hours without credentials/network");
         Sample("restart","new-helper-session",Now.AddMinutes(1),15,Reset);
         var across=Read("restart",Now.AddMinutes(-300),Now.AddMinutes(1));Check((double)across["usedPercent"]==5 && (bool)across["hasGaps"] && (string)across["status"]=="partial","Restart boundary is explicitly incomplete");
@@ -56,6 +65,13 @@ public static class RecentUsageRegressions
         var unknown=Read("empty",Now.AddDays(-1),Now);Check(unknown["usedPercent"]==null && (string)unknown["status"]=="insufficient_history" && !Directory.Exists(Folder("empty")),"Unknown stays unknown and reads do not create history");Pass("empty history is read-only and unavailable");
         S("a",-180,1);S("a",-60,3);S("a",-10,5);S("a",0,6);
         var a=Read("a",Now.AddMinutes(-60),Now.AddMinutes(-10));Check((double)a["usedPercent"]==2 && (bool)a["fullWindow"],"Exact selected endpoints");Pass("precise arbitrary historical endpoints");
+        Sample("precision","precision-session",Now.AddMinutes(-10).AddTicks(1),3,Reset);Sample("precision","precision-session",Now.AddTicks(-1),5,Reset);
+        var precise=Read("precision",Now.AddMinutes(-10),Now);
+        Check((bool)precise["fullWindow"] && (double)precise["usedPercent"]==2 && !(bool)Read("precision",Now.AddMinutes(-10).AddMilliseconds(-1),Now)["fullWindow"],
+            "Only sub-millisecond differences are equivalent for coverage without changing sample selection");Pass("coverage classification uses renderer precision");
+        Sample("jitter","jitter-session",Now.AddMinutes(-10),6,Reset);Sample("jitter","jitter-session",Now,8,Reset+1);
+        var jitter=Read("jitter",Now.AddMinutes(-10),Now);
+        Check((double)jitter["usedPercent"]==2 && !(bool)jitter["crossReset"],"One-second drift inside an active increasing window preserves samples");Pass("active reset timestamp drift");
         S("b",-60,30);S("b",-10,40);Check((double)Read("b",Now.AddMinutes(-60),Now.AddMinutes(-10))["usedPercent"]==10 && (double)Read("a",Now.AddMinutes(-60),Now.AddMinutes(-10))["usedPercent"]==2,"Stable account isolation");Pass("account A/B separation and return to A");
         Sample("a","a-returned",Now.AddMinutes(1),7,Reset);var returned=Read("a",Now.AddMinutes(-10),Now.AddMinutes(1));Check((double)returned["usedPercent"]==2 && (bool)returned["hasGaps"] && !(bool)returned["fullWindow"],"Account return marks gap");Pass("account-switch continuity is not invented");
         S("old",-900,1);S("old",0,3);Check((double)Read("old",Now.AddMinutes(-900),Now)["usedPercent"]==2,"No four-hour pruning");Pass("history older than four hours retained");
@@ -75,6 +91,17 @@ public static class RecentUsageRegressions
         Check((double)cross["usedPercent"]==8 && (string)cross["status"]=="partial" && (bool)cross["crossReset"] && !(bool)cross["fullWindow"] && crossSegments.Count==2,"Only measured within-cycle changes are summed");
         Check((double)cross["coveredSeconds"]==840 && (string)cross["sampledStartAt"]==Now.AddMinutes(-20).ToString("o") && (string)cross["sampledEndAt"]==Now.ToString("o"),"Disjoint sampled durations exclude the reset gap");Pass("cross-reset observed segments do not invent boundary consumption");
         var clipped=Read("cross",Now.AddMinutes(-15),Now);Check((double)clipped["usedPercent"]==4 && ((List<Dictionary<string,object>>)clipped["segments"]).Count==1 && (string)clipped["sampledStartAt"]==Now.AddMinutes(-4).ToString("o"),"A selected interval cannot borrow an earlier sample");Pass("cross-reset segments respect the selected range");
+        Sample("expired","expired-session",Now.AddMinutes(-20),10,boundary);Sample("expired","expired-session",Now.AddMinutes(-10),14,boundary);
+        Sample("expired","expired-session",Now.AddMinutes(-5),99,boundary);
+        Sample("expired","expired-session",Now.AddMinutes(-4),2,boundary+604800);Sample("expired","expired-session",Now,6,boundary+604800);
+        var expired=Read("expired",Now.AddMinutes(-20),Now);
+        Check((double)expired["usedPercent"]==8 && (string)expired["status"]=="partial" && (bool)expired["hasGaps"] && (bool)expired["crossReset"] && ((List<Dictionary<string,object>>)expired["segments"]).Count==2,"An expired sample must not poison valid pairs around a confirmed reset");
+        Sample("expired-gap","expired-gap-session",Now.AddMinutes(-20),10,Reset);Sample("expired-gap","expired-gap-session",Now.AddMinutes(-10),14,Reset);
+        Sample("expired-gap","expired-gap-session",Now.AddMinutes(-5),99,boundary);
+        Sample("expired-gap","expired-gap-session",Now.AddMinutes(-4),20,Reset);Sample("expired-gap","expired-gap-session",Now,24,Reset);
+        var expiredGap=Read("expired-gap",Now.AddMinutes(-20),Now);
+        Check((double)expiredGap["usedPercent"]==8 && !(bool)expiredGap["crossReset"] && (bool)expiredGap["hasGaps"],"An expired gap is not measured even if the deadline on either side matches");
+        Check(Read("expired-gap",Now.AddMinutes(-10),Now.AddMinutes(-4))["usedPercent"]==null,"An expired gap cannot turn two isolated samples into a measurement");Pass("expired deadlines preserve valid segments without counting the gap");
         Sample("cross-singles","cross-singles-session",Now.AddMinutes(-10),95,boundary);Sample("cross-singles","cross-singles-session",Now.AddMinutes(-4),2,boundary+604800);
         var singles=Read("cross-singles",Now.AddMinutes(-10),Now);Check((bool)singles["crossReset"] && singles["usedPercent"]==null && (string)singles["status"]=="reset","One sample per cycle is not a zero measurement");Pass("single samples across a reset remain unavailable");
         Sample("cross-gap","cross-gap-session",Now.AddMinutes(-20),10,boundary);RecentUsage.Break("cross-gap-session");Sample("cross-gap","cross-gap-session",Now.AddMinutes(-10),14,boundary);
@@ -95,7 +122,7 @@ public static class RecentUsageRegressions
         var shifted=Read("shift",Now.AddMinutes(-20),Now);Check((double)shifted["usedPercent"]==5 && (bool)shifted["resetAdjusted"],"An early change of reset time is not declared a confirmed reset");Pass("reset-time adjustment is reported separately");
         Sample("shift-down","shift-down-session",Now.AddMinutes(-20),80,Reset);Sample("shift-down","shift-down-session",Now.AddMinutes(-10),90,Reset);
         Sample("shift-down","shift-down-session",Now.AddMinutes(-4),2,Reset+30);Sample("shift-down","shift-down-session",Now,6,Reset+30);
-        var shiftDown=Read("shift-down",Now.AddMinutes(-20),Now);Check(shiftDown["usedPercent"]==null && (string)shiftDown["status"]=="reset" && ((List<Dictionary<string,object>>)shiftDown["segments"]).Count==2,"A decrease before the previous reset may be a correction; retain individual measured segments without a total");Pass("ambiguous early decrease exposes segments without combining them");
+        var shiftDown=Read("shift-down",Now.AddMinutes(-20),Now);Check((double)shiftDown["usedPercent"]==14 && (string)shiftDown["status"]=="partial" && (bool)shiftDown["resetAdjusted"] && !(bool)shiftDown["fullWindow"] && ((List<Dictionary<string,object>>)shiftDown["segments"]).Count==2,"An early boundary with a decrease still keeps the verified within-period increments");Pass("early cycle changes sum measured segments without charging the boundary");
         Sample("cross-correction","cross-correction-session",Now.AddMinutes(-20),80,boundary);Sample("cross-correction","cross-correction-session",Now.AddMinutes(-10),90,boundary);
         Sample("cross-correction","cross-correction-session",Now.AddMinutes(-4),5,boundary+604800);Sample("cross-correction","cross-correction-session",Now.AddMinutes(-2),4,boundary+604800);
         Check((string)Read("cross-correction",Now.AddMinutes(-20),Now)["status"]=="counter_decreased" && Read("cross-correction",Now.AddMinutes(-20),Now)["usedPercent"]==null,"Corrections inside a cycle cannot be summed");Pass("cross-reset correction is not counted as consumption");
@@ -103,6 +130,14 @@ public static class RecentUsageRegressions
         S("zero",-10,10);S("zero",0,10);Check((double)Read("zero",Now.AddMinutes(-10),Now)["usedPercent"]==0,"Real zero");Pass("measured zero remains distinct from missing data");
         S("failure",-10,1);RecentUsage.Break("failure-session");S("failure",0,2);var gap=Read("failure",Now.AddMinutes(-10),Now);Check((double)gap["usedPercent"]==1 && (bool)gap["hasGaps"] && (string)gap["status"]=="partial","Failure interrupts segment");Pass("request failures create visible sampling gaps without extra requests");
         S("ordered",-10,1);S("ordered",0,2);S("ordered",-5,80);Check((double)Read("ordered",Now.AddMinutes(-10),Now)["usedPercent"]==1,"Old response cannot append out of order");Pass("out-of-order samples do not corrupt append history");
+        S("clock",-60,2);S("clock",-50,3);S("clock",20,90);
+        var previousClockFile=File.ReadAllText(Day("clock",Now));
+        Sample("clock","clock-session",Now.AddMinutes(-20),30,Reset,true);
+        Sample("clock","clock-session",Now,33,Reset,true);
+        var clippedClock=Read("clock",Now.AddHours(-1),Now);
+        Check((double)clippedClock["usedPercent"]==3 && (bool)clippedClock["clockChanged"] && (bool)clippedClock["hasGaps"] && !(bool)clippedClock["fullWindow"],"A rollback never combines the old and the new observations");
+        Check((double)Read("clock",Now.AddMinutes(-60),Now.AddMinutes(-50))["usedPercent"]==1 && File.ReadAllText(Day("clock",Now))==previousClockFile,"Earlier history and source files remain valid");
+        Check((bool)Read("clock",Now.AddMinutes(-20),Now)["fullWindow"],"A fully observed range after the rollback can be measured");Pass("clock rollback preserves old files and resumes from a new boundary");
         var before=File.ReadAllBytes(Day("a",Now));for(int i=0;i<8;i++)Read("a",Now.AddMinutes(-60),Now);Check(Convert.ToBase64String(before)==Convert.ToBase64String(File.ReadAllBytes(Day("a",Now))),"Read must not append");
         var json=File.ReadAllText(Day("a",Now));Check(!json.Contains(Key("a")) && !json.Contains("account_id") && !json.Contains("token") && !json.Contains("AccountId"),"Only allowlisted sample fields are persisted");Pass("read-only queries and private allowlisted records");
         S("corrupt",-10,1);File.AppendAllText(Day("corrupt",Now),"{broken}\n",new UTF8Encoding(false));S("corrupt",0,2);
@@ -120,6 +155,13 @@ public static class RecentUsageRegressions
         Sample("seek","seek-session",oldest,1,Reset);Sample("seek","seek-session",selected,3,Reset);Sample("seek","seek-session",selected.AddMinutes(2),4,Reset);Sample("seek","seek-session",newest,5,Reset);
         File.WriteAllText(Day("seek",Now.AddDays(-6)),"unrelated corrupt history\n",new UTF8Encoding(false));
         Check((double)Read("seek",selected,selected.AddMinutes(2))["usedPercent"]==1 && Read("seek",selected,selected.AddMinutes(2))["historyError"]==null,"Unselected interior date is not read");Pass("queries read selected dates and necessary edge files only");
+        File.AppendAllText(Day("seek",oldest),"unrelated corrupt history\n",new UTF8Encoding(false));
+        var seek=Read("seek",selected,selected.AddMinutes(2));
+        Check((double)seek["usedPercent"]==1 && seek["historyError"]==null && !(bool)seek["hasGaps"],"Outside edge corruption is not charged to the selected range");Pass("unselected edge records cannot invalidate measured totals");
+        File.WriteAllText(Day("seek",oldest),"",new UTF8Encoding(false));File.WriteAllText(Day("seek",newest),"",new UTF8Encoding(false));
+        seek=Read("seek",selected,selected.AddMinutes(2));
+        Check((string)seek["coverageStartAt"]==selected.ToString("o") && (string)seek["coverageEndAt"]==selected.AddMinutes(2).ToString("o"),
+            "An empty edge partition cannot hide the first or last recorded sample");Pass("empty edge partitions preserve real coverage");
         Console.WriteLine("Durable account history regressions: "+Groups+" groups passed.");
     }
 __RECENT__

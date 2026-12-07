@@ -11,9 +11,12 @@ $methods = if ($end -lt 0) { $source.Substring($start) } else { $source.Substrin
 $harness = @'
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -24,6 +27,7 @@ public static class ModelDialRegression
 {
     private const string ProductVersion="test";
     private const int IoDeadlineMilliseconds=500;
+    private static void LogStartup(string stage,int processId,Exception error) {}
     private static JavaScriptSerializer Json { get { return new JavaScriptSerializer(); } }
     private sealed class NetworkConfigurationException:Exception {}
     private static Dictionary<string,object> ReadNetworkSettings(){throw new Exception("Production network forbidden");}
@@ -31,6 +35,41 @@ public static class ModelDialRegression
     private static string StringValue(Dictionary<string,object> d,string k){object v;return d.TryGetValue(k,out v)?v as string:null;}
     private static bool NumberValue(Dictionary<string,object> d,string k,out double value){object raw;value=0;if(!d.TryGetValue(k,out raw)||!(raw is int||raw is long||raw is double||raw is decimal||raw is float))return false;value=Convert.ToDouble(raw,CultureInfo.InvariantCulture);return !Double.IsNaN(value)&&!Double.IsInfinity(value);}
     private static void Assert(bool ok,string label){if(!ok)throw new Exception(label);}
+    private static void CheckReferenceRedirect(bool sameOrigin)
+    {
+        var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        try
+        {
+            var origin = "http://127.0.0.1:" + ((IPEndPoint)server.LocalEndpoint).Port;
+            var serve = Task.Run(() => {
+                for (int i = 0; i < (sameOrigin ? 2 : 1); i++)
+                using (var client = server.AcceptTcpClient())
+                using (var io = client.GetStream())
+                using (var input = new StreamReader(io, Encoding.ASCII))
+                {
+                    string line;
+                    while (!String.IsNullOrEmpty(line=input.ReadLine())) { }
+                    var text = i==0 ? "HTTP/1.1 302 Found\r\nLocation: " + (sameOrigin ? "/verified" : "http://localhost:1/elsewhere") + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" :
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified";
+                    var bytes = Encoding.ASCII.GetBytes(text);
+                    io.Write(bytes,0,bytes.Length);
+                }
+            });
+            if (sameOrigin) Assert(ModelDialReferences.FetchReference(origin+"/start",null)=="verified","Same-origin redirect downloads the verified target");
+            else {
+                try { ModelDialReferences.FetchReference(origin+"/start",null); throw new Exception("Foreign redirect accepted"); }
+                catch (InvalidDataException) { }
+            }
+            Assert(serve.Wait(1000),"Synthetic redirect server completed");
+        }
+        finally { server.Stop(); }
+    }
+    private static Dictionary<string,object> ReadLegacy(string html, Func<string,string> assets)
+    {
+        var asset=ModelDialReferences.ReadWeeklyAsset(html,assets);
+        return ModelDialReferences.ParseLegacy(asset.Item2);
+    }
     private static string Fixture()
     {
         var html=new StringBuilder("<div>Token 单位：亿 · API 等值：USD</div>");
@@ -94,7 +133,7 @@ public static class ModelDialRegression
         {bool rejected=false;try{ModelDialReferences.Parse(invalid);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Malformed source rejected");}
         Console.WriteLine("PASS missing units, missing plans, ambiguous rows and invalid values rejected");
         int assets=0;Func<string,string> fetchAsset=url=>{assets++;Assert(url=="https://modeldial.com/_next/static/chunks/references.js","Same-origin asset selected from last candidate");return LegacyFixture();};
-        ModelDialReferences.ReadLegacy(html,fetchAsset);assets=0;
+        ReadLegacy(html,fetchAsset);assets=0;
         Func<string> fetch=()=>{calls++;return html;};
         ModelDialReferences.Check(root,now,fetch,fetchAsset);ModelDialReferences.Check(root,now.AddHours(23),fetch,fetchAsset);Assert(calls==1&&assets==1,"Daily durable cache includes legacy assets");
         var snap=ModelDialReferences.Snapshot("pro","200");Assert((string)snap["status"]=="ok"&&(string)snap["selectedPlan"]=="pro200","Selected Pro tier");
@@ -128,13 +167,13 @@ public static class ModelDialRegression
         Assert(parallelCalls==1,"One daily request under concurrent callers");
         Console.WriteLine("PASS concurrent checks share one request");
         foreach(var bad in new[]{LegacyFixture().Replace("weekly_tokens","month_only"),LegacyFixture().Replace("849560154","-1"),LegacyFixture().Replace("\"currency\":\"USD\"","\"currency\":\"CNY\""),LegacyFixture()+LegacyFixture()})
-        {bool rejected=false;try{ModelDialReferences.ReadLegacy(html,url=>bad);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Legacy wrong units, invalid prices and duplicate objects rejected");}
-        int candidates=0;ModelDialReferences.ReadLegacy(html,url=>{candidates++;return candidates==1?"no relevant data":LegacyFixture();});Assert(candidates==2,"Bounded candidates stop at first valid legacy data");
+        {bool rejected=false;try{ReadLegacy(html,url=>bad);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Legacy wrong units, invalid prices and duplicate objects rejected");}
+        int candidates=0;ReadLegacy(html,url=>{candidates++;return candidates==1?"no relevant data":LegacyFixture();});Assert(candidates==2,"Bounded candidates stop at first valid legacy data");
         int external=0;bool unsafeRejected=false;
-        try{ModelDialReferences.ReadLegacy(html.Replace("/_next/static/chunks/unused.js","https://evil.test/unused.js").Replace("/_next/static/chunks/references.js","//evil.test/references.js"),url=>{external++;return LegacyFixture();});}catch(InvalidDataException){unsafeRejected=true;}
+        try{ReadLegacy(html.Replace("/_next/static/chunks/unused.js","https://evil.test/unused.js").Replace("/_next/static/chunks/references.js","//evil.test/references.js"),url=>{external++;return LegacyFixture();});}catch(InvalidDataException){unsafeRejected=true;}
         Assert(unsafeRejected&&external==0,"External asset links never requested");
-        var many=new StringBuilder("[");for(int i=0;i<9;i++)many.Append((i==0?"":",")+"\"/_next/static/chunks/part"+i+".js\"");many.Append("],\"SubscriptionPage\"");
-        bool bounded=false;try{ModelDialReferences.ReadLegacy(many.ToString(),url=>{external++;return LegacyFixture();});}catch(InvalidDataException){bounded=true;}Assert(bounded&&external==0,"Asset count bounded before network");
+        var many=new StringBuilder("[");for(int i=0;i<18;i++)many.Append((i==0?"":",")+"\"/_next/static/chunks/part"+i+".js\"");many.Append("],\"SubscriptionPage\"");
+        int scanned=0;bool bounded=false;try{ModelDialReferences.ReadWeeklyAsset(many.ToString(),url=>{scanned++;return "metadata";});}catch(InvalidDataException){bounded=true;}Assert(bounded&&scanned==16,"Scan is bounded without rejecting a grown manifest");
         Console.WriteLine("PASS legacy explicit-week units, JSON boundaries and same-origin bounded source discovery");
         var old=Path.Combine(root,"old");Directory.CreateDirectory(old);int oldCalls=0;
         File.WriteAllText(Path.Combine(old,"modeldial-state.json"),Json.Serialize(new Dictionary<string,object>{{"plans",plans},{"lastAttemptAt",now.ToString("o")},{"lastSuccessAt",now.ToString("o")},{"errorCode",null}}));
@@ -154,28 +193,61 @@ public static class ModelDialRegression
         Assert(wrongUnit,"Current caption still rejects wrong units");
         Console.WriteLine("PASS current and previous captions and Pro 100 row IDs remain strict");
         var canonical=File.ReadAllText(args[1]);
-        var migrated=ModelDialReferences.ReadLegacy(currentHtml,url=>canonical);
+        var migrated=ReadLegacy(currentHtml,url=>canonical);
         var migratedTokens=(Dictionary<string,object>)migrated["models"];var migratedUsd=(Dictionary<string,object>)migrated["apiModels"];
         Assert((double)migratedTokens["gpt-6-astra"]==876923076.9230769d&&(double)migratedTokens["gpt-6.1-sol"]==4707692307.692307d,"Use explicit current weekly values, never monthly or a derived replacement");
         Assert((double)migratedUsd["gpt-6-astra"]==1337.076923076923d&&(double)migratedUsd["gpt-6.1-sol"]==961.8461538461538d,"Current weekly USD retains source precision");
-        ModelDialReferences.ReadLegacy(currentHtml,url=>canonical+new string(' ',770050-canonical.Length));
+        ReadLegacy(currentHtml,url=>canonical.PadRight(1082159));
         Console.WriteLine("PASS proven 20x migration and identical duplicate literal rows in measured larger assets");
         var metadataOnly="[{\"id\":\"openai-pro-200-gpt-6-astra\",\"group\":\"OpenAI\",\"plan\":\"Pro 200\"},{\"id\":\"openai-pro-200-gpt-6.1-sol\",\"group\":\"OpenAI\",\"plan\":\"Pro 200\"}]";
-        int metadataCandidates=0;ModelDialReferences.ReadLegacy(currentHtml,url=>++metadataCandidates==1?metadataOnly:canonical);
+        int metadataCandidates=0;ReadLegacy(currentHtml,url=>++metadataCandidates==1?metadataOnly:canonical);
         Assert(metadataCandidates==2,"Canonical metadata-only modules are skipped before parsing literal quota records");
         bool dataRejected=false;int invalidCandidates=0;
-        try{ModelDialReferences.ReadLegacy(currentHtml,url=>++invalidCandidates==1?canonical.Replace("\"allowance_multiplier\":2","\"allowance_multiplier\":1"):canonical);}catch(InvalidDataException){dataRejected=true;}
+        try{ReadLegacy(currentHtml,url=>++invalidCandidates==1?canonical.Replace("\"allowance_multiplier\":2","\"allowance_multiplier\":1"):canonical);}catch(InvalidDataException){dataRejected=true;}
         Assert(dataRejected&&invalidCandidates==1,"A real quota data module failing validation must not fall through to another candidate");
         Console.WriteLine("PASS metadata-only canonical IDs do not mask data modules and real data errors are not swallowed");
         foreach(var bad in new[]{canonical.Replace("replace(/^openai-pro-20x-","replace(/^not-a-migration-"),canonical.Replace("OpenAI:Pro 20x","OpenAI:Other"),
             canonical.Replace("\"archive\":false","\"archive\":true"),canonical.Replace("\"conflict\":false","\"conflict\":true"),
             canonical.Replace("\"allowance_multiplier\":2","\"allowance_multiplier\":1"),canonical.Replace("gpt-6-astra-20261005","gpt-6.1-sol-20261005"),
             canonical.Replace("876923076.9230769","438461538.4615384"),canonical.Replace("weekly_tokens","month_only"),
-            canonical+canonical.Replace("876923076.9230769","876923077"),canonical+new string(' ',1048577)})
-        {bool rejected=false;try{ModelDialReferences.ReadLegacy(currentHtml,url=>bad);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Reject unproven, conflicting, reduced or oversized canonical data");}
-        bool htmlBound=false;try{ModelDialReferences.ReadLegacy(new string(' ',524289),url=>{throw new Exception("Oversized HTML must not request assets");});}catch(InvalidDataException){htmlBound=true;}
-        Assert(htmlBound,"HTML limit remains 512 KiB while scripts have their measured independent bound");
+            canonical+canonical.Replace("876923076.9230769","876923077"),canonical.PadRight(1572865)})
+        {bool rejected=false;try{ReadLegacy(currentHtml,url=>bad);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Reject unproven, conflicting, reduced or oversized canonical data");}
+        bool htmlBound=false;try{ModelDialReferences.ReadWeeklyAsset(new string(' ',1048577),url=>{throw new Exception("Oversized HTML must not request assets");});}catch(InvalidDataException){htmlBound=true;}
+        Assert(htmlBound,"HTML and scripts remain independently bounded");
         Console.WriteLine("PASS migration proof, same-model projection, archive flags, duplicates and independent response limits");
+        var modern62 = currentHtml.Replace("gpt-6-astra","gpt-6.2-astra").Replace("gpt-6.1-sol","gpt-6.2-sol");
+        var currentPro62 = "{\"id\":\"openai-pro-200-gpt-6.2-astra\",\"provider\":\"openai\",\"plan\":\"Pro 200\",\"currency\":\"USD\",\"monthly_price\":200,\"record_status\":\"current\",\"weekly_tokens\":1696798125.732136,\"weekly_api_equivalent_usd\":1337.076923076923,\"archive\":false}";
+        var source62 = canonical + currentPro62;
+        var model62Root = Path.Combine(root,"gpt62");
+        Directory.CreateDirectory(model62Root);
+        var model62State=ModelDialReferences.Check(model62Root,now,()=>modern62,url=>source62);
+        Assert(model62State["errorCode"]==null&&model62State["legacyErrorCode"]==null,"Current 6.2-only source and canonical legacy data both update");
+        ModelDialReferences.Check(model62Root,now.AddMinutes(1),()=>{throw new Exception("A fresh cache must not fetch");});
+        foreach(var tier in new[]{"plus","100","200-current","500"})
+        {
+            var selected62=ModelDialReferences.Snapshot(tier=="plus"?"plus":"pro",tier);
+            Assert((string)selected62["selectedPlan"]==(tier=="plus"?"plus":"pro"+tier)&&
+                (string)selected62["referenceKind"]=="current","Current tier retains its own identity");
+            var tokens62=(Dictionary<string,object>)selected62["models"];
+            var usd62=(Dictionary<string,object>)selected62["apiModels"];
+            Assert((double)tokens62["gpt-6.2-astra"]==438000000&&(double)tokens62["gpt-6.2-sol"]==2354000000,"Direct 6.2 token references survive cache reload");
+            Assert((double)usd62["gpt-6.2-astra"]==669&&(double)usd62["gpt-6.2-sol"]==481,"Direct 6.2 API references survive cache reload");
+        }
+        var legacy62=(Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"];
+        Assert(legacy62.Count==2&&!legacy62.ContainsKey("gpt-6.2-astra"),"Do not substitute modern Pro 200 for legacy 20x");
+        var historicalPro62=currentPro62.Replace("openai-pro-200-","openai-pro-20x-").Replace("\"Pro 200\"","\"Pro 20x\"").Replace("\"current\"","\"historical\"");
+        ModelDialReferences.Check(model62Root,now.AddDays(1),()=>modern62,url=>source62+historicalPro62);
+        ModelDialReferences.Check(model62Root,now.AddDays(1).AddMinutes(1),()=>{throw new Exception("A fresh cache must not fetch");});
+        var legacySelected62=ModelDialReferences.Snapshot("pro","200");
+        legacy62=(Dictionary<string,object>)legacySelected62["models"];
+        var legacyUsd62=(Dictionary<string,object>)legacySelected62["apiModels"];
+        Assert((double)legacy62["gpt-6.2-astra"]==1696798125.732136d&&(double)legacyUsd62["gpt-6.2-astra"]==1337.076923076923d,"Explicit historical 6.2 data may be used and cached");
+        Assert(!legacy62.ContainsKey("gpt-6.2-sol"),"Without historical 6.2 data use only indirect estimate");
+        bool mislabeled=false;
+        try{ReadLegacy(modern62,url=>source62+currentPro62.Replace("openai-pro-200-","openai-pro-20x-"));}
+        catch(InvalidDataException){mislabeled=true;}
+        Assert(mislabeled,"A legacy ID alone cannot disguise a current Pro 200 payload");
+        Console.WriteLine("PASS direct 6.2 weekly references, legacy isolation and explicit historical cache round trip");
         var independent=Path.Combine(root,"independent");Directory.CreateDirectory(independent);
         ModelDialReferences.Check(independent,now,()=>html,fetchAsset);
         ModelDialReferences.Check(independent,now.AddDays(1),()=>currentHtml.Replace("Token：亿","Token：万"),url=>canonical);
@@ -185,7 +257,11 @@ public static class ModelDialRegression
         var independentFailure=ModelDialReferences.Check(independent,now.AddDays(1).AddHours(1),()=>currentHtml,url=>"invalid legacy asset");
         Assert((string)ModelDialReferences.Snapshot("pro","100")["lastSuccessAt"]==now.AddDays(1).AddHours(1).ToString("o"),"Modern refresh does not depend on legacy success");
         Assert((string)ModelDialReferences.Snapshot("pro","200")["lastSuccessAt"]==now.AddDays(1).ToString("o")&&(string)ModelDialReferences.Snapshot("pro","200")["status"]=="stale","Legacy failure retains its independent data and check time");
-        Assert((int)independentFailure["failureCount"]==2&&(string)independentFailure["nextCheckAt"]==now.AddDays(1).AddHours(4).ToString("o"),"Either branch failure preserves growing backoff");
+        Assert((int)independentFailure["failureCount"]==0&&(string)independentFailure["nextCheckAt"]==now.AddDays(2).AddHours(1).ToString("o"),"A good primary catalog keeps its daily schedule through a legacy failure");
+        var tokenOnly=ModelDialReferences.CollectWeekly(Fixture().Replace("API 等值<!-- --> ≈ $","API 等值<!-- --> ≈ X"),null,now);
+        Assert(tokenOnly.ContainsKey("plans")&&!tokenOnly.ContainsKey("apiPlans"),"Missing API-equivalent data does not discard verified token values");
+        CheckReferenceRedirect(true);CheckReferenceRedirect(false);
+        Console.WriteLine("PASS token-only references and bounded same-origin redirects");
         Console.WriteLine("PASS modern and legacy source results and success timestamps are independent in both directions");
         int retryCalls=0;var retryRoot=Path.Combine(root,"retry");Directory.CreateDirectory(retryRoot);
         Func<string> offline=()=>{retryCalls++;throw new WebException("synthetic offline");};
@@ -207,6 +283,36 @@ public static class ModelDialRegression
         Assert(migratedCalls==0&&(int)migratedState["failureCount"]==1&&(string)migratedState["nextCheckAt"]==now.AddHours(1).ToString("o"),"Old failures migrate without erasing or moving the attempt timestamp");
         ModelDialReferences.Check(migrationRoot,now.AddHours(1),()=>{migratedCalls++;return currentHtml;},url=>canonical);Assert(migratedCalls==1,"Migrated old failure retries when due");
         Console.WriteLine("PASS old failed caches acquire a bounded retry without fake timestamps or deletion");
+        var weeklyRows=new List<object>();
+        foreach(var tier in new[]{"plus","100","200","500"})
+        foreach(var model in new[]{"gpt-6.2-astra","gpt-6.2-sol"}) weeklyRows.Add(new Dictionary<string,object>{
+          {"id","openai-"+(tier=="plus"?tier:"pro-"+tier)+"-"+model},{"provider","openai"},{"plan",tier=="plus"?"Plus":"Pro "+tier},
+          {"monthly_price",tier=="plus"?20:int.Parse(tier)},{"currency","USD"},{"record_status","current"},{"archive",false},{"conflict",false},
+          {"weekly_tokens",1200123456d},{"weekly_api_equivalent_usd",669.13d},{"tokens",4200000000d}});
+        var raw=Json.Serialize(weeklyRows)+LegacyFixture();
+        var rebuiltHtml="<script src=\"/_next/static/chunks/data-renamed.js\"></script><script src=\"/_next/static/chunks/metadata.js\"></script>"+
+            html.Replace("period=week","period=month").Replace("\"SubscriptionPage\"","\"MovedSubscriptionPage\"");
+        int rotationScans=0;
+        var rebuilt=ModelDialReferences.CollectWeekly(rebuiltHtml,url=>++rotationScans==1?"metadata only":raw,now);
+        Assert(rotationScans==2,"Continue past metadata to a renamed script tag when the manifest changes");
+        var rebuiltPlans=(Dictionary<string,object>)rebuilt["plans"];
+        Assert((double)((Dictionary<string,object>)rebuiltPlans["500"])["gpt-6.2-astra"]==1200123456d,"Use full-precision raw weekly value when HTML is monthly");
+        var nine=new StringBuilder("[");for(int i=0;i<9;i++)nine.Append((i==0?"":",")+"\"/_next/static/chunks/part"+i+".js\"");nine.Append("],\"SubscriptionPage\"");
+        rotationScans=0;ModelDialReferences.CollectWeekly(nine.ToString(),url=>++rotationScans==9?raw:"metadata only",now);
+        Assert(rotationScans==9,"The ninth asset is still eligible under the bounded scan");
+        Console.WriteLine("PASS raw weekly catalog across monthly HTML, renamed assets and expanded manifest");
+        string published=Json.Serialize(rebuilt);
+        var feedRoot=Path.Combine(root,"published-feed");Directory.CreateDirectory(feedRoot);
+        var feed=ModelDialReferences.Check(feedRoot,now.AddHours(2),()=>{throw new Exception("Complete feed must not read HTML");},null,()=>published);
+        Assert((int)feed["failureCount"]==0&&(string)feed["lastSuccessAt"]==now.ToString("o"),"Read the complete feed without changing the real verification date");
+        Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200-current")["models"])["gpt-6.2-astra"]==1200123456d &&
+            !((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"]).ContainsKey("gpt-6.2-astra"),"Feed preserves the selected historical or current plan");
+        var fallbackAt=now.AddHours(27);
+        var fallback=ModelDialReferences.Check(feedRoot,fallbackAt,()=>rebuiltHtml,url=>raw,()=>published.Replace("\"period\":\"week\"","\"period\":\"month\""));
+        Assert((string)fallback["lastSuccessAt"]==fallbackAt.ToString("o"),"An incompatible feed falls back to verified upstream");
+        var retained=ModelDialReferences.Check(feedRoot,fallbackAt.AddDays(1),()=>{throw new WebException("offline");},null,()=>published);
+        Assert((string)retained["lastSuccessAt"]==fallbackAt.ToString("o")&&retained["errorCode"]!=null,"Old feed and failed upstream retain the last verified result");
+        Console.WriteLine("PASS versioned weekly feed priority, date preservation, compatibility fallback and stale cache");
     }
 __METHODS__
 }

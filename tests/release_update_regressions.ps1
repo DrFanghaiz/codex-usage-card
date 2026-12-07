@@ -1,13 +1,18 @@
 # Isolated .NET Framework tests; production GitHub and login data are never accessed.
+param([switch]$DevelopmentBuild)
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
 $start = $source.IndexOf('    private static class ReleaseUpdates')
 $end = $source.IndexOf('    private static void PublishLocalUsage(', $start)
 $methods = $source.Substring($start, $end - $start)
-$version = [regex]::Match($source, 'private const string ProductVersion = "([^"]+)";').Groups[1].Value
+$version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $installer = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\install.ps1')
 $installVersion = [regex]::Match($installer, '\$releaseTag = ''v([^'']+)''').Groups[1].Value
-if (-not $version -or $version -ne $installVersion) { throw 'Helper version and pinned release installer disagree' }
+if (-not $version -or -not $installVersion) { throw 'Missing Helper or installer version' }
+if ($version -ne $installVersion) {
+  if (-not $DevelopmentBuild) { throw 'Helper version and pinned release installer disagree' }
+  Write-Output "Development Helper $version; installer is still pinned to $installVersion."
+}
 $harness = @'
 using System;
 using System.Collections.Generic;
@@ -56,6 +61,14 @@ public static class ReleaseUpdateRegressions
         Check((string)state["latestVersion"]=="2.10.0" && state["lastSuccessAt"]!=null && (string)state["errorCode"]=="UPDATE_CHECK_FAILED","Offline preserves confirmed release");
         var failedCalls=calls;ReleaseUpdates.Check(root,now.AddDays(2).AddHours(1),fetch);Check(calls==failedCalls,"Failures cannot bypass daily limit");
         Console.WriteLine("PASS failure cache and no fake latest");
+        var offline = Path.Combine(root,"offline"); Directory.CreateDirectory(offline);
+        var attempts = 0;
+        var offlineState = ReleaseUpdates.Check(offline,now,()=>{attempts++;throw new WebException("fixture disconnected",WebExceptionStatus.ConnectFailure);});
+        Check((string)offlineState["errorCode"]=="UPDATE_OFFLINE" && (string)offlineState["nextCheckAt"]==now.AddMinutes(15).ToString("o"),"Offline retry is short and durable");
+        ReleaseUpdates.Check(offline,now.AddMinutes(14),()=>{attempts++;return Release("9.1.0");});
+        Check(attempts==1,"Offline backoff survives a later read");
+        var reconnected = ReleaseUpdates.Check(offline,now.AddMinutes(15),()=>{attempts++;return Release("9.1.0");});
+        Check(attempts==2 && (string)reconnected["latestVersion"]=="9.1.0" && reconnected["errorCode"]==null,"Offline retry becomes eligible after fifteen minutes");
         var first=Path.Combine(root,"first-failure");Directory.CreateDirectory(first);
         state=ReleaseUpdates.Check(first,now,()=>{throw new WebException("fixture offline");});
         Check(state["latestVersion"]==null && state["lastSuccessAt"]==null && (string)state["errorCode"]=="UPDATE_CHECK_FAILED","Unknown remains unknown");

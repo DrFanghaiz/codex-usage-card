@@ -17,11 +17,11 @@ ROOT_INSTALL_SCRIPT = (ROOT / "install.ps1").read_text(encoding="utf-8")
 
 class NativeHelperTests(unittest.TestCase):
     def test_codex_update_recovery_is_version_independent(self):
-        self.assertNotIn("WindowsApps", NATIVE_SOURCE)
+        self.assertNotIn("WindowsApps", NATIVE_SOURCE.replace(r'Microsoft\WindowsApps\pwsh.exe', ''))
         self.assertNotIn("^(ChatGPT|Codex)$", NATIVE_SOURCE)
-        self.assertIn('Process.GetProcessesByName("ChatGPT")', NATIVE_SOURCE)
+        self.assertIn("foreach (var process in FindCodexRootProcesses()) processIds.Add(process.ProcessId)", NATIVE_SOURCE)
         self.assertIn("FindListeningPortsAsync(processIds)", NATIVE_SOURCE)
-        self.assertIn('String.Equals(target.Url, "app://-/index.html"', NATIVE_SOURCE)
+        self.assertIn("IsCodexPageUrl(target.Url)", NATIVE_SOURCE)
 
     def test_codex_restart_wait_is_event_driven(self):
         self.assertIn("SetWinEventHook", NATIVE_SOURCE)
@@ -63,29 +63,21 @@ class NativeHelperTests(unittest.TestCase):
         self.assertIn('"resetAt"', NATIVE_SOURCE)
         self.assertNotIn("Console.WriteLine", NATIVE_SOURCE)
 
-    def test_only_complete_official_login_is_accepted_and_no_api_key_is_read(self):
+    def test_official_requests_require_an_account_and_have_no_api_key_path(self):
         self.assertIn(
             """            var account = LoadOfficialConfiguration();
-            if (account == null) return false;""",
+            if (account == null && !allowLocal) return false;""",
             NATIVE_SOURCE,
         )
+        self.assertIn("if (socket.Login.AccountKey == null) return;", NATIVE_SOURCE)
         for removed in ("LoadApiConfiguration", "FetchApiPayload", "ApiConfiguration", "OPENAI_API_KEY", "__codexQuotaUpdateApi", "__codexQuotaApiRequest__"):
             self.assertNotIn(removed, NATIVE_SOURCE)
         self.assertIn('String.Equals(mode, "apikey", StringComparison.OrdinalIgnoreCase)', NATIVE_SOURCE)
-        self.assertIn('!auth.ContainsKey("tokens") || auth["tokens"] == null', NATIVE_SOURCE)
-        self.assertIn("if (tokens == null) throw new InvalidOperationException();", NATIVE_SOURCE)
-        self.assertIn(
-            'if (!tokens.ContainsKey("access_token") && !tokens.ContainsKey("account_id")) return null;',
-            NATIVE_SOURCE,
-        )
-        self.assertIn(
-            'tokens.ContainsKey("access_token") ? tokens["access_token"] as string : null',
-            NATIVE_SOURCE,
-        )
-        self.assertIn(
-            'tokens.ContainsKey("account_id") ? tokens["account_id"] as string : null',
-            NATIVE_SOURCE,
-        )
+        self.assertIn('reader.LocalName != "auth_mode"', NATIVE_SOURCE)
+        self.assertIn('if (reader.LocalName != "tokens") { reader.Skip(); continue; }', NATIVE_SOURCE)
+        self.assertIn('if (type == "null") return null;', NATIVE_SOURCE)
+        self.assertIn('if (name != "account_id" && name != "access_token") { reader.Skip(); continue; }', NATIVE_SOURCE)
+        self.assertIn('if (!hasTokenFields) return null;', NATIVE_SOURCE)
         self.assertIn(
             """        if (String.IsNullOrWhiteSpace(accessToken) || String.IsNullOrWhiteSpace(accountId))
             throw new InvalidOperationException();""",
