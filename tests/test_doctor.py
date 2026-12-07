@@ -84,11 +84,11 @@ ConvertTo-Json -Compress -InputObject $results
             with self.subTest(shell=shell):
                 command = prefix + '''
 function Get-CimInstance { param($Namespace,$ClassName,$Filter,$ErrorAction) $rows }
-[int[]]$ports = @(Get-CodexUnreportedPorts @(42))
+[string[]]$ports = @(Get-CodexUnreportedPorts @(42))
 ConvertTo-Json -Compress -InputObject $ports
 '''
                 result = subprocess.run([shell, '-NoProfile', '-Command', command], capture_output=True, text=True, check=True, timeout=15)
-                self.assertEqual(json.loads(result.stdout), [58353, 58354, 58361])
+                self.assertEqual(json.loads(result.stdout), ['127.0.0.1:58353', '[::1]:58354', '[::1]:58361', '127.0.0.1:58358'])
                 failed = prefix + '''
 function Get-CimInstance { throw 'unavailable' }
 [int[]]$ports = @(@(1234) + @(Get-CodexUnreportedPorts @(42)) | Select-Object -Unique)
@@ -108,21 +108,22 @@ ConvertTo-Json -Compress -InputObject $ports
         main = dict(type='page', url='app://-/index.html', webSocketDebuggerUrl='ws://127.0.0.1:1234/devtools/page/main')
         other = dict(type='page', url='https://example.test/', webSocketDebuggerUrl='ws://127.0.0.1:1234/devtools/page/other')
         worker = dict(type='worker', url='app://-/worker.js', webSocketDebuggerUrl='ws://127.0.0.1:1234/devtools/worker/background')
-        second = dict(main, webSocketDebuggerUrl='ws://127.0.0.1:1234/devtools/page/second')
+        second = dict(main, url='app://-/index.html?route=conversation#main', webSocketDebuggerUrl='ws://127.0.0.1:1234/devtools/page/second')
         cases = [([], []), ([main], [main['webSocketDebuggerUrl']]),
-                 ([worker, other, main, dict(main, webSocketDebuggerUrl='')], [main['webSocketDebuggerUrl']]),
+                 ([worker, other, main, dict(main, webSocketDebuggerUrl=''),
+                   dict(second, url='app://-/index.html?initialRoute=%2Favatar-overlay')], [main['webSocketDebuggerUrl']]),
                  ([main, worker, second], [main['webSocketDebuggerUrl'], second['webSocketDebuggerUrl']]),
                  ([dict(main, webSocketDebuggerUrl='ws://example.test:1234/devtools/page/x'),
                    dict(main, webSocketDebuggerUrl='ws://127.0.0.1:4321/devtools/page/x'),
                    dict(main, webSocketDebuggerUrl='ws://user@127.0.0.1:1234/devtools/page/x'),
                    dict(main, webSocketDebuggerUrl='wss://127.0.0.1:1234/devtools/page/x'),
                    dict(main, webSocketDebuggerUrl='ws://[::1]:1234/devtools/page/x')],
-                  ['ws://[::1]:1234/devtools/page/x'])]
+                  [])]
         for shell in ('powershell.exe', 'pwsh'):
             for targets, expected in cases:
                 with self.subTest(shell=shell, count=len(targets)):
                     encoded = base64.b64encode(json.dumps(targets).encode()).decode('ascii')
-                    command = "$ErrorActionPreference='Stop'\n" + websocket_check + "\n$port=1234\n$targets=@()\n$json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'))\n" + selection + '''
+                    command = "$ErrorActionPreference='Stop'\n" + websocket_check + "\n$uri=[uri]'http://127.0.0.1:1234/'\n$targets=@()\n$json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded + "'))\n" + selection + '''
 [string[]]$selected = @($targets | ForEach-Object { $_.WebSocketDebuggerUrl })
 ConvertTo-Json -Compress -InputObject $selected
 '''
@@ -373,7 +374,7 @@ try {
     def test_doctor_checks_the_real_visible_card_over_cdp(self):
         self.assertIn("ClientWebSocket", ROOT_DOCTOR)
         self.assertIn("method = 'Runtime.evaluate'", ROOT_DOCTOR)
-        self.assertIn("$item.url -eq 'app://-/index.html'", ROOT_DOCTOR)
+        self.assertIn("Test-CodexLoopbackWebSocket $item.webSocketDebuggerUrl", ROOT_DOCTOR)
         self.assertNotIn("$item.title -match", ROOT_DOCTOR)
         self.assertNotIn("codex-api-usage-host", ROOT_DOCTOR)
         self.assertIn("codex-official-usage-host", ROOT_DOCTOR)

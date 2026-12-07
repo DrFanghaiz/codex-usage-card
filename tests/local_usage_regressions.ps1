@@ -15,6 +15,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 public static class LocalUsageRegressions
 {
@@ -144,6 +145,8 @@ public static class LocalUsageRegressions
         Check(Total(Read(cases))==0,"API provider excluded");
         File.WriteAllText(caseFile,Meta("openai")+Model("gpt-6-astra")+E(1,7,C(10,4,2),C(10,4,2),"api"),new UTF8Encoding(false));
         Check(Total(Read(cases))==0,"API-auth plan excluded");
+        var apiOnly=LocalUsage.Read(cases,"2026-09-01","2026-09-02",DateTimeOffset.UtcNow,localOnly:true);
+        Check(Total(apiOnly)==12 && Total(Read(cases))==0,"Local-only usage includes API events without carrying them into official account statistics");
         File.WriteAllText(caseFile,Model("gpt-6-astra")+E(1,8,C(10,4,2),C(10,4,2),"pro"),new UTF8Encoding(false));
         result=Read(cases);
         Check(Total(result)==0 && (bool)result["partial"],"Missing provider does not silently count as official");
@@ -151,8 +154,11 @@ public static class LocalUsageRegressions
         result=Read(cases);
         Check(Total(result)==12 && (bool)result["partial"],"Malformed event marks partial and retains valid counts");
         var tail=E(1,10,C(20,8,4),C(20,8,4),"pro");
-        File.WriteAllText(caseFile,Meta("openai")+Model("gpt-6-astra")+tail.Substring(0,tail.Length-1),new UTF8Encoding(false));
+        File.WriteAllText(caseFile,Meta("openai")+Model("gpt-6-astra")+tail.Substring(0,tail.Length-2),new UTF8Encoding(false));
         Check((bool)Read(cases)["partial"],"Unfinished line is not parsed as a full event");
+        File.AppendAllText(caseFile,tail.Substring(tail.Length-2,1),new UTF8Encoding(false));
+        result=Read(cases);
+        Check(Total(result)==24 && !(bool)result["partial"],"A full final JSON record counts before the newline arrives");
         File.AppendAllText(caseFile,"\n",new UTF8Encoding(false));
         result=Read(cases);
         Check(Total(result)==24 && !(bool)result["partial"],"Completed tail is retried exactly once");
@@ -284,6 +290,14 @@ public static class LocalUsageRegressions
         var bootstrap=Dir(root,"bootstrap");var bootstrapSessions=Dir(bootstrap,"sessions");
         var ancestorMeta=Json.Serialize(new {type="session_meta",payload=new {model_provider="openai",session_id="ancestor"}})+"\n";
         var inheritedCount=CW(100,20,30,10);
+        var withoutWrites=Dir(root,"inherited-without-cache-writes");
+        var withoutWritesSessions=Dir(withoutWrites,"sessions");
+        var legacyCount=C(100,20,10);
+        File.WriteAllText(Path.Combine(withoutWritesSessions,"ancestor.jsonl"),ancestorMeta+Model("provider/model")+E(1,30,legacyCount,legacyCount,"pro"),new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(withoutWritesSessions,"child.jsonl"),Startup("legacy-child","ancestor")+E(2,0,legacyCount,legacyCount,"pro"),new UTF8Encoding(false));
+        var inheritedWithoutWrites=Read(withoutWrites);
+        Check(Total(inheritedWithoutWrites)==110 && ((List<Dictionary<string,object>>)inheritedWithoutWrites["models"]).Single()["model"].Equals("provider/model"),
+            "Provider-qualified model and inherited counters are preserved when cache writes are unrecorded");
         File.WriteAllText(Path.Combine(bootstrapSessions,"ancestor.jsonl"),ancestorMeta+Model("gpt-6-astra")+E(1,30,inheritedCount,inheritedCount,"pro"),new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(bootstrapSessions,"child-unknown.jsonl"),Startup("child-unknown","ancestor")+E(2,0,inheritedCount,inheritedCount,null)+E(2,1,CW(150,30,50,20),CW(50,10,20,10),"pro"),new UTF8Encoding(false));
         result=Read(bootstrap);

@@ -59,7 +59,7 @@ function Stop-ScheduledTask {
 }
 function Start-ScheduledTask {
   param($TaskPath, $TaskName)
-  Assert ([InstallerMutexProbe]::Unavailable($global:installerTest_mutexName)) 'Installation released the shortcut maintenance lock before task startup or rollback completed'
+  Assert (-not [InstallerMutexProbe]::Unavailable($global:installerTest_mutexName)) 'Shortcut maintenance lock blocked task startup'
   $global:installerTest_started++; $global:installerTest_running = $true
 }
 function Unregister-ScheduledTask {
@@ -82,10 +82,12 @@ function Get-CimInstance {
 }
 function Get-Process {
   param($Id)
-  [pscustomobject]@{
+  $process = [pscustomobject]@{
     MainWindowHandle = $(if ($global:installerTest_scenario -in @('startup-prompt', 'helper-window')) { 1 } else { 0 })
     MainWindowTitle = $(if ($global:installerTest_scenario -eq 'startup-prompt') { [regex]::Unescape('\u52a0\u8f7d Codex \u989d\u5ea6\u5361') } else { 'Unexpected helper window' })
   }
+  $process | Add-Member ScriptMethod Dispose {}
+  $process
 }
 function New-ScheduledTaskAction { param($Execute, $WorkingDirectory) [pscustomobject]@{ Execute = $Execute } }
 function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User) 'trigger' }
@@ -121,7 +123,7 @@ function Copy-Item {
   Microsoft.PowerShell.Management\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
 }
 function Invoke-WebRequest {
-  param($Uri, $OutFile, [switch]$UseBasicParsing)
+  param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $Proxy)
   Assert $UseBasicParsing 'Archive download must use basic parsing on Windows PowerShell 5.1'
   Set-Content -LiteralPath $OutFile -Value 'isolated archive'
 }
@@ -132,7 +134,13 @@ function Expand-Archive {
   foreach ($relative in $global:installerTest_skillFiles) {
     $path = Join-Path $DestinationPath ('codex-usage-card\' + $relative)
     New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
-    $value = if ($relative -eq 'scripts\install.ps1') { "param(`$InstallRoot, [switch]`$SkipTaskRegistration); throw 'Injected nested installer failure'" } else { 'new skill file' }
+    $value = if ($relative -eq 'scripts\install.ps1') { @'
+param($InstallRoot,[switch]$SkipTaskRegistration)
+if ($global:installerTest_scenario -eq 'reuse-runtime-root') {
+  Assert ($InstallRoot -eq $global:installerTest_destination) 'The installer ignored an existing custom runtime root'
+}
+throw 'Injected nested installer failure'
+'@ } else { 'new skill file' }
     Set-Content -LiteralPath $path -Value $value
   }
 }
@@ -196,7 +204,7 @@ function Install-CodexOfficialShortcuts {
 }
 function Undo-CodexOfficialShortcutInstall {
   param($Transaction)
-  Assert ([InstallerMutexProbe]::Unavailable($global:installerTest_mutexName)) 'Shortcut rollback was not inside the transaction lock'
+  Assert (-not [InstallerMutexProbe]::Unavailable($global:installerTest_mutexName)) 'Installer held the lock into the startup check'
   $global:installerTest_officialUndos++
   Assert (-not $global:installerTest_running) 'Rollback restored shortcuts before stopping the repair Helper'
   if ($global:installerTest_scenario -eq 'official-undo-failure') { throw 'Injected official shortcut rollback failure' }
@@ -444,7 +452,12 @@ function Restore-CodexOfficialShortcuts {
       }
     }
     $failure = $null
-    try { & (Join-Path $workspace 'install.ps1') -SkillRoot $skillDestination -InstallRoot (Join-Path $testRoot 'unused') -SkipTaskRegistration | Out-Null }
+    $downloadOptions = @{}
+    if ($scenario -eq 'fresh-skill') {
+      $downloadOptions.ArchivePath = Join-Path $testRoot 'offline.zip'
+      Set-Content -LiteralPath $downloadOptions.ArchivePath -Value 'isolated archive'
+    } else { $downloadOptions.Proxy = [uri]'http://127.0.0.1:61823' }
+    try { & (Join-Path $workspace 'install.ps1') -SkillRoot $skillDestination -InstallRoot (Join-Path $testRoot 'unused') -SkipTaskRegistration @downloadOptions | Out-Null }
     catch { $failure = $_ }
     Assert ($failure -like '*Injected nested installer failure*') ('Expected nested installer failure: ' + $failure)
     foreach ($relative in $global:installerTest_skillFiles) {
@@ -453,6 +466,52 @@ function Restore-CodexOfficialShortcuts {
       else { Assert (-not (Test-Path -LiteralPath $path)) 'Partial fresh skill file was not removed' }
     }
   }
+  $global:installerTest_scenario = 'reuse-runtime-root'
+  $global:installerTest_destination = Join-Path $testRoot 'custom-runtime'
+  $runtime = Join-Path $global:installerTest_destination 'native-patch'
+  New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $runtime 'CodexNativeQuotaPatch.next.exe') -Value 'inert helper'
+  $failure = $null
+  try { & (Join-Path $workspace 'install.ps1') -SkillRoot (Join-Path $testRoot 'new-skill') -ArchivePath (Join-Path $testRoot 'offline.zip') | Out-Null }
+  catch { $failure = $_ }
+  Assert ($failure -like '*Injected nested installer failure*') 'Custom runtime reuse failed before reaching the isolated installer'
+
+  $global:installerTest_scenario = 'uninstall-data'
+  $global:installerTest_stopped = 0
+  $global:installerTest_unregistered = 0
+  $global:installerTest_destination = Join-Path $testRoot 'data-runtime'
+  $runtime = Join-Path $global:installerTest_destination 'native-patch'
+  $skill = Join-Path $testRoot 'installed-skill'
+  $account = Join-Path $runtime ('account-usage-history\' + ('A' * 43))
+  $epoch = Join-Path $account 'clock-00000001-0639010000000000000'
+  New-Item -ItemType Directory -Path $epoch,(Join-Path $skill 'scripts') -Force | Out-Null
+  $uninstall = Join-Path $skill 'scripts\uninstall.ps1'
+  Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $workspace 'skills\codex-usage-card\scripts\uninstall.ps1') -Destination $uninstall
+  Microsoft.PowerShell.Management\Copy-Item -LiteralPath (Join-Path $workspace 'scripts\official_shortcuts.ps1') -Destination (Join-Path $skill 'scripts\official_shortcuts.ps1')
+  Set-Content -LiteralPath (Join-Path $skill 'SKILL.md') -Value "---`nname: codex-usage-card`n---"
+  Set-Content -LiteralPath (Join-Path $skill 'notes.txt') -Value 'retain unrelated file'
+  foreach ($folder in @($account,$epoch)) {
+    Set-Content -LiteralPath (Join-Path $folder '2023-01-01.jsonl') -Value 'older sample'
+    Set-Content -LiteralPath (Join-Path $folder '2023-01-02.jsonl') -Value 'retained sample'
+  }
+  Set-Content -LiteralPath (Join-Path $runtime 'CodexNativeQuotaPatch.next.exe') -Value 'inert helper'
+  Set-Content -LiteralPath (Join-Path $runtime 'startup.log') -Value 'inert log'
+  $historyResult = & $uninstall -InstallRoot $global:installerTest_destination -HistoryBefore '2023-01-02'
+  Assert ($historyResult.RemovedDailyFiles -eq 2 -and $global:installerTest_stopped -eq 0 -and $global:installerTest_unregistered -eq 0) 'History cleanup must only remove old UTC partitions without stopping the task'
+  Assert ([IO.File]::Exists((Join-Path $epoch '2023-01-02.jsonl'))) 'History cleanup removed a boundary day'
+  . (Join-Path $workspace 'scripts\official_shortcuts.ps1')
+  for ($n = 0; $n -lt 7; $n++) {
+    $backup = Join-Path $global:installerTest_destination ('backups\' + $n.ToString('x32'))
+    [void][IO.Directory]::CreateDirectory($backup)
+    [IO.Directory]::SetCreationTimeUtc($backup, [DateTime]::UtcNow.AddDays($n-10))
+    if ($n -gt 0) { [IO.File]::WriteAllText((Join-Path $backup '.complete'), '') }
+  }
+  Limit-CodexBackups -InstallRoot $global:installerTest_destination
+  $backupRoot = Join-Path $global:installerTest_destination 'backups'
+  Assert (([IO.Directory]::GetDirectories($backupRoot)).Count -eq 6 -and [IO.Directory]::Exists((Join-Path $backupRoot (0).ToString('x32')))) 'Rotation must protect incomplete backups and retain the five newest completed backups'
+  & $uninstall -InstallRoot $global:installerTest_destination -ShortcutPath (Join-Path $testRoot 'absent-cleaner.lnk') -RemoveSkill -Purge | Out-Null
+  Assert (-not [IO.Directory]::Exists($account) -and -not [IO.File]::Exists((Join-Path $runtime 'startup.log'))) 'Purge retained owned usage data'
+  Assert (-not [IO.File]::Exists((Join-Path $skill 'SKILL.md')) -and [IO.File]::Exists((Join-Path $skill 'notes.txt'))) 'Removing the Skill must preserve unrelated files'
   # Exercise production process-stop blocks without opening or terminating any OS process.
   & {
     function Get-CimInstance {
@@ -482,7 +541,7 @@ function Restore-CodexOfficialShortcuts {
           Id=123
           Handle=$(if ($scenario -eq 'missing-handle') { [IntPtr]::Zero } else { [IntPtr]1 })
           MainModule=[pscustomobject]@{ FileName=$(if ($scenario -eq 'reused-path') { 'C:\Unrelated.exe' } else { $testExecutable }) }
-          StartTime=$(if ($scenario -eq 'reused-start-time') { $observedStart.AddSeconds(1) } elseif ($scenario -eq 'wmi-precision') { $observedStart.AddTicks(9) } else { $observedStart })
+          StartTime=$(if ($scenario -eq 'reused-start-time') { $observedStart.AddSeconds(1) } elseif ($scenario -eq 'wmi-precision') { $observedStart.AddTicks(9999) } else { $observedStart })
         }
         $fakeProcess | Add-Member ScriptMethod Kill { $global:installerIdentity_kills++ }
         $fakeProcess | Add-Member ScriptMethod WaitForExit { param($Timeout) return $true }
@@ -499,7 +558,7 @@ function Restore-CodexOfficialShortcuts {
     }
     Remove-Variable -Name installerIdentity_kills, installerIdentity_disposed -Scope Global
   }
-  Write-Output 'Installer regressions: 34 scenarios, 6 uninstall identity checks and 10 process identity checks passed, 0 failed.'
+  Write-Output 'Installer regressions: 38 scenarios, 6 uninstall identity checks and 10 process identity checks passed, 0 failed.'
 } finally {
   $resolved = [IO.Path]::GetFullPath($testRoot)
   if (-not $resolved.StartsWith($workspace + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe test cleanup path' }

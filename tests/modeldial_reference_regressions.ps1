@@ -16,6 +16,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -26,6 +27,7 @@ public static class ModelDialRegression
 {
     private const string ProductVersion="test";
     private const int IoDeadlineMilliseconds=500;
+    private static void LogStartup(string stage,int processId,Exception error) {}
     private static JavaScriptSerializer Json { get { return new JavaScriptSerializer(); } }
     private sealed class NetworkConfigurationException:Exception {}
     private static Dictionary<string,object> ReadNetworkSettings(){throw new Exception("Production network forbidden");}
@@ -33,6 +35,36 @@ public static class ModelDialRegression
     private static string StringValue(Dictionary<string,object> d,string k){object v;return d.TryGetValue(k,out v)?v as string:null;}
     private static bool NumberValue(Dictionary<string,object> d,string k,out double value){object raw;value=0;if(!d.TryGetValue(k,out raw)||!(raw is int||raw is long||raw is double||raw is decimal||raw is float))return false;value=Convert.ToDouble(raw,CultureInfo.InvariantCulture);return !Double.IsNaN(value)&&!Double.IsInfinity(value);}
     private static void Assert(bool ok,string label){if(!ok)throw new Exception(label);}
+    private static void CheckReferenceRedirect(bool sameOrigin)
+    {
+        var server = new TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        try
+        {
+            var origin = "http://127.0.0.1:" + ((IPEndPoint)server.LocalEndpoint).Port;
+            var serve = Task.Run(() => {
+                for (int i = 0; i < (sameOrigin ? 2 : 1); i++)
+                using (var client = server.AcceptTcpClient())
+                using (var io = client.GetStream())
+                using (var input = new StreamReader(io, Encoding.ASCII))
+                {
+                    string line;
+                    while (!String.IsNullOrEmpty(line=input.ReadLine())) { }
+                    var text = i==0 ? "HTTP/1.1 302 Found\r\nLocation: " + (sameOrigin ? "/verified" : "http://localhost:1/elsewhere") + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" :
+                        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nverified";
+                    var bytes = Encoding.ASCII.GetBytes(text);
+                    io.Write(bytes,0,bytes.Length);
+                }
+            });
+            if (sameOrigin) Assert(ModelDialReferences.FetchReference(origin+"/start",null)=="verified","Same-origin redirect downloads the verified target");
+            else {
+                try { ModelDialReferences.FetchReference(origin+"/start",null); throw new Exception("Foreign redirect accepted"); }
+                catch (InvalidDataException) { }
+            }
+            Assert(serve.Wait(1000),"Synthetic redirect server completed");
+        }
+        finally { server.Stop(); }
+    }
     private static Dictionary<string,object> ReadLegacy(string html, Func<string,string> assets)
     {
         var asset=ModelDialReferences.ReadWeeklyAsset(html,assets);
@@ -225,7 +257,11 @@ public static class ModelDialRegression
         var independentFailure=ModelDialReferences.Check(independent,now.AddDays(1).AddHours(1),()=>currentHtml,url=>"invalid legacy asset");
         Assert((string)ModelDialReferences.Snapshot("pro","100")["lastSuccessAt"]==now.AddDays(1).AddHours(1).ToString("o"),"Modern refresh does not depend on legacy success");
         Assert((string)ModelDialReferences.Snapshot("pro","200")["lastSuccessAt"]==now.AddDays(1).ToString("o")&&(string)ModelDialReferences.Snapshot("pro","200")["status"]=="stale","Legacy failure retains its independent data and check time");
-        Assert((int)independentFailure["failureCount"]==2&&(string)independentFailure["nextCheckAt"]==now.AddDays(1).AddHours(4).ToString("o"),"Either branch failure preserves growing backoff");
+        Assert((int)independentFailure["failureCount"]==0&&(string)independentFailure["nextCheckAt"]==now.AddDays(2).AddHours(1).ToString("o"),"A good primary catalog keeps its daily schedule through a legacy failure");
+        var tokenOnly=ModelDialReferences.CollectWeekly(Fixture().Replace("API 等值<!-- --> ≈ $","API 等值<!-- --> ≈ X"),null,now);
+        Assert(tokenOnly.ContainsKey("plans")&&!tokenOnly.ContainsKey("apiPlans"),"Missing API-equivalent data does not discard verified token values");
+        CheckReferenceRedirect(true);CheckReferenceRedirect(false);
+        Console.WriteLine("PASS token-only references and bounded same-origin redirects");
         Console.WriteLine("PASS modern and legacy source results and success timestamps are independent in both directions");
         int retryCalls=0;var retryRoot=Path.Combine(root,"retry");Directory.CreateDirectory(retryRoot);
         Func<string> offline=()=>{retryCalls++;throw new WebException("synthetic offline");};

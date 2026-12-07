@@ -7,6 +7,7 @@
     return false;
   }
   const {animate, spring, createElement, ChevronUp} = __codexQuotaLibraries;
+  const localOnly = globalThis.__codexQuotaMode === "local";
   delete globalThis.__codexQuotaUiBuild;
   const restoreOpen = Boolean(document.getElementById("codex-quota-popover")?.matches(":popover-open"));
   globalThis.__codexQuotaReleaseCleanup?.();
@@ -26,26 +27,26 @@
   let sharedPopover = null;
   let paneMotion = null;
   let localLayout = null;
-  const refreshFeedbackTimers = new Map();
   const requestTimers = new Map();
   const requestEpoch = crypto.getRandomValues(new Uint32Array(2)).join("-");
   let requestSequence = 0;
-  let manualRefresh = null;
+  let diagnosisRequest = null;
   let alertGeneration = 0;
   let installRetryTimer = null;
+  let quotaRetryTimer;
   const hideRefreshMessage = (button) => {
     const message = document.getElementById("cq-refresh-message");
     if (!button || message?.cqOwner === button) message?.remove();
   };
-  const showRefreshMessage = (button, text = button.dataset.cqMessage, tooltip = false) => {
+  const showRailAlertHint = (button, text) => {
     if (!text || !button.isConnected || !button.getClientRects().length || document.visibilityState !== "visible") return;
     const previous = document.getElementById("cq-refresh-message");
-    if (tooltip && previous?.cqOwner === button && previous.textContent === text) return;
+    if (previous?.cqOwner === button && previous.textContent === text) return;
     hideRefreshMessage();
     const message = document.createElement("div");
     message.id = "cq-refresh-message";
     message.popover = "manual";
-    message.setAttribute("role", tooltip ? "tooltip" : "status");
+    message.setAttribute("role", "tooltip");
     message.cqOwner = button;
     message.textContent = text;
     const style = getComputedStyle(button.closest(".codex-native-compact-usage") || button);
@@ -53,23 +54,11 @@
     document.body.append(message);
     message.showPopover();
     const rect = button.getBoundingClientRect();
-    const side = tooltip && rect.right + message.offsetWidth + 16 <= innerWidth;
+    const side = rect.right + message.offsetWidth + 16 <= innerWidth;
     message.style.left = Math.max(8, Math.min(innerWidth - message.offsetWidth - 8, side ? rect.right + 8 : rect.right - message.offsetWidth)) + "px";
     const above = rect.top - message.offsetHeight - 7;
     const top = side ? rect.top + (rect.height - message.offsetHeight) / 2 : above >= 8 ? above : rect.bottom + 7;
     message.style.top = Math.max(8, Math.min(innerHeight - message.offsetHeight - 8, top)) + "px";
-    delete button.dataset.cqShowMessage;
-  };
-  const clearRefreshFeedback = (button) => {
-    clearTimeout(refreshFeedbackTimers.get(button));
-    refreshFeedbackTimers.delete(button);
-    delete button.dataset.cqRefreshed;
-    delete button.dataset.cqMessage;
-    delete button.dataset.cqShowMessage;
-    hideRefreshMessage(button);
-    const label = button.disabled ? copy.refreshing : copy.refresh;
-    button.title = label;
-    button.setAttribute("aria-label", label);
   };
   let disposed = false;
   const stopMotion = (element) => {
@@ -137,7 +126,7 @@
   });
   const pressFeedback = (button) => {
     // Keep tiny vector strokes at their optical size; tool buttons use :active color.
-    if (button.matches(".cq-refresh,.cq-settings-button,.cq-local-usage-button")) return;
+    if (button.matches(".cq-settings-button,.cq-local-usage-button")) return;
     let pressed = false;
     const press = () => {
       if (button.disabled || pressed) return;
@@ -155,45 +144,14 @@
     button.addEventListener("keydown", event => { if (event.key === " " || event.key === "Enter") press(); });
     button.addEventListener("keyup", release);
   };
-  const updateFill = (track, value) => {
-    const fill = track.querySelector(".cq-progress-fill");
-    const target = `${value}%`;
-    if (!fill || fill.dataset.target === target) return;
-    const first = !fill.dataset.target || !fill.isConnected;
-    fill.dataset.target = target;
-    if (first) finalStyle(fill, {width: target});
-    else {
-      const previous = fill.getBoundingClientRect().width;
-      stopMotion(fill);
-      finalStyle(fill, {width: target});
-      const next = fill.getBoundingClientRect().width;
-      if (previous && next && previous !== next) move(fill, {transform: [`scaleX(${previous / next})`, "scaleX(1)"]},
-        {duration: .2, ease: [.2, .8, .2, 1]}, () => fill.style.removeProperty("transform"));
-    }
-  };
-  const refreshMotion = (button) => {
-    const glyph = button.querySelector(".cq-refresh-icon");
-    if (!glyph) return;
-    if (!button.isConnected || !button.getClientRects().length || document.visibilityState !== "visible" || reducedMotion.matches) {
-      stopMotion(glyph);
-    } else if (button.disabled) {
-      if (!motions.has(glyph)) move(glyph, {transform: ["rotate(0deg)", "rotate(360deg)"]},
-        {duration: .9, ease: "linear", repeat: Infinity}, () => glyph.style.removeProperty("transform"));
-    } else if (Number(getComputedStyle(glyph).opacity) === 0) {
-      // A fast response can complete before the spinner has appeared at all.
-      stopMotion(glyph);
-    }
-    // Otherwise keep rotating during its native opacity fade; transitionend stops it
-    // only after it is invisible, so there is no visible angle reset on completion.
-  };
   const onMotionPreference = () => {
     for (const id of ["codex-quota-trigger", "codex-quota-popover"]) document.getElementById(id)?.toggleAttribute("data-cq-instant", document.visibilityState !== "visible");
     hideRefreshMessage();
     suspendInlineAlert();
     finishMotion();
     syncInlineAlert();
-    document.querySelectorAll('.cq-actions button, #cq-settings button, #cq-settings a').forEach(button => button.cqRelease?.());
-    document.querySelectorAll(".cq-refresh").forEach(refreshMotion);
+    syncQuotaRetry();
+    document.querySelectorAll('#cq-settings button, #cq-settings a').forEach(button => button.cqRelease?.());
     document.querySelectorAll("#cq-local-usage").forEach(syncLocalRefresh);
   };
   reducedMotion.addEventListener("change", onMotionPreference);
@@ -203,9 +161,9 @@
     disposed = true;
     removeNotice();
     clearInterval(installRetryTimer);
+    clearTimeout(quotaRetryTimer);
     for (const timer of requestTimers.values()) clearTimeout(timer);
     hideRefreshMessage();
-    for (const button of refreshFeedbackTimers.keys()) clearRefreshFeedback(button);
     finishMotion();
     reducedMotion.removeEventListener("change", onMotionPreference);
     document.removeEventListener("visibilitychange", onMotionPreference);
@@ -223,68 +181,22 @@
   window.addEventListener("resize", hideRefreshMessageOnMove);
   window.addEventListener("scroll", hideRefreshMessageOnMove, true);
   const compactClass = "codex-native-compact-usage";
-  const compactContentClass = "codex-native-compact-usage-content";
-  const officialHostId = "codex-official-usage-host";
   const styleId = "codex-native-compact-usage-style";
   const staleAfterMs = 5 * 60 * 1000;
   const failureRetryMs = 60 * 1000;
   const isChinese = /^zh\b/i.test(navigator.language || "");
-  const copy = isChinese
-    ? {
-        weeklyTitle: "本周已用",
-        fiveHourTitle: "5小时已用",
-        officialSourceAria: "官方账户",
-        remainingAvailable: "剩余可用",
-        resetSuffix: "重置",
-        resetAtPrefix: "重置时间",
-        used: "已用",
-        summaryUsed: "已用",
-        weeklySummaryTitle: "本周",
-        weeklyUsedAria: "每周已用",
-        fiveHourUsedAria: "5小时已用",
-        resetUnavailable: "重置时间不可用",
-        officialUnavailable: "周用量不可用",
-        loading: "正在读取…",
-        stale: "更新失败，显示上次数据",
-        stalePrefix: "更新失败，显示 ",
-        staleSuffix: " 的数据",
-        cooldownPrefix: "暂时不可用，",
-        cooldownSuffix: " 后重试",
-        refresh: "刷新用量",
-        refreshing: "刷新中…",
-      }
-    : {
-        weeklyTitle: "Weekly used",
-        fiveHourTitle: "5h used",
-        officialSourceAria: "Official account",
-        remainingAvailable: "Remaining",
-        resetSuffix: "reset",
-        resetAtPrefix: "Reset at",
-        used: "Used",
-        summaryUsed: "used",
-        weeklySummaryTitle: "Week",
-        weeklyUsedAria: "Weekly used",
-        fiveHourUsedAria: "5-hour used",
-        resetUnavailable: "Reset unavailable",
-        officialUnavailable: "Weekly usage unavailable",
-        loading: "Loading…",
-        stale: "Update failed; showing last result",
-        stalePrefix: "Update failed; showing data from ",
-        staleSuffix: "",
-        cooldownPrefix: "Unavailable; retry after ",
-        cooldownSuffix: "",
-        refresh: "Refresh usage",
-        refreshing: "Refreshing…",
-      };
-
-
   const settingsKey = "codex-usage-card.settings.v2";
-  const defaults = {compact: false, alerts: false, thresholds: "20,10", recovery: false, system: false, hour12: false, transparency: "blur"};
+  const defaults = {compact:false, alerts:false, thresholds:"20,10", recovery:false, system:false, hour12:false, transparency:"blur",
+    turnBadges:true, turnUnit:"weekly", budgetPeriod:"off", budgetUnit:"tokens", budgetLimit:0};
   const readSettings = () => {
     try {
       const value = JSON.parse(localStorage.getItem(settingsKey) || "{}");
-      return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key,
+      const saved = Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key,
         typeof value?.[key] === typeof fallback ? value[key] : fallback]));
+      if (!["weekly","tokens","api"].includes(saved.turnUnit)) saved.turnUnit = defaults.turnUnit;
+      if (!["off","today","week"].includes(saved.budgetPeriod)) saved.budgetPeriod = defaults.budgetPeriod;
+      if (!["tokens","api"].includes(saved.budgetUnit)) saved.budgetUnit = defaults.budgetUnit;
+      return saved;
     } catch { return {...defaults}; }
   };
   let preferences = readSettings();
@@ -307,12 +219,12 @@
     (data.latestVersion===null ? data.releaseUrl===null && data.lastSuccessAt===null : releaseVersion(data.latestVersion) &&
       data.releaseUrl===releaseBase+"tag/v"+data.latestVersion && releaseDate(data.lastSuccessAt)) &&
     (data.lastAttemptAt===null || releaseDate(data.lastAttemptAt)) && releaseDate(data.nextCheckAt) &&
-    (data.errorCode===null || data.errorCode==="UPDATE_CHECK_FAILED");
+    (data.errorCode===null || data.errorCode==="UPDATE_CHECK_FAILED" || data.errorCode==="UPDATE_OFFLINE");
   let releaseState = validRelease(globalThis.__codexQuotaReleasePayload) ? globalThis.__codexQuotaReleasePayload : null;
   let releaseSeen = globalThis.__codexQuotaReleaseSeen || null;
   try {releaseSeen=localStorage.getItem(releaseSeenKey) || releaseSeen;} catch {}
   let releaseTimer=null, releaseDeadline=null, releaseRequest=null, releaseSequence=0;
-  let releaseDue=0, releaseCheckFailed=Boolean(releaseState?.errorCode);
+  let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
   const syncReleaseUI = () => {
     const available=hasNewRelease(), panel=document.getElementById("cq-settings"),link=panel?.querySelector(".cq-release-link");
@@ -344,6 +256,12 @@
         :words("已是最新稳定版","Latest stable version"):words("暂未确认最新版本","Latest version not confirmed");
       link.setAttribute("aria-label",`${link.firstElementChild.textContent} · ${link.lastElementChild.textContent} · ${link.title}`);
     }
+    const check = panel?.querySelector(".cq-check-release");
+    if (check) {
+      check.disabled = Boolean(releaseRequest);
+      check.textContent = releaseRequest ? words("正在检查…","Checking…") : words("检查更新","Check for updates");
+      check.title = releaseState && releaseDue>Date.now() ? words(`下次检查 ${new Date(releaseDue).toLocaleString()}`, `Next check ${new Date(releaseDue).toLocaleString()}`) : "";
+    }
   };
   const scheduleReleaseCheck = () => {
     clearTimeout(releaseTimer);releaseTimer=null;
@@ -353,6 +271,7 @@
   const requestReleaseCheck = () => {
     if(disposed || document.visibilityState!=="visible" || releaseRequest)return;
     releaseRequest=`release-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
+    syncReleaseUI();
     const id=releaseRequest;
     releaseDeadline=setTimeout(()=>{
       if(releaseRequest!==id)return;
@@ -428,31 +347,9 @@
     return {NetworkMode: value.NetworkMode, ProxySource: value.ProxySource, ProxyEndpoint: endpoint,
       LastRequestError: value.LastRequestError ?? null, NetworkCheckedAt: new Date(value.NetworkCheckedAt).toISOString()};
   };
-  const officialTitle = (fiveHour = false) => fiveHour ? copy.fiveHourTitle : copy.weeklyTitle;
   const thresholds = () => [...new Set(preferences.thresholds.split(",").map(Number))]
     .filter(value => Number.isFinite(value) && value > 0 && value < 100).sort((a, b) => b - a);
 
-  const contentFor = (card, layout, variant) => {
-    const content = card.querySelector(`.${compactContentClass}`);
-    return content?.dataset.cqUi === uiRevision && content.dataset.cqLayout === layout &&
-      (!variant || content.dataset.cqVariant === variant) ? content : null;
-  };
-  const mountContent = (card, content) => {
-    if (content.parentElement !== card) {
-      for (const element of [...motions.keys()]) if (element !== card && card.contains(element)) stopMotion(element);
-      card.replaceChildren(content);
-    }
-    content.querySelectorAll(".cq-refresh").forEach(refreshMotion);
-    content.querySelectorAll(".cq-refresh[data-cq-show-message]").forEach(showRefreshMessage);
-  };
-  const stopCardMotion = (card) => {
-    if (card) {
-      const popup = document.getElementById("cq-refresh-message");
-      if (popup && card.contains(popup.cqOwner)) hideRefreshMessage();
-      for (const element of [...motions.keys()]) if (card.contains(element)) stopMotion(element);
-      for (const button of refreshFeedbackTimers.keys()) if (card.contains(button)) clearRefreshFeedback(button);
-    }
-  };
   let inlineAlert = null;
   const inlineQueue = [];
   const pauseInlineTimer = () => {
@@ -501,7 +398,7 @@
   };
   const syncRailAlertHint = trigger => {
     if (trigger.matches('[data-cq-collapsed][data-cq-alert-visible]:is(:hover,:focus-visible)')) {
-      showRefreshMessage(trigger, inlineAlert?.announced, true);
+      showRailAlertHint(trigger, inlineAlert?.announced);
     } else hideRefreshMessage(trigger);
   };
   const removeNotice = () => {
@@ -638,31 +535,38 @@
     } else animateInlineAlert(state.leaving ? 0 : 1);
   };
   const announceQuota = (message, details) => {
-    for (const detail of details) {
-      for (let i = inlineQueue.length - 1; i >= 0; i--) if (inlineQueue[i].window === detail.window) inlineQueue.splice(i, 1);
-      if (inlineAlert?.item.window === detail.window) {
-        inlineAlert.item = detail;
-        inlineAlert.remaining = 6000;
-        inlineAlert.started = null;
-        inlineAlert.leaving = false;
-        if (inlineAlert.visual) inlineAlert.visual.key = "";
-      } else inlineQueue.push(detail);
+    if (document.visibilityState === "visible") {
+      for (const detail of details) {
+        for (let i = inlineQueue.length - 1; i >= 0; i--) if (inlineQueue[i].window === detail.window) inlineQueue.splice(i, 1);
+        if (inlineAlert?.item.window === detail.window) {
+          inlineAlert.item = detail;
+          inlineAlert.remaining = 6000;
+          inlineAlert.started = null;
+          inlineAlert.leaving = false;
+          if (inlineAlert.visual) inlineAlert.visual.key = "";
+        } else inlineQueue.push(detail);
+      }
+      if (!inlineAlert) nextInlineAlert(); else syncInlineAlert();
     }
-    if (!inlineAlert) nextInlineAlert(); else syncInlineAlert();
-    if (preferences.system && typeof Notification !== "undefined" && Notification.permission === "granted") {
-      try { new Notification("Codex Usage Card", {body: message, tag: "codex-usage-card", silent: true}); }
-      catch { /* The entry reminder remains available when the host blocks system notifications. */ }
-    }
+    notifySystem(message, "codex-usage-card");
+  };
+
+  const notifySystem = (body, tag) => {
+    if (!preferences.system || typeof Notification === "undefined" || Notification.permission !== "granted") return false;
+    try { new Notification("Codex Usage Card", {body, tag, silent:true}); return true; }
+    catch { return false; }
   };
 
   const checkAlerts = async (kind, data) => {
-    if ((!preferences.alerts && !preferences.recovery) || document.visibilityState !== "visible") return;
+    const canNotify = () => preferences.system && typeof Notification !== "undefined" && Notification.permission === "granted";
+    if ((!preferences.alerts && !preferences.recovery) || (document.visibilityState !== "visible" && !canNotify())) return;
     const scope = globalThis.__codexQuotaSessionScope;
     const generation = alertGeneration;
     if (!scope) return;
     const windows = data.windows;
     const run = () => {
-      if (disposed || generation !== alertGeneration || scope !== globalThis.__codexQuotaSessionScope || document.visibilityState !== "visible") return;
+      if (disposed || generation !== alertGeneration || scope !== globalThis.__codexQuotaSessionScope ||
+          (document.visibilityState !== "visible" && !canNotify())) return;
       const key = "codex-usage-card.alerts.v2";
       let stored;
       try { stored = JSON.parse(localStorage.getItem(key) || "{}"); }
@@ -680,7 +584,7 @@
           item.resetAt > previous.resetAt;
         const cycleChanged = previous && item.resetAt > previous.resetAt;
         const sent = cycleChanged || replenished ? [] : previous?.sent || [];
-        if (preferences.recovery && replenished && previous.remaining <= Math.max(...thresholds(), 0)) {
+        if (preferences.recovery && replenished) {
           messages.push(`${item.label}: ${words("额度已恢复，剩余", "Quota replenished, remaining")} ${formatPercent(remaining)}%`);
           details.push({...detail, recovered: true});
         }
@@ -700,7 +604,10 @@
     if (navigator.locks) await navigator.locks.request("codex-usage-card.alerts", run);
   };
 
-  globalThis.__codexQuotaUpdateDiagnosis = (data) => {
+  globalThis.__codexQuotaUpdateDiagnosis = (data, requestId) => {
+    if (!diagnosisRequest || diagnosisRequest.id !== requestId || diagnosisRequest.scope !== globalThis.__codexQuotaSessionScope) return;
+    diagnosisRequest = null;
+    data ??= {errorCode:"DIAGNOSIS_UNAVAILABLE"};
     const output = document.getElementById("cq-diagnosis");
     if (!output) return;
     clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
@@ -713,7 +620,9 @@
     ].map(([label, value]) => `${label}: ${value}`).join("\n") : "";
     output.closest("#cq-settings").querySelector(".cq-copy").hidden=Boolean(data?.errorCode && !buildLines);
     if (data?.errorCode) {
-      output.textContent = [words("自检未完成，请重试或运行 doctor.ps1。", "Diagnosis unavailable. Retry or run doctor.ps1."), buildLines].filter(Boolean).join("\n");
+      const message = data.errorCode === "PWSH7_NOT_FOUND" ? words("请安装 PowerShell 7 或将 pwsh.exe 加入 PATH，再运行自检。", "Install PowerShell 7 or add pwsh.exe to PATH, then retry.") :
+        words("自检未完成，请重试或运行 doctor.ps1。", "Diagnosis unavailable. Retry or run doctor.ps1.");
+      output.textContent = [message, buildLines].filter(Boolean).join("\n");
       return;
     }
     const labels = {TaskActionMatches: words("启动任务", "Startup task"), HelperWindowless: words("无窗口 Helper", "Windowless helper"),
@@ -748,9 +657,11 @@
       if (tab === "reference" && referenceTarget === ":scope > summary" && reference) reference.open = true;
       animatePane(host, panel, true);
       syncReleaseUI();
+      syncQuotaRetry();
       const target = referenceTarget && (referenceTarget === ":scope > summary" ? reference?.querySelector(referenceTarget) : panel.querySelector(referenceTarget));
       body.scrollTop = 0;
-      if (target) body.scrollTop = target.getBoundingClientRect().top - body.getBoundingClientRect().top - 8;
+      const scale = body.offsetWidth && body.getBoundingClientRect().width/body.offsetWidth || 1;
+      if (target) body.scrollTop = (target.getBoundingClientRect().top - body.getBoundingClientRect().top)/scale - 8;
       (target || back).focus({preventScroll: true});
     };
     if (existing) { reveal(existing); return; }
@@ -773,21 +684,24 @@
       try { localStorage.setItem(settingsKey, JSON.stringify(preferences)); feedback.textContent = words("已保存", "Saved"); }
       catch { feedback.textContent = words("无法保存设置，本次窗口内有效。", "Storage unavailable; settings apply to this window only."); }
       animateLocalLayout(panel,()=>panel.cqSyncOptions());
+      renderTurns();
+      scheduleTurnScan(0);
+      syncLocalClock();
       installLayout();
     };
     const displayOptions = panel.querySelector(".cq-display-options");
     const alertOptions = panel.querySelector(".cq-alert-options");
     displayOptions.setAttribute("aria-label", words("显示", "Display"));
     alertOptions.setAttribute("aria-label", words("提醒", "Alerts"));
-    for (const group of [displayOptions, alertOptions]) group.querySelector("h3").textContent = group.getAttribute("aria-label");
-    displayOptions.remove();alertOptions.querySelector("h3").remove();
+    for (const group of [displayOptions, alertOptions]) group.querySelector("h3").remove();
     const rowClass = "cq-setting-row";
-    for (const [key, label] of [["compact", words("紧凑模式", "Compact mode")], ["alerts", words("低额度提醒", "Low quota alerts")],
-      ["recovery", words("额度恢复提醒", "Quota recovery alerts")], ["system", words("系统通知", "System notifications")], ["hour12", words("12 小时制", "12-hour clock")]]) {
-      if (key === "compact" || key === "hour12") continue;
+    for (const [key, label] of [["alerts", words("低额度提醒", "Low quota alerts")],
+      ["recovery", words("额度恢复提醒", "Quota recovery alerts")], ["system", words("系统通知", "System notifications")],
+      ["turnBadges", words("逐条回复用量", "Reply usage")], ["hour12", words("12 小时制", "12-hour clock")]]) {
       const row = document.createElement("label");
       row.className = rowClass;
       row.textContent = label;
+      row.hidden = localOnly && (key === "alerts" || key === "recovery");
       const input = document.createElement("input");
       input.type = "checkbox";
       input.setAttribute("role", "switch");
@@ -814,8 +728,47 @@
       track.setAttribute("aria-hidden", "true");
       toggle.append(input, track);
       row.append(toggle);
-      (key === "compact" || key === "hour12" ? displayOptions : alertOptions).append(row);
+      (key === "turnBadges" || key === "hour12" ? displayOptions : alertOptions).append(row);
     }
+    const addChoice = (area, key, title, options) => {
+      const label = document.createElement("label"), select = document.createElement("select");
+      label.className = rowClass;
+      label.textContent = title;
+      select.name = key;
+      for (const [value, text] of options) select.add(new Option(text,value));
+      select.onchange = () => { preferences[key] = select.value; save(); };
+      label.append(select); area.append(label);
+      return select;
+    };
+    const turnUnit = addChoice(displayOptions, "turnUnit", words("用量单位","Usage unit"),
+      [["weekly", localOnly ? words("本机用量","Local usage") : words("周额度 %","Weekly quota %")],
+        ["tokens","Token"],["api",words("API 等值","API equivalent")]]);
+    const budget = document.createElement("details"), budgetHeading = document.createElement("summary");
+    budget.className = "cq-budget";
+    budgetHeading.textContent = words("本机预算","Local budget");
+    budget.append(budgetHeading);
+    const budgetPeriod = addChoice(budget, "budgetPeriod", words("周期","Period"),
+      [["off",words("关闭","Off")],["today",words("每日","Daily")],["week",words("每周","Weekly")]]);
+    const budgetUnit = addChoice(budget, "budgetUnit", words("单位","Unit"), [["tokens","Token"],["api",words("USD 等值","USD equivalent")]]);
+    const budgetRow = document.createElement("label"), budgetLimit = document.createElement("input");
+    budgetRow.className = rowClass;
+    budgetRow.textContent = words("阈值","Limit");
+    budgetLimit.type = "number"; budgetLimit.min = "0"; budgetLimit.max = "1000000000000000"; budgetLimit.step = "any"; budgetLimit.name = "budgetLimit";
+    budgetLimit.onchange = () => {
+      if (!budgetLimit.reportValidity()) return;
+      preferences.budgetLimit = Number(budgetLimit.value);
+      save();
+    };
+    budgetRow.append(budgetLimit); budget.append(budgetRow); alertOptions.append(budget);
+    const testNotification = document.createElement("button");
+    testNotification.type = "button";
+    testNotification.className = rowClass;
+    testNotification.textContent = words("发送测试提醒", "Send test notification");
+    testNotification.onclick = () => {
+      const sent = notifySystem(words("这是一条测试提醒。", "This is a test notification."), "codex-usage-card-test");
+      feedback.textContent = sent ? words("已发送", "Sent") : words("系统通知不可用", "System notification unavailable");
+    };
+    alertOptions.append(testNotification);
     const thresholdRow = document.createElement("label");
     thresholdRow.className = rowClass;
     thresholdRow.classList.add("cq-threshold-row");
@@ -825,7 +778,9 @@
     input.setAttribute("aria-label", words("提醒阈值，百分比，逗号分隔", "Alert thresholds, percent, comma-separated"));
     input.value = preferences.thresholds;
     input.placeholder = "20,10";
+    input.oninput = () => input.setCustomValidity("");
     input.onchange = () => {
+      input.value = input.value.trim().replaceAll("，", ",");
       if (!/^\d{1,2}(\s*,\s*\d{1,2}){0,3}$/.test(input.value) || input.value.split(",").some(value => Number(value) <= 0)) {
         input.setCustomValidity(words("输入 1–99，逗号分隔，最多四档。", "Enter 1–99, comma-separated, up to four thresholds."));
         input.reportValidity(); return;
@@ -840,8 +795,16 @@
     field.append(input, unit);
     thresholdRow.append(field); alertOptions.querySelector("label").after(thresholdRow);
     panel.cqSyncOptions=()=>{
-      thresholdRow.hidden=!preferences.alerts;
-      panel.querySelector('input[name="system"]').closest("label").hidden=!(preferences.alerts || preferences.recovery);
+      thresholdRow.hidden=localOnly || !preferences.alerts;
+      const system = panel.querySelector('input[name="system"]').closest("label");
+      system.hidden=!((!localOnly && (preferences.alerts || preferences.recovery)) || preferences.budgetPeriod !== "off");
+      testNotification.hidden = system.hidden || !preferences.system;
+      turnUnit.value = ["weekly","tokens","api"].includes(preferences.turnUnit) ? preferences.turnUnit : "weekly";
+      turnUnit.parentElement.hidden = !preferences.turnBadges;
+      budgetPeriod.value = ["today","week"].includes(preferences.budgetPeriod) ? preferences.budgetPeriod : "off";
+      budgetUnit.value = preferences.budgetUnit === "api" ? "api" : "tokens";
+      budgetUnit.parentElement.hidden = budgetRow.hidden = budgetPeriod.value === "off";
+      budgetLimit.value = preferences.budgetLimit > 0 ? String(preferences.budgetLimit) : "";
     };
     panel.cqSyncOptions();
     const doctor = panel.querySelector(".cq-doctor");
@@ -849,9 +812,11 @@
     doctor.onclick = () => {
       panel.querySelector(".cq-copy").hidden=true;
       panel.querySelector("pre").textContent = words("正在检查…", "Checking…");
-      console.debug("__codexQuotaDoctorRequest__");
+      const id = `${requestEpoch}-diagnosis-${++requestSequence}`;
+      diagnosisRequest = {id,scope:globalThis.__codexQuotaSessionScope};
+      console.debug("__codexQuotaDoctorRequest__", id);
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
-      globalThis.__codexQuotaDiagnosisTimer = setTimeout(() => globalThis.__codexQuotaUpdateDiagnosis({errorCode: "TIMEOUT"}), 20000);
+      globalThis.__codexQuotaDiagnosisTimer = setTimeout(() => globalThis.__codexQuotaUpdateDiagnosis({errorCode: "TIMEOUT"}, id), 20000);
     };
     const copyButton = panel.querySelector(".cq-copy");
     copyButton.textContent = words("复制诊断", "Copy diagnosis");copyButton.hidden=true;
@@ -859,22 +824,87 @@
       try { await navigator.clipboard.writeText(panel.querySelector("pre").textContent); feedback.textContent = words("已复制", "Copied"); }
       catch { feedback.textContent = words("复制失败，请选中文字手动复制。", "Copy failed; select the diagnostic text to copy manually."); }
     };
+    panel.cqReturn = () => {
+      clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
+      diagnosisRequest = null;
+      animatePane(host, panel, false);
+      (opener.isConnected ? opener : host.querySelector(".cq-settings-button"))?.focus({preventScroll: true});
+    };
     panel.querySelector("form").onsubmit = event => {
       event.preventDefault();
-      clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
-      animatePane(host, panel, false);
-      opener.focus({preventScroll: true});
+      panel.cqReturn();
     };
     const form=panel.querySelector("form"), reference=host.querySelector(".cq-reference-pane");
     const tabs=document.createElement("div"), body=document.createElement("div");
     tabs.className="cq-settings-tabs";tabs.setAttribute("role","group");tabs.setAttribute("aria-label",words("设置分组","Settings sections"));
     body.className="cq-settings-body";
+    body.addEventListener("scroll",syncReleaseUI,{passive:true});
     const tools=document.createElement("section");
     tools.append(panel.querySelector(".cq-tools"),panel.querySelector("pre"));
+    const quotaRetry = document.createElement("p");
+    quotaRetry.id = "cq-quota-retry";
+    quotaRetry.hidden = true;
+    if (!localOnly) tools.prepend(quotaRetry);
+    const checkRelease = document.createElement("button");
+    checkRelease.type = "button";
+    checkRelease.className = "cq-check-release";
+    checkRelease.onclick = requestReleaseCheck;
+    tools.querySelector(".cq-tools").append(checkRelease);
+    const network = document.createElement("section");
+    network.className = "cq-network";
+    network.innerHTML = '<label><span></span><select name="proxy-mode"></select></label><label><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><button type="button"></button><p role="status"></p>';
+    const proxyMode = network.querySelector("select"), proxyAddress = network.querySelector("input");
+    const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("p");
+    proxyMode.previousElementSibling.textContent = words("连接方式", "Connection");
+    proxyMode.add(new Option(words("系统网络", "System network"), "system"));
+    proxyMode.add(new Option(words("HTTP 代理", "HTTP proxy"), "proxy"));
+    proxyAddress.previousElementSibling.textContent = words("代理地址", "Proxy address");
+    proxySave.textContent = words("保存", "Save");
+    const syncNetworkFields = () => { proxyAddress.parentElement.hidden = proxyMode.value !== "proxy"; };
+    proxyMode.onchange = syncNetworkFields;
+    let networkPending, networkSequence = 0, networkTimeout;
+    const requestNetwork = query => {
+      if (networkPending) return;
+      const id = `network-${requestEpoch}-${uiRevision}-${++networkSequence}`;
+      networkPending = id;
+      proxySave.disabled = true;
+      proxyStatus.textContent = words("正在读取…", "Reading…");
+      networkTimeout = setTimeout(() => globalThis.__codexQuotaUpdateNetwork?.(null, id), 20000);
+      console.debug("__codexQuotaNetworkRequest__", id, JSON.stringify(query));
+    };
+    globalThis.__codexQuotaUpdateNetwork = (data, id) => {
+      if (disposed || !panel.isConnected || !networkPending || networkPending !== id) return;
+      clearTimeout(networkTimeout);
+      networkPending = null;
+      proxySave.disabled = false;
+      if (!["system", "proxy"].includes(data?.NetworkMode)) {
+        proxyStatus.textContent = words("无法读取或保存网络设置。", "Could not read or save network settings.");
+        return;
+      }
+      proxyMode.value = data.NetworkMode;
+      proxyAddress.value = data.NetworkMode === "proxy" && typeof data.ProxyEndpoint === "string" ? data.ProxyEndpoint : "";
+      syncNetworkFields();
+      proxyStatus.textContent = words("带用户名或密码的代理请用命令行设置。", "Use the command line for proxies that require credentials.");
+    };
+    proxySave.onclick = () => {
+      if (proxyMode.value === "system") { requestNetwork({mode:"system"}); return; }
+      const text = proxyAddress.value.trim();
+      let url;
+      try { url = new URL(text); } catch {}
+      if (text.length > 512 || !url || url.protocol !== "http:" || !url.hostname || text.includes("@") || url.port === "0" ||
+          url.pathname !== "/" || url.search || url.hash) {
+        proxyStatus.textContent = words("请输入不含凭据的 HTTP 代理地址。", "Enter an HTTP proxy address without credentials.");
+        return;
+      }
+      requestNetwork({mode:"proxy",endpoint:url.origin});
+    };
+    syncNetworkFields();
     const choices=[
       ["alerts",words("提醒","Alerts"),panel.querySelector(".cq-options")],
+      ["display",words("显示","Display"),displayOptions],
       ["reference",words("参考","Reference"),reference],
       ["tools",words("维护","Tools"),tools],
+      ["network",words("网络","Network"),network],
     ];
     const marker=document.createElement("i");marker.setAttribute("aria-hidden","true");tabs.append(marker);
     panel.cqShowSettings=active=>{
@@ -883,6 +913,8 @@
       slideSelection(marker,index,!panel.hidden);
       for(const button of tabs.querySelectorAll("button"))button.setAttribute("aria-pressed",String(button.dataset.settings===active));
       body.scrollTop=0;
+      syncQuotaRetry();
+      if (active === "network") requestNetwork({});
     };
     for(const [key,label,area] of choices) {
       if(!area)continue;
@@ -907,12 +939,13 @@
   let localReferencePlan="", localReferenceScope=globalThis.__codexQuotaSessionScope;
   localReferencePlan=globalThis.__codexQuotaReferencePlan || "";
   if (!proReferencePlans.includes(localReferencePlan)) localReferencePlan="";
-  // OpenAI Standard short-context prices in USD per million tokens; GPT-6.2 checked 2026-11-19.
+  // OpenAI Standard short-context USD per million tokens, checked 2026-12-07.
   const localApiPrices = new Map([
     ["gpt-6.2-astra", [8, .4, 40, 10, 20]], ["gpt-6.2-sol", [2, .1, 10, 2.5, 5]],
     ["gpt-6-astra", [10, 1, 50, 12.5, 25]], ["gpt-6.1-sol", [2, .1, 10, 2.5, 5]],
     ["gpt-6.1-terra", [1, .05, 5, 1.25, 2.5]], ["gpt-6-luna", [.1, .01, .5, .125, .25]],
-    ["gpt-6-sol", [2, .2, 10, 2.5, 2.5]], ["gpt-5.6-sol", [4, .4, 20, 5, 10]],
+    ["gpt-6-sol", [2, .2, 10, 2.5, 5]], ["gpt-5.6-sol", [5, .5, 30, 6.25, 12.5]],
+    ["gpt-5.6-terra", [2, .2, 12, 2.5, 5]], ["gpt-5.6-luna", [.2, .02, 1.2, .25, .5]],
   ]);
   const localProxyPredecessors = new Map([["gpt-6.2-astra","gpt-6-astra"],["gpt-6.2-sol","gpt-6.1-sol"]]);
   const localIssueLabels = {
@@ -1054,7 +1087,7 @@
     if (!enabled) {finishLocalLayout();change();localDetailBodies(panel);positionPopover();return;}
     const oldBox = popup.getBoundingClientRect(), clip = verticalClip(popup);
     const before = new Map(localBlocks(panel).filter(node=>node.getClientRects().length && !node.hasAttribute("data-cq-quiet"))
-      .map(node => [node.tagName + node.className, node.getBoundingClientRect()]));
+      .map(node => [node, node.getBoundingClientRect()]));
     const arrows = new Map([...panel.querySelectorAll(".cq-local-detail-arrow")].map(node => [node,getComputedStyle(node).transform]));
     const bodies = [...panel.querySelectorAll("details[open] > .cq-local-detail-body"),...(localLayout?.ghosts || [])]
       .filter(body=>body.getClientRects().length)
@@ -1067,7 +1100,7 @@
     if (!panel.isConnected) return;
     const end = popup.getBoundingClientRect(), targets = new Map(localBlocks(panel).map(node=>[node,node.getBoundingClientRect()]));
     const panelBox = panel.getBoundingClientRect(), css = getComputedStyle(popup);
-    const scale = end.width/parseFloat(css.width);
+    const scale = end.width/(parseFloat(css.width) || end.width || 1) || 1;
     const oldTop = oldBox.top + clip.top*scale, oldBottom = oldBox.bottom - clip.bottom*scale;
     const state = {popup,scroll:popup.scrollTop,animations:[],ghosts:[],styles:[[popup,["height","top","overflow"]],[panel,["position","left","top","width"]]]
       .map(([node,names])=>[node,names.map(name=>[name,node.style.getPropertyValue(name),node.style.getPropertyPriority(name)])])};
@@ -1086,7 +1119,7 @@
     const clock = run(popup,{clipPath:[inset(from,oldBottom),inset(to,end.bottom)]});
     if (Math.abs(from-to)>.05)run(panel,{transform:[`translateY(${from}px)`,`translateY(${to}px)`]});
     for (const [node, target] of targets) {
-      const old = before.get(node.tagName + node.className);
+      const old = before.get(node);
       if (old && target.height) {
         const offset=(old.top-target.top-oldTop+end.top)/scale;
         if (Math.abs(offset)>.05)run(node,{transform:[`translateY(${offset}px)`,"translateY(0px)"]});
@@ -1133,7 +1166,17 @@
   };
   const localShortStamp = value => {
     const date=new Date(value),day=localDate(date);
-    return `${date.getFullYear()===new Date().getFullYear() ? day.slice(5) : day} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`;
+    const time = preferences.hour12 ? date.toLocaleTimeString(navigator.language,{hour:"numeric",minute:"2-digit",hour12:true}) :
+      `${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}`;
+    return `${date.getFullYear()===new Date().getFullYear() ? day.slice(5) : day} ${time}`;
+  };
+  const syncLocalClock = () => {
+    const foot = document.querySelector("#cq-local-usage .cq-local-result-stamp[data-updated-at]");
+    if (!foot) return;
+    const updated = new Date(foot.dataset.updatedAt);
+    const time = updated.toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",hour12:preferences.hour12});
+    foot.textContent = words(`${time} 更新`,`Updated ${time}`);
+    foot.title = `${foot.dataset.appliedInterval} · ${updated.toLocaleString(navigator.language,{hour12:preferences.hour12})}`;
   };
   const syncLocalPeriod = panel => {
     const selected=panel.querySelector('[data-period][aria-pressed="true"]'),marker=panel.querySelector('.cq-local-period-marker');
@@ -1180,6 +1223,38 @@
       addText("dt","",compact && kind!=="output" ? kind==="input" ? words("非缓存","Uncached") : words("缓存","Cached") : label,row);
       addText("dd","",compact ? compactShare : compactLocalTokens(value).text,row).title=segment.title;
       row.setAttribute("aria-label",`${segment.title}${share!==null ? ` · ${words("占总 token","of total tokens")} ${localPercent(share)}%` : ""}`);
+    }
+  };
+  const renderLocalModelRows = (models, parent, addText) => {
+    const total = models.reduce((sum,row)=>sum+row.totalTokens,0);
+    for (const row of [...models].sort((a,b)=>b.totalTokens-a.totalTokens || a.model.localeCompare(b.model))) {
+      const line = addText("div", "cq-local-model", "", parent);
+      const name = row.model === "unknown" ? words("未知模型", "Unknown model") : row.model.replace(/^gpt-/, "GPT-");
+      addText("span", "cq-local-model-name", name, line).title = name;
+      const amount = addText("strong", "cq-local-model-value", compactLocalTokens(row.totalTokens).text, line);
+      amount.title = `${numberText(row.totalTokens)} token`;
+      amount.setAttribute("aria-label",amount.title);
+      const share = total ? row.totalTokens/total*100 : null;
+      const meter = addText("div","cq-local-model-track","",line);
+      meter.setAttribute("role",share === null ? "img" : "meter");
+      meter.setAttribute("aria-label",`${name} · ${words("占本机区间 token", "Share of local range tokens")}`);
+      if (share !== null) {
+        meter.setAttribute("aria-valuemin","0");
+        meter.setAttribute("aria-valuemax","100");
+        meter.setAttribute("aria-valuenow",String(share));
+      }
+      const fill = addText("i","","",meter);
+      fill.hidden = !share;
+      fill.style.width = (share || 0)+"%";
+      meter.title = share===null ? words("无已知占比", "Share unavailable") : words(`占本机 token ${localPercent(share)}%`, `${localPercent(share)}% of local tokens`);
+      const cost = apiEquivalent(row);
+      const cache = row.inputTokens ? `${localPercent(row.cachedInputTokens/row.inputTokens*100)}%` : "—";
+      const price = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
+      addText("span","cq-local-model-detail",
+        words(`输入 ${numberText(row.inputTokens)} · 缓存 ${numberText(row.cachedInputTokens)} (${cache}) · 输出 ${numberText(row.outputTokens)}`,
+          `In ${numberText(row.inputTokens)} · Cached ${numberText(row.cachedInputTokens)} (${cache}) · Out ${numberText(row.outputTokens)}`),line);
+      addText("span","cq-local-model-detail",words(`API 等值 ${price}`,`API equivalent ${price}`)+
+        (cost && row.cacheWriteKnown===false ? words("（部分）"," (partial)") : ""),line);
     }
   };
   const renderLocalDaily = (data, group, addText, previousBars = []) => {
@@ -1231,6 +1306,7 @@
       for (const button of plot.querySelectorAll("button")) button.setAttribute("aria-pressed",String(button.dataset.date === date));
       positionSelection(shown);
       const day = days.get(date), tokens = dailyTotal(day);
+      const modelsOpen = detail.querySelector("details")?.open;
       detail.replaceChildren(dayDate);
       dayDate.textContent=`${date.slice(5)}${day?.partial ? words(" · 不完整", " · Incomplete") : ""}`;
       const values = addText("div", "cq-local-day-values", "", detail);
@@ -1249,6 +1325,13 @@
         apiLabel.className="cq-local-partial";
         apiLabel.textContent = words("部分 API 等值", "Partial API eq.");
         costValue.title += words("；仅覆盖已有价格与计数", "; recorded counts with known prices only");
+      }
+      if (day?.models.length) {
+        const models = addText("details","cq-local-day-models","",detail);
+        models.open = modelsOpen || false;
+        const summary = addText("summary","",words("当日模型","Daily models"),models);
+        summary.append(toolIcon("back","cq-local-detail-arrow"));
+        renderLocalModelRows(day.models,models,addText);
       }
       if (changed) {
         const css = getComputedStyle(detail), transform = css.transform, opacity = css.opacity;
@@ -1289,6 +1372,7 @@
         const rail = addText("span", "cq-local-day-rail", "", button);
         const bar = addText("span", "cq-local-day-bar", "", rail);
         bar.style.height = (maximum && total ? total/maximum*100 : 0) + "%";
+        if (total) bar.style.minHeight = "2px";
         if (total) for (const [kind,value] of [["output",day.models.reduce((sum,row)=>sum+row.outputTokens,0)],
           ["input",day.models.reduce((sum,row)=>sum+row.inputTokens-row.cachedInputTokens,0)],["cache",day.models.reduce((sum,row)=>sum+row.cachedInputTokens,0)]]) {
           const segment = addText("i", "", "", bar);segment.dataset.kind=kind;segment.style.flexGrow=String(value);segment.hidden=!value;
@@ -1341,7 +1425,7 @@
         const selectedDay=localDayIndex(selected);
         if (selectedDay<pageEnd-nextCount+1) pageEnd=Math.min(last,selectedDay+nextCount-1);
         renderPage();
-        if (focusedDate) (plot.querySelector(`button[data-date="${focusedDate}"]`) || plot.querySelector('[aria-pressed="true"]')).focus({preventScroll:true});
+        if (focusedDate) (plot.querySelector(`button[data-date="${focusedDate}"]`) || plot.querySelector('[aria-pressed="true"]'))?.focus({preventScroll:true});
       } else chartWidth=width;
       positionSelection(false);
     };
@@ -1393,7 +1477,7 @@
       change();
       if (!result.dataset.loaded) showLocalPlaceholder(panel,true);
       result.setAttribute("aria-busy", "true");
-      const query=panel.querySelector('.cq-interval-actions button');query.textContent=words("读取中…", "Reading…");query.setAttribute("aria-busy","true");
+      const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("读取中…", "Reading…");query.setAttribute("aria-busy","true");
       panel.querySelector(".cq-local-estimate-tag").textContent=words("读取中", "Reading");
       syncLocalRefresh(panel);
       panel.querySelector(".cq-local-status").setAttribute("data-cq-quiet", "");
@@ -1401,7 +1485,7 @@
     });
     const id = localUsageRequestId;
     localUsageTimer = setTimeout(() => globalThis.__codexQuotaUpdateLocalUsage?.({errorCode: "TIMEOUT"}, id), 60000);
-    console.info("__codexQuotaLocalUsageRequest__", id);
+    console.info("__codexQuotaLocalUsageRequest__", id, JSON.stringify(globalThis.__codexQuotaLocalUsageRange));
   };
   globalThis.__codexQuotaUpdateLocalUsage = (reply, requestId) => {
     const panel = document.getElementById("cq-local-usage");
@@ -1410,7 +1494,7 @@
     const result = panel.querySelector(".cq-local-result"), status = panel.querySelector(".cq-local-status");
     result.setAttribute("aria-busy", "false");
     syncLocalRefresh(panel);
-    const query=panel.querySelector('.cq-interval-actions button');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
+    const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
     const range = globalThis.__codexQuotaLocalUsageRange;
     if (reply?.referencePlanSaveError || range?.saveReferencePlan && reply?.errorCode && reply?.referencePlanSaved !== true) {
       const note=document.querySelector('.cq-local-reference-status');
@@ -1439,7 +1523,7 @@
     const previousBars = localBarSnapshots(result);
     stopLocalMotions(result);
     result.dataset.loaded = "true";
-    result.dataset.today = panel.cqPeriod === "today" ? data.end : "";
+    panel.cqLastReadAt = Date.now();
     const settings=document.getElementById("cq-settings");
     animateLocalLayout(settings && !settings.hidden ? settings : panel, () => {
     panel.querySelector(".cq-local-estimate-tag").textContent="";
@@ -1473,6 +1557,8 @@
       const note=reference.querySelector(".cq-local-reference-status");
       const referenceFailed=source.status==='stale' || Boolean(source.referenceCheckFailed);
       note.textContent=reply.referencePlanSaveError ? words("套餐保存失败，请重新选择", "Could not save tier. Choose it again.")
+        :source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase())
+          ? words("该套餐暂无可核验的周额度参考。", "No verified weekly reference for this plan.")
         :!validReference || source.status==="unavailable" ? words("参考数据暂不可用", "References unavailable") : "";
       note.toggleAttribute('data-cq-warning',Boolean(note.textContent));
       const link=reference.querySelector(".cq-modeldial-link");
@@ -1498,14 +1584,30 @@
 
     recent.setAttribute("aria-label",words("区间额度摘要", "Interval quota summary"));
     const row = data.interval;
+    const {budgetPeriod,budgetUnit,budgetLimit} = preferences;
+    const budgetAmount = budgetUnit === "api" ? cost[0] : totals.tokens;
+    if (["today","week"].includes(budgetPeriod) && panel.cqPeriod === budgetPeriod &&
+        localDate(new Date(row.end)) === localDate(new Date()) && budgetLimit > 0 && budgetAmount >= budgetLimit) {
+      const label = budgetUnit === "api" ? moneyText(budgetLimit) : `${numberText(budgetLimit)} token`;
+      const message = words(`已达到本机预算 ${label}`, `Local budget reached: ${label}`);
+      addText("p","cq-local-budget-status",message,recent).setAttribute("role","status");
+      if (preferences.system && navigator.locks) void navigator.locks.request("codex-usage-card.local-budget", () => {
+        if (disposed || budgetPeriod !== preferences.budgetPeriod || budgetUnit !== preferences.budgetUnit || budgetLimit !== preferences.budgetLimit) return;
+        const key = "codex-usage-card.local-budget.v1";
+        const periodKey = `${budgetPeriod}/${localDate(new Date(row.start))}/${budgetUnit}/${budgetLimit}`;
+        try {
+          if (localStorage.getItem(key) !== periodKey && notifySystem(message, "codex-usage-card-budget")) localStorage.setItem(key,periodKey);
+        } catch { /* The result still displays the budget when cross-window storage is unavailable. */ }
+      });
+    }
     let partialShown=false;
-    const stamp=value=>new Date(value).toLocaleString(navigator.language,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false});
+    const stamp=value=>new Date(value).toLocaleString(navigator.language,{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:preferences.hour12});
     const intervalStamp=(start,end)=>new Date(start).toDateString()===new Date(end).toDateString()
-      ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:false})}`
+      ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:preferences.hour12})}`
       : `${stamp(start)} — ${stamp(end)}`;
     const intervalLabel=addText("p","cq-local-interval-range","",recent);
     const startText=localShortStamp(row.start), endText=localShortStamp(row.end);
-    const dateText=data.start===data.end ? `${startText}–${endText.split(" ").at(-1)}` : `${startText} — ${endText}`;
+    const dateText=data.start===data.end ? `${startText}–${endText.slice(endText.indexOf(" ")+1)}` : `${startText} — ${endText}`;
     const editRange=addText("button","cq-range-dates","",intervalLabel);
     editRange.type="button";
     editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
@@ -1522,9 +1624,9 @@
     addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
     intervalLabel.title=`${row.start} — ${row.end}`;
     const foot=panel.querySelector('.cq-local-result-stamp');
-    const updated=new Date(), time=updated.toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",hour12:false});
-    foot.textContent=words(`${time} 更新`,`Updated ${time}`);
-    foot.title=`${intervalLabel.title} · ${updated.toLocaleString(navigator.language,{hour12:false})}`;
+    foot.dataset.updatedAt = new Date().toISOString();
+    foot.dataset.appliedInterval = intervalLabel.title;
+    syncLocalClock();
     const values=addText("div","cq-local-recent-row","",recent);
     const local=addText("div","cq-local-recent-local","",values);
     local.append(intervalLabel);
@@ -1589,11 +1691,12 @@
       addText("span","",words("采样首末时间","Sample bounds"),sampling);
       addText("span","",intervalStamp(account.sampledStartAt,account.sampledEndAt),sampling);
       const notes=[words("含其他设备","Includes other devices")];
-      if (account.hasGaps)notes.push(words("采样有间断","Sampling gaps"));
+      if (account.clockChanged === true) notes.push(words("跨时钟回拨，仅计回拨后采样","Clock moved backward; includes newer samples only"));
+      else if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
       if (account.crossReset===true)notes.push(words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
       addText("span","",notes.join(" · "),sampling);
     } else {
-      const reason=account?.status==="reset"
+      const reason=account?.clockChanged === true ? words("时钟回拨后采样不足","Insufficient samples after clock rollback") : account?.status==="reset"
         ? words("跨周期采样不足","Insufficient cross-cycle samples")
         : account?.status==="insufficient_history" ? words("采样不足","Insufficient samples") : words("暂不可用","Unavailable");
       measured.textContent=reason;
@@ -1620,6 +1723,11 @@
     officialUsage.href="https://chatgpt.com/codex/settings/usage";
     officialUsage.target="_blank";
     officialUsage.rel="noopener noreferrer";
+    if (localOnly) {
+      recent.setAttribute("aria-label",words("所选时间区间","Selected time range"));
+      editRange.textContent = dateText;
+      values.remove();creditRow.remove();chargedRow.remove();
+    }
     let logQuota;
     const observed = row.logQuota;
     if (observed && releaseDate(observed.firstAt) && releaseDate(observed.lastAt) &&
@@ -1696,19 +1804,66 @@
       const modelSummary = addText("summary", "", "", breakdown);
       addText("span", "", words("按模型查看", "Usage by model"), modelSummary);
       modelSummary.append(toolIcon("back", "cq-local-detail-arrow"));
-      for (const row of [...data.models].sort((a,b)=>b.totalTokens-a.totalTokens || a.model.localeCompare(b.model))) {
-        const line = addText("div", "cq-local-model", "", breakdown);
-        const name=row.model === "unknown" ? words("未知模型", "Unknown model") : row.model.replace(/^gpt-/, "GPT-");
-        addText("span", "cq-local-model-name", name, line).title=name;
-        const amount=addText("strong", "cq-local-model-value", compactLocalTokens(row.totalTokens).text, line);
-        amount.title=`${numberText(row.totalTokens)} token`;amount.setAttribute("aria-label",amount.title);
-        const share=totals.tokens ? row.totalTokens/totals.tokens*100 : null;
-        const meter=addText("div", "cq-local-model-track", "", line);
-        meter.setAttribute("role",share === null ? "img" : "meter");
-        meter.setAttribute("aria-label",`${name} · ${words("占本机区间 token", "Share of local range tokens")}`);
-        if(share!==null){meter.setAttribute("aria-valuemin","0");meter.setAttribute("aria-valuemax","100");meter.setAttribute("aria-valuenow",String(share));}
-        const fill=addText("i", "", "", meter);fill.hidden=!share;fill.style.width=(share || 0)+"%";
-        meter.title=share===null ? words("无已知占比", "Share unavailable") : words(`占本机 token ${localPercent(share)}%`, `${localPercent(share)}% of local tokens`);
+      renderLocalModelRows(data.models,breakdown,addText);
+      const reports = addText("details","cq-local-reports","",usageDetails);
+      reports.open = foldStates.get("cq-local-reports") ?? false;
+      const reportHeading = addText("summary","",words("导出用量","Export usage"),reports);
+      reportHeading.append(toolIcon("back","cq-local-detail-arrow"));
+      const actions = addText("div","cq-local-report-actions","",reports);
+      const feedback = addText("span","","",reports);
+      feedback.setAttribute("role","status");
+      const modelRecord = row => ({
+        model:row.model, inputTokens:row.inputTokens, cachedInputTokens:row.cachedInputTokens,
+        cacheWriteInputTokens:row.cacheWriteKnown === true ? row.cacheWriteInputTokens ?? 0 : null,
+        outputTokens:row.outputTokens, totalTokens:row.totalTokens, apiEquivalentUsd:apiEquivalent(row),
+        apiEquivalentPartial:row.cacheWriteKnown===false
+      });
+      const apiPartial = Boolean(unpriced || priced.some(item=>item.row.cacheWriteKnown===false));
+      const createReport = () => ({
+        intervalStart:range.intervalStart, intervalEnd:range.intervalEnd, partial:data.partial,
+        apiEquivalentPartial:apiPartial,
+        models:data.models.map(modelRecord),
+        daily:data.daily?.map(day=>({date:day.date,eventCount:day.eventCount,partial:day.partial,models:day.models.map(modelRecord)})) ?? null
+      });
+      const copy = addText("button","",words("复制摘要","Copy summary"),actions);
+      copy.type = "button";
+      copy.onclick = async () => {
+        const api = priced.length ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
+        const text = ["# Codex Usage Card", `${range.intervalStart} – ${range.intervalEnd}`,
+          `- Token: ${numberText(totals.tokens)}${data.partial ? words("（部分）"," (partial)") : ""}`,
+          `- ${words("API 等值估算","Estimated API equivalent")}: ${api}${apiPartial && priced.length ? words("（部分）"," (partial)") : ""}`].join("\n");
+        try { await navigator.clipboard.writeText(text); feedback.textContent=words("已复制","Copied"); }
+        catch { feedback.textContent=words("无法写入剪贴板","Clipboard unavailable"); }
+      };
+      for (const format of ["CSV","JSON"]) {
+        const button = addText("button","",format,actions);
+        button.type = "button";
+        button.onclick = () => {
+          const report = createReport();
+          let contents = JSON.stringify(report,null,2);
+          if (format === "CSV") {
+            const cell = value => {
+              const safe = typeof value === "string" && /^\s*[=+@-]/.test(value) ? "'"+value : value;
+              return `"${String(safe ?? "").replaceAll('"','""')}"`;
+            };
+            const rows = [["start","end","day","model","input_tokens","cached_input_tokens","cache_write_input_tokens",
+              "output_tokens","total_tokens","api_usd_low","api_usd_high","partial","api_equivalent_partial"]];
+            const append = (date,partial,models) => {
+              for (const model of models.length ? models : [{}]) rows.push([report.intervalStart,report.intervalEnd,date,model.model,
+                model.inputTokens,model.cachedInputTokens,model.cacheWriteInputTokens,model.outputTokens,model.totalTokens,
+                model.apiEquivalentUsd?.[0],model.apiEquivalentUsd?.[1],partial,model.apiEquivalentPartial]);
+            };
+            append("",report.partial,report.models);
+            for (const day of report.daily || []) append(day.date,day.partial,day.models);
+            contents = "\uFEFF"+rows.map(row=>row.map(cell).join(",")).join("\r\n");
+          }
+          const url = URL.createObjectURL(new Blob([contents],{type:format === "CSV" ? "text/csv;charset=utf-8" : "application/json"}));
+          const link = document.createElement("a");
+          link.href = url;
+          link.download = `codex-usage-${data.start}-${data.end}.${format.toLowerCase()}`;
+          link.click();
+          setTimeout(()=>URL.revokeObjectURL(url),60000);
+        };
       }
     }
     // Reference coverage never changes which recorded tokens are counted.
@@ -1821,10 +1976,11 @@
     const form=panel.querySelector(".cq-interval-controls"), inputs=[form.elements.intervalStart,form.elements.intervalEnd], times=[form.elements.intervalStartTime,form.elements.intervalEndTime], sliders=[...form.querySelectorAll('[type="range"]')];
     const format=date=>`${localDate(date)} ${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
     const parse=text=>{
-      const match=/^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::(\d\d))?$/.exec(text.trim());
+      const match=/^(\d{4})-(\d\d)-(\d\d)[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text.trim());
       if(!match)return null;
       const [,year,month,day,hour,minute,second="00"]=match, date=new Date(+year,+month-1,+day,+hour,+minute,+second);
-      return format(date)===`${year}-${month}-${day} ${hour}:${minute}:${second}` && +year>=2022 ? date : null;
+      const time=[hour,minute,second].map(value=>value.padStart(2,"0")).join(":");
+      return format(date)===`${year}-${month}-${day} ${time}` && +year>=2022 ? date : null;
     };
     const now=new Date(Math.floor(Date.now()/1000)*1000);
     const set=(index,date)=>{inputs[index].value=localDate(date);times[index].value=format(date).slice(11);};
@@ -1856,7 +2012,7 @@
         input.setCustomValidity(parse(`${input.value.trim()} 00:00:00`) ? "" : words("请输入有效日期", "Enter a valid date"));
         times[index].setCustomValidity(dates[index] && dates[index].getTime()<=Date.now() ? "" : words("请输入有效时间，不得晚于现在", "Enter a valid time, no later than now"));
       });
-      if(dates.every(Boolean) && dates[0]>=dates[1])inputs[1].setCustomValidity(words("结束时间必须晚于开始时间", "End must be later than start"));
+      if(dates.every(Boolean) && dates[0]>=dates[1])times[1].setCustomValidity(words("结束时间必须晚于开始时间", "End must be later than start"));
       if(![...inputs,...times].every(input=>input.validity.valid)){if(report)form.reportValidity();return null;}
       return dates;
     };
@@ -1866,7 +2022,7 @@
       sliders.forEach((slider,index)=>slider.setAttribute("aria-valuetext",format(new Date(values[index]*1000))));
       const seconds=values[1]-values[0];
       form.querySelector("output").textContent=new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(seconds>=3600 ? seconds/3600 : seconds/60)+ (seconds>=3600 ? words(" 小时", " h") : words(" 分钟", " min"));
-      const next=durations.indexOf(seconds/60);
+      const next=Date.now()-values[1]*1000 < 2000 ? durations.indexOf(seconds/60) : -1;
       if(next!==selectedPreset){
         const animate=!marker.hidden;
         selectedPreset=next;
@@ -1882,14 +2038,50 @@
       lower=first.getTime()/1000;upper=Math.min(Math.floor(Date.now()/1000),last.getTime()/1000);
       sliders.forEach((slider,index)=>{slider.min=String(lower);slider.max=String(upper);slider.value=String(dates[index].getTime()/1000);});paint();
     };
-    for(const input of [...inputs,...times]){input.oninput=()=>[...inputs,...times].forEach(field=>field.setCustomValidity(""));input.onchange=()=>sync();}
+    const setNow = document.createElement("button");
+    setNow.type = "button";
+    setNow.textContent = words("现在", "Now");
+    setNow.setAttribute("aria-label",words("结束时间设为现在", "Set end time to now"));
+    setNow.onclick = () => {
+      set(1,new Date(Math.floor(Date.now()/1000)*1000));
+      sync();
+    };
+    form.querySelector('[type=submit]').before(setNow);
+    const calendarPresets = document.createElement("select");
+    calendarPresets.className = "cq-calendar-presets";
+    calendarPresets.setAttribute("aria-label",words("常用日期区间","Date range presets"));
+    for (const [value,label] of [["",words("常用区间","Presets")],["yesterday",words("昨日","Yesterday")],
+      ["24",words("近 24 小时","Last 24 hours")],["168",words("近 7 天","Last 7 days")],["720",words("近 30 天","Last 30 days")]]) {
+      calendarPresets.add(new Option(label,value,false,!value));
+    }
+    calendarPresets.onchange = () => {
+      const value = calendarPresets.value;
+      if (!value) return;
+      panel.cqCloseCalendar?.(false);
+      const end = new Date(Math.floor(Date.now()/1000)*1000);
+      const start = new Date(end);
+      if (value === "yesterday") {
+        end.setHours(0,0,-1,0);
+        start.setTime(end.getTime());
+        start.setHours(0,0,0,0);
+      } else start.setTime(end.getTime()-Number(value)*3600000);
+      set(0,start);set(1,end);sync();
+    };
+    presets.after(calendarPresets);
+    for(const input of [...inputs,...times]){
+      input.oninput=()=>[...inputs,...times].forEach(field=>field.setCustomValidity(""));
+      input.onchange=()=>{
+        const dates=read();
+        if(dates){dates.forEach((date,index)=>set(index,date));sync(dates);}
+      };
+    }
     sliders.forEach((slider,index)=>{
       slider.oninput=()=>{
         slider.value=String(index ? Math.max(Number(slider.value),Number(sliders[0].value)+1) : Math.min(Number(slider.value),Number(sliders[1].value)-1));
         set(index,new Date(Number(slider.value)*1000));[...inputs,...times].forEach(input=>input.setCustomValidity(""));paint();
       };
     });
-    panel.cqSetInterval=range=>{set(0,new Date(range.intervalStart));set(1,new Date(range.intervalEnd));sync();};
+    panel.cqSetInterval=range=>{calendarPresets.value="";set(0,new Date(range.intervalStart));set(1,new Date(range.intervalEnd));sync();};
     panel.cqGetInterval=report=>{const dates=read(report);return dates ? {intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()} : null;};
     form.onsubmit=event=>{
       event.preventDefault();const dates=read(true);if(!dates)return;sync(dates);
@@ -1919,7 +2111,7 @@
     const body=document.createElement("div");body.className="cq-local-body";
     body.append(panel.querySelector("form"),panel.querySelector(".cq-local-result"),panel.querySelector(".cq-local-status"));
     panel.querySelector(".cq-local-periods").after(body);
-    panel.querySelector("h2").textContent = words("本机用量", "Local usage");
+    panel.querySelector("h2").textContent = localOnly ? words("仅本机统计", "Local data only") : words("本机用量", "Local usage");
     const tag = document.createElement("span");tag.className = "cq-local-estimate-tag";tag.textContent = "";
     panel.querySelector("h2").after(tag);
     const refresh = document.createElement("button");refresh.type="button";refresh.className="cq-local-refresh";
@@ -2133,89 +2325,20 @@
       #codex-quota-popover button:disabled { opacity: .6; cursor: default; }
       #codex-quota-popover button:hover { background: var(--cq-hover); }
       #codex-quota-trigger:focus-visible, #codex-quota-popover :is(button,input,select,a):focus-visible { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
-      #codex-quota-popover .cq-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; padding: 0 var(--cq-control-right, 6px) 0 8px; }
-      #codex-quota-popover .cq-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
-      #codex-quota-popover .cq-title[data-cq-error], #codex-quota-popover .cq-refresh[data-cq-error] { color: var(--cq-warning); }
-      #codex-quota-popover .cq-plan { margin-right: auto; margin-left: 0; min-width: 0; flex: 0 1 auto; }
-      #codex-quota-popover .cq-actions { display: flex; flex: none; gap: 8px; }
-      #codex-quota-popover .cq-actions button { display: grid; place-items: center; width: 24px; height: 24px; padding: 4px; border-radius: 6px; color: var(--cq-muted); }
       #codex-quota-popover .cq-settings-button { position: relative; }
       #codex-quota-popover .cq-settings-button[data-cq-update]::after { content: ""; position: absolute; right: 1px; top: 1px; width: 4px; height: 4px; border-radius: 50%; background: var(--cq-fill); outline: 1px solid var(--cq-solid); pointer-events: none; }
-      #codex-quota-popover .cq-actions svg { display: block; width: 16px; height: 16px; stroke-width: 1.5; }
-      #codex-quota-popover .cq-actions button { transition: background-color 120ms ease, color 120ms ease; }
-      #codex-quota-popover .cq-actions button:active:not(:disabled) { background: color-mix(in srgb, var(--cq-ink) 12%, transparent); color: var(--cq-ink); transition-duration: 0s; }
       #codex-quota-popover .cq-collapse-button { position: absolute; z-index: 3; display: grid; place-items: center; width: 24px; height: 24px; padding: 6px; border-radius: 5px; color: var(--cq-muted); }
       #codex-quota-popover .cq-collapse-icon { width: 12px; height: 12px; transform: rotate(180deg); }
       #codex-quota-popover[data-cq-inplace] :is(#cq-settings,#cq-local-usage) { padding-bottom: 24px; }
       #codex-quota-popover[data-cq-pane] { overflow: clip; opacity: 1; transition-duration: 700ms; }
       #codex-quota-popover[data-cq-pane] > .cq-collapse-button { opacity: 1; }
-      #codex-quota-popover[data-cq-inplace] .cq-rows > :last-child { padding-bottom: 0; }
-      #codex-quota-popover[data-cq-inplace] [data-cq-focal] .cq-rows > :last-child .cq-reset { grid-area: 3 / 1 / 4 / -1; padding-right: 24px; min-height: 16px; }
-      #codex-quota-popover[data-cq-inplace] [data-cq-focal] .cq-rows > :last-child[data-cq-secondary] .cq-reset { grid-row: 2; }
-      #codex-quota-popover[data-cq-inplace] [data-cq-focal] .cq-rows > :last-child[data-cq-secondary] .cq-low { grid-row: 3; padding-right: 24px; }
-      #codex-quota-popover[data-cq-inplace] :not([data-cq-focal]) > .cq-rows > :last-child { padding-right: 40px; }
       #codex-quota-popover[data-cq-morph] { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; overflow: visible; opacity: 1; pointer-events: auto; }
       #codex-quota-popover[data-cq-morph] > * { opacity: 1; }
       #codex-quota-popover .cq-shared-layer { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
-      #codex-quota-popover[data-cq-morph] > :is(#codex-official-usage-host,#cq-settings,#cq-local-usage) { position: relative; z-index: 1; }
+      #codex-quota-popover[data-cq-morph] > :is(#cq-settings,#cq-local-usage) { position: relative; z-index: 1; }
       #codex-quota-popover .cq-shared-surface { position: absolute; z-index: 0; transform-origin: 0 0; pointer-events: none; }
       #codex-quota-popover .cq-shared-actor { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; will-change: transform; }
       :is(#codex-quota-trigger,#codex-quota-popover) [data-cq-shared-hidden] { visibility: hidden !important; }
-      #codex-quota-popover .cq-refresh:disabled { opacity: 1; cursor: progress; }
-      #codex-quota-popover .cq-refresh > * { grid-area: 1 / 1; pointer-events: none; opacity: 0; transition: opacity 140ms linear; }
-      #codex-quota-popover .cq-refresh-icon { display: grid; place-items: center; width: 16px; height: 16px; transform-origin: 50% 50%; }
-      #codex-quota-popover .cq-refresh > .cq-refresh-idle { opacity: 1; }
-      #codex-quota-popover .cq-refresh:is(:disabled,[data-cq-refreshed],[data-cq-error]) > .cq-refresh-idle { opacity: 0; }
-      #codex-quota-popover .cq-refresh:disabled > .cq-refresh-icon,
-      #codex-quota-popover .cq-refresh[data-cq-refreshed]:not(:disabled) > .cq-refresh-done,
-      #codex-quota-popover .cq-refresh[data-cq-error]:not(:disabled) > .cq-refresh-warning { opacity: 1; }
-      #codex-quota-popover .cq-refresh:disabled > .cq-refresh-icon { will-change: transform; }
-      @media (prefers-reduced-motion: reduce) { #codex-quota-popover .cq-actions button, #codex-quota-popover .cq-refresh > * { transition: none; } }
-      #codex-quota-popover[data-cq-instant] .cq-actions button, #codex-quota-popover[data-cq-instant] .cq-refresh > * { transition: none; }
-      #codex-quota-popover .cq-quota-row { padding: 8px 16px 8px 8px; min-width: 0; }
-      #codex-quota-popover .cq-row-head { display: flex; justify-content: space-between; gap: 8px; line-height: 18px; }
-      #codex-quota-popover .cq-value-group { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: baseline; column-gap: 4px; }
-      #codex-quota-popover .cq-value { white-space: nowrap; }
-      #codex-quota-popover .cq-value-label { color: var(--cq-muted); font-size: 11px; font-weight: 400; letter-spacing: normal; }
-      #codex-quota-popover .cq-value-number, #codex-quota-trigger .cq-trigger-graphics [data-cq-window] { font-weight: 600; letter-spacing: -.01em; }
-      #codex-quota-popover .cq-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      #codex-quota-popover .cq-row-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; min-height: 16px; }
-      #codex-quota-popover .cq-rule { position: relative; flex: 1; min-width: 3px; height: 2px; border-radius: 2px; background: var(--cq-track); }
-      :is(#codex-quota-popover,#codex-quota-trigger) .cq-progress-fill { display: block; height: 100%; min-width: 3px; max-width: 100%; border-radius: inherit; background: var(--cq-fill); transform-origin: 0 50%; }
-      #codex-quota-popover .cq-reset { display: inline-flex; align-items: center; gap: 4px; color: var(--cq-muted); font-size: 11px; white-space: nowrap; }
-      #codex-quota-popover .cq-rows { container: cq-rows / inline-size; }
-      #codex-quota-popover [data-cq-focal] .cq-quota-row { display: grid; grid-template-columns: auto minmax(12px,1fr) auto; align-items: end; gap: 8px; padding: 8px 16px 4px 8px; }
-      #codex-quota-popover [data-cq-focal] :is(.cq-row-head,.cq-row-foot,.cq-value-group) { display: contents; }
-      #codex-quota-popover [data-cq-focal] .cq-label { grid-area: 1 / 1 / 2 / -1; max-width: 50%; font-size: 11px; line-height: 14px; color: var(--cq-muted); white-space: normal; }
-      #codex-quota-popover [data-cq-focal] .cq-value { grid-area: 2 / 1; line-height: 20px; }
-      #codex-quota-popover [data-cq-focal] .cq-value-number { font-size: 20px; letter-spacing: -.02em; }
-      #codex-quota-popover [data-cq-focal] .cq-value-percent { margin-left: 1px; font-size: 11px; font-weight: 500; color: var(--cq-muted); }
-      #codex-quota-popover [data-cq-focal] .cq-rule { grid-area: 2 / 2; margin-bottom: 3px; }
-      #codex-quota-popover [data-cq-focal] .cq-reset { grid-area: 2 / 3; padding-bottom: 1px; }
-      #codex-quota-popover [data-cq-focal] .cq-reset-date-value { color: var(--cq-ink); font-weight: 500; }
-      #codex-quota-popover [data-cq-focal] .cq-low { grid-area: 1 / 1 / 2 / -1; justify-self: end; max-width: 50%; white-space: normal; text-align: right; }
-      #codex-quota-popover [data-cq-focal] [data-cq-secondary] { grid-template-columns: auto auto minmax(12px,1fr) auto; align-items: center; gap: 8px; padding-top: 8px; }
-      #codex-quota-popover [data-cq-secondary] .cq-label { grid-area: 1 / 1; max-width: none; white-space: nowrap; }
-      #codex-quota-popover [data-cq-secondary] .cq-value { grid-area: 1 / 2; line-height: 18px; }
-      #codex-quota-popover [data-cq-secondary] .cq-value-number { font-size: 13px; letter-spacing: -.01em; }
-      #codex-quota-popover [data-cq-secondary] .cq-value-percent { margin-left: 0; font-size: inherit; font-weight: inherit; color: inherit; }
-      #codex-quota-popover [data-cq-secondary] .cq-rule { grid-area: 1 / 3; height: 1.5px; margin-bottom: 0; }
-      #codex-quota-popover [data-cq-secondary] .cq-reset { grid-area: 1 / 4; padding-bottom: 0; }
-      #codex-quota-popover [data-cq-secondary] .cq-time-ring { width: 9px; height: 9px; }
-      #codex-quota-popover [data-cq-secondary] .cq-low { grid-area: 2 / 1 / 3 / -1; max-width: 100%; }
-      @container cq-rows (max-width: 198px) {
-        #codex-quota-popover [data-cq-focal] .cq-quota-row { grid-template-columns: auto minmax(0,1fr); }
-        #codex-quota-popover [data-cq-focal] .cq-reset { grid-area: 3 / 1 / 4 / -1; flex-wrap: wrap; white-space: normal; }
-        #codex-quota-popover [data-cq-focal] [data-cq-secondary] { grid-template-columns: auto auto minmax(0,1fr); }
-        #codex-quota-popover [data-cq-secondary] .cq-reset { grid-area: 2 / 1 / 3 / -1; }
-        #codex-quota-popover [data-cq-secondary] .cq-low { grid-row: 3; }
-      }
-      :is(#codex-quota-popover,#codex-quota-trigger) .cq-time-ring { width: 10px; height: 10px; flex: none; transform: rotate(-90deg); }
-      :is(#codex-quota-popover,#codex-quota-trigger) .cq-ring-track { fill: none; stroke: var(--cq-track); stroke-width: 2.75; }
-      :is(#codex-quota-popover,#codex-quota-trigger) .cq-ring-fill { fill: none; stroke: var(--cq-fill); stroke-width: 2.75; stroke-linecap: round; }
-      #codex-quota-popover .cq-low { font-size: 11px; white-space: nowrap; }
-      #codex-quota-popover .cq-status { position: absolute; top: 0; left: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-      #codex-quota-popover .cq-empty { padding: 8px 16px 8px 8px; color: var(--cq-muted); }
       #cq-local-usage { --cq-chart-input: #a46b40; --cq-chart-cache: #708771; --cq-chart-output: #6c8299; position: relative; width: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: var(--cq-ink); box-shadow: none; user-select: text; font-variant-numeric: tabular-nums; }
       #codex-quota-popover[data-cq-dark] #cq-local-usage { --cq-chart-input: #d3a879; --cq-chart-cache: #a1b49a; --cq-chart-output: #9cb2c8; }
       #cq-local-usage * { box-sizing: border-box; }
@@ -2272,6 +2395,7 @@
       #cq-local-usage .cq-interval-presets button[aria-pressed=true] { color: var(--cq-ink); font-weight: 600; background: transparent; }
       #cq-local-usage .cq-interval-preset-marker { position: absolute; left: 0; top: 3px; bottom: 3px; border-radius: 4px; background: var(--cq-solid); box-shadow: 0 1px 3px #0001; pointer-events: none; }
       #cq-local-usage .cq-interval-actions output { margin-right: auto; font-variant-numeric: tabular-nums; }
+      #cq-local-usage .cq-calendar-presets { width:100%; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:6px; font:inherit; }
       #cq-local-usage .cq-interval-actions button { min-width: 72px; background: var(--cq-ink); color: var(--cq-solid); }
       #cq-local-usage .cq-interval-actions button:hover { background: color-mix(in srgb,var(--cq-ink) 88%,var(--cq-solid)); }
       @media (forced-colors: active) { #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-runnable-track { background: GrayText; forced-color-adjust: none; } #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-thumb { background: Highlight; border-color: Canvas; box-shadow: none; forced-color-adjust: none; } #cq-local-usage .cq-interval-preset-marker { background: Highlight; box-shadow: none; forced-color-adjust: none; } #cq-local-usage .cq-interval-presets button[aria-pressed=true] { color: HighlightText; forced-color-adjust: none; } }
@@ -2371,6 +2495,8 @@
       #cq-local-usage .cq-local-model-value { font-size: 12px; font-weight: 600; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
       #cq-local-usage .cq-local-model-track { grid-column: 1 / -1; height: 3px; border-radius: 2px; background: var(--cq-track); overflow: hidden; }
       #cq-local-usage .cq-local-model-track i { display: block; height: 100%; min-width: 2px; max-width: 100%; border-radius: inherit; background: var(--cq-muted); }
+      #cq-local-usage .cq-local-model-detail { grid-column:1 / -1; color:var(--cq-muted); overflow-wrap:anywhere; }
+      #cq-local-usage .cq-local-report-actions { display:flex; flex-wrap:wrap; gap:4px; }
       :is(#cq-local-usage,#cq-settings) .cq-local-models .cq-local-excluded { margin: 8px 0 12px; font-size: 10px; line-height: 16px; }
       #cq-local-usage .cq-local-api-note { color: var(--cq-muted); font-size: 10px; line-height: 16px; margin: 4px 0 0; }
       :is(#cq-local-usage,#cq-settings) .cq-local-excluded, :is(#cq-local-usage,#cq-settings) .cq-local-status, :is(#cq-local-usage,#cq-settings) .cq-local-reference, :is(#cq-local-usage,#cq-settings) .cq-local-issues { margin: 16px 0 0; color: var(--cq-muted); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
@@ -2492,15 +2618,14 @@
       #cq-local-usage button { min-height:23px; font-size:10.5px; }
       #cq-local-usage button:active { background:var(--cq-s5); }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets), #cq-settings .cq-settings-tabs { --cq-period-count:4; --cq-segment-inset:2px; position:relative; display:grid; grid-template-columns:repeat(var(--cq-period-count),minmax(0,1fr)); flex:none; margin:8px var(--cq-grid-margin) 0; padding:var(--cq-segment-inset); border-radius:9px; background:var(--cq-track); }
-      #cq-settings .cq-settings-tabs { --cq-period-count:3; }
+      #cq-settings .cq-settings-tabs { --cq-period-count:5; }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button, #cq-settings .cq-settings-tabs button { position:relative; z-index:1; height:24px; min-height:24px; min-width:0; padding:0 2px; border-radius:7px; color:var(--cq-ink); font-size:11px; font-weight:500; line-height:1; background:transparent; }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings .cq-settings-tabs button[aria-pressed=true] { font-weight:600; background:transparent; box-shadow:none; }
       #cq-local-usage [data-period=custom] { gap:2px; padding-inline:2px; }
       #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings .cq-settings-tabs i { position:absolute; top:var(--cq-segment-inset); bottom:var(--cq-segment-inset); left:var(--cq-segment-inset); width:calc((100% - 2 * var(--cq-segment-inset))/var(--cq-period-count)); border-radius:7px; background:var(--cq-selection); box-shadow:0 1px 2px #0000001f; pointer-events:none; }
       :is(#cq-local-usage,#cq-settings) { display:flex; flex-direction:column; max-height:var(--cq-pane-height); min-height:0; padding:12px 0; }
       #cq-local-usage > :is(header,.cq-local-periods,.cq-local-foot) { flex:none; }
-      #cq-local-usage .cq-local-body, #cq-settings .cq-settings-body { position:relative; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-width:none; }
-      #cq-local-usage .cq-local-body::-webkit-scrollbar, #cq-settings .cq-settings-body::-webkit-scrollbar { width:0; height:0; }
+      #cq-local-usage .cq-local-body, #cq-settings .cq-settings-body { position:relative; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:var(--cq-border) transparent; }
       #cq-local-usage .cq-local-result { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); column-gap:var(--cq-grid-gutter); padding:0 var(--cq-grid-margin); }
       #cq-local-usage .cq-local-result > * { grid-column:1/-1; min-width:0; }
       #cq-local-usage .cq-local-recent { padding:16px 0 0; }
@@ -2564,7 +2689,6 @@
       #cq-local-usage .cq-local-mix .cq-local-composition-values dt { gap:4px; }
       #cq-local-usage .cq-local-mix .cq-local-composition-values dt::before { border-radius:50%; }
       #cq-local-usage .cq-local-daily { margin:12px 0 0; padding:0; border:0; border-radius:0; background:transparent; }
-      #cq-local-usage .cq-local-chart-heading:has(.cq-local-chart-nav[hidden]), #cq-local-usage .cq-local-daily[data-week] .cq-local-chart-legend { display:none; }
       #cq-local-usage .cq-local-chart-heading { justify-content:flex-start; gap:6px; margin-bottom:7px; min-height:15px; font-size:10.5px; line-height:15px; color:var(--cq-muted); }
       #cq-local-usage .cq-local-chart-nav { order:3; gap:0; }
       #cq-local-usage .cq-local-chart-nav button { width:18px; min-height:18px; height:18px; padding:3px; }
@@ -2630,7 +2754,7 @@
       #cq-local-usage .cq-local-skeleton .cq-local-credit-row strong { width:42px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-meta { width:68%; margin-top:6px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-mix { width:100%; margin-top:12px; }
-      #cq-local-usage .cq-local-skeleton .cq-local-skeleton-chart { width:100%; height:72px; margin-top:12px; }
+      #cq-local-usage .cq-local-skeleton .cq-local-skeleton-chart { width:100%; height:96px; margin-top:12px; }
       #cq-local-usage .cq-interval-controls { margin:12px var(--cq-grid-margin) 0; padding:0; background:transparent; border:0; }
       #cq-local-usage .cq-interval-endpoints { grid-template-columns:auto minmax(0,1.5fr) minmax(0,1fr) 28px; gap:0 4px; margin-top:8px; border-radius:10px; background:var(--cq-track); }
       #cq-local-usage .cq-interval-endpoints > * { grid-column:1/-1; }
@@ -2655,6 +2779,14 @@
       #cq-settings { font-size:11px; line-height:16px; }
       #cq-settings form { display:flex; flex-direction:column; min-height:0; }
       #cq-settings .cq-settings-body { padding:12px var(--cq-grid-margin) 0; }
+      #cq-quota-retry { margin:0 0 8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
+      #cq-settings .cq-network label { display:grid; gap:4px; margin-bottom:10px; }
+      #cq-settings .cq-network :is(input,select) { width:100%; min-width:0; padding:4px 6px; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
+      #cq-settings .cq-network p { color:var(--cq-muted); font-size:11px; line-height:16px; }
+      #cq-settings .cq-setting-row :is(select,input[type=number]) { max-width:52%; min-width:0; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
+      #cq-settings .cq-budget { padding:0 8px; }
+      #cq-settings .cq-budget > summary { padding:8px 0; cursor:pointer; }
+      #cq-local-usage .cq-local-budget-status { color:var(--cq-warning); font-size:11px; margin:0 0 6px; }
       #cq-settings .cq-reference-pane > .cq-local-reference { margin:8px 0 0; border:0; }
       #cq-settings .cq-local-reference summary { min-height:28px; padding:4px 0; font-size:11px; line-height:16px; }
       #cq-settings .cq-local-reference-section { margin:6px 0 12px; font-size:11px; }
@@ -2709,7 +2841,7 @@
       @media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-gauge-needle { transition: none; } }
       #codex-quota-popover[data-cq-instant], #codex-quota-trigger[data-cq-instant], #codex-quota-trigger[data-cq-instant] .cq-trigger-plan, #codex-quota-trigger[data-cq-instant] .cq-trigger-copy, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics > *, #codex-quota-trigger[data-cq-instant] .cq-trigger-chevron { transition: none !important; }
       @media (prefers-reduced-motion: reduce) { #cq-settings .cq-switch-track, #cq-settings .cq-switch-track::after { transition: none; } }
-      @media (prefers-contrast: more) { #codex-quota-trigger, #codex-quota-popover { --cq-muted: var(--cq-ink); --cq-border: var(--cq-ink); } }
+      @media (prefers-contrast: more) { #codex-quota-trigger, #codex-quota-trigger[data-cq-dark], #codex-quota-popover, #codex-quota-popover[data-cq-dark] { --cq-muted: var(--cq-ink); --cq-border: var(--cq-ink); } }
       @media (prefers-contrast: more), (forced-colors: active) { #codex-quota-trigger, #codex-quota-trigger:is(:hover,[aria-expanded="true"]) { background: var(--cq-solid); border-color: var(--cq-border); backdrop-filter: none; box-shadow: none; } }
       @media (prefers-contrast: more), (forced-colors: active) { #codex-quota-popover { background: var(--cq-solid); border: .8px solid var(--cq-border); backdrop-filter: none; } }
       @media (forced-colors: active) {
@@ -2726,37 +2858,7 @@
   };
 
 
-  const resetElement = (card) => [...card.querySelectorAll("div")].find((element) =>
-    (element.classList.contains("text-sm") && element.classList.contains("text-token-text-secondary")) ||
-    (element.classList.contains("text-xs") && element.classList.contains("text-secondary")));
-
-  const resetValue = (card) => {
-    const reset = resetElement(card);
-    if (!reset) return "Unavailable";
-    const text = (reset.textContent || "").trim();
-    const separator = text.indexOf("·");
-    return separator >= 0 ? text.slice(separator + 1).trim() : text || "Unavailable";
-  };
-
-  const addHeading = (content, title, action = null) => {
-    const heading = document.createElement("div");
-    heading.className = "cq-heading";
-    const titleNode = document.createElement("span");
-    titleNode.className = "cq-title";
-    titleNode.textContent = title;
-    heading.append(titleNode);
-    if (action instanceof Node) heading.append(action);
-    content.append(heading);
-  };
-
   const formatPercent = (value) => String(Number(value.toFixed(2)));
-
-  const resetTime = (value) => {
-    if (value === "Unavailable" || value === copy.resetUnavailable) return copy.resetUnavailable;
-    const text = String(value).trim();
-    if (isChinese) return text.replace(/^.*下次重置时间为\s*/, "").replace(/\s*重置$/, "");
-    return text.replace(/^resets?(?:\s+at)?\s*/i, "").replace(/\s+resets?$/i, "");
-  };
 
   const quotaErrorCode = () => globalThis.__codexQuotaOfficialErrorCode || (globalThis.__codexQuotaOfficialError ? "UNAVAILABLE" : null);
 
@@ -2766,417 +2868,26 @@
     cooldownUntil: Number(globalThis.__codexQuotaOfficialCooldownUntil || 0),
   });
 
+  const syncQuotaRetry = () => {
+    clearTimeout(quotaRetryTimer);
+    const status = document.getElementById("cq-quota-retry");
+    if (!status) return;
+    const seconds = Math.ceil((quotaTiming().cooldownUntil-Date.now()) / 1000);
+    status.hidden = seconds <= 0;
+    if (status.hidden || document.visibilityState !== "visible" || status.closest("[hidden],[inert]") || !status.closest(":popover-open")) return;
+    const reason = globalThis.__codexQuotaOfficialRetryReason;
+    const label = reason === "server" ? words("官方要求等待", "Server cooldown") : reason === "network" ? words("网络故障", "Network error") : words("官方额度暂不可用", "Official quota unavailable");
+    const duration = seconds < 60 ? words(`${seconds} 秒`, `${seconds}s`) : words(`${Math.ceil(seconds/60)} 分钟`, `${Math.ceil(seconds/60)} min`);
+    status.textContent = words(`${label} · ${duration}后重试`, `${label} · Retry in ${duration}`);
+    quotaRetryTimer = setTimeout(syncQuotaRetry, 1000);
+  };
+
   const recordQuotaInteraction = () => {
     const now = Date.now();
     globalThis.__codexQuotaLastInteractionAt = now;
     const {lastSuccessAt} = quotaTiming();
     if (!lastSuccessAt || quotaErrorCode()) return;
     globalThis.__codexQuotaOfficialNextAutoAttemptAt = lastSuccessAt + adaptiveRefreshDelayMs(now);
-  };
-
-  const formatStatusTime = (value) => {
-    if (!value) return "";
-    const date = new Date(Number(value));
-    if (!Number.isFinite(date.getTime())) return "";
-    return new Intl.DateTimeFormat(navigator.language, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: preferences.hour12,
-    }).format(date);
-  };
-
-  const quotaState = (kind, data, errorCode = quotaErrorCode(kind)) => {
-    const needsData = globalThis.__codexQuotaOfficialNeedsData === true;
-    const loaded = globalThis.__codexQuotaOfficialLoaded === true;
-    const {lastSuccessAt, cooldownUntil} = quotaTiming();
-    if (globalThis.__codexQuotaAwaitingFreshSession && !data) return {busy: false, text: words("暂不可用，等待账户连接", "Unavailable; awaiting account connection")};
-    if (needsData) return {busy: true, text: copy.refreshing};
-    if (errorCode) {
-      const reason = Object.hasOwn(requestErrorReasons, errorCode) ? requestErrorReasons[errorCode] : "";
-      const previous = lastSuccessAt ? `${words("上次成功", "Last success")} ${new Date(lastSuccessAt).toLocaleString(navigator.language, {hour12: preferences.hour12})}`
-        : words("上次成功时间未知", "Last success time unavailable");
-      const retry = cooldownUntil > Date.now() ? ` · ${words("重试时间", "Retry at")} ${formatStatusTime(cooldownUntil)}` : "";
-      return {busy: false, text: [words("更新失败", "Update failed"), reason, data ? previous : words("暂不可用", "Unavailable")].filter(Boolean).join(" · ") + retry};
-    }
-    if (!data) {
-      if (!loaded) return {busy: true, text: copy.loading};
-      const retryAt = cooldownUntil > Date.now() ? formatStatusTime(cooldownUntil) : "";
-      return {
-        busy: false,
-        text: retryAt
-          ? `${copy.cooldownPrefix}${retryAt}${copy.cooldownSuffix}`
-          : copy.officialUnavailable,
-      };
-    }
-    return {busy: false, text: null};
-  };
-
-  const setRefreshButtonState = (button, busy) => {
-    const showingMessage = document.getElementById("cq-refresh-message")?.cqOwner === button;
-    const kind = button.dataset.cqKind;
-    const data = globalThis.__codexQuotaOfficialPayload;
-    const error = !busy && quotaErrorCode(kind);
-    const completed = !busy && manualRefresh?.kind === kind;
-    if (busy || error) clearRefreshFeedback(button);
-    if (completed) {
-      if (!error) {
-        const unchanged = manualRefresh.fingerprint !== null && manualRefresh.fingerprint === quotaUsageFingerprint(data);
-        clearRefreshFeedback(button);
-        button.dataset.cqRefreshed = unchanged ? "unchanged" : "updated";
-        refreshFeedbackTimers.set(button, setTimeout(() => clearRefreshFeedback(button), 2000));
-      }
-      manualRefresh = null;
-    }
-    const message = error ? quotaState(kind, data).text : button.dataset.cqRefreshed === "unchanged"
-      ? words("额度未变化", "Quota unchanged") : button.dataset.cqRefreshed ? words("已更新", "Updated") : "";
-    const label = busy ? copy.refreshing : message || copy.refresh;
-    button.disabled = busy;
-    button.toggleAttribute("data-cq-error", Boolean(error));
-    if (message) button.dataset.cqMessage = message;
-    else delete button.dataset.cqMessage;
-    button.setAttribute("aria-label", label);
-    button.title = message ? "" : label;
-    refreshMotion(button);
-    if (message && (completed || showingMessage)) { button.dataset.cqShowMessage = "true"; showRefreshMessage(button); }
-  };
-
-  const createRefreshButton = (kind) => {
-    const button = document.createElement("button");
-    const busy = globalThis.__codexQuotaOfficialNeedsData === true;
-    button.type = "button";
-    button.className = "cq-refresh";
-    button.dataset.cqKind = kind;
-    const rotor = document.createElement("span");
-    rotor.className = "cq-refresh-icon";
-    rotor.setAttribute("aria-hidden", "true");
-    rotor.append(toolIcon("refresh", "cq-refresh-symbol"));
-    rotor.addEventListener("transitionend", event => {
-      if (event.target === rotor && event.propertyName === "opacity" && !button.disabled && Number(getComputedStyle(rotor).opacity) === 0) stopMotion(rotor);
-    });
-    button.append(toolIcon("refresh", "cq-refresh-idle"), rotor, toolIcon("done", "cq-refresh-done"), toolIcon("warning", "cq-refresh-warning"));
-    pressFeedback(button);
-    setRefreshButtonState(button, busy);
-    for (const event of ["pointerenter", "focus"]) button.addEventListener(event, () => showRefreshMessage(button));
-    for (const event of ["pointerleave", "blur"]) button.addEventListener(event, () => hideRefreshMessage(button));
-    button.addEventListener("keydown", event => { if (event.key === "Escape") hideRefreshMessage(button); });
-    button.addEventListener("click", () => {
-      recordQuotaInteraction(kind);
-      requestOfficialData(true);
-    });
-    const actions = document.createElement("span");
-    actions.className = "cq-actions";
-    const settings = document.createElement("button");
-    settings.type = "button";
-    settings.className = "cq-settings-button";
-    settings.setAttribute("aria-label", words("额度卡设置", "Usage card settings"));
-    settings.title = settings.getAttribute("aria-label");
-    settings.append(toolIcon("settings", "cq-settings-icon"));
-    pressFeedback(settings);
-    settings.onclick = () => openSettings(settings);
-    const usage = document.createElement("button");
-    usage.type = "button";
-    usage.className = "cq-local-usage-button";
-    usage.title = words("本机用量与周额度估算", "Local usage and weekly quota estimate");
-    usage.setAttribute("aria-label", usage.title);
-    usage.setAttribute("aria-haspopup", "dialog");
-    usage.append(toolIcon("usage", "cq-usage-icon"));
-    usage.onclick = () => openLocalUsage(usage);
-    actions.append(button, usage, settings);
-    queueMicrotask(syncReleaseUI);
-    return actions;
-  };
-
-  const setCardAccessibility = (card, busy) => {
-    card.setAttribute("role", "region");
-    card.removeAttribute("aria-live");
-    card.removeAttribute("aria-atomic");
-    card.setAttribute("aria-busy", String(busy));
-    const error = quotaErrorCode("official");
-    const {lastSuccessAt} = quotaTiming();
-    card.dataset.cqState = busy ? "refreshing" : error === "AUTH_REQUIRED" ? "auth-required"
-      : error === "RATE_LIMITED" ? "cooldown" : error === "REQUEST_TIMEOUT" ? "timeout" : error ? "stale" : lastSuccessAt ? "ready" : "loading";
-    card.title = lastSuccessAt ? `${words("最近成功更新", "Last successful update")}: ${formatStatusTime(lastSuccessAt)}` : copy.loading;
-  };
-
-  const setContentStatus = (content, text) => {
-    const button = content.querySelector(".cq-refresh");
-    const error = Boolean(text && quotaErrorCode(button.dataset.cqKind));
-    const title = content.querySelector(".cq-title");
-    const nextTitle = !text ? words("额度", "Quota") : button.disabled ? copy.refreshing
-      : error ? words("更新失败", "Update failed") : words("暂不可用", "Unavailable");
-    if (sharedPopover && title.textContent !== nextTitle) finishSharedPopover();
-    title.textContent = nextTitle;
-    title.toggleAttribute("data-cq-error", error && !button.disabled);
-    content.querySelector(".cq-heading").title = text || "";
-    let status = content.querySelector(".cq-status");
-    if (!text) {
-      status?.remove();
-      button.removeAttribute("aria-describedby");
-      return;
-    }
-    if (!status) {
-      status = document.createElement("div");
-      status.className = "cq-status";
-      status.id = `cq-status-${"official"}`;
-      status.setAttribute("role", "status");
-      status.setAttribute("aria-live", "polite");
-      status.setAttribute("aria-atomic", "true");
-      content.append(status);
-    }
-    status.textContent = text;
-    button.setAttribute("aria-describedby", status.id);
-    if (!button.disabled) {
-      button.dataset.cqMessage = text;
-      button.setAttribute("aria-label", text);
-    }
-  };
-
-  const showCooldown = (kind, cooldownUntil) => {
-    const card = document.getElementById(officialHostId);
-    const content = card?.querySelector(`.${compactContentClass}`);
-    const retryAt = formatStatusTime(cooldownUntil);
-    if (!card || !content || !retryAt) return;
-    const data = globalThis.__codexQuotaOfficialPayload || nativeSnapshot;
-    setCardAccessibility(card, false);
-    const button = content.querySelector(".cq-refresh");
-    setRefreshButtonState(button, false);
-    setContentStatus(content, quotaState(kind, data).text || `${copy.cooldownPrefix}${retryAt}${copy.cooldownSuffix}`);
-    showRefreshMessage(button);
-  };
-
-  const setTimeReset = (row, resetAt, windowSeconds, fallback = copy.resetUnavailable) => {
-    const known = Number.isFinite(resetAt) && Number.isFinite(new Date(resetAt * 1000).getTime());
-    const date = known ? (windowSeconds === 18000 ? formatOfficialReset(resetAt) : formatResetDate(resetAt)) : resetTime(fallback);
-    const dateNode = row.querySelector(".cq-reset-date-value, .cq-week-reset-date");
-    if (dateNode && dateNode.textContent !== date) dateNode.textContent = date;
-    const ring = row.querySelector(".cq-time-ring");
-    const fill = ring.querySelector(".cq-ring-fill");
-    // Native text alone does not identify a cycle start; leave its ring unfilled until the helper supplies a timestamp.
-    const elapsed = known ? Math.max(0, Math.min(100, (1 - (resetAt - Date.now() / 1000) / windowSeconds) * 100)) : null;
-    fill.style.display = elapsed > 0 ? "" : "none";
-    if (known) fill.setAttribute("stroke-dasharray", `${elapsed} ${100 - elapsed}`);
-    else fill.removeAttribute("stroke-dasharray");
-    ring.setAttribute("aria-label", known
-      ? `${windowSeconds === 18000 ? words("5小时周期", "5-hour window") : words("本周", "Weekly window")} ${words("已流逝", "elapsed")} ${formatPercent(elapsed)}%`
-      : copy.resetUnavailable);
-    row.title = `${copy.resetAtPrefix}: ${known ? new Date(resetAt * 1000).toLocaleString(navigator.language, {hour12: preferences.hour12}) : date}`;
-  };
-
-  const formatOfficialReset = (value) => {
-    const date = new Date(Number(value) * 1000);
-    if (!Number.isFinite(date.getTime())) return copy.resetUnavailable;
-    return new Intl.DateTimeFormat(navigator.language, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: preferences.hour12,
-    }).format(date);
-  };
-
-  const formatResetDate = (value) => {
-    const date = new Date(Number(value) * 1000);
-    if (!Number.isFinite(date.getTime())) return copy.resetUnavailable;
-    return new Intl.DateTimeFormat(navigator.language, {
-      month: isChinese ? "long" : "short",
-      day: "numeric",
-    }).format(date);
-  };
-
-  const windowName = (label) => label === "Weekly" ? copy.weeklySummaryTitle : label;
-  const windowSeconds = (label) => label === "5h" ? 18000 : label === "Weekly" ? 604800 : null;
-  const timeRingMarkup = '<svg class="cq-time-ring" viewBox="0 0 18 18" role="img" focusable="false"><circle class="cq-ring-track" cx="9" cy="9" r="7"/><circle class="cq-ring-fill" cx="9" cy="9" r="7" pathLength="100"/></svg>';
-
-  const setPlanBadge = (badge, label, tier = "") => {
-    badge.hidden = !label;
-    badge.textContent = label;
-    badge.title = label;
-    if (tier) badge.dataset.cqTier = tier;
-    else delete badge.dataset.cqTier;
-  };
-
-  const renderGauge = (trigger, data) => {
-    const needle = trigger.querySelector(".cq-gauge-needle");
-    const windows = data?.windows || [];
-    const limiting = windows.length && windows.every(item => Number.isFinite(item.usedPercent) && item.usedPercent >= 0 && item.usedPercent <= 100)
-      ? windows.reduce((a, b) => a.usedPercent >= b.usedPercent ? a : b) : null;
-    if (!limiting) {
-      needle.setAttribute("hidden", "");
-      needle.style.removeProperty("transform");
-      delete needle.dataset.remaining;
-      return "";
-    }
-    const remaining = 100 - limiting.usedPercent;
-    // Left = empty, upright = half, right = full. The data is remaining quota,
-    // independent of the elapsed-time rings in the expanded quota view.
-    needle.style.transform = `rotate(${remaining * 1.8 - 90}deg)`;
-    needle.dataset.remaining = String(remaining);
-    needle.removeAttribute("hidden");
-    return `${windowName(limiting.label)} ${copy.remainingAvailable} ${formatPercent(remaining)}%`;
-  };
-
-  const renderTrigger = (trigger, kind, data, summary) => {
-    trigger.querySelector(".cq-trigger-copy").textContent = summary;
-    const presentation = officialPresentation(data);
-    const badge = trigger.querySelector(".cq-trigger-plan");
-    const tier = ["pro", "plus"].includes(presentation?.planName) ? presentation.planName : "";
-    const planLabel = tier === "pro" ? "Pro" : tier === "plus" ? "Plus" : "";
-    setPlanBadge(badge, planLabel, tier);
-    const variant = presentation?.kind === "plus-x" ? "plus"
-      : presentation?.kind === "weekly" && presentation.planName === "pro" ? "pro" : "";
-    const graphics = trigger.querySelector(".cq-trigger-graphics");
-    if (graphics.dataset.variant !== variant) {
-      stopCardMotion(graphics);
-      graphics.replaceChildren();
-      graphics.dataset.variant = variant;
-      if (variant) {
-        graphics.innerHTML = (variant === "plus" ? '<span class="cq-trigger-window-label" data-cq-label="5h">5h</span><span data-cq-window="5h"></span><span class="cq-trigger-separator">·</span>' : '')
-          + '<span class="cq-trigger-window-label cq-trigger-week-label"></span><span class="cq-trigger-weekly-bar"><span class="cq-progress-fill"></span></span><span data-cq-window="Weekly"></span><span class="cq-trigger-time">' + timeRingMarkup + '</span>';
-        graphics.querySelector(".cq-trigger-week-label").textContent = copy.weeklySummaryTitle;
-      }
-    }
-    if (!variant) { delete trigger.dataset.cqGraphical; return planLabel; }
-    const threshold = Math.max(...thresholds(), 0);
-    for (const item of presentation.windows) {
-      const value = graphics.querySelector(`[data-cq-window="${item.label}"]`);
-      if (!value.firstElementChild) value.innerHTML = '<span class="cq-trigger-digits"></span><span class="cq-trigger-percent">%</span>';
-      value.firstElementChild.textContent = formatPercent(item.usedPercent);
-      value.classList.toggle("cq-warning", 100 - item.usedPercent <= threshold);
-    }
-    const weeklyBar = graphics.querySelector(".cq-trigger-weekly-bar");
-    weeklyBar.classList.toggle("cq-warning", 100 - presentation.weekly.usedPercent <= threshold);
-    updateFill(weeklyBar, presentation.weekly.usedPercent);
-    setTimeReset(graphics.querySelector(".cq-trigger-time"), presentation.weekly.resetAt, 604800);
-    trigger.dataset.cqGraphical = variant;
-    // Keep the full text fallback when the actual column cannot fit this language/value combination.
-    if (!trigger.hasAttribute("data-cq-collapsed") && graphics.scrollWidth > graphics.clientWidth) delete trigger.dataset.cqGraphical;
-    return planLabel;
-  };
-
-  const quotaContent = (card, kind, keys) => {
-    let content = contentFor(card, "sidebar-v3");
-    if (!content) {
-      content = document.createElement("div");
-      content.className = compactContentClass;
-      content.dataset.cqUi = uiRevision;
-      content.dataset.cqLayout = "sidebar-v3";
-      content.innerHTML = '<div class="cq-heading"><span class="cq-title"></span><span class="cq-plan cq-plan-badge"></span></div><div class="cq-rows"></div>';
-      content.querySelector(".cq-title").textContent = words("额度", "Quota");
-      content.querySelector(".cq-heading").append(createRefreshButton(kind));
-      mountContent(card, content);
-    }
-    const rows = content.querySelector(".cq-rows");
-    const key = JSON.stringify(keys);
-    if (rows.dataset.keys !== key) {
-      stopCardMotion(rows);
-      rows.replaceChildren();
-      rows.dataset.keys = key;
-      for (const label of keys) {
-        const row = document.createElement("div");
-        row.className = "cq-quota-row";
-        row.innerHTML = '<div class="cq-row-head"><span class="cq-label"></span><span class="cq-value-group"><span class="cq-value"><span class="cq-value-label" hidden></span><span class="cq-value-number"></span></span><span class="cq-low" hidden></span></span></div><div class="cq-row-foot"><div class="cq-rule" role="progressbar" aria-valuemin="0" aria-valuemax="100"><span class="cq-progress-fill" aria-hidden="true"></span></div><span class="cq-reset"></span></div>';
-        row.querySelector(".cq-label").textContent = label;
-        rows.append(row);
-      }
-      if (!keys.length) {
-        const empty = document.createElement("div");
-        empty.className = "cq-empty";
-        empty.textContent = words("暂不可用", "Unavailable");
-        rows.append(empty);
-      }
-    }
-    return content;
-  };
-
-  const setUsage = (row, value, label) => {
-    const progress = row.querySelector(".cq-rule");
-    progress.hidden = !Number.isFinite(value);
-    if (progress.hidden) return;
-    updateFill(progress, value);
-    progress.setAttribute("aria-valuenow", formatPercent(value));
-    progress.setAttribute("aria-label", label);
-    progress.setAttribute("aria-valuetext", `${label} ${formatPercent(value)}%`);
-  };
-
-  const applyOfficialTime = (card, data) => {
-    const windows = officialPresentation(data)?.windows || data?.windows || [];
-    card.querySelectorAll(".cq-quota-row").forEach((row, index) => {
-      const item = windows[index];
-      if (!item) return;
-      const reset = row.querySelector(".cq-reset");
-      const seconds = windowSeconds(item.label);
-      if (seconds) {
-        if (!reset.querySelector("svg")) reset.innerHTML = timeRingMarkup + '<span class="cq-reset-date-value"></span><span class="cq-reset-suffix"></span>';
-        reset.querySelector(".cq-reset-suffix").textContent = copy.resetSuffix;
-        reset.querySelector(".cq-reset-suffix").hidden = !Number.isFinite(item.resetAt);
-        setTimeReset(row, item.resetAt, seconds, item.resetText);
-      } else {
-        reset.textContent = Number.isFinite(item.resetAt) ? `${formatResetDate(item.resetAt)} ${formatOfficialReset(item.resetAt)}` : copy.resetUnavailable;
-        reset.title = copy.resetAtPrefix;
-      }
-    });
-    const triggerTime = document.querySelector("#codex-quota-trigger .cq-trigger-time");
-    const weekly = windows.find(item => item.label === "Weekly");
-    if (triggerTime && weekly) setTimeReset(triggerTime, weekly.resetAt, 604800);
-  };
-
-  const finishRender = (card, content, kind, data, errorCode, summary, low) => {
-    const state = quotaState(kind, data, errorCode);
-    setCardAccessibility(card, state.busy);
-    setRefreshButtonState(content.querySelector(".cq-refresh"), state.busy);
-    setContentStatus(content, state.text);
-    const trigger = document.getElementById("codex-quota-trigger");
-    if (trigger) {
-      trigger.toggleAttribute("data-cq-low", low);
-      trigger.dataset.cqKind = kind;
-      const planLabel = renderTrigger(trigger, kind, data, summary);
-      const gaugeLabel = renderGauge(trigger, data);
-      let description = planLabel ? `${planLabel} · ${summary}` : summary;
-      if (trigger.hasAttribute("data-cq-collapsed") && gaugeLabel) description += ` · ${words("指针", "Needle")}: ${gaugeLabel}`;
-      if (state.text) description += ` · ${state.text}`;
-      trigger.setAttribute("aria-label", description + (low ? words("，额度偏低", ", low quota") : ""));
-      trigger.title = description;
-      trigger.cqBaseLabel = trigger.getAttribute("aria-label");
-      trigger.cqBaseTitle = description;
-    }
-    mountShell();
-  };
-
-  const renderOfficial = (card, data, errorCode = null) => {
-    if (sharedPopover && sharedPopover.signature !== JSON.stringify(data || null)) finishSharedPopover();
-    const presentation = officialPresentation(data);
-    const windows = presentation?.windows || (data?.native ? data.windows : []);
-    const content = quotaContent(card, "official", windows.map(item => windowName(item.label)));
-    const focal = presentation?.kind === "plus-x" || (presentation?.kind === "weekly" && presentation.planName === "pro");
-    content.toggleAttribute("data-cq-focal", focal);
-    const planName = presentation?.planName || "";
-    const planLabel = planName === "pro" ? "Pro" : planName === "plus" ? "Plus" : planName;
-    setPlanBadge(content.querySelector(".cq-plan"), planLabel, planName);
-    let low = false;
-    content.querySelectorAll(".cq-quota-row").forEach((row, index) => {
-      const item = windows[index];
-      row.dataset.cqWindow = item.label;
-      row.toggleAttribute("data-cq-secondary", focal && item.label === "5h");
-      const primary = focal && item.label === "Weekly";
-      const name = row.querySelector(".cq-label");
-      if (!name.firstElementChild) name.innerHTML = '<span class="cq-label-name"></span><span class="cq-label-suffix"></span>';
-      name.firstElementChild.textContent = windowName(item.label);
-      name.lastElementChild.textContent = primary ? ` · ${copy.used}` : "";
-      const label = row.querySelector(".cq-value-label");
-      label.hidden = primary;
-      label.textContent = `${copy.used} `;
-      const number = row.querySelector(".cq-value-number");
-      if (!number.querySelector(".cq-value-digits")) number.innerHTML = '<span class="cq-value-digits"></span><span class="cq-value-percent">%</span>';
-      number.firstElementChild.textContent = formatPercent(item.usedPercent);
-      setUsage(row, item.usedPercent, `${windowName(item.label)} ${copy.used}`);
-      const remaining = 100 - item.usedPercent;
-      const note = row.querySelector(".cq-low");
-      note.hidden = remaining > Math.max(...thresholds(), 0);
-      note.textContent = `${copy.remainingAvailable} ${formatPercent(remaining)}%`;
-      row.toggleAttribute("data-cq-low", !note.hidden);
-      low ||= !note.hidden;
-    });
-    applyOfficialTime(card, data);
-    const summary = windows.length ? `${copy.used}  ${data.windows.map(item => `${windowName(item.label)} ${formatPercent(item.usedPercent)}%`).join("  |  ")}` : words("额度  暂不可用", "Quota  Unavailable");
-    finishRender(card, content, "official", windows.length ? data : null, errorCode, summary, low);
   };
 
   const clearQuotaRequest = (kind) => {
@@ -3203,10 +2914,8 @@
     requestTimers.set(kind, setTimeout(() => armRequestTimeout(kind), remaining));
   };
 
-  const beginQuotaRequest = (kind, manual) => {
+  const beginQuotaRequest = (kind) => {
     const prefix = "__codexQuotaOfficial";
-    const data = globalThis[prefix + "Payload"];
-    manualRefresh = manual ? {kind, fingerprint: data ? quotaUsageFingerprint(data) : null} : null;
     const requestId = `${requestEpoch}-${++requestSequence}`;
     globalThis[prefix + "RequestId"] = requestId;
     globalThis[prefix + "RequestDeadline"] = Date.now() + 25000;
@@ -3224,19 +2933,12 @@
     return true;
   };
 
-  const requestOfficialData = (manual = false) => {
-    if (globalThis.__codexQuotaOfficialNeedsData === true) return;
+  const requestOfficialData = () => {
+    if (localOnly || globalThis.__codexQuotaOfficialNeedsData === true) return;
     const now = Date.now();
     const cooldownUntil = Number(globalThis.__codexQuotaOfficialCooldownUntil || 0);
-    if (now < cooldownUntil) {
-      showCooldown("official", cooldownUntil);
-      return;
-    }
-    if (!manual && now < Number(globalThis.__codexQuotaOfficialNextAutoAttemptAt || 0)) return;
-    const requestId = beginQuotaRequest("official", manual);
-    const card = document.getElementById(officialHostId);
-    if (card) renderOfficial(card, globalThis.__codexQuotaOfficialPayload || nativeSnapshot, quotaErrorCode("official"));
-    console.info("__codexQuotaOfficialRequest__", requestId);
+    if (now < Math.max(cooldownUntil, Number(globalThis.__codexQuotaOfficialNextAutoAttemptAt || 0))) return;
+    console.info("__codexQuotaOfficialRequest__", beginQuotaRequest("official"));
   };
 
   const refreshStaleData = () => {
@@ -3252,24 +2954,19 @@
   const scheduleAutoRefresh = () => {
     clearTimeout(globalThis.__codexQuotaAutoRefreshTimer);
     globalThis.__codexQuotaAutoRefreshTimer = null;
-    if (document.visibilityState !== "visible") return;
+    if (localOnly || document.visibilityState !== "visible") return;
     const loaded = globalThis.__codexQuotaOfficialLoaded === true;
     if (!loaded) return;
     const {lastSuccessAt, nextAttemptAt, cooldownUntil} = quotaTiming();
     const fallbackNextAt = lastSuccessAt ? lastSuccessAt + adaptiveRefreshDelayMs() : 0;
     const networkNextAt = Math.max(nextAttemptAt || fallbackNextAt, cooldownUntil);
     const now = Date.now();
-    const timedCard = document.querySelector(`.${compactContentClass}[data-cq-layout="sidebar-v3"]`);
-    const ringNextAt = timedCard ? now + (60000 - (now % 60000)) : Infinity;
-    const nextAt = Math.min(networkNextAt || Infinity, ringNextAt);
-    if (!Number.isFinite(nextAt)) return;
+    if (!Number.isFinite(networkNextAt) || !networkNextAt) return;
     globalThis.__codexQuotaAutoRefreshTimer = setTimeout(() => {
       globalThis.__codexQuotaAutoRefreshTimer = null;
       if (document.visibilityState !== "visible") return;
-      const card = document.getElementById(officialHostId);
-      if (card) applyOfficialTime(card, globalThis.__codexQuotaOfficialPayload || nativeSnapshot);
       refreshStaleData();
-    }, Math.min(2147483647, Math.max(1000, nextAt - Date.now())));
+    }, Math.min(2147483647, Math.max(1000, networkNextAt - now)));
   };
 
   const installAutoRefresh = () => {
@@ -3278,6 +2975,7 @@
       window.removeEventListener("focus", previous);
       document.removeEventListener("visibilitychange", previous);
     }
+    if (localOnly) { scheduleAutoRefresh(); return; }
     const handler = () => {
       if (document.visibilityState !== "visible") {
         clearTimeout(globalThis.__codexQuotaAutoRefreshTimer);
@@ -3285,8 +2983,6 @@
         return;
       }
       armRequestTimeout("official");
-      const card = document.getElementById(officialHostId);
-      if (card) applyOfficialTime(card, globalThis.__codexQuotaOfficialPayload || nativeSnapshot);
       recordQuotaInteraction("official");
       refreshStaleData();
     };
@@ -3298,6 +2994,16 @@
     scheduleAutoRefresh();
   };
 
+  globalThis.__codexQuotaNetworkChanged = generation => {
+    if (disposed || !Number.isSafeInteger(generation) || generation <= (globalThis.__codexQuotaNetworkGeneration || 0)) return;
+    globalThis.__codexQuotaNetworkGeneration = generation;
+    if (localOnly || globalThis.__codexQuotaOfficialRetryReason !== "network") return;
+    globalThis.__codexQuotaOfficialCooldownUntil = 0;
+    globalThis.__codexQuotaOfficialNextAutoAttemptAt = Date.now();
+    syncQuotaRetry();
+    scheduleAutoRefresh();
+  };
+
   globalThis.__codexQuotaUpdateOfficial = (data, requestId) => {
     if (!acceptQuotaResponse("official", requestId)) return;
     const previousTurnPlan = globalThis.__codexQuotaOfficialPayload?.planName;
@@ -3306,6 +3012,15 @@
     globalThis.__codexQuotaOfficialNeedsData = false;
     globalThis.__codexQuotaOfficialLoaded = true;
     const now = Date.now();
+    if (Number.isSafeInteger(data?.networkGeneration)) {
+      if (data.retryReason === "network" && data.networkGeneration < (globalThis.__codexQuotaNetworkGeneration || 0)) {
+        globalThis.__codexQuotaOfficialCooldownUntil = 0;
+        globalThis.__codexQuotaOfficialNextAutoAttemptAt = now;
+        scheduleAutoRefresh();
+        return;
+      }
+      globalThis.__codexQuotaNetworkGeneration = Math.max(data.networkGeneration, globalThis.__codexQuotaNetworkGeneration || 0);
+    }
     if (data && !data.errorCode && !data.error && officialPresentation(data)) {
       globalThis.__codexQuotaAwaitingFreshSession = false;
       void checkAlerts("official", data);
@@ -3322,6 +3037,7 @@
       globalThis.__codexQuotaOfficialLastSuccessAt = now;
       globalThis.__codexQuotaOfficialNextAutoAttemptAt = now + adaptiveRefreshDelayMs(now);
       globalThis.__codexQuotaOfficialCooldownUntil = 0;
+      delete globalThis.__codexQuotaOfficialRetryReason;
     } else {
       globalThis.__codexQuotaOfficialErrorCode = data?.errorCode || "UNAVAILABLE";
       globalThis.__codexQuotaOfficialError = null;
@@ -3333,9 +3049,9 @@
       const deadline = Number.isFinite(retryAt) ? Math.max(now,retryAt) : now + retryMs;
       globalThis.__codexQuotaOfficialNextAutoAttemptAt = deadline;
       globalThis.__codexQuotaOfficialCooldownUntil = deadline;
+      globalThis.__codexQuotaOfficialRetryReason = data?.retryReason || (data?.errorCode === "RATE_LIMITED" ? "server" : null);
     }
-    const card = document.getElementById(officialHostId);
-    if (card) renderOfficial(card, globalThis.__codexQuotaOfficialPayload || nativeSnapshot, quotaErrorCode("official"));
+    syncQuotaRetry();
     if (awaitingSession && !globalThis.__codexQuotaAwaitingFreshSession) installLayout();
     scheduleAutoRefresh();
   };
@@ -3346,7 +3062,6 @@
   let anchors = null;
   let profileMenuWidth = 228;
   let quotaShell = null;
-  let nativeSnapshot = null;
   const clipsOverflow = value => /^(hidden|clip|scroll|auto)$/.test(value);
   const visibleRect = (node) => {
     if (!(node instanceof Element) || !node.isConnected || !node.getClientRects().length) return null;
@@ -3396,7 +3111,7 @@
         profileMenuWidth = menu.offsetWidth;
       }
     }
-    return {rail, avatar, stack, official, column: null};
+    return {rail, avatar, stack, profile, official, column: null};
   };
   const positionPopover = () => {
     const popup = quotaShell?.popup, trigger = quotaShell?.trigger;
@@ -3406,8 +3121,8 @@
     popup.style.maxWidth = "none";
     const cssWidth = parseFloat(getComputedStyle(popup).width);
     // Client rectangles include CSS zoom; fixed-position styles use unscaled CSS units.
-    const scale = popup.getBoundingClientRect().width/cssWidth;
-    const anchorScale = trigger.offsetWidth ? rect.width/trigger.offsetWidth : scale;
+    const scale = cssWidth && popup.getBoundingClientRect().width/cssWidth || 1;
+    const anchorScale = trigger.offsetWidth && rect.width/trigger.offsetWidth || scale;
     popup.style.maxWidth = Math.max(0,(innerWidth - 24)/scale) + "px";
     const width = popup.getBoundingClientRect().width;
     const bottom = Math.min(innerHeight - 12,rect.bottom);
@@ -3514,7 +3229,6 @@
     trigger.toggleAttribute("data-cq-replaced", state.open && !trigger.hasAttribute("data-cq-collapsed"));
     trigger.tabIndex = state.open && trigger.hasAttribute("data-cq-replaced") ? -1 : 0;
     collapse.firstElementChild.style.removeProperty("transform");
-    state.host.querySelectorAll(".cq-refresh").forEach(refreshMotion);
     positionPopover();
     syncReleaseUI();
   };
@@ -3529,7 +3243,8 @@
       finishPaneMotion();
       change();
     } else if (localLayout) {
-      const box=popup.getBoundingClientRect(), clip=verticalClip(popup), scale=box.width/parseFloat(getComputedStyle(popup).width);
+      const box=popup.getBoundingClientRect(), clip=verticalClip(popup), cssWidth=parseFloat(getComputedStyle(popup).width);
+      const scale=cssWidth && box.width/cssWidth || 1;
       presentationTop=box.top+clip.top*scale;
       presentation.height=box.height/scale-clip.top-clip.bottom;
     }
@@ -3545,7 +3260,8 @@
         positionPopover();
         return {box: popup.getBoundingClientRect(), content: (value ? panel : host).getBoundingClientRect()};
       });
-      const scale=rects[0].box.width/parseFloat(getComputedStyle(popup).width);
+      const cssWidth=parseFloat(getComputedStyle(popup).width);
+      const scale=cssWidth && rects[0].box.width/cssWidth || 1;
       const canvasTop=Math.min(...rects.map(rect=>rect.box.top),presentationTop ?? Infinity);
       const canvasBottom=Math.max(...rects.map(rect=>rect.box.bottom),presentationTop===undefined ? -Infinity : presentationTop+presentation.height*scale);
       popup.style.height = (canvasBottom-canvasTop)/scale + "px";
@@ -3593,7 +3309,6 @@
       node.inert = !active;
       if (active) node.removeAttribute("aria-hidden"); else node.setAttribute("aria-hidden", "true");
     }
-    host.querySelectorAll(".cq-refresh-icon").forEach(stopMotion);
     trigger.toggleAttribute("data-cq-replaced", !trigger.hasAttribute("data-cq-collapsed"));
     trigger.tabIndex = open ? -1 : 0;
     if (reducedMotion.matches || document.visibilityState !== "visible" || !visible(trigger)) { finishPaneMotion(); return; }
@@ -3691,20 +3406,29 @@
       popup.removeAttribute("data-cq-opening");
       animatePopover(true);
       const panel=document.getElementById("cq-local-usage"); if(panel)syncLocalRefresh(panel);
-      if (focusFromTrigger) [...popup.querySelectorAll("button:not(:disabled)")].find(button => button.getClientRects().length && !button.closest("[inert]"))?.focus({preventScroll: true});
+      if (focusFromTrigger) panel?.querySelector('[data-period][aria-pressed="true"]')?.focus({preventScroll: true});
       focusFromTrigger = false;
     };
-    const escape = (event) => {
+    const onPopupKey = (event) => {
       if (event.key === "Escape" && popup.matches(":popover-open")) {
-        escapeClose = true;
-        popup.hidePopover();
         event.preventDefault();
         event.stopPropagation();
+        const settings = popup.querySelector("#cq-settings");
+        if (settings && !settings.hidden && !settings.inert) settings.cqReturn();
+        else { escapeClose = true; popup.hidePopover(); }
+      } else if (event.key === "Tab" && popup.matches(":popover-open")) {
+        const targets = [...popup.querySelectorAll("button,input,select,textarea,a[href],summary,[tabindex]")]
+          .filter(node=>node.tabIndex>=0 && !node.disabled && !node.closest("[inert]") && node.getClientRects().length);
+        const endpoint = event.shiftKey ? targets[0] : targets.at(-1);
+        if (event.target === endpoint) {
+          event.preventDefault();
+          (event.shiftKey ? targets.at(-1) : targets[0]).focus();
+        }
       }
     };
     // No global keyboard tracking: only the active popover/trigger handles Escape.
-    popup.addEventListener("keydown", escape);
-    trigger.addEventListener("keydown", escape);
+    popup.addEventListener("keydown", onPopupKey);
+    trigger.addEventListener("keydown", onPopupKey);
     popup.addEventListener("beforetoggle", event => {
       const open = event.newState === "open";
       if (open) {
@@ -3723,39 +3447,30 @@
         openingPending = true;
         popup.toggleAttribute("data-cq-opening", !sharedPopover && !paneMotion && !reducedMotion.matches && document.visibilityState === "visible");
         const existing = popup.querySelector("#cq-local-usage");
-        if (!sharedPopover && !paneMotion) {
+        if (!paneMotion) {
           const settings=document.getElementById("cq-settings"), reference=settings?.querySelector(".cq-reference-pane");
           if(reference){reference.hidden=true;document.getElementById("cq-local-usage").append(reference);}
           settings?.remove();
           const panel=openLocalUsage(trigger); if(panel)panel.hidden=false;
         }
         if (existing) {
-          const today = localDate(new Date());
+          existing.cqCloseCalendar(false);
+          existing.cqSetIntervalEditor(false);
           const result = existing.querySelector(".cq-local-result");
-          if (existing.cqPeriod !== "today" || localDate(new Date(existing.cqAppliedInterval.intervalEnd)) !== today ||
-              result.dataset.loaded && result.dataset.today !== today) {
-            existing.cqSelectPeriod("today");
-            requestLocalUsage(existing, () => {
-              existing.cqSetIntervalEditor(false);
-              delete result.dataset.loaded;
-              const stamp = existing.querySelector(".cq-local-result-stamp");
-              stamp.textContent = "";
-              stamp.removeAttribute("title");
-            });
-          } else {
-            existing.cqCloseCalendar(false);
-            existing.cqSetIntervalEditor(false);
-          }
+          const stale = Date.now()-(existing.cqLastReadAt || 0) >= 30000 ||
+            localDate(new Date(existing.cqAppliedInterval.intervalEnd)) !== localDate(new Date());
+          if (!existing.hidden && existing.cqPeriod !== "custom" && stale && result.getAttribute("aria-busy") !== "true") requestLocalUsage(existing);
           existing.querySelector(".cq-local-body").scrollTop = 0;
         }
         positionPopover();
         queueMicrotask(startOpen);
       } else {
         openingPending = false;
+        clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
+        diagnosisRequest = null;
         popup.removeAttribute("data-cq-opening");
         animatePopover(false);
         hideRefreshMessage();
-        popup.querySelectorAll(".cq-refresh-icon").forEach(stopMotion);
         popup.querySelectorAll(".cq-local-refresh > svg,.cq-range-spinner").forEach(stopMotion);
         if (escapeClose) trigger.focus({preventScroll: true});
         escapeClose = false;
@@ -3766,7 +3481,6 @@
       startOpen();
       trigger.setAttribute("aria-expanded", String(popup.matches(":popover-open")));
       positionPopover();
-      popup.querySelectorAll(".cq-refresh").forEach(refreshMotion);
     });
     document.body.append(trigger,popup);
     quotaShell = {trigger,popup,collapse};
@@ -3776,23 +3490,21 @@
     const trigger=ensureShell(); anchors=findAnchors();
     const {popup}=quotaShell; trigger.hidden=!anchors;
     if(!anchors) {if(popup.matches(":popover-open"))popup.hidePopover();syncInlineAlert();return false;}
-    const {official,stack}=anchors, parent=official?.parentElement || stack;
+    const {official,stack,profile}=anchors, parent=official?.parentElement || stack;
     const next=official || parent.firstElementChild;
     if(trigger.parentElement!==parent || (official && trigger.nextElementSibling!==official)) parent.insertBefore(trigger,next);
-    const button=official || stack.querySelector('.sidebar-item button'), box=button.getBoundingClientRect();
+    const button=official || profile, box=button.getBoundingClientRect();
     const scale=button.offsetWidth ? box.width/button.offsetWidth : 1;
     trigger.style.width=box.width/scale+"px"; trigger.style.height=box.height/scale+"px";
     trigger.style.marginBottom="0";
     syncSurface();positionPopover();return true;
   };
-  const removeOfficialCard = () => { const card = document.getElementById(officialHostId); stopCardMotion(card); card?.remove(); };
   const renderLayout = () => {
     ensureStyle();mountShell();
     if (!globalThis.__codexQuotaOfficialLoaded) requestOfficialData();
   };
   const installLayout = () => {
     for (const element of [...motions.keys()]) if (!element.isConnected) stopMotion(element);
-    for (const button of refreshFeedbackTimers.keys()) if (!button.isConnected) clearRefreshFeedback(button);
     renderLayout();
   };
 
@@ -3805,18 +3517,14 @@
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaNetworkDiagnosis;
     finishMotion();
-    manualRefresh = null;
     clearQuotaRequest("official");
-    for (const button of refreshFeedbackTimers.keys()) clearRefreshFeedback(button);
     clearTimeout(globalThis.__codexQuotaAutoRefreshTimer);
     for (const kind of ["Official"]) {
-      for (const suffix of ["Payload", "ErrorCode", "Error", "UsageFingerprint", "LastSuccessAt", "NextAutoAttemptAt", "CooldownUntil", "NeedsData", "Loaded"]) {
+      for (const suffix of ["Payload", "ErrorCode", "Error", "UsageFingerprint", "LastSuccessAt", "NextAutoAttemptAt", "CooldownUntil", "RetryReason", "NeedsData", "Loaded"]) {
         delete globalThis[`__codexQuota${kind}${suffix}`];
       }
     }
     removeNotice();
-    nativeSnapshot = null;
-    removeOfficialCard();
     const popup = document.getElementById("codex-quota-popover");
     if (popup?.matches(":popover-open")) popup.hidePopover();
     document.getElementById("cq-settings")?.remove();
@@ -3831,13 +3539,22 @@
   };
   globalThis.__codexQuotaSettingsCleanup?.();
   const settingsChanged = (event) => {
-    if (event.key === settingsKey) {
+    if (event.key === settingsKey || event.key === null) {
       preferences = readSettings();
       installLayout();
+      renderTurns();
+      scheduleTurnScan(0);
+      syncLocalClock();
       document.querySelectorAll('#cq-settings input[type="checkbox"]').forEach(input => {
         input.checked = preferences[input.name];
       });
-      const panel=document.getElementById("cq-settings");if(panel)animateLocalLayout(panel,()=>panel.cqSyncOptions());
+      const panel=document.getElementById("cq-settings");
+      if (panel) {
+        const thresholds=panel.querySelector('input[name="thresholds"]');
+        thresholds.value=preferences.thresholds;
+        thresholds.setCustomValidity("");
+        animateLocalLayout(panel,()=>panel.cqSyncOptions());
+      }
     }
   };
   window.addEventListener("storage", settingsChanged);
@@ -3945,7 +3662,8 @@
   const conversationName = words("本对话累计用量", "Conversation usage total");
   const conversationLabel = words("累计用量", "Total usage");
   const turnSelector = `${turnKeySelector} .text-size-chat.text-secondary > button`;
-  const turnDescription = words('本机额度估算，非官方实际扣量', 'Local quota estimate, not actual account usage');
+  const turnDescription = localOnly ? words("本机记录，金额为 API 等值估算","Local records with estimated API equivalents") :
+    words("按本机用量估算周额度","Weekly quota estimate based on local usage");
   const turnButtons = () => {
     const candidates = [...document.querySelectorAll(turnSelector)];
     if (turnTextObserver && (candidates.length !== turnTextTargets?.length || candidates.some((button,index) => button !== turnTextTargets[index]))) {
@@ -3954,11 +3672,14 @@
       if (conversationTitle) turnTextObserver.observe(conversationTitle,{childList:true,characterData:true,subtree:true});
       turnTextTargets = candidates;
     }
+    const seen = new Set();
     return candidates.filter(button => {
       const id = button.closest('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key');
-      if (!/^[a-zA-Z0-9-]{1,80}$/.test(id || '') || !/^(?:(?:用时|worked\s+for|worked)\s*\d|上\s*\d[\d,，]*\s*条消息(?:\s|$)|\d[\d,]*\s+previous\s+messages?(?:\s|$))/i.test(button.textContent.trim())) return false;
+      if (seen.has(id) || !/^[a-zA-Z0-9-]{1,80}$/.test(id || '') || !/^(?:(?:用时|worked\s+for|worked)\s*\d|上\s*\d[\d,，]*\s*条消息(?:\s|$)|\d[\d,]*\s+previous\s+messages?(?:\s|$))/i.test(button.textContent.trim())) return false;
       const rect = button.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0 && rect.bottom >= -300 && rect.top <= innerHeight + 300;
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom < -300 || rect.top > innerHeight + 300) return false;
+      seen.add(id);
+      return true;
     }).slice(0, 50);
   };
   const turnPlan = () => {
@@ -4020,22 +3741,39 @@
   const turnStyleProperties = ['fontFamily','fontSize','fontWeight','fontStyle','lineHeight','letterSpacing','fontVariantNumeric','fontFeatureSettings','fontVariationSettings','color'];
   const turnLabel = (button, item, native) => {
     let label = button.nextElementSibling;
-    if (!label?.classList.contains('cq-turn-usage')) {
-      label = document.createElement('span');
+    const chooseReference = item?.chooseReference && !item?.display?.[preferences.turnUnit];
+    const labelTag = chooseReference ? 'button' : 'span';
+    const existing = label?.classList.contains('cq-turn-usage');
+    if (!existing || label.localName !== labelTag) {
+      if (existing) label.remove();
+      label = document.createElement(labelTag);
       label.className = 'cq-turn-usage';
       Object.assign(label.style,{display:'inline-flex',marginLeft:'8px',maxWidth:'100%'});
+      if (chooseReference) {
+        label.type = 'button';
+        Object.assign(label.style,{padding:'0',border:'0',background:'transparent',textDecoration:'underline',cursor:'pointer'});
+        label.onclick = () => {
+          const popup = document.getElementById('codex-quota-popover');
+          if (!popup) return;
+          if (!popup.matches(':popover-open')) popup.showPopover();
+          requestAnimationFrame(() => {
+            const opener = popup.querySelector('#cq-local-usage .cq-settings-button');
+            if (opener && popup.matches(':popover-open')) openSettings(opener, ':scope > summary');
+          });
+        };
+      }
       button.after(label);
     }
     if (label.style.verticalAlign !== native.verticalAlign) label.style.verticalAlign = native.verticalAlign;
     for (const property of turnStyleProperties) if (label.style[property] !== native[property]) label.style[property] = native[property];
-    const text = item?.text || words('估算中', 'Estimating');
+    const text = item?.display?.[preferences.turnUnit] || item?.text || words('估算中', 'Estimating');
     if (label.textContent !== text) label.textContent = text;
-    const title = item?.title || turnDescription, accessible = `${turnDescription}，${text}`;
+    const title = item?.title || turnDescription, accessible = turnDescription + words('，', ', ') + text;
     if (label.title !== title) label.title = title;
     if (label.getAttribute('aria-label') !== accessible) label.setAttribute('aria-label', accessible);
   };
   const renderTurns = () => {
-    const buttons = turnButtons();
+    const buttons = preferences.turnBadges ? turnButtons() : [];
     const styles = buttons.map(button => {
       const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
       let text = walker.nextNode();
@@ -4052,11 +3790,22 @@
     });
     buttons.forEach((button,index) => {
       const id = button.closest('[data-content-search-turn-key]').getAttribute('data-content-search-turn-key');
-      turnLabel(button, turnRows.get(id), styles[index]);
+      const row = turnRows.get(id);
+      if (row) {
+        turnRows.delete(id);
+        turnRows.set(id, row);
+      }
+      turnLabel(button, row, styles[index]);
     });
-    return [...new Set(buttons.map(button => button.closest('[data-content-search-turn-key]').getAttribute('data-content-search-turn-key')))];
+    while (turnRows.size > 100) turnRows.delete(turnRows.keys().next().value);
+    return buttons.map(button => button.closest('[data-content-search-turn-key]').getAttribute('data-content-search-turn-key'));
   };
   const turnUnavailable = () => ({text:words('估算暂不可用','Estimate unavailable'),title:turnDescription});
+  const storeUnavailableTurn = id => {
+    // A missing record may still be flushing. Retry once while the turn remains visible.
+    const retryAt = turnRows.get(id)?.unavailable ? Infinity : Date.now() + 30000;
+    turnRows.set(id,{...turnUnavailable(),unavailable:true,retryAt});
+  };
   const showConversationUnavailable = () => {
     setConversationSummary();
     conversationOutput.textContent=words("本对话用量暂不可用","Conversation usage unavailable");
@@ -4125,9 +3874,13 @@
     if (conversationRead && !conversationCurrent(conversationRead)) {
       resetConversationUsage();
     }
+    const now = Date.now();
+    const next = Math.min(...ids.map(id=>turnRows.get(id)?.retryAt ?? Infinity).filter(at=>at>now));
+    clearTimeout(turnRefreshTimer);
+    if (Number.isFinite(next)) turnRefreshTimer = setTimeout(()=>scheduleTurnScan(0),next-now);
     if (!scope || turnPending) return;
     const conversation=conversationRead?.queued ? conversationRead : null;
-    const needed = conversation ? [] : ids.filter(id => !turnRows.has(id));
+    const needed = conversation ? [] : ids.filter(id => !turnRows.has(id) || turnRows.get(id).retryAt <= now);
     if (!conversation && !needed.length) return;
     if (conversation) conversation.queued=false;
     const requestId = `${requestEpoch}-turn-${++turnSequence}`;
@@ -4135,12 +3888,12 @@
     turnPending = {requestId,scope,plan,generation,ids:needed,conversation};
     globalThis.__codexQuotaTurnUsageQuery = conversation ? {conversationTurnIds:[...conversation.anchors.keys()],referencePlan:plan}
       : {turnIds:needed,referencePlan:plan};
-    console.info('__codexQuotaTurnUsageRequest__', requestId);
+    console.info('__codexQuotaTurnUsageRequest__', requestId, JSON.stringify(globalThis.__codexQuotaTurnUsageQuery));
     clearTimeout(turnRequestTimer);
     turnRequestTimer = setTimeout(() => {
       if (turnPending?.requestId !== requestId) return;
       if (conversation) showConversationUsage(conversation,null);
-      for (const id of needed) turnRows.set(id, turnUnavailable());
+      for (const id of needed) storeUnavailableTurn(id);
       turnPending = null;
       delete globalThis.__codexQuotaTurnUsageQuery;
       renderTurns();
@@ -4172,37 +3925,43 @@
       return;
     }
     const rows = Array.isArray(payload?.turns) ? payload.turns : [];
-    let running = false;
     for (const id of pending.ids) {
       const matches = rows.filter(row => row?.turnId === id);
       const row = matches.length === 1 ? matches[0] : null;
+      const retryAt = row?.status === 'running' ? Date.now() + 10000 : Infinity;
       if (!row || !['complete','running','unavailable'].includes(row.status) || !validLocalModels(row.models) ||
           !Number.isSafeInteger(row.eventCount) || row.eventCount < 0 || typeof row.partial !== 'boolean' || !validLocalIssues(row.issues) ||
           row.status === 'unavailable' || !row.eventCount) {
-        turnRows.set(id, row?.status === 'running' ? {text:words('估算中','Estimating'),title:turnDescription} : turnUnavailable());
-        if (row?.status === 'running') running = true;
+        if (row?.status === 'running') turnRows.set(id,{text:words('估算中','Estimating'),title:turnDescription,retryAt});
+        else storeUnavailableTurn(id);
+        continue;
+      }
+      const tokens = row.models.reduce((sum,model)=>sum+model.totalTokens,0);
+      const prices = row.models.map(apiEquivalent).filter(Boolean);
+      const [low,high] = prices.reduce(([low,high],price)=>[low+price[0],high+price[1]],[0,0]);
+      const api = prices.length ? moneyText(low)+(high>low ? " – "+moneyText(high) : "") : "";
+      const tokenText = `${compactLocalTokens(tokens).text} token`;
+      const partialApi = row.partial || prices.length!==row.models.length || row.models.some(model=>model.cacheWriteKnown===false);
+      const running = row.status === 'running';
+      const localSuffix = running ? words(" · 进行中"," · In progress") : partialApi ? words(" · 部分"," · Partial") : "";
+      const display = {tokens:tokenText+(running ? localSuffix : row.partial ? words(" · 部分"," · Partial") : ""),
+        api:api ? api+localSuffix : words("API 等值不可用","API equivalent unavailable")};
+      if (localOnly) {
+        turnRows.set(id,{text:[tokenText,api].filter(Boolean).join(" · ")+localSuffix,display,title:turnDescription,retryAt});
         continue;
       }
       const estimate = localQuotaEstimate(row.models, baselines, apiBaselines);
       if (!estimate.range) {
-        turnRows.set(id, {text:words('估算缺少基准','Estimate needs reference'),title:turnDescription});
+        turnRows.set(id, {text:words('估算缺少基准','Estimate needs reference'),display,title:turnDescription,retryAt,
+          chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro'});
       } else {
         const partial = row.partial || estimate.partial || !estimate.api && !estimate.exemptOnly;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
         const text = `${estimate.proxy ? words('间接估算','Proxy est.') : words('估算','Est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
-        turnRows.set(id, {text,title:`${turnDescription}${estimate.proxy ? words('；按已有模型的周 API 等值间接推算','; approximated from weekly API equivalents of established models') : ''}${estimate.exempt ? words('；自动审核不占周额度','; automatic review uses no weekly quota') : ''}${partial ? words('；部分记录或参考缺失','; incomplete records or reference') : ''}`});
+        turnRows.set(id, {text,display,retryAt,title:`${turnDescription}${estimate.proxy ? words('；按已有模型的周 API 等值间接推算','; approximated from weekly API equivalents of established models') : ''}${estimate.exempt ? words('；自动审核不占周额度','; automatic review uses no weekly quota') : ''}${partial ? words('；部分记录或参考缺失','; incomplete records or reference') : ''}`});
       }
-      if (row.status === 'running') running = true;
     }
-    while (turnRows.size > 100) turnRows.delete(turnRows.keys().next().value);
     renderTurns();
-    if (running) {
-      clearTimeout(turnRefreshTimer);
-      turnRefreshTimer = setTimeout(() => {
-        for (const row of rows) if (row.status === 'running') turnRows.delete(row.turnId);
-        scheduleTurnScan(0);
-      }, 10000);
-    }
     scheduleTurnScan();
   };
   const installTurnUsage = () => {
@@ -4243,13 +4002,19 @@
     turnThemeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['class','style','data-theme','data-color-theme']});
     turnThemeObserver.observe(document.body,{attributes:true,attributeFilter:['class','data-theme','data-color-theme']});
     const onTurnEnvironmentChange = () => scheduleTurnScan();
-    document.addEventListener('scroll', onTurnEnvironmentChange, true);
+    const turnColorScheme = matchMedia('(prefers-color-scheme: dark)');
+    const onTurnScroll = event => {
+      if (event.target === document || turnTextTargets.some(button=>event.target.contains?.(button))) scheduleTurnScan();
+    };
+    turnColorScheme.addEventListener('change', onTurnEnvironmentChange);
+    document.addEventListener('scroll', onTurnScroll, true);
     window.addEventListener('resize', onTurnEnvironmentChange);
     document.addEventListener('visibilitychange', onTurnEnvironmentChange);
     globalThis.__codexQuotaTurnUsageCleanup = () => {
       turnInstalled = false;
       turnObserver.disconnect(); turnTextObserver.disconnect(); turnTextTargets = []; turnThemeObserver.disconnect();
-      document.removeEventListener('scroll', onTurnEnvironmentChange, true);
+      turnColorScheme.removeEventListener('change', onTurnEnvironmentChange);
+      document.removeEventListener('scroll', onTurnScroll, true);
       window.removeEventListener('resize', onTurnEnvironmentChange);
       document.removeEventListener('visibilitychange', onTurnEnvironmentChange);
       clearTimeout(turnScanTimer); clearTimeout(turnRequestTimer); clearTimeout(turnRefreshTimer);

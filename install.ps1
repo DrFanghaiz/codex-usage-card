@@ -1,14 +1,16 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Download')]
 param(
   [string]$SkillRoot,
   [string]$InstallRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexUsageCard'),
-  [switch]$SkipTaskRegistration
+  [switch]$SkipTaskRegistration,
+  [Parameter(ParameterSetName='Download')][uri]$Proxy,
+  [Parameter(ParameterSetName='Offline',Mandatory=$true)][string]$ArchivePath
 )
 
 $ErrorActionPreference = 'Stop'
-$releaseTag = 'v3.2.5'
+$releaseTag = 'v3.2.6'
 $archiveName = 'codex-usage-card.skill.zip'
-$expectedSha256 = 'DA572E88506F27A8E960455CA32A1AA136174DCB68122C397BEC84CFAFF69E11'
+$expectedSha256 = '5E7F2B49C8FAF65D693EE2AEA165075E6F8921B9B0034E49904FDE0CFFF3EAB4'
 $archiveUrl = 'https://github.com/DrFanghaiz/codex-usage-card/releases/download/{0}/{1}' -f $releaseTag, $archiveName
 
 if ($env:OS -ne 'Windows_NT') {
@@ -28,8 +30,24 @@ if ([String]::IsNullOrWhiteSpace($SkillRoot)) {
 
 $SkillRoot = [IO.Path]::GetFullPath($SkillRoot)
 $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+if (-not $SkipTaskRegistration -and -not $PSBoundParameters.ContainsKey('InstallRoot')) {
+  $installedTask = Get-ScheduledTask -TaskPath '\' -TaskName 'Codex Usage Card' -ErrorAction SilentlyContinue
+  if ($installedTask) {
+    if ($installedTask.Actions.Count -ne 1) { throw 'Unexpected task actions. Specify the current -InstallRoot explicitly.' }
+    $action = $installedTask.Actions[0]
+    if (-not [IO.Path]::IsPathRooted($action.Execute) -or -not [IO.Path]::IsPathRooted($action.WorkingDirectory) -or
+        -not [string]::IsNullOrWhiteSpace($action.Arguments)) { throw 'Unexpected Helper task. Specify the current -InstallRoot explicitly.' }
+    $helper = [IO.Path]::GetFullPath($action.Execute)
+    $runtime = Split-Path -Parent $helper
+    if ((Split-Path -Leaf $runtime) -ine 'native-patch' -or (Split-Path -Leaf $helper) -ine 'CodexNativeQuotaPatch.next.exe' -or
+        $runtime -ine [IO.Path]::GetFullPath($action.WorkingDirectory) -or -not [IO.File]::Exists($helper)) {
+      throw 'Unexpected Helper task. Specify the current -InstallRoot explicitly.'
+    }
+    $InstallRoot = Split-Path -Parent $runtime
+  }
+}
 $stagingRoot = Join-Path ([IO.Path]::GetTempPath()) ('codex-usage-card-' + [Guid]::NewGuid().ToString('N'))
-$archivePath = Join-Path $stagingRoot $archiveName
+$stagedArchive = Join-Path $stagingRoot $archiveName
 $extractRoot = Join-Path $stagingRoot 'expanded'
 $backupRoot = Join-Path $SkillRoot ('backups\' + [Guid]::NewGuid().ToString('N'))
 $filesChanged = $false
@@ -49,14 +67,27 @@ $relativeFiles = @(
 
 try {
   New-Item -ItemType Directory -Path $stagingRoot -Force | Out-Null
-  Invoke-WebRequest -UseBasicParsing -Uri $archiveUrl -OutFile $archivePath
+  if ($PSCmdlet.ParameterSetName -eq 'Offline') {
+    if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { throw 'Offline release archive was not found.' }
+    Copy-Item -LiteralPath $ArchivePath -Destination $stagedArchive
+  } else {
+    $download = @{Uri=$archiveUrl; OutFile=$stagedArchive; UseBasicParsing=$true; TimeoutSec=30}
+    if ($Proxy) { $download.Proxy = $Proxy }
+    for ($attempt=1; $attempt -le 3; $attempt++) {
+      try { Invoke-WebRequest @download; break }
+      catch [Net.WebException], [Net.Http.HttpRequestException] {
+        if ($attempt -eq 3) { throw }
+        Start-Sleep -Milliseconds (500*$attempt)
+      }
+    }
+  }
 
-  $actualSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+  $actualSha256 = (Get-FileHash -LiteralPath $stagedArchive -Algorithm SHA256).Hash
   if (-not [String]::Equals($actualSha256, $expectedSha256, [StringComparison]::OrdinalIgnoreCase)) {
     throw ('Release archive hash mismatch. Expected {0}, received {1}.' -f $expectedSha256, $actualSha256)
   }
 
-  Expand-Archive -LiteralPath $archivePath -DestinationPath $extractRoot
+  Expand-Archive -LiteralPath $stagedArchive -DestinationPath $extractRoot
   $sourceRoot = Join-Path $extractRoot 'codex-usage-card'
   foreach ($relativePath in $relativeFiles) {
     $sourcePath = Join-Path $sourceRoot $relativePath
@@ -86,6 +117,15 @@ try {
     -InstallRoot $InstallRoot `
     -SkipTaskRegistration:$SkipTaskRegistration
   $installed = $true
+  $backupModule = Join-Path $sourceRoot 'scripts\official_shortcuts.ps1'
+  if ([IO.File]::ReadAllText($backupModule) -match '(?m)^function Limit-CodexBackups\s*\{') {
+    . $backupModule
+    try {
+      if ([IO.Directory]::Exists($backupRoot)) { [IO.File]::WriteAllText((Join-Path $backupRoot '.complete'), '') }
+      Limit-CodexBackups -InstallRoot $SkillRoot
+    }
+    catch { Write-Warning ('Older skill backups retained. ' + $_.Exception.Message) }
+  }
 
   if ($legacySkillRoot -and (Test-Path -LiteralPath $legacySkillRoot -PathType Container)) {
     $legacyManifest = Join-Path $legacySkillRoot 'SKILL.md'

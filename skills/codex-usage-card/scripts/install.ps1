@@ -50,11 +50,16 @@ $stopExactProcesses = {
     [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $Path, [StringComparison]::OrdinalIgnoreCase)
   })
   foreach ($process in $matchingProcesses) {
-    $nativeProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop
+    try { $nativeProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop }
+    catch {
+      if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { continue }
+      throw
+    }
     try {
-      # Keep the opened handle and reject PID reuse; CIM creation times have microsecond precision.
+      if ($nativeProcess.HasExited) { continue }
+      # Keep the opened handle and allow 1 ms of variation between the two clocks.
       if ($nativeProcess.Handle -eq [IntPtr]::Zero -or -not $process.CreationDate -or
-          [Math]::Abs($nativeProcess.StartTime.ToUniversalTime().Ticks - ([DateTime]$process.CreationDate).ToUniversalTime().Ticks) -ge 10 -or
+          [Math]::Abs($nativeProcess.StartTime.ToUniversalTime().Ticks - ([DateTime]$process.CreationDate).ToUniversalTime().Ticks) -ge 10000 -or
           -not [String]::Equals([IO.Path]::GetFullPath($nativeProcess.MainModule.FileName), $Path, [StringComparison]::OrdinalIgnoreCase)) {
         throw ('Helper process identity changed before stopping: {0}' -f $process.ProcessId)
       }
@@ -62,6 +67,8 @@ $stopExactProcesses = {
       if (-not $nativeProcess.WaitForExit(5000)) {
         throw ('Helper process did not exit: {0}' -f $nativeProcess.Id)
       }
+    } catch {
+      if (-not $nativeProcess.HasExited) { throw }
     } finally {
       $nativeProcess.Dispose()
     }
@@ -190,6 +197,14 @@ try {
   }
 
   if ($SkipTaskRegistration) {
+    . (Join-Path $PSScriptRoot 'official_shortcuts.ps1')
+    if (Get-Command Limit-CodexBackups -ErrorAction SilentlyContinue) {
+      try {
+        [IO.File]::WriteAllText((Join-Path $backupDirectory '.complete'), '')
+        Limit-CodexBackups -InstallRoot $InstallRoot
+      }
+      catch { Write-Warning ('Older backups retained. ' + $_.Exception.Message) }
+    }
     [pscustomobject]@{
       Installed = $true
       InstallRoot = $InstallRoot
@@ -202,6 +217,8 @@ try {
   if ($officialShortcutTransaction.Status -in @('NotFound', 'PackageNotFound')) {
     Write-Warning ('Official shortcut arguments were not configured ({0}). Existing native package shortcuts are required; virtual Start menu entries cannot store these arguments.' -f $officialShortcutTransaction.Status)
   }
+  $maintenanceMutex.ReleaseMutex()
+  $maintenanceLocked = $false
 
   $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
   $action = New-ScheduledTaskAction -Execute $executable -WorkingDirectory $installDirectory
@@ -228,7 +245,6 @@ try {
     -Force | Out-Null
 
   Start-ScheduledTask -TaskPath '\' -TaskName $TaskName
-  Start-Sleep -Milliseconds 750
 
   $task = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction Stop
   if ($task.Actions.Count -ne 1) {
@@ -238,19 +254,28 @@ try {
   if (-not (& $taskActionMatches $task $executable)) {
     throw ('Registered task action is incorrect: {0}' -f $actualExecutable)
   }
-  $running = @(Get-CimInstance Win32_Process | Where-Object {
-    $_.ExecutablePath -and
-    $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch")\s*\z' -and
-    [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $executable, [StringComparison]::OrdinalIgnoreCase)
-  })
+  $startupClock = [Diagnostics.Stopwatch]::StartNew()
+  do {
+    $running = @(Get-CimInstance Win32_Process | Where-Object {
+      $_.ExecutablePath -and
+      $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch")\s*\z' -and
+      [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $executable, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($running.Count -ne 0 -or $startupClock.ElapsedMilliseconds -ge 5000) { break }
+    Start-Sleep -Milliseconds 150
+  } while ($true)
   if ($running.Count -ne 1) {
     throw ('Expected one helper process, found {0}.' -f $running.Count)
   }
   $helperProcess = Get-Process -Id $running[0].ProcessId
-  $windowHandle = $helperProcess.MainWindowHandle
-  $startupPromptVisible = $windowHandle -ne 0 -and $helperProcess.MainWindowTitle -cmatch '\A\u52a0\u8f7d Codex \u989d\u5ea6\u5361\z'
-  if ($windowHandle -ne 0 -and -not $startupPromptVisible) {
-    throw 'The helper unexpectedly created a window.'
+  try {
+    $windowHandle = $helperProcess.MainWindowHandle
+    $startupPromptVisible = $windowHandle -ne 0 -and $helperProcess.MainWindowTitle -cmatch '\A\u52a0\u8f7d Codex \u989d\u5ea6\u5361\z'
+    if ($windowHandle -ne 0 -and -not $startupPromptVisible) {
+      throw 'The helper unexpectedly created a window.'
+    }
+  } finally {
+    $helperProcess.Dispose()
   }
   $diagnosis = & (Join-Path $PSScriptRoot 'doctor.ps1') -TaskName $TaskName -InstallRoot $InstallRoot
   if ($legacyTask) {
@@ -316,6 +341,10 @@ try {
         Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
       }
     }
+    if ($maintenanceLocked) {
+      $maintenanceMutex.ReleaseMutex()
+      $maintenanceLocked = $false
+    }
     if ($processesStopped -and $existingTask -and $existingTask.State -eq 'Running') {
       Start-ScheduledTask -TaskPath '\' -TaskName $TaskName
     }
@@ -340,6 +369,14 @@ try {
 } finally {
   if ($maintenanceLocked) { $maintenanceMutex.ReleaseMutex() }
   if ($maintenanceMutex) { $maintenanceMutex.Dispose() }
+}
+
+if (Get-Command Limit-CodexBackups -ErrorAction SilentlyContinue) {
+  try {
+    [IO.File]::WriteAllText((Join-Path $backupDirectory '.complete'), '')
+    Limit-CodexBackups -InstallRoot $InstallRoot
+  }
+  catch { Write-Warning ('Older backups retained. ' + $_.Exception.Message) }
 }
 
 [pscustomobject]@{

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 
 import websocket
 
-from codex_quota.page_injector import PageInjectionError, NATIVE_QUOTA_SCRIPT, _evaluate, _send_command, _patch_connection, card_present
+from codex_quota.page_injector import PageInjectionError, _evaluate, _send_command, _patch_connection, card_present, load_native_quota_script
 
 
 class PageTransportTests(unittest.TestCase):
@@ -86,7 +86,7 @@ for (const [kind, hidden, expected] of [
 
     def test_install_accepts_mounted_official_entry_without_statsig(self):
         def evaluate(_connection, expression, _command_id):
-            if expression == NATIVE_QUOTA_SCRIPT:
+            if expression == load_native_quota_script():
                 return True
             script = r"""
 const expression = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
