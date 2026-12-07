@@ -8,7 +8,7 @@ const helper = await readFile(resolve(root, "native-patch/CodexNativeQuotaPatch.
 const installer = await readFile(resolve(root, "install.ps1"), "utf8");
 const readme = await readFile(resolve(root, "README.md"), "utf8");
 
-const product = helper.match(/private const string ProductVersion = "(\d+\.\d+\.\d+)";/)?.[1];
+const product = helper.match(/\bconst string ProductVersion = "(\d+\.\d+\.\d+)";/)?.[1];
 const releaseTag = installer.match(/\$releaseTag = 'v(\d+\.\d+\.\d+)'/)?.[1];
 const expectedSha = installer.match(/\$expectedSha256 = '([0-9A-F]{64})'/)?.[1];
 const readmeInstall = readme.match(

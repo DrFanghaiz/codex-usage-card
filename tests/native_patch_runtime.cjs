@@ -178,7 +178,39 @@ test('today and week produce one exact local-time range and refresh advances onl
  }finally{await close(page);}
 });
 
-test('reopening starts on today after a different range or an unfinished date edit',async()=>{
+test('local-only pages show the interval and turn tokens and keep account requests disabled',async()=>{
+ const page=await pageFor(null);try{
+  await page.evaluate(()=>{
+   __codexQuotaResetSession();
+   __codexQuotaMode='local';
+   __codexQuotaSessionScope='synthetic-guest';
+   globalThis.modeRequests=[];
+   const info=console.info;
+   console.info=(...args)=>{modeRequests.push(args);info(...args);};
+  });
+  await page.evaluate(source);
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const payload=localUsagePayload(range,{reference:null});
+  await updateLocalUsage(page,payload,id);
+  assert.equal(await page.locator('#cq-local-title').innerText(),'仅本机统计');
+  assert.equal(await page.locator('.cq-local-recent-account').count(),0);
+  assert.match(await page.locator('.cq-local-cost').innerText(),/\$/);
+  await page.evaluate(()=>{
+   window.dispatchEvent(new Event('focus'));
+   document.querySelector('#chat').innerHTML='<div data-content-search-turn-key="local-turn"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>';
+  });
+  await page.waitForFunction(()=>modeRequests.some(args=>args[0]==='__codexQuotaTurnUsageRequest__'));
+  await page.evaluate(models=>{
+   const [,id]=modeRequests.find(args=>args[0]==='__codexQuotaTurnUsageRequest__');
+   __codexQuotaUpdateTurnUsage({turns:[{turnId:'local-turn',models,eventCount:1,partial:false,issues:[],status:'complete'}]},id);
+  },payload.models);
+  assert.match(await page.locator('.cq-turn-usage').innerText(),/token.*\$/);
+  assert.equal(await page.evaluate(()=>modeRequests.filter(args=>args[0]==='__codexQuotaOfficialRequest__').length),0);
+ }finally{await close(page);}
+});
+
+test('reopening retains the applied period, refreshes stale data and discards unfinished edits',async()=>{
  const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
   await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
   await showLocalUsage(page);const first=await localUsageRequest(page);
@@ -186,26 +218,39 @@ test('reopening starts on today after a different range or an unfinished date ed
   await page.locator('[data-period=week]').click();const week=await localUsageRequest(page);
   await updateLocalUsage(page,localUsagePayload(week.range),week.id);
   assert.equal(await page.locator('.cq-local-daily').isVisible(),true);
+  assert.equal(await page.locator('.cq-local-chart-legend').isVisible(),true);
   await collapse(page);await open(page);
-  const today=await localUsageRequest(page);
-  assert.notEqual(today.id,week.id);
-  assert.equal(today.range.intervalStart,first.range.intervalStart);
-  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'today');
-  assert.equal(await page.locator('.cq-local-daily').count(),0);
+  assert.equal((await localUsageRequest(page)).id,week.id);
+  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'week');
+  await collapse(page);
+  await page.clock.fastForward(31000);
+  await open(page);
+  const refreshed=await localUsageRequest(page);
+  assert.notEqual(refreshed.id,week.id);
+  assert.equal(refreshed.range.intervalStart,week.range.intervalStart);
+  assert.equal(await page.locator('.cq-local-daily').isVisible(),true);
   await updateLocalUsage(page,localUsagePayload(week.range),week.id);
   assert.equal(await page.locator('.cq-local-result').getAttribute('aria-busy'),'true');
-  await updateLocalUsage(page,localUsagePayload(today.range),today.id);
+  await updateLocalUsage(page,localUsagePayload(refreshed.range),refreshed.id);
   await page.locator('[data-period=custom]').click();
   await page.locator('[data-date-field=intervalEnd]').click();
   await collapse(page);await open(page);
   assert.equal(await page.locator('.cq-interval-controls').isVisible(),false);
   assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);
-  assert.equal((await localUsageRequest(page)).id,today.id);
-  const custom=await applyCustom(page);
+  assert.equal((await localUsageRequest(page)).id,refreshed.id);
+  const custom=await applyCustom(page,'2026-10-01 9:30','2026-10-14 9:30:5');
+  assert.equal(custom.range.intervalStart,'2026-10-01T01:30:00.000Z');
+  assert.equal(custom.range.intervalEnd,'2026-10-14T01:30:05.000Z');
   await updateLocalUsage(page,localUsagePayload(custom.range),custom.id);
   await collapse(page);await open(page);
-  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'today');
-  assert.equal((await localUsageRequest(page)).range.intervalStart,first.range.intervalStart);
+  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'custom');
+  assert.equal((await localUsageRequest(page)).id,custom.id);
+  await page.locator('.cq-settings-button').click();
+  await page.keyboard.press('Escape');await settle(page);
+  assert.equal(await page.locator('#cq-settings').count(),0);
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),true);
+  await page.keyboard.press('Escape');await settle(page);
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),false);
  }finally{await close(page);}
 });
 
@@ -476,6 +521,42 @@ test('daily selection and keyboard navigation do not replace whole-range totals 
  }finally{await close(page);}
 });
 
+test('daily models and report downloads use the applied interval data without another query',async()=>{
+ const page=await pageFor();try{
+  const {range,id}=await customDailyRange(page);
+  const payload=dailyChartPayload(range);
+  payload.interval.local.models[0].sessionBody='private fixture';
+  await updateLocalUsage(page,payload,id);
+  await page.locator('.cq-local-chart-nav button').first().click();
+  await page.locator('.cq-local-day[data-date="2026-10-01"]').click();
+  const dailyModels=page.locator('.cq-local-day-models');
+  await dailyModels.locator('summary').click();
+  assert.match(await dailyModels.innerText(),/GPT-6\.1-sol[\s\S]*缓存[\s\S]*API 等值/);
+  await page.locator('.cq-local-highlights').click();
+  const reports=page.locator('.cq-local-reports');
+  await reports.locator('summary').click();
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText(text){globalThis.copiedUsage=text;return Promise.resolve();}
+  }}));
+  await reports.getByRole('button',{name:'复制摘要'}).click();
+  assert.match(await page.evaluate(()=>copiedUsage),/Token: 3,300,000/);
+  const downloads={};
+  for(const format of ['JSON','CSV']){
+    const pending=page.waitForEvent('download');
+    await reports.getByRole('button',{name:format,exact:true}).click();
+    const file=await pending;
+    downloads[format]=readFileSync(await file.path(),'utf8');
+    assert.doesNotMatch(downloads[format],/private fixture|sessionBody/);
+  }
+  const report=JSON.parse(downloads.JSON);
+  assert.equal(report.intervalStart,range.intervalStart);
+  assert.equal(report.models[0].totalTokens,3300000);
+  assert.deepEqual(report.daily.map(day=>day.date),['2026-10-01','2026-10-02','2026-10-04']);
+  assert.match(downloads.CSV,/"2026-10-01","gpt-6\.1-sol"/);
+  assert.equal((await localUsageRequest(page)).id,id);
+ }finally{await close(page);}
+});
+
 test('composition and model folds preserve precise quantities and semantic shares without duplicate primary values',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
@@ -600,6 +681,39 @@ test('API equivalent retains cache-read/write ranges, rejects inconsistent count
   await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteInputTokens:1500000}]}),id);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
   await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,model:'unknown-model'}]}),id);assert.match(await page.locator('.cq-local-cost').innerText(),/未计价/);assert.equal(await page.locator('.cq-local-models .cq-local-excluded').count(),0);
   await openReferences(page);assert.match(await page.locator('.cq-local-weekly-reference .cq-local-excluded').textContent(),/无周参考/);assert.match(await page.locator('.cq-local-api-reference .cq-local-excluded').textContent(),/未计价/);
+ }finally{await close(page);}
+});
+
+test('local Standard credit equivalents stay separate from account charges and weekly sampling',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const astra={model:'gpt-6.2-astra',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
+  const sol={...astra,model:'gpt-6.2-sol',cacheWriteInputTokens:0,cacheWriteKnown:false};
+  const review={...astra,model:'codex-auto-review'};
+  const unpriced={...astra,model:'unknown-model'};
+  const rows=page.locator('.cq-local-credit-row');
+  const render=async(models,partial=false)=>{
+    const data=localUsagePayload(range,{models,partial,eventCount:models.length});
+    data.interval.account={status:'ok',usedPercent:2,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    await updateLocalUsage(page,data,id);
+  };
+  for(const [models,partial,expected] of [
+    [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
+    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'], [[],false,'无记录'],
+  ]){
+    await render(models,partial);
+    assert.equal(await rows.nth(0).locator('strong').innerText(),expected);
+    assert.match(await rows.nth(1).innerText(),/账号实扣 Credits\s+查看官方明细/);
+    assert.match(await page.locator('.cq-local-recent-account').innerText(),/账号周额度\s+\+2百分点/);
+  }
+  const link=rows.nth(1).getByRole('link',{name:'查看官方明细'});
+  const officialUsage='https://chatgpt.com/codex/settings/usage';
+  assert.equal(await link.getAttribute('href'),officialUsage);
+  assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
+  await page.context().route(officialUsage,route=>route.fulfill({body:'Official usage fixture'}));
+  const [destination]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
+  await destination.waitForURL(officialUsage);
+  await destination.close();
  }finally{await close(page);}
 });
 
@@ -816,6 +930,30 @@ test('low quota has a shape cue and exposes details on rail hover and keyboard f
  } finally {await context.close();}
 });
 
+test('background pages publish a single system notification for newly observed low quota',async()=>{
+  const {context,pages:[page]}=await sharedPages(1);
+  try {
+    await page.evaluate(()=>{
+      localStorage.setItem('codex-usage-card.settings.v2',JSON.stringify({alerts:true,thresholds:'20,10',system:true}));
+      Object.defineProperty(document,'visibilityState',{configurable:true,value:'hidden'});
+      globalThis.notifications=[];
+      globalThis.Notification=class {
+        static permission='granted';
+        constructor(title,options){notifications.push({title,body:options.body});}
+      };
+    });
+    await page.evaluate(source);
+    const data=officialPayload();
+    data.windows.find(window=>window.label==='Weekly').usedPercent=94;
+    await update(page,data);
+    await page.waitForFunction(()=>notifications.length===1);
+    await update(page,data);
+    await settle(page);
+    assert.equal(await page.evaluate(()=>notifications.length),1);
+    assert.equal(await page.locator('[data-cq-alert-visible]').count(),0);
+  } finally {await context.close();}
+});
+
 test('every rail exit frame keeps content attached to the fading material',async()=>{
   const page=await pageFor(officialPayload(),{width:1024,height:800},{reducedMotion:'no-preference'});
   try {
@@ -929,8 +1067,8 @@ test('self-drawn switches expose only relevant controls and survive host reset a
   const {context,pages:[page,other]}=await sharedPages(2);try{
     await page.addStyleTag({content:'input[type=checkbox]{appearance:none;background:transparent;border:0}'});
     await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();
-    assert.equal(await page.locator('#cq-settings input[type=checkbox][role=switch]').count(),3);
-    assert.equal(await page.locator('[name=hour12]').count(),0,'a retired quota-time preference must not occupy this statistics UI');
+    assert.equal(await page.locator('#cq-settings .cq-alert-options input[type=checkbox][role=switch]').count(),3);
+    assert.equal(await page.locator('[name=hour12]').isVisible(),false,'time format belongs in Display');
     assert.equal(await page.locator('[name=thresholds]').isVisible(),false);
     assert.equal(await page.locator('[name=system]').isVisible(),false);
     assert.equal(await page.locator('.cq-copy').isVisible(),false);
@@ -959,23 +1097,33 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     await page.locator('[name=recovery]').check();assert.equal(await page.locator('[name=system]').isVisible(),true);
     assert.equal(await page.locator('[name=thresholds]').isVisible(),false,'recovery alerts do not enable low-quota thresholds');
     await alerts.check();
+    await page.locator('[name=thresholds]').fill(' 20，10 ');
+    await page.locator('[name=thresholds]').press('Tab');
+    assert.equal(await page.locator('[name=thresholds]').inputValue(),'20,10');
     assert.ok(await page.locator('.cq-threshold-row').evaluate(el=>parseFloat(getComputedStyle(el).borderTopWidth)>0));
     assert.equal(await page.locator('.cq-tools').isVisible(),false);
     await page.emulateMedia({forcedColors:'active'});assert.equal(await track.isVisible(),true);
     assert.notEqual(await track.evaluate(el=>getComputedStyle(el).backgroundColor),await page.locator('[name=system] + .cq-switch-track').evaluate(el=>getComputedStyle(el).backgroundColor));
     await page.emulateMedia({forcedColors:'none'});
     await page.locator('[data-settings=tools]').click();
-    await page.locator('.cq-doctor').click();await page.evaluate(()=>__codexQuotaUpdateDiagnosis({errorCode:'TIMEOUT'}));assert.equal(await page.locator('.cq-copy').isVisible(),false);
-    await page.locator('.cq-doctor').click();await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:false,StageCodes:['CARD_NOT_VISIBLE']}));assert.match(await page.locator('#cq-diagnosis').innerText(),/CARD_NOT_VISIBLE/);
+    await page.evaluate(()=>{const debug=console.debug;console.debug=(...args)=>{if(args[0]==='__codexQuotaDoctorRequest__')globalThis.testDiagnosisId=args[1];debug(...args);};});
+    await page.locator('.cq-doctor').click();await page.evaluate(()=>__codexQuotaUpdateDiagnosis(null,testDiagnosisId));assert.equal(await page.locator('.cq-copy').isVisible(),false);
+    await page.locator('.cq-doctor').click();
+    await page.evaluate(()=>__codexQuotaUpdateDiagnosis({errorCode:'TIMEOUT'},'stale-request'));
+    assert.match(await page.locator('#cq-diagnosis').innerText(),/正在检查/);
+    await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:false,StageCodes:['CARD_NOT_VISIBLE']},testDiagnosisId));assert.match(await page.locator('#cq-diagnosis').innerText(),/CARD_NOT_VISIBLE/);
     assert.equal(await page.locator('.cq-copy').isVisible(),true,'a successful diagnostic response can be copied even when it reports an unhealthy entry');
     const build=await page.evaluate(()=>globalThis.__codexQuotaUiBuild);
     assert.match(build.version,/^\d+\.\d+\.\d+$/);
     assert.match(build.hash,/^[a-f0-9]{64}$/);
-    await page.evaluate(version=>__codexQuotaUpdateDiagnosis({HelperVersion:version,UiVersion:'3.1.2',UiBuildMatches:false,StageCodes:['UI_BUILD_MISMATCH']}),build.version);
+    await page.locator('.cq-doctor').click();
+    await page.evaluate(version=>__codexQuotaUpdateDiagnosis({HelperVersion:version,UiVersion:'3.1.2',UiBuildMatches:false,StageCodes:['UI_BUILD_MISMATCH']},testDiagnosisId),build.version);
     const diagnosis=page.locator('#cq-diagnosis');
     assert.ok((await diagnosis.innerText()).includes(`后台版本: v${build.version}`));
     assert.match(await diagnosis.innerText(),/已加载界面: v3\.1\.2[\s\S]*版本一致性: 不匹配/);
-    await page.evaluate(version=>__codexQuotaUpdateDiagnosis({errorCode:'DIAGNOSIS_UNAVAILABLE',HelperVersion:version,UiVersion:version,UiBuildMatches:true}),build.version);
+    await page.locator('.cq-doctor').click();
+    await page.evaluate(version=>__codexQuotaUpdateDiagnosis({errorCode:'PWSH7_NOT_FOUND',HelperVersion:version,UiVersion:version,UiBuildMatches:true},testDiagnosisId),build.version);
+    assert.match(await diagnosis.innerText(),/请安装 PowerShell 7/);
     assert.match(await diagnosis.innerText(),/版本一致性: 匹配/);
     assert.equal(await page.locator('.cq-copy').isVisible(),true,'version evidence is copyable when the shell check fails');
     await page.locator('#cq-settings header button').click();assert.equal(await page.locator('.cq-settings-button').evaluate(el=>el===document.activeElement),true);
@@ -1000,11 +1148,17 @@ test('background account samples reject mismatched and old-session callbacks ind
     const second=await page.evaluate(()=>__codexQuotaOfficialRequestId);assert.notEqual(second,first);
     await page.evaluate(({data,id})=>__codexQuotaUpdateOfficial(data,id),{data:good,id:first});
     assert.equal(await page.evaluate(()=>globalThis.__codexQuotaOfficialPayload||null),null);
-    const failure={errorCode:'UNAVAILABLE',retryAt:new Date(Date.now()+60000).toISOString()};
+    const failure={errorCode:'NETWORK_ERROR',retryReason:'server',retryAt:new Date(Date.now()+120000).toISOString()};
     await page.evaluate(({data,id})=>__codexQuotaUpdateOfficial(data,id),{data:failure,id:second});
     assert.equal(await page.locator('#codex-quota-trigger').isVisible(),true);assert.equal(await page.locator('#codex-quota-trigger').getAttribute('data-cq-kind'),'local');
     assert.ok(await page.evaluate(()=>__codexQuotaOfficialCooldownUntil>Date.now()));
     assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),false);
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=tools]').click();
+    assert.match(await page.locator('#cq-quota-retry').innerText(),/官方要求等待.*重试/);
+    await update(page,{...failure,retryReason:'network'});
+    assert.match(await page.locator('#cq-quota-retry').innerText(),/网络故障.*重试/);
   }finally{await close(page);}
 });
 
@@ -1016,13 +1170,95 @@ test('viewed versions persist across reinjection and cannot regress between two 
     await pages[0].locator('.cq-settings-button').click();await pages[1].waitForFunction(()=>!document.querySelector('.cq-settings-button[data-cq-update]'));
     assert.equal(await pages[0].evaluate(()=>localStorage.getItem('codex-usage-card.release-seen.v1')),'2.8.0');
     await pages[0].locator('#cq-settings header button').click();
-    const id=await releaseProbe(pages[1]);await replyRelease(pages[1],releasePayload({latestVersion:'2.9.0',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.9.0'}),id);
+    const second=pages[1];
+    await second.locator('.cq-settings-button').click();
+    await second.locator('[data-settings=tools]').click();
+    await second.locator('.cq-check-release').click();
+    const id=await second.evaluate(()=>__releaseRequests.at(-1));
+    assert.equal(await second.evaluate(()=>__releaseRequests.length),2);
+    await second.locator('#cq-settings header button').click();
+    await replyRelease(second,releasePayload({latestVersion:'2.9.0',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.9.0'}),id);
     assert.equal(await pages[1].locator('.cq-settings-button[data-cq-update]').count(),1);
     await pages[1].locator('.cq-settings-button').click();await pages[0].waitForFunction(()=>localStorage.getItem('codex-usage-card.release-seen.v1')==='2.9.0');
     await pages[0].locator('.cq-settings-button').click();
     for(const page of pages)assert.equal(await page.evaluate(()=>localStorage.getItem('codex-usage-card.release-seen.v1')),'2.9.0','an older cached window cannot lower the read version');
     await pages[0].evaluate(source);await settle(pages[0]);assert.equal(await pages[0].locator('.cq-settings-button[data-cq-update]').count(),0);
+    assert.equal(await pages[0].evaluate(()=>__releaseRequests.length),1,'reinjection keeps the cached next check time');
   }finally{for(const page of pages)await close(page);await context.close();}
+});
+
+test('proxy settings send only validated endpoints and retry local transport failures without bypassing the server',async()=>{
+  const page=await pageFor();
+  try {
+    await page.clock.install();
+    await page.evaluate(()=>{
+      globalThis.networkRequests=[];
+      const debug=console.debug;
+      console.debug=(...args)=>{if(args[0]==='__codexQuotaNetworkRequest__') networkRequests.push({id:args[1],query:JSON.parse(args[2])});debug(...args);};
+    });
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=network]').click();
+    assert.deepEqual(await page.evaluate(()=>networkRequests[0].query),{});
+    await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkRequests[0].id));
+    await page.locator('[name=proxy-mode]').selectOption('proxy');
+    const endpoint=page.locator('[name=proxy-endpoint]');
+    await endpoint.fill('http://user:fixture@localhost:8080');
+    await page.locator('.cq-network button').click();
+    assert.equal(await page.evaluate(()=>networkRequests.length),1);
+    await endpoint.fill('http://127.0.0.1:8080');
+    await page.locator('.cq-network button').click();
+    assert.deepEqual(await page.evaluate(()=>networkRequests[1].query),{mode:'proxy',endpoint:'http://127.0.0.1:8080'});
+    await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'proxy',ProxyEndpoint:'http://127.0.0.1:8080'},networkRequests[1].id));
+    assert.equal(await endpoint.inputValue(),'http://127.0.0.1:8080');
+    const retryAt=new Date(Date.now()+120000).toISOString();
+    await update(page,{errorCode:'DNS_FAILED',retryReason:'network',networkGeneration:0,retryAt});
+    await page.evaluate(()=>__codexQuotaNetworkChanged(1));
+    assert.equal(await page.evaluate(()=>__codexQuotaOfficialCooldownUntil),0);
+    await page.clock.runFor(1050);
+    await page.waitForFunction(()=>globalThis.__codexQuotaOfficialRequestId);
+    await update(page,{errorCode:'RATE_LIMITED',retryReason:'server',networkGeneration:1,retryAt});
+    const deadline=await page.evaluate(()=>__codexQuotaOfficialCooldownUntil);
+    await page.evaluate(()=>__codexQuotaNetworkChanged(2));
+    assert.equal(await page.evaluate(()=>__codexQuotaOfficialCooldownUntil),deadline);
+  }finally{await close(page);}
+});
+
+test('display and local budget settings use loaded usage without extra account requests',async()=>{
+  const page=await pageFor();
+  try {
+    await page.clock.install({time:new Date('2026-11-04T12:30:00')});
+    await showLocalUsage(page);
+    const pending=await localUsageRequest(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=display]').click();
+    await page.locator('[name=hour12]').check();
+    await page.locator('[name=turnUnit]').selectOption('tokens');
+    await page.locator('[name=turnBadges]').uncheck();
+    assert.equal(await page.locator('[name=turnUnit]').isVisible(),false);
+    await page.locator('[data-settings=alerts]').click();
+    await page.locator('.cq-budget summary').click();
+    await page.locator('[name=budgetPeriod]').selectOption('today');
+    await page.locator('[name=budgetLimit]').fill('1000');
+    await page.locator('[name=budgetLimit]').press('Tab');
+    await page.evaluate(()=>{
+      globalThis.testNotificationTags=[];
+      globalThis.Notification=class {
+        static permission='granted';
+        static requestPermission(){return Promise.resolve('granted');}
+        constructor(title, options){testNotificationTags.push(options.tag);}
+      };
+    });
+    await page.locator('[name=system]').check();
+    await page.getByRole('button',{name:'发送测试提醒'}).click();
+    assert.deepEqual(await page.evaluate(()=>testNotificationTags),['codex-usage-card-test']);
+    await page.locator('#cq-settings header button').click();
+    await updateLocalUsage(page,localUsagePayload(pending.range),pending.id);
+    assert.match(await page.locator('.cq-local-budget-status').innerText(),/已达到本机预算.*1,000 token/);
+    assert.match(await page.locator('.cq-local-result-stamp').innerText(),/下午|AM|PM/);
+    assert.equal((await localUsageRequest(page)).id,pending.id);
+    assert.equal(await page.evaluate(()=>Boolean(globalThis.__codexQuotaOfficialRequestId)),false);
+  }finally{await close(page);}
 });
 
 
@@ -1066,7 +1302,7 @@ test('first-read skeleton provides content at a comparable height before the res
  }finally{await close(page);}}
 });
 
-test('settings body scrolls inside the anchored popup without visible scrollbars or a moving header',async()=>{
+test('settings body keeps a thin scroll indicator and a fixed header',async()=>{
  const page=await pageFor(officialPayload(),{width:390,height:420});try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
   await openReferences(page);await settle(page);
@@ -1077,7 +1313,7 @@ test('settings body scrolls inside the anchored popup without visible scrollbars
   const body=page.locator('#cq-settings .cq-settings-body'),header=page.locator('#cq-settings header');
   const before=await header.boundingBox();
   const info=await body.evaluate(el=>{const s=getComputedStyle(el);const before=el.scrollTop;el.scrollTop=el.scrollHeight;return {overflow:s.overflowY,scrollbar:s.scrollbarWidth,webkit:getComputedStyle(el,'::-webkit-scrollbar').width,height:el.clientHeight,total:el.scrollHeight,before,after:el.scrollTop};});
-  assert.ok(['auto','scroll'].includes(info.overflow),JSON.stringify(info));assert.equal(info.scrollbar,'none');assert.equal(info.webkit,'0px');assert.ok(info.total>info.height&&info.after>info.before,JSON.stringify(info));
+  assert.ok(['auto','scroll'].includes(info.overflow),JSON.stringify(info));assert.equal(info.scrollbar,'thin');assert.ok(info.total>info.height&&info.after>info.before,JSON.stringify(info));
   const after=await header.boundingBox();assert.ok(Math.abs(before.y-after.y)<.5,'settings title stays anchored while its body scrolls');
   const popup=(await geometry(page)).popup;assert.ok(popup.top>=11&&popup.bottom<=409&&popup.left>=11&&popup.right<=379,JSON.stringify(popup));
   await page.locator('#cq-settings header button').click();await page.locator('.cq-settings-button').click();await settle(page);
@@ -1154,6 +1390,39 @@ test('previous-message summaries use the same single-turn quota lookup',async()=
  }finally{await close(page)}
 });
 
+test('running turns in different replies keep independent refresh deadlines and missing turns retry once',async()=>{
+ const page=await pageFor();try{
+  await page.clock.install();
+  await page.evaluate(()=>{
+   globalThis.observedTurns=[];
+   const info=console.info;
+   console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')observedTurns.push({id:args[1],ids:JSON.parse(args[2]).turnIds});info(...args);};
+  });
+  const add=(ids)=>page.evaluate(ids=>{for(const id of ids)document.querySelector('#chat').insertAdjacentHTML('beforeend',
+    `<div data-content-search-turn-key="${id}"><div class="text-size-chat text-secondary"><button>用时 1m</button><button>上 2 条消息</button></div></div>`);},ids);
+  const reply=(index,statuses)=>page.evaluate(({index,statuses})=>{
+   const {id,ids}=observedTurns[index];
+   const turns=ids.map((turnId,i)=>({turnId,models:[],eventCount:0,partial:false,issues:[],status:statuses[i]}));
+   __codexQuotaUpdateTurnUsage({turns},id);
+   return ids;
+  },{index,statuses});
+  await add(['turn-a']);await page.clock.runFor(300);
+  assert.deepEqual(await reply(0,['running']),['turn-a']);
+  await page.clock.fastForward(2000);
+  await add(['turn-b','turn-c']);await page.clock.runFor(300);
+  assert.deepEqual(await reply(1,['running','unavailable']),['turn-b','turn-c']);
+  assert.equal(await page.locator('.cq-turn-usage').count(),3);
+  await page.clock.runFor(8000);
+  assert.deepEqual(await reply(2,['complete']),['turn-a']);
+  await page.clock.runFor(2500);
+  assert.deepEqual(await reply(3,['complete']),['turn-b']);
+  await page.clock.runFor(21000);
+  assert.deepEqual(await reply(4,['unavailable']),['turn-c']);
+  await page.clock.fastForward(31000);
+  assert.equal(await page.evaluate(()=>observedTurns.length),5);
+ }finally{await close(page);}
+});
+
 test('scrolling unchanged turns does not rewrite quota labels',async()=>{
  const page=await pageFor();try{
   await page.evaluate(()=>{
@@ -1170,6 +1439,24 @@ test('scrolling unchanged turns does not rewrite quota labels',async()=>{
   assert.equal(await page.evaluate(()=>labelChanges),0,'unchanged scroll must not rewrite label text or attributes');
   assert.equal(await page.evaluate(()=>turnRequests.length),1,'unchanged scroll must not query logs again');
  }finally{await close(page)}
+});
+
+test('a Pro reply without a reference opens reference settings by keyboard',async()=>{
+  const page=await pageFor({...officialPayload(),planName:'pro'});
+  try {
+    await page.evaluate(()=>{
+      const info=console.info;
+      console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')globalThis.missingReferenceRequest=args[1];info.apply(console,args);};
+      document.getElementById('chat').innerHTML='<div data-content-search-turn-key="turn-pro"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>';
+    });
+    await page.waitForFunction(()=>globalThis.missingReferenceRequest);
+    await page.evaluate(()=>__codexQuotaUpdateTurnUsage({turns:[{turnId:'turn-pro',status:'complete',eventCount:1,partial:false,issues:[],
+      models:[{model:'gpt-6-astra',inputTokens:20,cachedInputTokens:0,outputTokens:4,totalTokens:24}]}]},missingReferenceRequest));
+    const badge=page.getByRole('button',{name:/缺少基准/});
+    await badge.press('Enter');
+    await page.locator('#cq-settings .cq-reference-pane').waitFor();
+    assert.equal(await page.locator('[data-settings=reference]').getAttribute('aria-pressed'),'true');
+  } finally {await close(page);}
 });
 
 test('turn estimates follow native duration controls and reject stale or incomplete replies',async()=>{
@@ -1352,7 +1639,7 @@ test('preview panes follow their content and keep the full date editor reachable
   const small=(await geometry(page)).popup;
   assert.ok(small.top>=11&&small.bottom<=349&&small.height<=336,JSON.stringify(small));
   const scroller=page.locator('.cq-local-body');
-  assert.ok(await scroller.evaluate(el=>el.scrollHeight>el.clientHeight&&getComputedStyle(el).scrollbarWidth==='none'));
+  assert.ok(await scroller.evaluate(el=>el.scrollHeight>el.clientHeight&&getComputedStyle(el).scrollbarWidth==='thin'));
   await page.locator('.cq-local-calendar [data-close]').click();await page.locator('.cq-interval-actions [type=submit]').click();
   assert.notEqual((await localUsageRequest(page)).id,id);
  }finally{await close(page);}

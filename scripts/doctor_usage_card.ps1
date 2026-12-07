@@ -51,29 +51,37 @@ function Select-NetworkDiagnosis($Current, $Candidate) {
 
 function Get-CodexUnreportedPorts([int[]]$ProcessIds) {
   try {
-    $rows = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -Filter 'State = 0 AND RemotePort = 0' -ErrorAction Stop)
+    $rows = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -Filter '(State = 0 OR State = 2) AND RemotePort = 0' -ErrorAction Stop)
   } catch { return } # This optional source must not break ordinary netstat discovery.
   foreach ($row in $rows) {
     $state = -1; $remotePort = -1; $localPort = -1; $owner = -1
-    if (-not [int]::TryParse([string]$row.State, [ref]$state) -or $state -ne 0 -or
+    if (-not [int]::TryParse([string]$row.State, [ref]$state) -or $state -notin 0,2 -or
         -not [int]::TryParse([string]$row.RemotePort, [ref]$remotePort) -or $remotePort -ne 0 -or
         -not [int]::TryParse([string]$row.LocalPort, [ref]$localPort) -or $localPort -lt 1 -or $localPort -gt 65535 -or
         -not [int]::TryParse([string]$row.OwningProcess, [ref]$owner) -or $owner -notin $ProcessIds) { continue }
     $localAddress = $null; $remoteAddress = $null
     if (-not [Net.IPAddress]::TryParse([string]$row.LocalAddress, [ref]$localAddress) -or
         -not [Net.IPAddress]::TryParse([string]$row.RemoteAddress, [ref]$remoteAddress)) { continue }
-    if (($localAddress.Equals([Net.IPAddress]::Loopback) -and $remoteAddress.Equals([Net.IPAddress]::Any)) -or
-        ($localAddress.Equals([Net.IPAddress]::IPv6Loopback) -and $remoteAddress.Equals([Net.IPAddress]::IPv6Any))) { $localPort }
+    if ($localAddress.Equals([Net.IPAddress]::Loopback) -and $remoteAddress.Equals([Net.IPAddress]::Any)) { "127.0.0.1:${localPort}" }
+    elseif ($localAddress.Equals([Net.IPAddress]::IPv6Loopback) -and $remoteAddress.Equals([Net.IPAddress]::IPv6Any)) { "[::1]:${localPort}" }
   }
 }
 
-function Test-CodexLoopbackWebSocket([string]$Url, [int]$Port) {
+function Test-CodexLoopbackWebSocket([string]$Url, [int]$Port, [string]$ExpectedHost) {
   $uri = $null
   $address = $null
   [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -ceq 'ws' -and
     [Net.IPAddress]::TryParse($uri.DnsSafeHost, [ref]$address) -and
     ($address.Equals([Net.IPAddress]::Loopback) -or $address.Equals([Net.IPAddress]::IPv6Loopback)) -and
-    $uri.Port -eq $Port -and [string]::IsNullOrEmpty($uri.UserInfo)
+    $uri.Port -eq $Port -and (-not $ExpectedHost -or $uri.DnsSafeHost -eq $ExpectedHost) -and [string]::IsNullOrEmpty($uri.UserInfo)
+}
+
+function Test-CodexMainPage([string]$Url) {
+  if ($Url -notmatch '^app://-/index\.html(?:[?#]|$)') { return $false }
+  foreach ($route in [regex]::Matches($Url, '[?&]initialRoute=([^&#]*)', 'IgnoreCase')) {
+    if ([Uri]::UnescapeDataString($route.Groups[1].Value) -match '(?:^|[/\-])overlay(?:/|$)') { return $false }
+  }
+  return $true
 }
 
 function Test-StartupPromptWindow([int]$ProcessId) {
@@ -234,8 +242,11 @@ if ($helperProcessCount -eq 0) {
 
 $codexProcessIds = @()
 try {
+  $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
   $codexProcesses = @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)
-  $codexProcessIds = @($codexProcesses | ForEach-Object { $_.Id })
+  $codexProcessIds = @($codexProcesses | Where-Object {
+    $_.SessionId -eq $sessionId -and $_.Path -match '(?i)[\\/]OpenAI\.Codex_[^\\/]+[\\/]app[\\/]ChatGPT\.exe\z'
+  } | ForEach-Object { $_.Id })
   $codexRunning = $codexProcessIds.Count -gt 0
 } catch {
   $inspectionFailed = $true
@@ -247,40 +258,51 @@ if (-not $codexInspectionFailed -and -not $codexRunning) {
   $stageCodes += 'CODEX_NOT_RUNNING'
 } elseif (-not $codexInspectionFailed) {
   try {
-    $netstatOutput = @(netstat.exe -ano -p tcp)
-    if ($LASTEXITCODE -ne 0) {
-      throw 'Unable to inspect local TCP listeners.'
+    $ports = @(Get-CodexUnreportedPorts $codexProcessIds | Select-Object -Unique)
+    if ($ports.Count -eq 0) {
+      $startInfo = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::GetFolderPath('System')) 'netstat.exe'), '-ano -p tcp')
+      $startInfo.UseShellExecute = $false
+      $startInfo.CreateNoWindow = $true
+      $startInfo.RedirectStandardOutput = $true
+      $startInfo.RedirectStandardError = $true
+      $netstat = [Diagnostics.Process]::Start($startInfo)
+      try {
+        $stdout = $netstat.StandardOutput.ReadToEndAsync()
+        $stderr = $netstat.StandardError.ReadToEndAsync()
+        if (-not $netstat.WaitForExit(3000)) { $netstat.Kill(); throw 'Local TCP listener discovery timed out.' }
+        [void]$stderr.GetAwaiter().GetResult()
+        if ($netstat.ExitCode -ne 0) { throw 'Unable to inspect local TCP listeners.' }
+        $ports = @($stdout.GetAwaiter().GetResult() -split '\r?\n' | ForEach-Object {
+          $parts = $_.Trim() -split '\s+'
+          if ($parts.Count -ge 5 -and $parts[0] -eq 'TCP' -and $parts[4] -match '^\d+$' -and
+              [int]$parts[4] -in $codexProcessIds -and $parts[1] -match '^(127\.0\.0\.1|\[::1\]):(\d{1,5})$' -and
+              [int]$Matches[2] -ge 1 -and [int]$Matches[2] -le 65535) {
+            $remote = if ($Matches[1] -eq '[::1]') { '[::]:0' } else { '0.0.0.0:0' }
+            if ($parts[2] -eq $remote) { $parts[1] }
+          }
+        } | Select-Object -Unique)
+      } finally { $netstat.Dispose() }
     }
-    $ports = @($netstatOutput | ForEach-Object {
-      $parts = $_.Trim() -split '\s+'
-      if ($parts.Count -ge 5 -and
-          $parts[0] -eq 'TCP' -and
-          $parts[3] -eq 'LISTENING' -and
-          $parts[4] -match '^\d+$' -and
-          [int]$parts[4] -in $codexProcessIds -and
-          $parts[1] -match '^(?:127\.0\.0\.1|\[::1\]):(\d+)$') {
-        [int]$Matches[1]
-      }
-    } | Select-Object -Unique)
-    $ports = @($ports + @(Get-CodexUnreportedPorts $codexProcessIds) | Select-Object -Unique)
     if ($ports.Count -eq 0) {
       $stageCodes += 'CDP_PORT_UNAVAILABLE'
     } else {
       $targets = @()
       $handler = [System.Net.Http.HttpClientHandler]::new()
       $handler.UseProxy = $false
+      $handler.AllowAutoRedirect = $false
       $client = [System.Net.Http.HttpClient]::new($handler)
       $client.Timeout = [TimeSpan]::FromSeconds(2)
       try {
-        foreach ($port in $ports) {
+        foreach ($endpoint in $ports) {
           try {
-            $json = $client.GetStringAsync('http://127.0.0.1:{0}/json/list' -f $port).GetAwaiter().GetResult()
+            $uri = [Uri]('http://{0}/json/list' -f $endpoint)
+            $json = $client.GetStringAsync($uri).GetAwaiter().GetResult()
             $items = ConvertFrom-Json -InputObject $json
             $cdpEndpointFound = $true
             foreach ($item in $items) {
               if ($item.type -eq 'page' -and
-                  $item.url -eq 'app://-/index.html' -and
-                  (Test-CodexLoopbackWebSocket $item.webSocketDebuggerUrl $port)) {
+                  (Test-CodexMainPage $item.url) -and
+                  (Test-CodexLoopbackWebSocket $item.webSocketDebuggerUrl $uri.Port $uri.DnsSafeHost)) {
                 $targets += [pscustomobject]@{
                   WebSocketDebuggerUrl = [string]$item.webSocketDebuggerUrl
                 }

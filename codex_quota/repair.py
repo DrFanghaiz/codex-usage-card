@@ -14,18 +14,15 @@ from .page_injector import (
     NATIVE_PATCH_READY_SCRIPT,
     _connect,
     _evaluate,
+    _main_page_targets,
     _patch_connection,
     inject,
     resolve_port,
-    target_info,
 )
 
 
 class RepairMatchError(RuntimeError):
     pass
-
-
-DEFAULT_PACKAGE_PARENT = Path("C:/Program Files/WindowsApps")
 
 
 @dataclass(frozen=True)
@@ -45,6 +42,8 @@ def _version_key(version: str) -> tuple[int, int, int, int]:
 
 def inspect_package(root: str | Path) -> PackageMatch:
     package_root = Path(root)
+    if any(part.casefold() == "windowsapps" for part in package_root.resolve().parts):
+        raise RepairMatchError("use registered package metadata for WindowsApps")
     manifest_path = package_root / "AppxManifest.xml"
     executable = package_root / "app" / "ChatGPT.exe"
     if not manifest_path.is_file():
@@ -66,6 +65,8 @@ def inspect_package(root: str | Path) -> PackageMatch:
 
 
 def _matches_in_parent(parent: Path) -> list[PackageMatch]:
+    if any(part.casefold() == "windowsapps" for part in parent.resolve().parts):
+        raise RepairMatchError("use registered package metadata for WindowsApps")
     if not parent.is_dir():
         raise RepairMatchError("Codex package directory not found")
     try:
@@ -85,19 +86,22 @@ def _matches_in_parent(parent: Path) -> list[PackageMatch]:
     return matches
 
 
-def _appx_install_locations() -> list[Path]:
+def _registered_packages() -> list[PackageMatch]:
     if os.name != "nt":
         return []
     command = (
-        "$ErrorActionPreference='Stop'; "
-        "Get-AppxPackage -Name 'OpenAI.Codex' | "
-        "Select-Object -ExpandProperty InstallLocation"
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; "
+        "$matches=@(Get-AppxPackage -Name 'OpenAI.Codex' | ForEach-Object { "
+        "$package=$_; $apps=@((Get-AppxPackageManifest -Package $package.PackageFullName).Package.Applications.Application | "
+        "Where-Object { $_.Executable -and $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' }); "
+        "if ($apps.Count -eq 1) { [pscustomobject]@{ root=$package.InstallLocation; name=$package.Name; version=[string]$package.Version } } "
+        "}); ConvertTo-Json -InputObject $matches -Compress"
     )
     try:
         result = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=8,
             check=False,
         )
@@ -105,36 +109,19 @@ def _appx_install_locations() -> list[Path]:
         return []
     if result.returncode != 0:
         return []
-    return [Path(line.strip()) for line in result.stdout.splitlines() if line.strip()]
-
-
-def _running_install_locations() -> list[Path]:
-    """Read the package roots of running ChatGPT processes from Windows."""
-    if os.name != "nt":
-        return []
-    command = (
-        "$ErrorActionPreference='Stop'; "
-        "Get-Process -Name 'ChatGPT' | "
-        "Select-Object -ExpandProperty Path"
-    )
     try:
-        result = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-            capture_output=True,
-            text=True,
-            timeout=8,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    if result.returncode != 0:
-        return []
-    roots: list[Path] = []
-    for line in result.stdout.splitlines():
-        executable = Path(line.strip())
-        if executable.name.casefold() == "chatgpt.exe" and executable.parent.name.casefold() == "app":
-            roots.append(executable.parent.parent)
-    return roots
+        rows = json.loads(result.stdout.lstrip("\ufeff"))
+    except json.JSONDecodeError as exc:
+        raise RepairMatchError("invalid registered package metadata") from exc
+    if not isinstance(rows, list):
+        raise RepairMatchError("invalid registered package list")
+    return [
+        PackageMatch(row["root"], row["name"], row["version"], "app/ChatGPT.exe")
+        for row in rows
+        if isinstance(row, dict) and row.get("name") == "OpenAI.Codex"
+        and isinstance(row.get("root"), str) and Path(row["root"]).is_absolute()
+        and isinstance(row.get("version"), str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", row["version"])
+    ]
 
 
 def _select_latest(matches: list[PackageMatch]) -> PackageMatch:
@@ -153,26 +140,14 @@ def discover_latest_package(parent: str | Path | None = None) -> PackageMatch:
         return _select_latest(_matches_in_parent(Path(parent)))
 
     configured_parent = os.environ.get("CODEX_PACKAGE_PARENT")
-    search_parent = Path(configured_parent) if configured_parent else DEFAULT_PACKAGE_PARENT
-    try:
-        matches = _matches_in_parent(search_parent)
-    except RepairMatchError:
-        matches = []
-    if matches:
-        return _select_latest(matches)
-
-    appx_matches: list[PackageMatch] = []
-    seen: set[str] = set()
-    for root in [*_running_install_locations(), *_appx_install_locations()]:
-        key = str(root).casefold()
-        if key in seen:
-            continue
-        seen.add(key)
+    if configured_parent:
         try:
-            appx_matches.append(inspect_package(root))
+            matches = _matches_in_parent(Path(configured_parent))
         except RepairMatchError:
-            continue
-    return _select_latest(appx_matches)
+            matches = []
+        if matches:
+            return _select_latest(matches)
+    return _select_latest(_registered_packages())
 
 
 def repair_once(
@@ -182,7 +157,6 @@ def repair_once(
 ) -> PackageMatch:
     """Validate the package and enable the client's native quota alert once."""
     actual_port = resolve_port(port)
-    target_info(actual_port)
     match = inspect_package(package_root) if package_root is not None else discover_latest_package(package_parent)
     inject(actual_port)
     return match
@@ -212,10 +186,6 @@ def wait_for_repair(
     raise RepairMatchError("Codex did not become ready before timeout")
 
 
-def _target_signature(target: dict[str, object]) -> tuple[object, object]:
-    return target.get("id"), target.get("url")
-
-
 def watch(
     package_parent: str | Path | None = None,
     port: int | None = None,
@@ -230,49 +200,53 @@ def watch(
         raise ValueError("interval must be positive")
     if refresh_interval <= 0:
         raise ValueError("refresh_interval must be positive")
-    del refresh_interval
     observed_package: PackageMatch | None = None
-    observed_target: tuple[object, object] | None = None
+    package_check_at = 0.0
     actual_port: int | None = None
-    connection = None
+    connections = {}
     cycle = 0
-    while max_cycles is None or cycle < max_cycles:
-        cycle += 1
-        try:
-            if actual_port is None:
-                actual_port = resolve_port(port)
-            match = discover_latest_package(package_parent)
-            target = target_info(actual_port)
-            signature = _target_signature(target)
-            if connection is None or signature != observed_target:
-                if connection is not None:
-                    connection.close()
-                connection = _connect(target)
-                _patch_connection(connection, persist=True)
-                observed_target = signature
-                observed_package = match
-                write(json.dumps({"repaired": True, "reason": "restore", **asdict(match)}, ensure_ascii=True))
-            else:
-                patched = _evaluate(
-                    connection,
-                    NATIVE_PATCH_READY_SCRIPT,
-                    5,
-                ) is True
-                if not patched:
-                    _patch_connection(connection, persist=False)
-                if match != observed_package:
-                    observed_package = match
-        except (PageInjectionError, RepairMatchError) as exc:
-            write(str(exc))
-            if connection is not None:
-                connection.close()
-                connection = None
-            observed_target = None
-            actual_port = None
-        if max_cycles is None or cycle < max_cycles:
-            sleep(interval)
-    if connection is not None:
-        connection.close()
+    try:
+        while max_cycles is None or cycle < max_cycles:
+            cycle += 1
+            try:
+                if actual_port is None:
+                    actual_port = resolve_port(port)
+                targets = {target["webSocketDebuggerUrl"]: target for target in _main_page_targets(actual_port)}
+                if not targets:
+                    raise PageInjectionError("no Codex page targets found")
+            except PageInjectionError as exc:
+                write(str(exc))
+                targets = {}
+                actual_port = None
+            for address in connections.keys() - targets.keys():
+                connections.pop(address).close()
+            if targets and (observed_package is None or time.monotonic() >= package_check_at):
+                try:
+                    observed_package = discover_latest_package(package_parent)
+                    package_check_at = time.monotonic() + refresh_interval
+                except RepairMatchError as exc:
+                    write(str(exc))
+                    observed_package = None
+            if observed_package is not None:
+                for address, target in targets.items():
+                    try:
+                        if address not in connections:
+                            connection = _connect(target)
+                            connections[address] = connection
+                            _patch_connection(connection, persist=True)
+                            write(json.dumps({"repaired": True, "reason": "restore", **asdict(observed_package)}, ensure_ascii=True))
+                        elif _evaluate(connections[address], NATIVE_PATCH_READY_SCRIPT, 5) is not True:
+                            _patch_connection(connections[address], persist=False)
+                    except PageInjectionError as exc:
+                        write(str(exc))
+                        failed = connections.pop(address, None)
+                        if failed is not None:
+                            failed.close()
+            if max_cycles is None or cycle < max_cycles:
+                sleep(interval)
+    finally:
+        for connection in connections.values():
+            connection.close()
 
 
 def main() -> int:

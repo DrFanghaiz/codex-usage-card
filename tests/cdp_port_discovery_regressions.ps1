@@ -1,7 +1,7 @@
 # Synthetic CIM records only; no production processes or network requests.
 $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static HashSet<int> FindUnreportedPorts(')
+$start = $source.IndexOf('    private static HashSet<string> FindUnreportedPorts(')
 $end = $source.IndexOf('    private static Dictionary<string, object> SendCommand(', $start)
 if ($start -lt 0 -or $end -lt 0) { throw 'Could not find production port fallback' }
 $method = $source.Substring($start, $end - $start).Replace('ManagementObjectSearcher', 'FixtureSearcher').Replace('ManagementObject row', 'FixtureRow row')
@@ -55,9 +55,9 @@ public static class CdpPortDiscoveryRegressions
         Data.Add(new FixtureRow(101, 0, "127.0.0.1", "0.0.0.0", 0, null));
         Data.Add(new FixtureRow(101, 0, "127.0.0.1", "::", 0, 3111));
         var result = FindUnreportedPorts(new HashSet<int> { 101, 102 });
-        if (!result.SetEquals(new[] { 3101, 3102, 3110 })) throw new Exception("Wrong CIM fallback candidates");
+        if (!result.SetEquals(new[] { "127.0.0.1:3101", "[::1]:3102", "127.0.0.1:3104", "[::1]:3110" })) throw new Exception("Wrong CIM candidates");
         if (FindUnreportedPorts(new HashSet<int>()).Count != 0) throw new Exception("Unowned ports must not be used");
-        Console.WriteLine("PASS state-0 discovery restricts candidates to owned loopback sockets and valid ports");
+        Console.WriteLine("PASS state-0 and Listen discovery preserve owned loopback addresses and valid ports");
     }
 __METHOD__
 }

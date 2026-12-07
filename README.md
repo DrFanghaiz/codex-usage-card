@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.5 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页默认打开「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.6 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页默认打开「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.5。
+以下安装命令对应 v3.2.6。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.5 在官方额度图标上方提供本机用量分析入�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.5/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.6/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -23,6 +23,13 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.6 本机统计与维护
+
+- API Key 和未登录模式可查看本机日志用量。统计支持复制摘要、导出 CSV 和 JSON，以及按日查看模型。
+- 设置支持本机用量预算、回复用量单位、时间格式和 HTTP 代理。账号采样与本机 Credits 等值沿用原有口径。
+- 安装支持通过 `-ArchivePath` 使用已下载的发布包，通过 `-Proxy` 下载，并在升级时沿用计划任务所用的自定义目录。卡内自检使用 PowerShell 7。
+- 安装包校验值见 [v3.2.6 发布记录](docs/releases/v3.2.6.md)。
 
 ## v3.2.5 用量浮层 Credits
 

@@ -15,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
@@ -25,11 +26,14 @@ using System.Web.Script.Serialization;
 public static class NetworkHelperRegressions
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-    private static readonly string TestRoot = Path.Combine(Path.GetTempPath(), "codex-network-test-" + Guid.NewGuid().ToString("N"));
+    private static readonly string TestInstallRoot = Path.Combine(Path.GetTempPath(), "codex-network-test-" + Guid.NewGuid().ToString("N"));
+    private static readonly string TestRoot = Path.Combine(TestInstallRoot, "native-patch");
     private static readonly string SettingsPath = Path.Combine(TestRoot, "network-settings.json");
     private static readonly IWebProxy TestSystemProxy = new WebProxy("http://127.0.0.1:9");
     private static readonly Dictionary<string, string> EnvironmentValues = new Dictionary<string, string>();
     private static int EnvironmentReads, Checks;
+    private static string CachedNetworkStamp;
+    private static void LogStartup(string stage, int processId, Exception error = null) { }
     private static string StringValue(Dictionary<string, object> value, string key)
     { return value.ContainsKey(key) && value[key] != null ? Convert.ToString(value[key]) : ""; }
     private static string TestEnvironment(string name, EnvironmentVariableTarget target)
@@ -106,6 +110,18 @@ public static class NetworkHelperRegressions
             Check(proxy.Address == new Uri("http://[::1]:7890") && credentials.UserName == "test@name" && credentials.Password == "secret:value", "Proxy credentials are decoded separately from its address");
             Check(new Uri((string)CurrentNetworkDiagnosis["ProxyEndpoint"]) == new Uri("http://[::1]:7890"), "IPv6 endpoint retains its port without credentials");
             Check(!File.ReadAllText(SettingsPath).Contains("secret") && !Json.Serialize(CurrentNetworkDiagnosis).Contains("secret"), "Proxy credentials stay encrypted and out of diagnosis");
+            var existing = File.ReadAllText(SettingsPath);
+            var gui = new Dictionary<string,object> { { "mode", "proxy" }, { "endpoint", "http://[::1]:7890" } };
+            Check(new Uri((string)ChangeNetworkSettings(gui)["ProxyEndpoint"]) == new Uri("http://[::1]:7890") && File.ReadAllText(SettingsPath) == existing,
+                "Saving an existing endpoint preserves its protected authentication");
+            gui["endpoint"] = "http://fake:wrong@127.0.0.1:8100";
+            try { ChangeNetworkSettings(gui); throw new Exception("Credential-bearing GUI URL must be rejected"); }
+            catch (NetworkConfigurationException) { }
+            gui["endpoint"] = "http://127.0.0.1:8100";
+            ChangeNetworkSettings(gui);
+            var backups = Directory.GetFiles(Path.Combine(TestInstallRoot,"backups"),"network-settings.json",SearchOption.AllDirectories);
+            Check(backups.Length == 1 && File.ReadAllText(backups[0]) == existing && !File.ReadAllText(SettingsPath).Contains("127.0.0.1"),
+                "A changed GUI route is encrypted and preserves the previous encrypted file");
             WriteSettings("system", "explicit", null);
             Check(Object.ReferenceEquals(QuotaProxy(), TestSystemProxy) && EnvironmentReads == 0, "Next request reads changed settings without environment fallback");
 
@@ -155,8 +171,12 @@ public static class NetworkHelperRegressions
             Reset();
             EnvironmentValues["Process:HTTPS_PROXY"] = "invalid-proxy";
             EnvironmentValues["User:HTTPS_PROXY"] = "http://127.0.0.1:8111";
-            ExpectConfigError("NETWORK_CONFIG_INVALID");
-            Check(!File.Exists(SettingsPath), "Invalid preferred legacy source cannot fall through");
+            var migrated = (WebProxy)QuotaProxy();
+            Check(migrated.Address.Port == 8111 && (string)CurrentNetworkDiagnosis["ProxySource"] == "legacy-user-https",
+                "Unsupported environment proxy leaves the next valid legacy source eligible");
+            Reset();
+            EnvironmentValues["Process:HTTPS_PROXY"] = "socks5://127.0.0.1:8111";
+            Check(QuotaProxy() == TestSystemProxy, "Unsupported legacy environment values use the system proxy when no legacy source is valid");
 
             Reset();
             var migrations = new List<Task<Dictionary<string, object>>>();
@@ -178,7 +198,7 @@ public static class NetworkHelperRegressions
             CheckProxyAuthentication();
             return Checks;
         }
-        finally { Reset(); Directory.Delete(TestRoot); }
+        finally { Reset(); Directory.Delete(TestInstallRoot, true); }
     }
 __METHODS__
 __ERRORS__
