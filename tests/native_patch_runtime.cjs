@@ -138,6 +138,7 @@ test('conversation totals are on demand, anchored to the title and discard stale
   await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
   assert.deepEqual(await output.locator('dt').allTextContents(),['周额度估算','Token','API 等值']);
   assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.1–1.5%','110万','≈ $3.00']);
+  assert.equal(await output.locator('dl').evaluate(el=>getComputedStyle(el).borderRadius),'10px');
   assert.equal(await output.locator('p').textContent(),'统计不完整');
   const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
   assert.ok(Math.abs(details[0]-details[1])<1,'detail values share a right edge');
@@ -490,7 +491,7 @@ test('account sampling shows one compact readout and preserves missing and parti
     assert.match(await row.locator('.cq-local-metric-label').innerText(),/^账号实测变化/);
     assert.deepEqual(await row.evaluate(el=>{
       const value=el.querySelector('strong'),label=el.firstElementChild, box=el.getBoundingClientRect(), end=value.getBoundingClientRect(), shell=el.closest('#codex-quota-popover');
-      return {sameRow:Math.abs(label.getBoundingClientRect().top-end.top)<1,aligned:Math.abs(box.right-end.right)<1&&getComputedStyle(label).textAlign==='left',
+      return {sameRow:Math.abs(label.getBoundingClientRect().top-end.top)<1,aligned:Math.abs(box.right-end.right-parseFloat(getComputedStyle(el).paddingRight))<1&&getComputedStyle(label).textAlign==='left',
         measuredColor:value.hasAttribute('data-cq-measured')&&getComputedStyle(value).color!==getComputedStyle(label).color,
         hostSurface:getComputedStyle(shell).backgroundColor===getComputedStyle(document.querySelector('#profile-menu')).backgroundColor};
     }),{sameRow:true,aligned:true,measuredColor:measured,hostSurface:true});
@@ -764,7 +765,7 @@ test('stale reference checks retain the confirmed tier and never fall back to an
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const reference={planName:'pro',selectedPlan:'pro100',status:'stale',lastSuccessAt:'2026-10-28T00:00:00Z',lastAttemptAt:'2026-10-29T00:00:00Z',nextCheckAt:'2026-10-30T00:00:00Z',models:{'gpt-6-astra':438000000,'gpt-6.1-sol':2354000000}};
   await updateLocalUsage(page,localUsagePayload(range,{reference}),id);await openReferences(page);assert.equal(await page.locator('.cq-local-reference-status').textContent(),'');
-  const link=page.locator('.cq-modeldial-link');assert.match(await link.innerText(),/^ModelDial\s+更新失败 · 上次核对 /);assert.match(await link.getAttribute('title'),/上次成功.*上次尝试.*下次检查/);
+  const link=page.locator('.cq-modeldial-link');assert.match(await link.innerText(),/^ModelDial 基准\s+更新失败 · 上次核对 /);assert.match(await link.getAttribute('title'),/上次成功.*上次尝试.*下次检查/);
   await updateLocalUsage(page,localUsagePayload(range,{reference:{...reference,status:'ok'}}),id);assert.match(await link.innerText(),/已核对/);
   for(const ref of [{...reference,models:{'gpt-6-astra':0}},undefined]){await updateLocalUsage(page,localUsagePayload(range,{reference:ref}),id);assert.equal(await page.locator('.cq-local-estimate-methods').evaluate(el=>el.hidden),true);assert.doesNotMatch(await page.locator('.cq-local-recent-local strong').textContent(),/0%/);}
  }finally{await close(page);}
@@ -1069,10 +1070,11 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       await fold.locator('summary').click();
       assert.match(await fold.locator('summary').innerText(), zh ? /合计 ≈ 4–8%/ : /Total ≈ 4–8%/);
       assert.equal(await fold.locator('summary small').innerText(), zh ? '部分' : 'Partial');
-      const entries = fold.locator('.cq-group-member');
+      const entries = fold.locator('.cq-local-detail-body > .cq-group-drawer > .cq-group-member');
       assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 2–4%', '≈ 1–2%', '≈ 1–2%', zh ? '无记录' : 'No records']);
-      assert.match(await entries.nth(1).innerText(), zh ? /Me 本机/ : /Me You/);
-      assert.match(await entries.nth(2).innerText(), zh ? /25% · 100万 · 6分钟前/ : /25% · 1M · 6 min ago/);
+      assert.equal(await entries.nth(1).locator('.cq-mini-tag').innerText(), zh ? '本机' : 'You');
+      assert.deepEqual(await entries.nth(2).locator('.cq-group-meta > span').allTextContents(),
+        zh ? ['25% · 100万','6分钟前'] : ['25% · 1M','6 min ago']);
       assert.equal(await entries.nth(2).locator('[title]').first().getAttribute('title'), '1,000,000 token');
       assert.equal(await entries.nth(2).locator('[title]').nth(1).getAttribute('title'), other.updatedAt);
       assert.equal(await entries.nth(2).locator('[data-cq-warning]').count(), 1);
@@ -1084,6 +1086,9 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
         /^Account measured \+2.75 pp · 2 stale members/);
       await page.locator('.cq-account-sampling > summary').click();
       assert.match(await page.locator('.cq-account-coverage').innerText(), zh ? /含成员合并采样/ : /Includes merged member samples/);
+      for (const disclosure of ['.cq-account-sampling','.cq-local-usage-details']) {
+        assert.ok(await page.locator(disclosure).evaluate(el => el.scrollWidth <= el.clientWidth));
+      }
       assert.equal(await fold.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => n.clientWidth).every(n => n.scrollWidth <= n.clientWidth)), true);
       await fold.locator('summary').click();
       await updateLocalUsage(page, data, id);
@@ -1095,6 +1100,19 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       await updateLocalUsage(page, data, id);
       assert.equal(await fold.evaluate(el => el.open), false);
       assert.equal(await fold.locator('.cq-group-reconciliation').count(), 0);
+      for (const period of ['hour','today','week','custom']) {
+        await page.locator(`[data-period=${period}]`).click();
+        if (period === 'custom') {
+          await page.locator('[data-date-field=intervalStart]').click();
+          assert.equal(await page.locator('.cq-local-calendar + .cq-interval-endpoint').evaluate(el => getComputedStyle(el).borderTopWidth),'1px');
+        } else {
+          const request = await localUsageRequest(page);
+          await updateLocalUsage(page, localUsagePayload(request.range), request.id);
+        }
+        for (const pane of ['#cq-local-usage','.cq-local-body']) {
+          assert.ok(await page.locator(pane).evaluate(el => el.scrollWidth <= el.clientWidth), `${locale} ${width}px ${period}`);
+        }
+      }
     } finally { await close(page); }
   }
 });
@@ -1129,13 +1147,13 @@ async function syncReply(page, query, response) {
 }
 
 test('five settings segments fit in both locales and an invited teammate can retry and join', async () => {
-  for (const locale of ['zh-CN', 'en-US']) {
-    const page = await pageFor(officialPayload(), {width:252, height:720}, {locale});
+  for (const locale of ['zh-CN', 'en-US']) for (const width of [228, 260]) {
+    const page = await pageFor(officialPayload(), {width:width+24, height:720}, {locale});
     try {
       await openSync(page);
       assert.equal(await page.locator('.cq-sync-skeleton i').count(), 2);
       await syncReply(page, {action:'status'}, syncOff);
-      assert.equal((await geometry(page)).popup.width, 228);
+      assert.equal((await geometry(page)).popup.width, width);
       const tabs = page.locator('.cq-settings-tabs');
       assert.deepEqual(await tabs.locator('button').evaluateAll(els => els.map(el => el.dataset.settings)), ['display','alerts','reference','sync','tools']);
       assert.deepEqual(await tabs.locator('button').allTextContents(), locale === 'zh-CN' ? ['通用','提醒','参考','同步','维护'] : ['General','Alerts','Ref','Sync','Tools']);
@@ -1163,6 +1181,33 @@ test('five settings segments fit in both locales and an invited teammate can ret
       await syncReply(page, {action:'join_invite',inviteCode:invite}, {...syncOn,role:'member',nickname:'Teammate'});
       assert.equal(await section.locator('.cq-sync-admin,[name=sync-invite]').count(), 0);
       assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
+      const card = section.locator('.cq-sync-card');
+      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [34,34,34]);
+      assert.equal(await card.locator('[role=switch]').boundingBox().then(box => box.width), 30);
+      const nickname = card.locator('[name=sync-nickname]');
+      await nickname.fill(' Teammate ');
+      await nickname.press('Enter');
+      assert.equal(await page.evaluate(() => syncCalls.length),0);
+      for (const tab of ['sync','display','alerts','reference','tools']) {
+        await tabs.locator(`[data-settings=${tab}]`).click();
+        const detail = {sync:'.cq-sync-more',alerts:'.cq-budget',reference:'.cq-local-reference'}[tab];
+        if (detail) {
+          const summary = page.locator(detail + ' > summary');
+          const rotation = () => summary.locator('.cq-local-detail-arrow').evaluate(el => new DOMMatrix(getComputedStyle(el).transform).b);
+          assert.equal(await rotation(), -1);
+          await summary.click();
+          assert.equal(await rotation(), 1);
+        }
+        const overflow = await page.locator('#cq-settings .cq-settings-body').evaluate(el =>
+          [el,...el.querySelectorAll('section,details,summary,label,div,button,a')].filter(n => n.clientWidth && n.scrollWidth > n.clientWidth)
+            .map(n => [n.className || n.tagName,n.scrollWidth,n.clientWidth]));
+        assert.deepEqual(overflow, [], `${locale} ${width}px ${tab}: ${JSON.stringify(overflow)}`);
+      }
+      await tabs.locator('[data-settings=sync]').click();
+      await syncReply(page, {action:'status'}, {...syncOn,members:[syncSelf,{memberId:'peer',nickname:'LongMemberName'.repeat(5)}]});
+      assert.equal(await section.locator('.cq-sync-admin-card > .cq-sync-member').count(), 2);
+      assert.ok(await section.locator('.cq-sync-admin-card').evaluate(el =>
+        [el,...el.querySelectorAll('div,button')].every(n => n.scrollWidth <= n.clientWidth)));
     } finally { await close(page); }
   }
 });
@@ -1213,11 +1258,12 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     assert.equal(await output.inputValue(), invite);
     assert.equal(await output.evaluate(el => el.readOnly), true);
     assert.equal(await page.evaluate(() => testClipboard), invite);
-    assert.equal(await section.getByRole('status').innerText(), 'Invite copied');
+    assert.equal(await section.locator('.cq-sync-invite-bar [role=status]').innerText(), 'Invite copied');
     await click('Copy');
     assert.equal(await page.evaluate(() => testClipboard), invite);
     assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 1);
-    assert.match(await section.innerText(), /2 members · /);
+    assert.equal(await section.locator('.cq-sync-card label:first-child small').innerText(), '2 members');
+    assert.equal(await section.locator('.cq-sync-admin-card .cq-mini-tag').innerText(), 'You');
     assert.equal(await section.evaluate(el => [el,...el.querySelectorAll('*')].filter(n => n.clientWidth && n.tagName !== 'INPUT')
       .every(n => n.scrollWidth <= n.clientWidth)), true);
     await click('Refresh members');
@@ -1248,7 +1294,7 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await syncReply(page, {action:'status'}, members);
     assert.equal(await output.count(), 0);
     await more.locator('summary').click();
-    await click('Leave');
+    await click('Leave group');
     assert.equal(await page.evaluate(() => syncCalls.length), 0);
     await click('Confirm');
     await syncReply(page, {action:'leave_group'}, syncOff);
@@ -1273,7 +1319,7 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     await section.locator('[name=sync-new-member]').press('Enter');
     const invite = 'codexbar-sync://v1/synthetic-fallback';
     await syncReply(page,{action:'create_invite',label:'Peer'},{...syncOn,inviteCode:invite,invitedMemberId:'peer'});
-    assert.equal(await section.getByRole('status').innerText(),'Select and copy');
+    assert.equal(await section.locator('.cq-sync-invite-bar [role=status]').innerText(),'Select and copy');
     assert.equal(await section.locator('.cq-sync-invite-bar input').inputValue(),invite);
     assert.ok(await section.evaluate(el => el.scrollWidth <= el.clientWidth));
     for (const [action,label] of [['sync_now','Sync'],['list_members','Refresh members']]) {
@@ -2100,7 +2146,9 @@ test('preview panes follow their content and keep the full date editor reachable
   await page.locator('[data-period=week]').click();({range,id}=await localUsageRequest(page));await updateLocalUsage(page,localUsagePayload(range),id);
   const week=(await geometry(page)).popup;assert.ok(week.height>today.height&&week.width===today.width);
   await page.locator('.cq-settings-button').click();await settle(page);
-  const settings=(await geometry(page)).popup;assert.ok(settings.height<today.height&&settings.width===today.width);
+  const settings=(await geometry(page)).popup;assert.equal(settings.width,today.width);
+  const panelHeight=await page.locator('#cq-settings').evaluate(el=>el.getBoundingClientRect().height);
+  assert.ok(Math.abs(settings.height-panelHeight)<=2,'settings fits its grouped cards');
   for(const section of ['reference','tools','alerts']){
    await page.locator(`[data-settings=${section}]`).click();
    assert.equal(await page.locator(`[data-settings=${section}]`).getAttribute('aria-pressed'),'true');

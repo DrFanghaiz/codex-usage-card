@@ -741,10 +741,10 @@
       };
       console.debug("__codexQuotaSyncRequest__", id);
     };
-    const copyInvite = async output => {
+    const copyInvite = async (output, status, automatic = false) => {
       try { await navigator.clipboard.writeText(output.value); }
-      catch { if (output.isConnected) { output.select(); feedback.textContent = words("请手动复制", "Select and copy"); } return; }
-      if (output.isConnected) feedback.textContent = words("已复制邀请码", "Invite copied");
+      catch { if (output.isConnected) { output.select(); status.textContent = words("请手动复制", "Select and copy"); } return; }
+      if (output.isConnected) status.textContent = words(automatic ? "邀请码已自动复制" : "已复制邀请码", "Invite copied");
     };
     const render = data => {
       const moreOpen = controls.querySelector(".cq-sync-more")?.open;
@@ -759,14 +759,15 @@
         marker.setAttribute("aria-hidden", "true");
         const area = add(controls, "div");
         const join = document.createElement("div"), create = document.createElement("div");
+        join.className = create.className = "cq-sync-form-card";
         const invite = field(join, "sync-invite", words("邀请码", "Invite code"), words("粘贴邀请码", "Paste invite code"));
-        button(join, words("加入", "Join"), () => send({action:"join_invite", inviteCode:invite.value.trim()}), [invite]).className = "cq-sync-primary";
+        button(join, words("加入合用组", "Join group"), () => send({action:"join_invite", inviteCode:invite.value.trim()}), [invite]).className = "cq-sync-primary";
         const relay = field(create, "sync-relay-url", words("中继地址", "Relay URL"), "https://...");
         const secret = field(create, "sync-admin-secret", words("管理员密钥", "Admin secret"), "", "password");
         const owner = field(create, "sync-owner-nickname", words("我的昵称", "Nickname"), words("房主", "Owner"));
-        button(create, words("创建", "Create"), () => send({action:"create_group", relayUrl:relay.value.trim(),
+        button(create, words("创建并启用", "Create & enable"), () => send({action:"create_group", relayUrl:relay.value.trim(),
           adminSecret:secret.value, nickname:owner.value.trim()}), [relay, secret, owner]).className = "cq-sync-primary";
-        add(create, "p", words("仅同步用量，不同步对话。", "Usage only. Chats stay local."));
+        add(controls, "p", words("仅加密同步用量，不同步对话与凭据。", "Usage synced encrypted. Chats stay local.")).className = "cq-sync-privacy";
         const select = (index, animate) => {
           area.replaceChildren(index ? create : join);
           [...modes.querySelectorAll("button")].forEach((el, i) => el.setAttribute("aria-pressed", String(i === index)));
@@ -799,19 +800,28 @@
       };
       const card = add(controls, "div");
       card.className = "cq-sync-card";
-      const top = add(card, "div"), bottom = add(card, "div");
-      top.className = bottom.className = "cq-sync-inline";
-      const dot = add(top, "i");
+      const enabled = toggle(card, "sync-enabled", "", data.enabled);
+      const top = enabled.closest("label");
+      const title = document.createElement("span");
+      top.prepend(title);
+      const dot = add(title, "i");
       dot.className = "cq-sync-dot";
       dot.dataset.state = data.lastError ? "error" : data.enabled ? "on" : "off";
-      const nickname = add(top, "input");
+      add(title, "span", words("合用同步", "Shared sync"));
+      add(title, "small", words(`${members.length} 人`, `${members.length} member${members.length === 1 ? "" : "s"}`));
+      const nickRow = add(card, "label", words("我的昵称", "Nickname"));
+      nickRow.className = "cq-setting-row";
+      const nickname = add(nickRow, "input");
       nickname.name = "sync-nickname";
       nickname.setAttribute("aria-label", words("我的昵称", "Nickname"));
       nickname.value = data.nickname || "";
-      nickname.onblur = () => { if (nickname.value.trim() !== data.nickname) save(); };
+      nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(); };
       nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
-      add(top, "small", data.lastError ? syncError(data.lastError) :
-        words(`${members.length} 人`, `${members.length} member${members.length === 1 ? "" : "s"}`) + " · " + syncAge(data.lastSyncAt));
+      const bottom = add(card, "div");
+      bottom.className = "cq-setting-row";
+      const lastSync = add(bottom, "small", data.lastError ? syncError(data.lastError) :
+        releaseDate(data.lastSyncAt) ? words("上次同步 ", "Last sync ") + syncAge(data.lastSyncAt) : syncAge(data.lastSyncAt));
+      lastSync.toggleAttribute("data-cq-warning", !!data.lastError);
       const refresh = (parent, label, action, iconOnly) => {
         const btn = button(parent, iconOnly ? "" : label, () => send({action}));
         btn.setAttribute("aria-label", label);
@@ -819,39 +829,43 @@
         btn.prepend(toolIcon("refresh", "cq-sync-refresh"));
       };
       refresh(bottom, words("立即同步", "Sync"), "sync_now", false);
-      const enabled = toggle(bottom, "sync-enabled", words("启用", "On"), data.enabled);
       if (data.role === "admin") {
         const admin = add(controls, "section");
         admin.className = "cq-sync-admin";
-        const head = add(admin, "div");
-        head.className = "cq-sync-inline";
-        add(head, "span", words("成员", "Members"));
+        const head = add(admin, "h3");
+        add(head, "span", words("成员", "Members") + ` (${members.length})`);
         refresh(head, words("刷新成员", "Refresh members"), "list_members", true);
-        const bar = add(admin, "div");
-        bar.className = "cq-sync-inline";
+        const adminCard = add(admin, "div");
+        adminCard.className = "cq-sync-admin-card";
+        for (const member of members) {
+          const item = add(adminCard, "div");
+          item.className = "cq-sync-member";
+          const name = add(item, "span", member.nickname);
+          if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
+          add(name, "small", syncAge(member.updatedAt));
+          if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
+            words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
+        }
+        const bar = add(adminCard, "div");
+        bar.className = "cq-sync-composer";
         const label = add(bar, "input");
         label.name = "sync-new-member";
         label.placeholder = words("新成员昵称", "New member nickname");
         label.setAttribute("aria-label", label.placeholder);
-        button(bar, words("邀请", "Invite"), () => send({action:"create_invite", label:label.value.trim()}), [label]);
+        button(bar, words("邀请", "Invite"), () => send({action:"create_invite", label:label.value.trim()}), [label]).className = "cq-sync-primary";
         if (inviteCode) {
-          const bar = add(admin, "div");
-          bar.className = "cq-sync-inline cq-sync-invite-bar";
-          const output = add(bar, "input");
+          const result = add(adminCard, "div");
+          result.className = "cq-sync-invite-bar";
+          const status = add(result, "small", words("邀请码", "Invite code"));
+          status.setAttribute("role", "status");
+          const row = add(result, "div");
+          const output = add(row, "input");
           output.name = "sync-created-invite";
           output.setAttribute("aria-label", words("邀请码", "Invite code"));
           output.readOnly = true;
           output.value = inviteCode;
-          button(bar, words("复制", "Copy"), () => copyInvite(output), [output]);
-          if (data.action === "create_invite") copyInvite(output);
-        }
-        for (const member of members) {
-          const item = add(admin, "div");
-          item.className = "cq-sync-inline";
-          const name = add(item, "span", member.nickname);
-          add(name, "small", syncAge(member.updatedAt));
-          if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
-            words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
+          button(row, words("复制", "Copy"), () => copyInvite(output, status), [output]);
+          if (data.action === "create_invite") copyInvite(output, status, true);
         }
       }
       const more = add(controls, "details");
@@ -859,7 +873,7 @@
       more.open = moreOpen || false;
       add(more, "summary", words("更多", "More")).append(toolIcon("back", "cq-local-detail-arrow"));
       const samples = toggle(more, "sync-share-samples", words("合并官方采样", "Merge official samples"), data.shareSamples);
-      confirmButton(more, words("退出组", "Leave"), words("确认退出", "Confirm"), {action:"leave_group"});
+      confirmButton(more, words("退出合用组", "Leave group"), words("确认退出？", "Confirm"), {action:"leave_group"});
       localDetailBodies(controls);
     };
     section.cqOpen = () => {
@@ -930,7 +944,8 @@
     const panel = document.createElement("div");
     panel.id = "cq-settings";
     panel.innerHTML = `<form method="dialog"><header><h2 id="cq-settings-title"></h2><button value="close" formnovalidate></button></header>
-      <div class="cq-display-options" role="group"></div><div class="cq-alert-options" role="group"></div>
+      <section class="cq-general-pane"><h3></h3><div class="cq-display-options" role="group"></div><h3></h3><div class="cq-time-options"></div></section>
+      <section class="cq-alert-pane"><div class="cq-alert-options" role="group"></div></section>
       <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a></div>
       <p class="cq-settings-feedback" role="status"></p>
       <pre id="cq-diagnosis" role="status"></pre></form>`;
@@ -952,6 +967,8 @@
     };
     const displayOptions = panel.querySelector(".cq-display-options");
     const alertOptions = panel.querySelector(".cq-alert-options");
+    displayOptions.previousElementSibling.textContent = words("显示", "Display");
+    displayOptions.nextElementSibling.textContent = words("时区", "Time zone");
     displayOptions.setAttribute("aria-label", words("通用", "General"));
     alertOptions.setAttribute("aria-label", words("提醒", "Alerts"));
     const rowClass = "cq-setting-row";
@@ -1006,7 +1023,7 @@
     const turnUnitRow=turnUnit.closest("label");
     turnUnitRow.classList.add("cq-setting-subrow");
     displayOptions.firstElementChild.after(turnUnitRow);
-    const timeZone = addChoice(displayOptions, "timeZone", words("统计时区", "Statistics time zone"),
+    const timeZone = addChoice(panel.querySelector(".cq-time-options"), "timeZone", words("统计时区", "Statistics time zone"),
       [...usageTimeZones].map(([id, label]) => [id, words(...label)]));
     timeZone.onchange = () => {
       preferences.timeZone = timeZone.value;
@@ -1031,7 +1048,7 @@
       preferences.budgetLimit = Number(budgetLimit.value);
       save();
     };
-    budgetRow.append(budgetLimit); budget.append(budgetRow); alertOptions.append(budget);
+    budgetRow.append(budgetLimit); budget.append(budgetRow); alertOptions.after(budget);
     const testNotification = document.createElement("button");
     testNotification.type = "button";
     testNotification.className = rowClass + " cq-setting-subrow";
@@ -1127,10 +1144,10 @@
     checkRelease.type = "button";
     checkRelease.className = "cq-check-release";
     checkRelease.onclick = requestReleaseCheck;
-    tools.querySelector(".cq-tools").append(checkRelease);
+    tools.querySelector(".cq-release-link").before(checkRelease);
     const network = document.createElement("section");
     network.className = "cq-network";
-    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><button type="button"></button></div><p role="status"></p></div>';
+    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><p role="status"></p><button type="button"></button></div></div>';
     network.querySelector("h3").textContent = words("网络连接", "Network connection");
     const proxyMode = network.querySelector("select"), proxyAddress = network.querySelector("input");
     const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("p");
@@ -1181,8 +1198,8 @@
     tools.append(network);
     const syncSection = createSyncSection(panel);
     const choices=[
-      ["display",words("通用","General"),displayOptions],
-      ["alerts",words("提醒","Alerts"),alertOptions],
+      ["display",words("通用","General"),displayOptions.parentElement],
+      ["alerts",words("提醒","Alerts"),alertOptions.parentElement],
       ["reference",words("参考","Ref"),reference],
       ["sync",words("同步","Sync"),syncSection],
       ["tools",words("维护","Tools"),tools],
@@ -2252,17 +2269,18 @@
       fold.open = foldStates.get("cq-group-usage") ?? false;
       const summary = addText("summary", "", "", fold);
       const label = addText("span", "", words(`成员 (${members.length})`, `Members (${members.length})`), summary);
-      if (combined.partial || combined.staleMembers > 0) addText("small", "cq-account-partial", words("部分", "Partial"), label);
+      if (combined.partial || combined.staleMembers > 0) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
       addText("span", "cq-group-total", words("合计 ", "Total ") + combinedEstimate, summary);
       summary.append(toolIcon("back", "cq-local-detail-arrow"));
+      const drawer = addText("div", "cq-group-drawer", "", fold);
       const sorted = members.map(member => ({member, count:tokens(member.models)}))
         .sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
       for (const {member, count} of sorted) {
-        const entry = addText("div", "cq-group-member", "", fold);
+        const entry = addText("div", "cq-group-member", "", drawer);
         entry.toggleAttribute("data-self", member.isLocal === true);
         const header = addText("div", "cq-group-heading", "", entry);
         const name = addText("span", "", member.nickname, header);
-        if (member.isLocal) addText("small", "", words(" 本机", " You"), name);
+        if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
         addText("strong", "", member.eventCount === 0 ? words("无记录", "No records") :
           localEstimateText(localQuotaEstimate(member.models)), header);
         const share = total ? count / total * 100 : 0;
@@ -2276,9 +2294,9 @@
         if (fold.open && prior != null && Math.abs(prior - width) > .1)
           move(fill, {width:[prior + "%", fill.style.width]}, {duration:.24,ease:[.22,1,.36,1]});
         const meta = addText("div", "cq-group-meta", "", entry);
-        addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
-        addText("span", "", compactLocalTokens(count).text, meta).title = `${numberText(count)} token`;
-        const age = addText("span", "", " · " + syncAge(member.updatedAt), meta);
+        const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
+        addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
+        const age = addText("span", "", syncAge(member.updatedAt), meta);
         if (releaseDate(member.updatedAt)) age.title = member.updatedAt;
         age.toggleAttribute("data-cq-warning", member.stale === true);
       }
@@ -2286,7 +2304,7 @@
       if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
       if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人滞后`,
         `${combined.staleMembers} stale member${combined.staleMembers === 1 ? "" : "s"}`));
-      if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), fold).title =
+      if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), drawer).title =
         words("成员数据按 5 分钟汇总", "Member usage aggregated in 5-min buckets");
     }
     localDetailBodies(result);
@@ -2568,7 +2586,7 @@
     referenceText("strong","",words("周额度参考", "Weekly reference"),weeklyHeading);
     referenceText("span","","token",weeklyHeading);
     const baselineTable=referenceText("dl","cq-local-baselines","",weeklyReference);
-    const links=panel.querySelector(".cq-reference-links"), planRow=referenceText("label","",words("参考套餐","Reference tier"),links);
+    const links=panel.querySelector(".cq-reference-links"), planRow=referenceText("label","",words("参考档位","Reference tier"),links);
     planRow.hidden=globalThis.__codexQuotaOfficialPayload?.planName!=="pro";
     const planChoice=referenceText("select","cq-local-reference-plan","",planRow);
     planChoice.setAttribute("aria-label",words("Pro 参考套餐", "Pro reference tier"));
@@ -2584,8 +2602,8 @@
     };
     referenceText("section","cq-local-reference-section cq-local-api-reference","");
     for (const [className,label,status,url] of [
-      ["cq-modeldial-link","ModelDial","","https://modeldial.com/subscriptions?period=week&view=insights"],
-      ["",words("OpenAI 价格","OpenAI pricing"),localApiPriceCheckedAt.replaceAll("-","."),"https://developers.openai.com/api/docs/pricing"],
+      ["cq-modeldial-link",words("ModelDial 基准","ModelDial baseline"),"","https://modeldial.com/subscriptions?period=week&view=insights"],
+      ["",words("OpenAI API 价格","OpenAI API pricing"),localApiPriceCheckedAt.replaceAll("-","."),"https://developers.openai.com/api/docs/pricing"],
     ]) {
       const link=referenceText("a",className,"",links);link.href=url;link.target="_blank";link.rel="noopener noreferrer";
       referenceText("span","",label,link);referenceText("span","",status,link);
@@ -2934,7 +2952,6 @@
       #cq-local-usage .cq-local-detail-meta { margin-left: auto; color: var(--cq-muted); font-size: 11px; font-weight: 400; }
       #cq-local-usage .cq-local-detail-arrow { flex: none; width: 12px; height: 12px; margin-left: auto; color: var(--cq-muted); transform: rotate(180deg); }
       #cq-local-usage .cq-local-detail-meta + .cq-local-detail-arrow { margin-left: 0; }
-      #cq-local-usage details[open] > summary .cq-local-detail-arrow { transform: rotate(270deg); }
       @media (forced-colors: active) { #cq-local-usage .cq-local-usage-group { outline: 1px solid CanvasText; } #cq-local-usage .cq-local-cache-track { forced-color-adjust: none; background: GrayText; } #cq-local-usage .cq-local-cache-track i { background: Highlight; } }
       @media (forced-colors: active) { #cq-local-usage .cq-local-daily { outline: 1px solid CanvasText; } #cq-local-usage .cq-local-day-bar i, #cq-local-usage .cq-local-chart-legend span::before { forced-color-adjust: none; } #cq-local-usage [data-kind=input] { background: CanvasText; } #cq-local-usage [data-kind=cache] { background: Highlight; } #cq-local-usage [data-kind=output] { background: GrayText; } #cq-local-usage .cq-local-chart-legend [data-kind=input]::before { background: CanvasText; } #cq-local-usage .cq-local-chart-legend [data-kind=cache]::before { background: Highlight; } #cq-local-usage .cq-local-chart-legend [data-kind=output]::before { background: GrayText; } }
       #cq-local-usage .cq-local-detail-body p { margin: 8px 0 0; }
@@ -2977,8 +2994,7 @@
       #cq-settings .cq-local-reference { margin:12px 16px 0 8px; }
       #cq-settings .cq-local-reference summary { display:flex; align-items:center; gap:8px; min-height:36px; list-style:none; cursor:pointer; font-size:12px; color:var(--cq-ink); }
       #cq-settings .cq-local-reference summary::-webkit-details-marker { display:none; }
-      #cq-settings .cq-local-detail-arrow { margin-left:auto; width:12px; height:12px; color:var(--cq-muted); transform:rotate(-90deg); }
-      #cq-settings .cq-local-reference[open] > summary .cq-local-detail-arrow, #cq-settings .cq-local-reference details[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
+      #cq-settings .cq-local-detail-arrow { margin-left:auto; width:12px; height:12px; color:var(--cq-muted); transform:rotate(270deg); }
       #cq-settings .cq-tools { display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 0; margin: 8px 16px 0 8px; padding-top: 8px; border-top: 1px solid var(--cq-border); font-size: 11px; line-height: 16px; color: var(--cq-muted); }
       #cq-settings .cq-tools :is(button,a) { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border-radius: 4px; text-decoration: none; }
       #cq-settings .cq-tools .cq-release-link { flex-basis: 100%; min-width: 0; justify-content: space-between; gap: 8px; }
@@ -3033,7 +3049,8 @@
       #cq-local-usage .cq-local-result > * { grid-column:1/-1; min-width:0; }
       #cq-local-usage[data-cq-range-pending] :is(.cq-local-result,.cq-local-result-stamp) { display:none; }
       #cq-local-usage .cq-local-refresh:disabled { opacity:.45; background:transparent; cursor:default; }
-      #cq-local-usage .cq-local-recent { padding:16px 0 0; }
+      #cq-local-usage .cq-local-recent { margin-inline:-5px; padding:16px 0 0; }
+      #cq-local-usage .cq-local-recent > .cq-local-budget-status { margin-inline:5px; }
       #cq-local-usage .cq-local-interval-range { display:flex; align-items:center; gap:8px; margin:0; font-size:11px; line-height:15px; }
       #cq-local-usage .cq-range-dates { display:inline-flex; align-items:center; gap:4px; min-width:0; min-height:20px; padding:0 2px; margin-left:-2px; color:var(--cq-muted); font:inherit; text-align:left; overflow-wrap:anywhere; }
       #cq-local-usage .cq-range-dates svg { flex:none; width:11px; height:11px; }
@@ -3042,6 +3059,7 @@
       #cq-local-usage .cq-range-spinner { width:9px; height:9px; flex:none; margin-left:auto; border:1.4px solid var(--cq-muted); border-top-color:transparent; border-radius:50%; }
       #cq-local-usage .cq-local-result[aria-busy=true] :is(.cq-range-spinner,.cq-range-loading) { display:block; }
       #cq-local-usage .cq-local-recent-row, #cq-local-usage .cq-local-recent-row > div { display:block; padding:0; text-align:left; }
+      #cq-local-usage .cq-local-recent-row > :is(div,.cq-account-sampling) { padding-inline:5px; }
       #cq-local-usage .cq-local-recent-row .cq-local-primary-estimate { display:block; max-width:100%; margin:2px 0 0; text-align:left; font-size:26px; font-weight:700; line-height:1.1; letter-spacing:-.022em; white-space:normal; overflow-wrap:anywhere; }
       #cq-local-usage .cq-local-primary-estimate > span { white-space:nowrap; }
       #cq-local-usage .cq-local-approx { color:var(--cq-muted); font-size:.75em; font-weight:500; }
@@ -3067,7 +3085,7 @@
       #cq-local-usage .cq-local-log-quota :is(strong,.cq-local-metric-label) { margin:0; font:inherit; }
       #cq-local-usage .cq-local-log-quota .cq-log-context { display:contents; }
       #cq-local-usage .cq-log-context > span::before { content:" · "; }
-      #cq-local-usage .cq-local-result > .cq-local-usage-details { margin:0; border:0; }
+      #cq-local-usage .cq-local-result > .cq-local-usage-details { margin:0 -5px; padding-inline:5px; border:0; }
       #cq-local-usage .cq-local-highlights { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:6px; margin:2px -4px 0; padding:3px 4px; border:0; border-radius:6px; color:var(--cq-muted); font-size:11px; line-height:15px; }
       #cq-local-usage .cq-local-highlight-metrics { display:flex; flex-wrap:wrap; gap:0 4px; min-width:0; }
       #cq-local-usage .cq-local-cost::before { content:"·"; margin-right:4px; }
@@ -3134,8 +3152,8 @@
       #cq-local-usage details { border-color:var(--cq-s6); }
       #cq-local-usage summary { min-height:0; padding:var(--cq-space-tight) 0; font-size:11.5px; line-height:17.25px; font-weight:400; }
       #cq-local-usage summary:hover { background:var(--cq-hover); }
-      #cq-local-usage .cq-local-detail-arrow { transform:rotate(270deg); }
-      #cq-local-usage details[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
+      :is(#cq-settings,#cq-local-usage) summary .cq-local-detail-arrow { transform:rotate(270deg); }
+      :is(#cq-settings,#cq-local-usage) details[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
       #cq-local-usage .cq-local-detail-body { padding:0 0 var(--cq-space-tight); }
       #cq-local-usage :is(.cq-local-result,.cq-local-skeleton) > details { margin:var(--cq-space-tight) 0 0; border-top:1px solid var(--cq-s6); }
       #cq-local-usage :is(.cq-local-result,.cq-local-skeleton) > details + details { margin-top:0; }
@@ -3170,8 +3188,8 @@
       #cq-local-usage .cq-interval-controls { margin:12px var(--cq-grid-margin) 0; padding:0; background:transparent; border:0; }
       #cq-local-usage .cq-interval-endpoints { display:grid; grid-template-columns:auto minmax(0,1.5fr) minmax(0,1fr) 28px; gap:0 4px; margin-top:8px; border-radius:10px; background:var(--cq-track); }
       #cq-local-usage .cq-interval-endpoints > * { grid-column:1/-1; }
-      #cq-local-usage .cq-interval-endpoint { display:grid; grid-template-columns:subgrid; align-items:center; min-width:0; min-height:32px; padding:0 8px; }
-      #cq-local-usage .cq-interval-endpoint + .cq-interval-endpoint { border-top:1px solid var(--cq-s6); }
+      #cq-local-usage .cq-interval-endpoint { display:grid; grid-template-columns:subgrid; align-items:center; min-width:0; min-height:34px; padding:0 10px; }
+      #cq-local-usage .cq-interval-endpoint ~ .cq-interval-endpoint { border-top:1px solid var(--cq-s6); }
       #cq-local-usage .cq-interval-heading { display:contents; }
       #cq-local-usage .cq-interval-heading label { grid-column:1; grid-row:1; font-size:11px; }
       #cq-local-usage .cq-interval-heading button { grid-column:4; grid-row:1; width:28px; height:28px; padding:4px; color:var(--cq-muted); }
@@ -3202,56 +3220,63 @@
       #cq-settings form { display:flex; flex-direction:column; min-height:0; }
       #cq-settings .cq-settings-body { padding:12px var(--cq-grid-margin) 0; }
       #cq-quota-retry { margin:0 0 8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
-      #cq-settings .cq-network { margin-top:12px; }
-      #cq-settings .cq-network label:has(input) { display:grid; gap:4px; padding-block:6px; }
-      #cq-settings .cq-network p { margin:0; padding:6px 8px; color:var(--cq-muted); font-size:10.5px; line-height:15px; }
-      #cq-settings .cq-network p:empty { display:none; }
-      #cq-settings .cq-network-actions { display:flex; justify-content:flex-end; padding:4px 8px; }
-      #cq-settings .cq-network-actions button { min-height:24px; padding:2px 9px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); }
+      #cq-settings .cq-network p { margin:0 auto 0 0; color:var(--cq-muted); font-size:10px; line-height:14px; overflow-wrap:anywhere; }
+      #cq-settings .cq-network-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:7px 10px; }
+      #cq-settings header button { margin-inline-start:-6px; }
+      #cq-settings h3 { display:flex; align-items:center; justify-content:space-between; margin:12px 0 5px; padding:0 2px; color:var(--cq-muted); font-size:10.5px; font-weight:600; }
+      #cq-settings .cq-general-pane > h3:first-child { margin-top:0; }
       #cq-settings .cq-sync fieldset { min-inline-size:0; margin:0; padding:0; border:0; }
-      #cq-settings .cq-sync-field { display:grid; gap:2px; min-width:0; margin:4px 0; color:var(--cq-muted); }
-      #cq-settings .cq-sync-field input { box-sizing:border-box; width:100%; min-width:0; height:28px; padding:2px 6px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font:inherit; }
-      #cq-settings .cq-sync button { min-height:26px; padding:2px 6px; border-radius:6px; color:var(--cq-ink); background:transparent; font:inherit; font-weight:600; }
-      #cq-settings .cq-sync button:hover { background:var(--cq-hover); }
-      #cq-settings .cq-sync :is(button,input,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:2px; }
-      #cq-settings .cq-sync details { margin:6px 0; padding:6px 0; border-block:1px solid var(--cq-s6); }
-      #cq-settings .cq-sync summary { cursor:pointer; font-weight:600; padding:3px 0; }
-      #cq-settings .cq-sync-inline { display:flex; align-items:end; justify-content:space-between; gap:6px; margin:4px 0; overflow-wrap:anywhere; }
-      #cq-settings .cq-sync-inline button { flex:none; }
-      #cq-settings .cq-sync-inline small { display:block; color:var(--cq-muted); }
-      #cq-settings .cq-sync p { margin:4px 0; color:var(--cq-muted); overflow-wrap:anywhere; }
+      #cq-settings .cq-sync-field { display:grid; gap:4px; min-width:0; color:var(--cq-muted); }
+      #cq-settings .cq-sync-form-card { display:grid; gap:9px; padding:10px; }
+      #cq-settings .cq-sync :is(.cq-sync-field,.cq-sync-composer,.cq-sync-invite-bar) input { flex:1; min-width:0; height:26px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); font:inherit; }
+      #cq-settings .cq-sync .cq-sync-form-card input, #cq-settings .cq-sync-form-card button { height:30px; }
+      #cq-settings .cq-sync input:is([name=sync-invite],[readonly]) { font-family:ui-monospace,Consolas,monospace; }
+      #cq-settings .cq-sync button { flex:none; border-radius:6px; transition:background-color 140ms,color 140ms; }
+      #cq-settings .cq-sync .cq-sync-primary { padding:0 9px; color:var(--cq-solid); background:var(--cq-ink); font-weight:600; }
+      #cq-settings .cq-sync .cq-sync-primary:hover { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
+      #cq-settings .cq-sync :is(button,input,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
+      #cq-settings .cq-sync p { margin:5px 0 0; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-sync p:empty { display:none; }
-      #cq-local-usage .cq-local-result > .cq-group-usage { margin:4px 0 0; border:0; overflow-wrap:anywhere; }
-      #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }
-      #cq-local-usage .cq-group-usage > summary { grid-template-columns:minmax(0,1fr) minmax(0,auto) 12px; align-items:center; min-height:28px; cursor:pointer; font-weight:400; color:var(--cq-muted); font-size:11px; }
-      #cq-local-usage .cq-group-usage strong { text-align:right; font-size:11px; font-weight:600; }
-      #cq-local-usage .cq-group-member { padding:5px 0; }
-      #cq-local-usage .cq-group-track { height:2px; margin:3px 0; background:var(--cq-s4); border-radius:4px; overflow:hidden; }
-      #cq-local-usage .cq-group-track i { display:block; height:100%; background:var(--cq-s7); transition:width 240ms cubic-bezier(.22,1,.36,1); }
-      #cq-local-usage .cq-group-usage :is(small,.cq-group-meta,.cq-group-reconciliation) { color:var(--cq-muted); font-size:10.5px; line-height:15px; }
-      #cq-local-usage .cq-group-total { font-size:10.5px; text-align:right; }
-      #cq-local-usage .cq-group-member[data-self] i { background:var(--cq-s11); }
-      #cq-local-usage .cq-group-usage .cq-group-meta { font-size:10px; }
-      #cq-settings .cq-sync-modes { --cq-period-count:2; margin:0 0 6px; }
-      #cq-settings .cq-sync button { transition:background-color 140ms,color 140ms; }
-      #cq-settings .cq-sync .cq-sync-primary { color:var(--cq-solid); background:var(--cq-ink); padding-inline:12px; }
-      #cq-settings .cq-sync-card { background:var(--cq-s3); border-radius:9px; padding:4px 7px; }
-      #cq-settings .cq-sync-inline { align-items:center; }
-      #cq-settings .cq-sync-inline input:not([type=checkbox]) { flex:1; min-width:0; width:0; padding:4px; border:1px solid var(--cq-border); border-radius:5px; color:var(--cq-ink); background:var(--cq-solid); font:inherit; }
-      #cq-settings .cq-sync-card input[name=sync-nickname]:not(:hover,:focus) { background:transparent; border-color:transparent; }
-      #cq-settings .cq-sync-inline > small { max-width:50%; text-align:right; }
-      #cq-settings .cq-sync-card .cq-setting-row { gap:4px; min-height:24px; }
+      #cq-settings .cq-sync p.cq-sync-privacy { margin-top:8px; text-align:center; font-size:10px; }
+      #cq-settings .cq-settings-body .cq-sync-modes { --cq-period-count:2; margin:0 0 10px; }
+      #cq-settings .cq-sync-card label:first-child > span:first-child { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
+      #cq-settings .cq-sync small { color:var(--cq-muted); font-size:10px; }
+      #cq-settings .cq-sync .cq-setting-row:has([name=sync-nickname]) { color:var(--cq-muted); }
       #cq-settings .cq-sync-dot { flex:none; width:6px; height:6px; border-radius:50%; background:var(--cq-s7); }
-      #cq-settings .cq-sync-dot[data-state=on] { background:var(--cq-s11); }
+      #cq-settings .cq-sync-dot[data-state=on] { background:var(--cq-ink); }
       #cq-settings .cq-sync-dot[data-state=error] { background:var(--cq-warning); }
-      #cq-settings .cq-sync-admin { margin-top:8px; }
+      #cq-settings .cq-sync [data-cq-warning] { color:var(--cq-warning); }
+      #cq-settings .cq-sync .cq-switch { width:30px; }
+      #cq-settings .cq-sync .cq-switch input:checked + .cq-switch-track::after { transform:translateX(12px); }
       #cq-settings .cq-sync-refresh { width:13px; height:13px; vertical-align:middle; }
+      #cq-settings [data-action=list_members] { width:22px; height:22px; padding:0; color:var(--cq-muted); }
       #cq-settings [data-action=sync_now] svg { margin-inline-end:4px; }
-      #cq-settings .cq-sync-more > summary { display:flex; align-items:center; justify-content:space-between; }
-      #cq-settings .cq-sync-more[open] > summary svg { transform:rotate(-90deg); }
-      #cq-settings .cq-sync [data-confirm] { color:var(--cq-warning); }
+      #cq-settings .cq-sync-member, #cq-settings .cq-sync-composer, #cq-settings .cq-sync-invite-bar > div { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+      #cq-settings .cq-sync-member { min-height:40px; padding:6px 10px; overflow-wrap:anywhere; }
+      #cq-settings .cq-sync-member small { display:block; line-height:13px; }
+      #cq-settings .cq-sync-member button { height:24px; padding:0 6px; color:var(--cq-muted); }
+      #cq-settings .cq-sync-composer { padding:7px 8px; }
+      #cq-settings .cq-sync-composer button { height:26px; }
+      #cq-settings .cq-sync-invite-bar { display:grid; gap:4px; padding:8px; background:var(--cq-solid); }
+      #cq-settings .cq-sync-more button { display:block; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
+      #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-warning-bg); color:var(--cq-warning); }
+      #cq-settings .cq-sync-skeleton { padding:8px 10px; }
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
       #cq-settings .cq-sync-skeleton i + i { width:45%; }
+      :is(#cq-local-usage,#cq-settings) .cq-mini-tag { display:inline-block; margin-inline-start:4px; padding:0 4px; border-radius:4px; background:var(--cq-s4); color:var(--cq-muted); font-size:9.5px; font-weight:500; line-height:14px; }
+      #cq-local-usage .cq-local-result > details.cq-group-usage { margin-top:11px; padding-top:5px; border-top:1px solid var(--cq-s6); overflow-wrap:anywhere; }
+      #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }
+      #cq-local-usage .cq-group-usage > summary { grid-template-columns:minmax(0,1fr) minmax(0,auto) 12px; align-items:center; min-height:28px; color:var(--cq-ink); font-size:11px; }
+      #cq-local-usage .cq-group-total { color:var(--cq-muted); font-size:10.5px; text-align:right; }
+      #cq-local-usage .cq-group-member { padding:7px 10px; color:var(--cq-muted); }
+      #cq-local-usage .cq-group-member[data-self] { color:var(--cq-ink); }
+      #cq-local-usage .cq-group-heading strong { text-align:right; font-size:11px; font-weight:600; }
+      #cq-local-usage .cq-group-track { height:3px; margin:4px 0; background:var(--cq-s4); border-radius:99px; overflow:hidden; }
+      #cq-local-usage .cq-group-track i { display:block; height:100%; border-radius:inherit; background:var(--cq-s8); transition:width 240ms cubic-bezier(.22,1,.36,1); }
+      #cq-local-usage .cq-group-member[data-self] i { background:var(--cq-ink); }
+      #cq-local-usage .cq-group-meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:0 6px; font-size:10px; line-height:14px; color:var(--cq-muted); }
+      #cq-local-usage .cq-group-drawer > * + * { border-top:1px solid var(--cq-s6); }
+      #cq-local-usage .cq-group-drawer .cq-group-reconciliation { margin:0; padding:6px 10px; color:var(--cq-muted); font-size:10px; }
       @keyframes cq-sync-spin { to { transform:rotate(360deg); } }
       @media (prefers-reduced-motion:no-preference) {
         #cq-settings [data-pending=sync_now] [data-action=sync_now] svg,
@@ -3260,13 +3285,11 @@
       @media (prefers-reduced-motion:reduce) {
         #cq-settings .cq-sync button, #cq-local-usage .cq-group-track i { transition:none; }
       }
-      #cq-local-usage .cq-group-reconciliation { margin:4px 0 6px; }
       #cq-local-usage .cq-group-meta [data-cq-warning] { color:var(--cq-warning); }
-      #cq-settings .cq-setting-row :is(select,input[type=number]) { max-width:52%; min-width:0; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
       @supports (appearance:base-select) and selector(::picker(select)) {
         #codex-quota-popover select,
         #codex-quota-popover select::picker(select) { appearance:base-select; }
-        #codex-quota-popover :is(#cq-settings,#cq-local-usage) select { align-items:center; gap:8px; min-height:28px; padding:4px 8px; border-radius:8px; font:inherit; cursor:pointer; }
+        #codex-quota-popover :is(#cq-settings,#cq-local-usage) select { display:inline-flex; align-items:center; gap:8px; min-height:28px; padding:4px 8px; border-radius:8px; font:inherit; cursor:pointer; }
         #codex-quota-popover select::picker-icon { color:var(--cq-muted); }
         #codex-quota-popover select:open::picker-icon { rotate:180deg; }
         #codex-quota-popover select::picker(select) {
@@ -3283,30 +3306,49 @@
         #codex-quota-popover select option:is(:hover,:focus-visible) { background:var(--cq-hover); }
         #codex-quota-popover select option::checkmark { order:1; margin-inline-start:auto; }
       }
-      #cq-settings .cq-budget > summary { display:flex; align-items:center; gap:6px; min-height:32px; padding:4px 8px; list-style:none; cursor:pointer; }
       #cq-settings .cq-budget > summary::-webkit-details-marker { display:none; }
       #cq-settings .cq-budget > summary span:nth-child(2) { margin-inline-start:auto; color:var(--cq-muted); }
       #cq-settings .cq-budget > summary span:nth-child(2):empty { display:none; }
       #cq-settings .cq-budget > summary span:not(:empty) + .cq-local-detail-arrow { margin-inline-start:0; }
-      #cq-settings .cq-budget[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
       #cq-local-usage .cq-local-budget-status { display:flex; align-items:center; gap:5px; margin:0 0 8px; padding:5px 8px; border:1px solid var(--cq-warning-border); border-radius:8px; color:var(--cq-warning); background:var(--cq-warning-bg); font-size:11px; }
       #cq-local-usage .cq-local-budget-status svg { flex:none; width:13px; height:13px; }
-      #cq-settings .cq-reference-pane > .cq-local-reference { margin:8px 0 0; border:0; }
       #cq-settings .cq-local-reference summary { min-height:28px; padding:4px 0; font-size:11px; line-height:16px; }
       #cq-settings .cq-local-reference-section { margin:6px 0 12px; font-size:11px; }
       #cq-settings .cq-local-reference-plan { width:auto; min-width:0; max-width:63%; margin:0; padding:0; border:0; background:transparent; color:var(--cq-muted); font-size:11px; }
       #cq-settings .cq-reference-links > * { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--cq-ink); text-decoration:none; }
       #cq-settings .cq-reference-links a > span:last-child { color:var(--cq-muted); font-size:11px; text-align:right; }
       #cq-settings .cq-reference-links a[data-cq-warning] > span:last-child, #cq-settings .cq-local-reference-status[data-cq-warning] { color:var(--cq-warning); }
-      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card) { margin:0; padding:0; border:0; border-radius:10px; background:var(--cq-track); }
+      #cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton),
+      #cq-local-usage :is(.cq-group-drawer,.cq-local-day-detail,.cq-account-coverage,.cq-local-usage-details > .cq-local-detail-body), #cq-conversation-total dl { border:0; border-radius:10px; background:var(--cq-track); overflow:hidden; }
+      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links) { margin:0; padding:0; }
       #cq-settings .cq-tools { display:block; }
-      #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *) { min-height:32px; width:100%; padding:0 8px; font-size:11px; line-height:16px; }
-      #cq-settings .cq-tools :is(button,a) { text-align:left; }
-      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
-      #cq-settings :is(.cq-setting-subrow,.cq-budget .cq-setting-row) { padding-inline-start:16px; color:var(--cq-muted); }
+      #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *),
+      #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { box-sizing:border-box; min-height:34px; width:100%; padding:0 10px; font-size:11px; line-height:16px; }
+      #cq-settings .cq-tools :is(button,a) { text-align:start; color:var(--cq-ink); }
+      #cq-settings .cq-tools a > span:last-child, #cq-settings .cq-tools button:disabled { color:var(--cq-muted); }
+      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
+      #cq-settings :is(.cq-budget,.cq-reference-pane > .cq-local-reference,.cq-sync-more) { margin:10px 0 0; }
+      #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { display:flex; align-items:center; gap:6px; list-style:none; cursor:pointer; }
+      #cq-settings summary:hover, #cq-settings .cq-reference-links a:hover, #cq-settings .cq-tools a:hover { background:var(--cq-hover); }
+      #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more,.cq-tools,.cq-reference-links,.cq-alert-options) :is(summary,button,a):focus-visible { outline:2px solid var(--cq-ink); outline-offset:-2px; }
+      #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > .cq-local-detail-body { border-top:1px solid var(--cq-s6); }
+      #cq-settings .cq-local-reference > .cq-local-detail-body { padding:0 10px; }
+      #cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:20px; color:var(--cq-muted); }
+      #cq-settings .cq-setting-row:is(button) { text-align:start; }
       #cq-settings :is(.cq-settings-feedback,pre) { margin:8px 2px 0; font-size:11px; }
-      #cq-settings .cq-settings-feedback:empty { display:none; }
-      #cq-settings pre { margin-inline:0; padding:8px; border-radius:8px; background:var(--cq-track); }
+      #cq-settings pre { margin-inline:0; padding:8px 10px; border-radius:10px; background:var(--cq-track); font-family:ui-monospace,Consolas,monospace; }
+      #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])) { min-width:0; max-width:60%; margin-inline-end:-6px; padding:0 5px; height:26px; min-height:26px; border:1px solid transparent; border-radius:6px; background:transparent; color:var(--cq-muted); text-align:end; font:inherit; }
+      #codex-quota-popover #cq-settings .cq-setting-row .cq-threshold-field input { max-width:100%; margin:0; padding-inline-end:20px; }
+      #cq-settings .cq-threshold-field { margin-inline-end:-6px; }
+      #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):hover { background:var(--cq-hover); }
+      #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):focus { background:var(--cq-solid); border-color:var(--cq-border); }
+      #cq-settings .cq-network-actions button, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button), #cq-local-usage .cq-local-report-actions button { flex:none; min-height:24px; height:24px; padding:0 8px; border:1px solid var(--cq-s6); border-radius:6px; color:var(--cq-ink); background:var(--cq-solid); }
+      #cq-settings .cq-network-actions button:hover, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button):hover, #cq-local-usage .cq-local-report-actions button:hover { background:var(--cq-hover); }
+      #cq-local-usage .cq-local-recent-row .cq-account-sampling > summary, #cq-local-usage .cq-local-highlights { margin:0 -5px; padding:2px 5px; border-radius:6px; }
+      #cq-local-usage .cq-group-usage > summary { padding:2px 0; border-radius:6px; }
+      #cq-local-usage .cq-local-day-detail, #cq-local-usage .cq-account-coverage, #cq-local-usage .cq-local-usage-details > .cq-local-detail-body { padding:7px 10px; }
+      #cq-conversation-total dl > div { min-height:34px; padding:4px 10px; align-items:center; }
+      #cq-conversation-total dl > div + div { margin:0; border-top:1px solid var(--cq-s6); }
       @media (forced-colors:active) {
         :is(#codex-quota-popover,#cq-conversation-total), :is(#codex-quota-popover,#cq-conversation-total)[data-cq-dark] { --cq-solid:Canvas; --cq-ink:CanvasText; --cq-muted:CanvasText; --cq-border:ButtonBorder; --cq-hover:ButtonFace; --cq-track:Canvas; --cq-warning:CanvasText; --cq-warning-bg:Canvas; --cq-warning-border:ButtonBorder; --cq-fill:Highlight; }
         #codex-quota-popover { --cq-s3:Canvas; --cq-s4:ButtonFace; --cq-s5:ButtonFace; --cq-s6:ButtonBorder; --cq-s7:ButtonBorder; --cq-s8:ButtonBorder; --cq-s10:GrayText; --cq-s11:CanvasText; --cq-s12:CanvasText; }
