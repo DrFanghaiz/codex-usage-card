@@ -17,6 +17,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Xml;
+using Map = System.Collections.Generic.Dictionary<string, object>;
 
 [assembly: System.Reflection.AssemblyInformationalVersion(CodexNativeQuotaPatch.ProductVersion)]
 [assembly: System.Reflection.AssemblyFileVersion(CodexNativeQuotaPatch.ProductVersion + ".0")]
@@ -317,7 +318,12 @@ internal static class CodexNativeQuotaPatch
                 if (accountKey != null && payload.ContainsKey("interval"))
                 {
                     var interval = (Dictionary<string, object>)payload["interval"];
-                    interval["account"] = RecentUsage.Read(AppDomain.CurrentDomain.BaseDirectory, accountKey, DateTimeOffset.Parse(intervalStart, CultureInfo.InvariantCulture), DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture));
+                    var root = AppDomain.CurrentDomain.BaseDirectory;
+                    var from = DateTimeOffset.Parse(intervalStart, CultureInfo.InvariantCulture);
+                    var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
+                    interval["account"] = RecentUsage.Read(root, accountKey, from, to);
+                    if (CurrentLogin == socket.Login)
+                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, () => CurrentLogin == socket.Login);
                 }
             }
             catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
@@ -376,6 +382,715 @@ internal static class CodexNativeQuotaPatch
             }
             catch { /* The requesting page may have closed. */ }
         });
+    }
+
+    private static bool ReadSyncQuery(CdpSocket socket, ConsoleRequest request)
+    {
+        try
+        {
+            // The console also receives messages from embedded previews. Check the originating context on its owning CDP session.
+            var origin = SendCommand(socket, "Runtime.evaluate", new Map { { "contextId", request.ContextId },
+                { "expression", "this===this.top?this.location.href:null" }, { "returnByValue", true } });
+            object remote;
+            if (!origin.TryGetValue("result", out remote) || !(remote is Map) ||
+                !IsCodexPageUrl(StringValue((Map)remote, "value"))) return false;
+            var read = SendCommand(socket, "Runtime.evaluate", new Map { { "contextId", request.ContextId },
+                { "expression", "globalThis.__codexQuotaTakeSyncRequest?.(" + Json.Serialize(request.Id) + ")" }, { "returnByValue", true } });
+            var text = read.TryGetValue("result", out remote) && remote is Map ? StringValue((Map)remote, "value") : null;
+            if (text == null || text.Length > 512 * 1024) return false;
+            request.Query = Json.DeserializeObject(text) as Map;
+            return request.Query != null;
+        }
+        catch (InvalidOperationException) { return false; }
+        catch (ArgumentException) { return false; }
+    }
+
+    private static void PublishSyncSettings(CdpSocket socket, ConsoleRequest request)
+    {
+        var login = socket.Login;
+        if (CurrentLogin != login) return;
+        var result = UsageSync.Handle(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, request.Query, () => CurrentLogin == login);
+        if (CurrentLogin == login)
+            Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(login.Scope) +
+                ")globalThis.__codexQuotaUpdateSync?.(" + Json.Serialize(result) + "," + Json.Serialize(request.Id) + ")");
+    }
+
+    private static class UsageSync
+    {
+        private const string InvitePrefix = "codexbar-sync://v1/";
+        private const int MaxPlaintext = 2 * 1024 * 1024;
+        private const long MaxCount = 9007199254740991L;
+        private static readonly DateTimeOffset Epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+        private static readonly object StoreGate = new object();
+        private static readonly Dictionary<string, object> Operations = new Dictionary<string, object>();
+        private static readonly HashSet<string> Background = new HashSet<string>();
+        private static readonly Dictionary<string, Map> Caches = new Dictionary<string, Map>();
+
+        private sealed class SyncError : Exception
+        {
+            public readonly string Code;
+            public SyncError(string code) { Code = code; }
+        }
+        private static string ErrorCode(Exception error)
+        {
+            return error is SyncError ? ((SyncError)error).Code : "SYNC_NETWORK_ERROR";
+        }
+        private static object Field(Map map, string name)
+        {
+            object value;
+            return map != null && map.TryGetValue(name, out value) ? value : null;
+        }
+        private static string Str(Map map, string name) { return Field(map, name) as string; }
+        private static object[] ArrayField(Map map, string name) { return Field(map, name) as object[] ?? new object[0]; }
+        private static string AccountHash(string key)
+        {
+            if (key == null || !Regex.IsMatch(key, @"\A[A-Za-z0-9+/]{43}=\z")) throw new SyncError("SYNC_ACCOUNT_REQUIRED");
+            return key.Replace('+', '-').Replace('/', '_').TrimEnd('=');
+        }
+        private static bool SafeId(string id) { return id != null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,128}\z"); }
+        private static string Label(string label)
+        {
+            if (label == null || label.Length > 64 || label.Any(Char.IsControl) || label.Count(c => !Char.IsLowSurrogate(c)) > 32)
+                throw new InvalidDataException("Invalid nickname");
+            return label;
+        }
+        internal static string RelayUrl(string raw)
+        {
+            Uri uri;
+            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
+                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+                uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
+                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
+                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
+                throw new SyncError("SYNC_RELAY_URL_INVALID");
+            return raw.TrimEnd('/');
+        }
+        private static string B64(byte[] value) { return Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
+        private static byte[] Un64(string value)
+        {
+            if (String.IsNullOrEmpty(value) || !Regex.IsMatch(value, @"\A[A-Za-z0-9_-]+\z")) throw new FormatException();
+            var bytes = Convert.FromBase64String(value.Replace('-', '+').Replace('_', '/').PadRight((value.Length + 3) / 4 * 4, '='));
+            if (B64(bytes) != value) throw new FormatException();
+            return bytes;
+        }
+        private static byte[] RandomBytes(int length)
+        {
+            var bytes = new byte[length];
+            using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+            return bytes;
+        }
+        private static byte[] Derive(byte[] key, string purpose)
+        {
+            if (key.Length != 32) throw new CryptographicException();
+            using (var hash = SHA256.Create()) return hash.ComputeHash(Utf8.GetBytes("codex-bar-sync-" + purpose + "-v1:").Concat(key).ToArray());
+        }
+        private static byte[] Mac(byte[] key, string group, string member, byte[] iv, byte[] cipher)
+        {
+            using (var mac = new HMACSHA256(Derive(key, "mac")))
+                return mac.ComputeHash(Utf8.GetBytes("v1|" + group + "|" + member + "|").Concat(iv).Concat(cipher).ToArray());
+        }
+        private static AesManaged Aes(byte[] key, byte[] iv)
+        {
+            return new AesManaged { KeySize = 256, BlockSize = 128, Mode = CipherMode.CBC, Padding = PaddingMode.PKCS7,
+                Key = Derive(key, "enc"), IV = iv };
+        }
+        internal static string Encrypt(string json, byte[] key, string group, string member)
+        {
+            var bytes = Utf8.GetBytes(json);
+            if (bytes.Length > MaxPlaintext) throw new InvalidDataException("Sync snapshot too large");
+            var iv = RandomBytes(16);
+            using (var packed = new MemoryStream())
+            using (var aes = Aes(key, iv))
+            using (var encrypt = aes.CreateEncryptor())
+            {
+                using (var gzip = new System.IO.Compression.GZipStream(packed, System.IO.Compression.CompressionMode.Compress, true))
+                    gzip.Write(bytes, 0, bytes.Length);
+                var cipher = encrypt.TransformFinalBlock(packed.GetBuffer(), 0, checked((int)packed.Length));
+                return "e1." + B64(iv) + "." + B64(cipher) + "." + B64(Mac(key, group, member, iv, cipher));
+            }
+        }
+        private static byte[] ReadBounded(Stream input, int limit)
+        {
+            using (var output = new MemoryStream())
+            {
+                var buffer = new byte[8192];
+                int count;
+                while ((count = input.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    if (output.Length + count > limit) throw new InvalidDataException("Sync response too large");
+                    output.Write(buffer, 0, count);
+                }
+                return output.ToArray();
+            }
+        }
+        internal static Map Decrypt(string blob, byte[] key, string group, string member, string account)
+        {
+            if (blob == null || blob.Length > 524288) throw new InvalidDataException();
+            var parts = blob.Split('.');
+            if (parts.Length != 4 || parts[0] != "e1") throw new InvalidDataException();
+            var iv = Un64(parts[1]); var cipher = Un64(parts[2]); var supplied = Un64(parts[3]);
+            if (iv.Length != 16 || cipher.Length == 0 || cipher.Length % 16 != 0 || supplied.Length != 32) throw new InvalidDataException();
+            var expected = Mac(key, group, member, iv, cipher);
+            int difference = 0;
+            for (int i = 0; i < expected.Length; i++) difference |= expected[i] ^ supplied[i];
+            if (difference != 0) throw new CryptographicException();
+            using (var aes = Aes(key, iv))
+            using (var decrypt = aes.CreateDecryptor())
+            using (var stream = new MemoryStream(decrypt.TransformFinalBlock(cipher, 0, cipher.Length)))
+            using (var gzip = new System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress))
+            {
+                var snapshot = Json.DeserializeObject(Utf8.GetString(ReadBounded(gzip, MaxPlaintext))) as Map;
+                ValidateSnapshot(snapshot, account, member);
+                return snapshot;
+            }
+        }
+        private static long Count(object value)
+        {
+            if (!(value is int || value is long)) throw new InvalidDataException("Invalid integer");
+            var count = Convert.ToInt64(value);
+            if (count < 0 || count > MaxCount) throw new InvalidDataException("Invalid count");
+            return count;
+        }
+        private static void ValidateSnapshot(Map s, string account, string member)
+        {
+            if (Str(s, "format") != "codex-bar-sync" || Count(Field(s, "v")) != 1 || Str(s, "accountHash") != account ||
+                Str(s, "memberId") != member || Count(Field(s, "bucketSeconds")) != 300 || Count(Field(s, "retentionDays")) != 90 ||
+                Count(Field(s, "updatedAt")) > 253402300799L) throw new InvalidDataException();
+            Label(Str(s, "nickname"));
+            // Never persist unrecognized peer fields, even in an authenticated envelope.
+            if (s.Keys.Except(new[] { "format","v","accountHash","memberId","nickname","bucketSeconds","updatedAt","retentionDays",
+                "models","buckets","partialDays","accountSamples" }).Any()) throw new InvalidDataException();
+            foreach (var name in new[] { "models", "buckets", "partialDays", "accountSamples" })
+                if (!(Field(s, name) is object[]) && (name != "accountSamples" || s.ContainsKey(name))) throw new InvalidDataException();
+            var models = ArrayField(s, "models");
+            if (models.Any(m => !(m is string) || !Regex.IsMatch((string)m, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z")) ||
+                models.Distinct().Count() != models.Length) throw new InvalidDataException();
+            var updated = Count(s["updatedAt"]);
+            long total = 0, events = 0;
+            foreach (var raw in ArrayField(s, "buckets"))
+            {
+                var row = raw as object[];
+                if (row == null || row.Length != 8) throw new InvalidDataException();
+                var values = row.Select(Count).ToArray();
+                if (values[0] + 300 <= updated - 90 * 86400L || values[0] > updated + 300 || values[0] % 300 != 0 ||
+                    values[1] >= models.Length || values[3] > values[2] ||
+                    values[4] > values[2] - values[3] || values[5] > 1 || values[7] == 0) throw new InvalidDataException();
+                total += values[2] + values[6]; events += values[7];
+                if (total > MaxCount || events > MaxCount) throw new InvalidDataException();
+            }
+            DateTime date;
+            foreach (var day in ArrayField(s, "partialDays"))
+                if (!DateTime.TryParseExact(day as string, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date))
+                    throw new InvalidDataException();
+            var points = ArrayField(s, "accountSamples");
+            if (points.Length > 2000) throw new InvalidDataException();
+            long previous = -300;
+            foreach (var raw in points)
+            {
+                var row = raw as object[];
+                if (row == null || row.Length != 3 || Count(row[0]) < updated - 14 * 86400L || Count(row[0]) > updated ||
+                    Count(row[2]) > 253402300799L ||
+                    Count(row[0]) - previous < 300 || !(row[1] is int || row[1] is long || row[1] is double || row[1] is decimal))
+                    throw new InvalidDataException();
+                previous = Count(row[0]);
+                var used = Convert.ToDouble(row[1]);
+                if (!(used >= 0 && used <= 100)) throw new InvalidDataException();
+            }
+        }
+        internal static Map DecodeInvite(string code, string account)
+        {
+            try
+            {
+                if (code == null || code.Length > 4096 || !code.StartsWith(InvitePrefix, StringComparison.Ordinal)) throw new FormatException();
+                var invite = Json.DeserializeObject(Utf8.GetString(Un64(code.Substring(InvitePrefix.Length)))) as Map;
+                if (Count(Field(invite, "v")) != 1 || !SafeId(Str(invite, "g")) || !SafeId(Str(invite, "m")) ||
+                    !SafeId(Str(invite, "t")) || !Regex.IsMatch(Str(invite, "a") ?? "", @"\A[A-Za-z0-9_-]{43}\z") ||
+                    Un64(Str(invite, "k")).Length != 32 || Str(invite, "u") == null) throw new FormatException();
+                Label(Str(invite, "n"));
+                invite["u"] = RelayUrl(Str(invite, "u"));
+                if (Str(invite, "a") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                return invite;
+            }
+            catch (SyncError) { throw; }
+            catch (Exception e) when (e is ArgumentException || e is IOException || e is InvalidDataException || e is FormatException || e is InvalidOperationException)
+            { throw new SyncError("SYNC_INVITE_INVALID"); }
+        }
+        private static Map Request(string url, string method, string token, Map body = null, string etag = null)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.AllowAutoRedirect = false;
+            req.Method = method;
+            req.Proxy = SettingsProxy(ReadNetworkSettings(), null);
+            req.Timeout = req.ReadWriteTimeout = IoDeadlineMilliseconds;
+            req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+            if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
+            using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
+            using (deadline.Token.Register(req.Abort))
+            {
+                try
+                {
+                    if (body != null)
+                    {
+                        var bytes = Utf8.GetBytes(Json.Serialize(body));
+                        req.ContentType = "application/json; charset=utf-8"; req.ContentLength = bytes.Length;
+                        using (var stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+                    }
+                    using (var response = (HttpWebResponse)req.GetResponse())
+                    using (var stream = response.GetResponseStream())
+                    {
+                        if ((int)response.StatusCode == 304 && etag != null) return null;
+                        if ((int)response.StatusCode != (method == "POST" ? 201 : 200)) throw new InvalidDataException();
+                        var serializer = new JavaScriptSerializer { MaxJsonLength = 17 * 1024 * 1024 };
+                        var result = serializer.DeserializeObject(Utf8.GetString(ReadBounded(stream,
+                            url.EndsWith("/snapshots", StringComparison.Ordinal) ? serializer.MaxJsonLength : 65536))) as Map;
+                        if (!object.Equals(Field(result, "ok"), true)) throw new InvalidDataException();
+                        return result;
+                    }
+                }
+                catch (WebException e)
+                {
+                    using (var response = e.Response as HttpWebResponse)
+                    {
+                        if (deadline.IsCancellationRequested || e.Status == WebExceptionStatus.Timeout) throw new SyncError("REQUEST_TIMEOUT");
+                        var code = response == null ? 0 : (int)response.StatusCode;
+                        if (code == 304 && etag != null) return null;
+                        throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
+                    }
+                }
+                catch (IOException) when (deadline.IsCancellationRequested) { throw new SyncError("REQUEST_TIMEOUT"); }
+            }
+        }
+        private static string Stamp(object milliseconds)
+        {
+            return milliseconds == null ? null : Epoch.AddMilliseconds(Count(milliseconds)).ToString("o", CultureInfo.InvariantCulture);
+        }
+        private static string Protect(string secret)
+        {
+            return Convert.ToBase64String(ProtectedData.Protect(Utf8.GetBytes(secret), null, DataProtectionScope.CurrentUser));
+        }
+        private static string Secret(Map cfg, string key)
+        {
+            return Utf8.GetString(ProtectedData.Unprotect(Convert.FromBase64String((string)cfg[key + "Protected"]), null, DataProtectionScope.CurrentUser));
+        }
+        private static void Write(string path, Map map)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
+                File.WriteAllText(temp, serializer.Serialize(map), Utf8);
+                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+        private static Map Accounts(string root)
+        {
+            var path = Path.Combine(root, "sync-config.json");
+            if (!File.Exists(path)) return new Map();
+            var document = Json.DeserializeObject(File.ReadAllText(path, Utf8)) as Map;
+            var accounts = Field(document, "accounts") as Map;
+            if (Count(Field(document, "version")) != 1 || accounts == null) throw new InvalidDataException();
+            return accounts;
+        }
+        private static Map Config(string root, string account)
+        {
+            lock (StoreGate) return Field(Accounts(root), account) as Map;
+        }
+        private static void SaveConfig(string root, string account, Map cfg)
+        {
+            lock (StoreGate)
+            {
+                var accounts = Accounts(root);
+                if (cfg == null) accounts.Remove(account); else accounts[account] = cfg;
+                Write(Path.Combine(root, "sync-config.json"), new Map { { "version", 1 }, { "accounts", accounts } });
+            }
+        }
+        private static string CachePath(string root, string account) { return Path.Combine(root, "sync-cache", account + ".json"); }
+        private static Map Cache(string path, Map cfg)
+        {
+            lock (StoreGate)
+            {
+                Map cache;
+                if (!Caches.TryGetValue(path, out cache) && File.Exists(path))
+                    Caches[path] = cache = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 }.DeserializeObject(File.ReadAllText(path, Utf8)) as Map;
+                return cache != null && Str(cache, "groupId") == Str(cfg, "groupId") && Str(cache, "memberId") == Str(cfg, "memberId")
+                    ? new Map(cache) : new Map { { "groupId", cfg["groupId"] }, { "memberId", cfg["memberId"] } };
+            }
+        }
+        private static void SaveCache(string path, Map cache)
+        {
+            lock (StoreGate)
+            {
+                if (cache == null) { if (File.Exists(path)) File.Delete(path); Caches.Remove(path); }
+                else { Write(path, cache); Caches[path] = new Map(cache); }
+            }
+        }
+        private static object Operation(string path)
+        {
+            lock (StoreGate)
+            {
+                object op;
+                if (!Operations.TryGetValue(path, out op)) Operations[path] = op = new object();
+                return op;
+            }
+        }
+        private static IEnumerable<Map> Peers(Map cache) { return ArrayField(cache, "peers").Cast<Map>(); }
+        private static Map Member(string id, string label, bool local, object at, object revoked = null)
+        {
+            return new Map { { "memberId", id }, { "nickname", label }, { "isLocal", local }, { "updatedAt", at }, { "revokedAt", revoked } };
+        }
+        private static Map Status(string action, Map cfg, Map cache)
+        {
+            var members = new Dictionary<string, Map>(StringComparer.Ordinal);
+            if (cfg != null)
+            {
+                var local = Str(cfg, "memberId");
+                foreach (Map m in ArrayField(cache, "roster")) members[Str(m, "memberId")] = m;
+                foreach (var p in Peers(cache)) members[Str(p, "memberId")] = Member(Str(p, "memberId"), Str(p, "nickname"), false, p["relayUpdatedAt"]);
+                members[local] = Member(local, Str(cfg, "nickname"), true, Field(cache, "lastUploadAt"));
+            }
+            return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
+                { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
+                { "nickname", Str(cfg,"nickname") }, { "shareSamples", object.Equals(Field(cfg,"shareSamples"), true) },
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "members", members.Values.ToArray() } };
+        }
+        private static string GroupsUrl(Map cfg)
+        {
+            var group = Str(cfg, "groupId");
+            if (!SafeId(group)) throw new InvalidDataException();
+            return RelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
+        }
+        private static void CheckLogin(Func<bool> active)
+        {
+            if (!active()) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+        }
+        public static Map Handle(string root, string logs, string key, Map query, Func<bool> active)
+        {
+            var action = Str(query, "action");
+            Map cfg = null, cache = null;
+            try
+            {
+                var account = AccountHash(key);
+                var path = CachePath(root, account);
+                if (action == "status")
+                {
+                    cfg = Config(root, account);
+                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg));
+                }
+                lock (Operation(path))
+                {
+                    CheckLogin(active);
+                    cfg = Config(root, account);
+                    if (cfg != null) cache = Cache(path, cfg);
+                    string invitation = null, invitedMemberId = null;
+                    if (action == "create_group" || action == "join_invite")
+                    {
+                        if (cfg != null) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                        var admin = action == "create_group";
+                        var invite = admin ? null : DecodeInvite(Str(query, "inviteCode"), account);
+                        var url = admin ? RelayUrl(Str(query, "relayUrl")) : Str(invite, "u");
+                        var requestedNick = Str(query, "nickname");
+                        var fallbackNick = admin ? "Owner" : (String.IsNullOrWhiteSpace(Str(invite, "n")) ? "Member" : Str(invite, "n"));
+                        var nick = Label(String.IsNullOrWhiteSpace(requestedNick) ? fallbackNick : requestedNick.Trim());
+                        var secret = (Str(query, "adminSecret") ?? "").Trim();
+                        if (admin && (String.IsNullOrWhiteSpace(secret) || secret.Any(Char.IsWhiteSpace))) throw new SyncError("SYNC_AUTH_FAILED");
+                        var receipt = admin ? Request(url + "/v1/groups", "POST", secret, new Map { { "accountHash", account }, { "ownerLabel", nick } }) : null;
+                        if (admin && Str(receipt, "accountHash") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                        var group = admin ? Str(receipt, "groupId") : Str(invite, "g");
+                        var member = admin ? Str(receipt, "memberId") : Str(invite, "m");
+                        var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
+                        if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
+                        var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
+                            { "nickname", nick }, { "enabled", true }, { "shareSamples", object.Equals(Field(query, "shareSamples"), true) },
+                            { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
+                        if (admin) created["adminSecretProtected"] = Protect(secret);
+                        CheckLogin(active);
+                        SaveCache(path, null);
+                        SaveConfig(root, account, created); cfg = created;
+                        cache = Cache(path, cfg);
+                        try { Sync(root, logs, key, account, path, cfg, cache, true, active); }
+                        catch { /* Config is already persisted; cache.lastError records any transient initial sync error. */ }
+                    }
+                    else
+                    {
+                        if (cfg == null) throw new SyncError("SYNC_ACCOUNT_REQUIRED");
+                        if (action == "leave_group") { SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; }
+                        else if (action == "update_settings")
+                        {
+                            foreach (var flag in new[] { "enabled", "shareSamples" })
+                                if (query.ContainsKey(flag)) { if (!(query[flag] is bool)) throw new InvalidDataException(); cfg[flag] = query[flag]; }
+                            if (query.ContainsKey("nickname")) cfg["nickname"] = Label(Str(query, "nickname"));
+                            SaveConfig(root, account, cfg);
+                        }
+                        else if (action == "sync_now")
+                        {
+                            if (object.Equals(cfg["enabled"], true)) Sync(root, logs, key, account, path, cfg, cache, true, active);
+                            else throw new SyncError("SYNC_DISABLED");
+                        }
+                        else
+                        {
+                            if (Str(cfg, "role") != "admin") throw new SyncError("SYNC_AUTH_FAILED");
+                            var url = GroupsUrl(cfg) + "/members";
+                            var token = Secret(cfg, "adminSecret");
+                            if (action == "create_invite")
+                            {
+                                var label = Label(Str(query, "label") ?? "");
+                                var added = Request(url, "POST", token, new Map { { "label", label } });
+                                if (Str(added, "groupId") != Str(cfg, "groupId") || !SafeId(Str(added, "memberId")) || !SafeId(Str(added, "memberToken")))
+                                    throw new InvalidDataException();
+                                invitation = InvitePrefix + B64(Utf8.GetBytes(Json.Serialize(new Map { { "v", 1 }, { "u", cfg["relayUrl"] }, { "g", cfg["groupId"] },
+                                    { "a", account }, { "m", added["memberId"] }, { "t", added["memberToken"] }, { "k", Secret(cfg, "groupKey") }, { "n", label } })));
+                                invitedMemberId = Str(added, "memberId");
+                                cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Concat(new[] { Member(invitedMemberId, label, false, null) }).ToArray();
+                            }
+                            else if (action == "list_members")
+                            {
+                                var list = Request(url, "GET", token);
+                                if (Str(list, "groupId") != Str(cfg, "groupId") || !(Field(list,"members") is object[])) throw new InvalidDataException();
+                                var members = new List<Map>();
+                                foreach (Map m in ArrayField(list, "members"))
+                                {
+                                    var id = Str(m, "memberId");
+                                    if (!SafeId(id)) throw new InvalidDataException();
+                                    members.Add(Member(id, Label(Str(m, "label")), id == Str(cfg, "memberId"), Stamp(m["lastSyncedAt"]), Stamp(m["revokedAt"])));
+                                }
+                                cache["roster"] = members.ToArray();
+                                var valid = new HashSet<string>(members.Where(m => m["revokedAt"] == null).Select(m => Str(m, "memberId")));
+                                cache["peers"] = Peers(cache).Where(p => valid.Contains(Str(p, "memberId"))).ToArray();
+                            }
+                            else if (action == "revoke_member")
+                            {
+                                var id = Str(query, "memberId");
+                                if (!SafeId(id) || id == Str(cfg, "memberId")) throw new SyncError("SYNC_AUTH_FAILED");
+                                var revoked = Request(url + "/" + id, "DELETE", token);
+                                if (Str(revoked, "memberId") != id || Str(revoked, "groupId") != Str(cfg, "groupId") || Stamp(revoked["revokedAt"]) == null)
+                                    throw new InvalidDataException();
+                                cache["peers"] = Peers(cache).Where(p => Str(p, "memberId") != id).ToArray();
+                                cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => Str(m, "memberId") != id).ToArray();
+                            }
+                            else throw new SyncError("SYNC_INVITE_INVALID");
+                            SaveCache(path, cache);
+                        }
+                    }
+                    var result = Status(action, cfg, cache);
+                    if (invitation != null) { result["inviteCode"] = invitation; result["invitedMemberId"] = invitedMemberId; }
+                    return result;
+                }
+            }
+            catch (Exception error)
+            {
+                var result = Status(action, cfg, cache);
+                result["ok"] = false; result["errorCode"] = ErrorCode(error);
+                return result;
+            }
+        }
+        private static bool Due(Map cache, string key, DateTimeOffset now, int seconds)
+        {
+            DateTimeOffset at;
+            return !DateTimeOffset.TryParseExact(Str(cache, key), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
+                at > now || (now - at).TotalSeconds >= seconds;
+        }
+        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (!manual && !Due(cache, "lastAttemptAt", now, 60)) return;
+            cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            try
+            {
+                CheckLogin(active);
+                var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
+                var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
+                var key = Un64(Secret(cfg, "groupKey"));
+                if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, 120))
+                {
+                    var snapshot = LocalUsage.ReadSyncBuckets(logs, now);
+                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = 1;
+                    snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
+                    snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
+                    if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
+                    // Compare content independently of upload time and the random encryption IV.
+                    string hash;
+                    using (var sha = SHA256.Create())
+                        hash = BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(Json.Serialize(snapshot)))).Replace("-", "").ToLowerInvariant();
+                    if (hash != Str(cache, "lastUploadHash"))
+                    {
+                        snapshot["updatedAt"] = (long)(now - Epoch).TotalSeconds;
+                        var blob = Encrypt(Json.Serialize(snapshot), key, group, member);
+                        CheckLogin(active);
+                        cache["lastUploadAttemptAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                        var sent = Request(url + "/snapshot", "PUT", token, new Map { { "contentHash", hash }, { "blob", blob } });
+                        if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
+                            Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
+                        cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
+                    }
+                }
+                CheckLogin(active);
+                var pulled = Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"));
+                if (pulled != null)
+                {
+                    var peers = new List<Map>();
+                    var ids = new HashSet<string>(StringComparer.Ordinal);
+                    var etag = Str(pulled, "etag");
+                    if (Str(pulled, "groupId") != group || Stamp(pulled["serverTime"]) == null || !(Field(pulled,"snapshots") is object[]) ||
+                        !Regex.IsMatch(etag ?? "", "\\A\"[a-f0-9]{32}\"\\z") || ArrayField(pulled, "snapshots").Length > 32)
+                        throw new InvalidDataException();
+                    foreach (Map row in ArrayField(pulled, "snapshots"))
+                    {
+                        var id = Str(row, "memberId");
+                        if (!SafeId(id) || !ids.Add(id)) throw new InvalidDataException();
+                        if (id == member) continue;
+                        var peer = Decrypt(Str(row, "blob"), key, group, id, account);
+                        peer["relayUpdatedAt"] = Stamp(row["updatedAt"]);
+                        peers.Add(peer);
+                    }
+                    var removed = new HashSet<string>(Peers(cache).Select(p => Str(p, "memberId")).Where(id => !ids.Contains(id)));
+                    cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
+                    cache["peers"] = peers.ToArray(); cache["etag"] = etag;
+                }
+                cache["lastSyncAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                cache["lastError"] = null;
+            }
+            catch (Exception e)
+            {
+                cache["lastError"] = ErrorCode(e);
+                if (Str(cache, "lastError") == "SYNC_AUTH_FAILED")
+                { cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag"); }
+                throw;
+            }
+            finally { SaveCache(path, cache); }
+        }
+        private static void TriggerBackgroundSync(string root, string logs, string key, string account, string path, Map cfg, Map cache, Func<bool> active)
+        {
+            if (!Due(cache, "lastAttemptAt", DateTimeOffset.UtcNow, 60)) return;
+            lock (StoreGate) if (!Background.Add(path)) return;
+            Task.Run(() => {
+                try
+                {
+                    lock (Operation(path))
+                    {
+                        var current = Config(root, account);
+                        if (current != null && active() && object.Equals(current["enabled"], true) && Str(current,"memberId") == Str(cfg,"memberId"))
+                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active);
+                    }
+                }
+                catch (Exception e) { LogStartup("usage-sync-failed", 0, e); }
+                finally { lock (StoreGate) Background.Remove(path); }
+            });
+        }
+        public static void AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active)
+        {
+            try
+            {
+                var account = AccountHash(key);
+                var cfg = Config(root, account);
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                var path = CachePath(root, account);
+                var cache = Cache(path, cfg);
+                TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
+                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end);
+                var local = (Map)interval["account"];
+                if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history"))
+                {
+                    var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
+                    if (points.Length == 0) return;
+                    var merged = RecentUsage.Read(root, key, start, end, points);
+                    if (merged["usedPercent"] != null && (local["usedPercent"] == null ||
+                        (double)merged["coveredSeconds"] > (double)local["coveredSeconds"] || (bool)merged["fullWindow"] && !(bool)local["fullWindow"]))
+                    { merged["mergedFromSync"] = true; interval["account"] = merged; }
+                }
+            }
+            catch (Exception e) { interval["group"] = new Map { { "enabled", true }, { "lastError", ErrorCode(e) } }; }
+        }
+        private sealed class Totals
+        {
+            private readonly SortedDictionary<string, long[]> models = new SortedDictionary<string, long[]>(StringComparer.Ordinal);
+            private long events;
+            private long total;
+            private bool partial;
+            public void AddModel(string model, long input, long cached, long written, bool known, long output)
+            {
+                long[] row;
+                if (!models.TryGetValue(model, out row)) models[model] = row = new long[] { 0, 0, 0, 1, 0 };
+                row[0] += input; row[1] += cached; row[2] += written; row[3] &= known ? 1 : 0; row[4] += output;
+                total += input + output;
+                if (total > MaxCount) throw new InvalidDataException();
+            }
+            public void AddEvents(long value, bool incomplete)
+            {
+                events += value; partial |= incomplete;
+                if (events > MaxCount) throw new InvalidDataException();
+            }
+            public Map Payload()
+            {
+                return new Map { { "models", models.Select(m => new Map { { "model", m.Key }, { "inputTokens", m.Value[0] }, { "cachedInputTokens", m.Value[1] },
+                    { "cacheWriteInputTokens", m.Value[2] }, { "cacheWriteKnown", m.Value[3] == 1 }, { "outputTokens", m.Value[4] },
+                    { "totalTokens", m.Value[0] + m.Value[4] } }).ToArray() }, { "eventCount", events }, { "partial", partial } };
+            }
+        }
+        private static bool IsStale(string stamp, DateTimeOffset end, DateTimeOffset now)
+        {
+            DateTimeOffset at;
+            return end <= now && (!DateTimeOffset.TryParseExact(stamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
+                at < end.AddMinutes(-10));
+        }
+        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end)
+        {
+            var self = Member(Str(cfg,"memberId"), Str(cfg,"nickname"), true, Field(cache,"lastUploadAt"));
+            self["stale"] = false;
+            foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
+            var members = new List<Map> { self };
+            var from = (start - Epoch).TotalSeconds; var through = (end - Epoch).TotalSeconds;
+            var now = DateTimeOffset.UtcNow;
+            foreach (var peer in Peers(cache))
+            {
+                var id = Str(peer,"memberId");
+                var stats = new Totals();
+                var names = ArrayField(peer,"models");
+                foreach (object[] row in ArrayField(peer,"buckets"))
+                {
+                    var at = Count(row[0]);
+                    if (at + 300 <= from || at >= through) continue;
+                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]));
+                    stats.AddEvents(Count(row[7]), false);
+                }
+                var partial = from < Count(peer["updatedAt"]) - 90 * 86400L;
+                foreach (string day in ArrayField(peer,"partialDays"))
+                {
+                    var midnight = DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
+                    if (midnight.AddDays(1) > start && midnight <= end) { partial = true; break; }
+                }
+                stats.AddEvents(0, partial);
+                var item = stats.Payload();
+                item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
+                item["updatedAt"] = peer["relayUpdatedAt"];
+                item["stale"] = IsStale(Str(peer,"relayUpdatedAt"), end, now);
+                members.Add(item);
+            }
+            var known = new HashSet<string>(members.Select(m => Str(m, "memberId")));
+            foreach (Map m in ArrayField(cache,"roster"))
+            {
+                if (m["revokedAt"] != null || !known.Add(Str(m,"memberId"))) continue;
+                var waiting = new Map(m);
+                waiting["stale"] = IsStale(Str(m,"updatedAt"), end, now);
+                waiting["partial"] = true; waiting["eventCount"] = 0; waiting["models"] = new Map[0];
+                members.Add(waiting);
+            }
+            var combined = new Totals();
+            foreach (var m in members)
+            {
+                foreach (Map row in (IEnumerable<Map>)m["models"])
+                    combined.AddModel(Str(row,"model"), Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
+                        (bool)row["cacheWriteKnown"], Count(row["outputTokens"]));
+                combined.AddEvents(Count(m["eventCount"]), (bool)m["partial"] || (bool)m["stale"]);
+            }
+            var totals = combined.Payload();
+            totals["staleMembers"] = members.Count(m => (bool)m["stale"]);
+            return new Map { { "enabled", true }, { "groupId", cfg["groupId"] }, { "selfMemberId", cfg["memberId"] },
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "bucketSeconds", 300 },
+                { "members", members }, { "combined", totals } };
+        }
     }
 
     private static class LocalUsage
@@ -595,10 +1310,11 @@ internal static class CodexNativeQuotaPatch
             return Read(root, start, end, DateTimeOffset.UtcNow);
         }
         public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
-            string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null)
+            string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null,
+            bool syncBuckets = false)
         {
             TimeZoneInfo.ClearCachedData();
-            var zone = TimeZoneInfo.Local;
+            var zone = syncBuckets && LocalZone != null ? LocalZone : TimeZoneInfo.Local;
             if (timeZone != null)
             {
                 string windowsId;
@@ -738,7 +1454,7 @@ internal static class CodexNativeQuotaPatch
                 var intervalBucket = hasInterval ? new Bucket() : null;
                 var intervalDays = hasInterval ? new SortedDictionary<DateTime, Bucket>() : null;
                 var days = new SortedDictionary<DateTime, Bucket>();
-                foreach (var entry in selected.Values)
+                if (!syncBuckets) foreach (var entry in selected.Values)
                 {
                     var inInterval = hasInterval && entry.At > selectedStart && entry.At <= selectedEnd;
                     if (inInterval) { intervalBucket.Add(entry); DayBucket(intervalDays, entry.Day).Add(entry); }
@@ -750,6 +1466,7 @@ internal static class CodexNativeQuotaPatch
                     DayBucket(days, entry.Day).Add(entry);
                 }
                 var issueKeys = new HashSet<string>();
+                var syncPartial = syncBuckets ? new SortedSet<DateTime>() : null;
                 foreach (var issue in queryIssues)
                 {
                     if (issue.Day.HasValue && (issue.Day.Value < first || (!issue.Before && issue.Day.Value > last)) &&
@@ -763,6 +1480,18 @@ internal static class CodexNativeQuotaPatch
                     if (issue.NeedsBaseline && selected.TryGetValue(key, out entry) && entry.HasBaseline) continue;
                     if (issue.Code == "SOURCE_UNCONFIRMED" && selected.ContainsKey(key)) continue;
                     if (!issueKeys.Add(issue.Code + "/" + key)) continue;
+                    if (syncBuckets)
+                    {
+                        if (issue.AffectsTotals)
+                        {
+                            var earliest = now.UtcDateTime.AddMinutes(-5).AddDays(-90).Date;
+                            var latest = now.UtcDateTime.Date;
+                            var lower = !issue.Day.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date;
+                            var upper = issue.Day.HasValue && issue.At.UtcDateTime.Date < latest ? issue.At.UtcDateTime.Date : latest;
+                            for (var day = lower < earliest ? earliest : lower; day <= upper; day = day.AddDays(1)) syncPartial.Add(day);
+                        }
+                        continue;
+                    }
                     if (hasInterval && (!issue.Day.HasValue || (issue.Before ? issue.At >= selectedStart :
                         issue.At > selectedStart && issue.At <= selectedEnd)))
                     {
@@ -778,6 +1507,7 @@ internal static class CodexNativeQuotaPatch
                     // Unknown dates affect every possibly covered day; issue-only days are never represented as confirmed zeroes.
                     for (var day = issueFirst; day <= issueLast; day = day.AddDays(1)) DayBucket(days, day).Add(issue);
                 }
+                if (syncBuckets) return SyncBuckets(selected.Values, syncPartial, now.AddMinutes(-5));
                 var daily = new List<Dictionary<string, object>>();
                 foreach (var day in days)
                 {
@@ -819,6 +1549,47 @@ internal static class CodexNativeQuotaPatch
                 return payload;
             }
         }
+        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now)
+        {
+            var through = now.ToUniversalTime().AddMinutes(5);
+            lock (Gate)
+            {
+                var zone = LocalZone ?? TimeZoneInfo.Local;
+                return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: true, syncBuckets: true);
+            }
+        }
+
+        private static Dictionary<string, object> SyncBuckets(IEnumerable<Entry> entries, SortedSet<DateTime> partialDays, DateTimeOffset now)
+        {
+            var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var buckets = new SortedDictionary<long, SortedDictionary<string, long[]>>();
+            var names = new SortedSet<string>(StringComparer.Ordinal);
+            var first = now.AddDays(-90);
+            var last = now.AddMinutes(5);
+            foreach (var entry in entries)
+            {
+                if (entry.At < first || entry.At > last) continue;
+                var at = (long)(entry.At - epoch).TotalSeconds / 300 * 300;
+                // Local model identifiers may contain filesystem paths. Share simple names only.
+                var model = Regex.IsMatch(entry.Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? entry.Model : "unknown";
+                names.Add(model);
+                SortedDictionary<string, long[]> group;
+                if (!buckets.TryGetValue(at, out group)) buckets[at] = group = new SortedDictionary<string, long[]>(StringComparer.Ordinal);
+                long[] row;
+                if (!group.TryGetValue(model, out row)) group[model] = row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 };
+                checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
+                    row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
+            }
+            var models = names.ToList();
+            var indices = models.Select((name, index) => new { name, index }).ToDictionary(item => item.name, item => item.index);
+            var rows = new List<long[]>();
+            foreach (var bucket in buckets.Values)
+                foreach (var model in bucket) { model.Value[1] = indices[model.Key]; rows.Add(model.Value); }
+            return new Dictionary<string, object> { { "models", models }, { "buckets", rows },
+                { "partialDays", partialDays.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray() } };
+        }
+
         private static bool ValidTurnId(string id)
         {
             return !String.IsNullOrEmpty(id) && Regex.IsMatch(id, @"\A[A-Za-z0-9-]{1,80}\z");
@@ -1762,6 +2533,10 @@ internal static class CodexNativeQuotaPatch
                     PublishRelease(socket, request.Id); break;
                 case "__codexQuotaNetworkRequest__":
                     QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
+                case "__codexQuotaSyncRequest__":
+                    if (ReadSyncQuery(socket, request))
+                        QueuePageReply(socket, reply => PublishSyncSettings(reply, request));
+                    break;
             }
         }
     }
@@ -1781,6 +2556,7 @@ internal static class CodexNativeQuotaPatch
     private sealed class ConsoleRequest
     {
         public string Name, Id;
+        public int ContextId;
         public Dictionary<string, object> Query;
     }
 
@@ -1799,13 +2575,19 @@ internal static class CodexNativeQuotaPatch
         var name = StringValue(argument, "value");
         var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
         var legacy = name == "__codexQuotaOfficialRequest__" || name == "__codexQuotaDoctorRequest__";
-        if (!usageQuery && !legacy && name != "__codexQuotaReleaseRequest__") return null;
+        if (!usageQuery && !legacy && name != "__codexQuotaReleaseRequest__" && name != "__codexQuotaSyncRequest__") return null;
         if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
         if (args.Length != (usageQuery ? 3 : 2)) return null;
         var id = args[1] as Dictionary<string, object>;
         var requestId = id == null ? null : StringValue(id, "value");
         if (id == null || StringValue(id, "type") != "string" || !ValidRequestId(requestId)) return null;
         var request = new ConsoleRequest { Name = name, Id = requestId };
+        if (name == "__codexQuotaSyncRequest__")
+        {
+            object context;
+            if (!parameters.TryGetValue("executionContextId", out context) || !(context is int) || (int)context <= 0) return null;
+            request.ContextId = (int)context;
+        }
         if (usageQuery)
         {
             var query = args[2] as Dictionary<string, object>;
@@ -2405,7 +3187,40 @@ internal static class CodexNativeQuotaPatch
             }
         }
 
-        public static Dictionary<string, object> Read(string root, string accountKey, DateTimeOffset start, DateTimeOffset end)
+        public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now)
+        {
+            var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var first = now.AddDays(-14);
+            var rows = new List<object[]>();
+            lock (Gate)
+            {
+                int revision;
+                long boundary;
+                var folder = ClockFolder(Folder(root, accountKey), now.UtcTicks, out revision, out boundary);
+                var next = (long)(now - epoch).TotalSeconds;
+                for (var date = now.UtcDateTime.Date; date >= first.UtcDateTime.Date && rows.Count < 2000; date = date.AddDays(-1))
+                {
+                    var path = Path.Combine(folder, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl");
+                    if (!File.Exists(path)) continue;
+                    string error;
+                    var samples = ReadFile(path, out error);
+                    if (error != null) throw new IOException(error);
+                    for (int i = samples.Count - 1; i >= 0 && rows.Count < 2000; i--)
+                    {
+                        var sample = samples[i];
+                        var seconds = (long)(sample.At - epoch).TotalSeconds;
+                        if (sample.At < first || sample.At > now || sample.At.UtcTicks < boundary || seconds > next) continue;
+                        rows.Add(new object[] { seconds, sample.Used, (long)sample.Reset });
+                        next = seconds - 300;
+                    }
+                }
+            }
+            rows.Reverse();
+            return rows.ToArray();
+        }
+
+        public static Dictionary<string, object> Read(string root, string accountKey, DateTimeOffset start, DateTimeOffset end,
+            IEnumerable<object[]> external = null)
         {
             var result = new Dictionary<string, object> { { "requestedStartAt", start.ToString("o", CultureInfo.InvariantCulture) },
                 { "requestedEndAt", end.ToString("o", CultureInfo.InvariantCulture) },
@@ -2428,7 +3243,7 @@ internal static class CodexNativeQuotaPatch
                     if (boundary > start.UtcTicks) { result["hasGaps"] = true; result["clockChanged"] = true; }
                     files = Directory.GetFiles(folder, "????-??-??.jsonl");
                 }
-                catch (DirectoryNotFoundException) { return result; }
+                catch (DirectoryNotFoundException) { files = new string[0]; }
                 catch (IOException) { result["historyError"] = "HISTORY_READ_FAILED"; result["status"] = "unavailable"; return result; }
                 catch (UnauthorizedAccessException) { result["historyError"] = "HISTORY_READ_FAILED"; result["status"] = "unavailable"; return result; }
                 catch (System.Security.SecurityException) { result["historyError"] = "HISTORY_READ_FAILED"; result["status"] = "unavailable"; return result; }
@@ -2468,6 +3283,42 @@ internal static class CodexNativeQuotaPatch
                     }
                 }
                 if (selectedDamaged) { result["status"] = "unavailable"; return result; }
+                if (external != null && !(bool)result["clockChanged"] && result["historyError"] == null)
+                {
+                    var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                    var timeline = new SortedDictionary<DateTimeOffset, Sample>();
+                    foreach (var sample in samples) timeline.Add(sample.At, sample);
+                    foreach (var row in external)
+                    {
+                        var at = origin.AddSeconds(Convert.ToInt64(row[0]));
+                        if (at < start || at > end) continue;
+                        var used = Convert.ToDouble(row[1]);
+                        var reset = Convert.ToDouble(row[2]);
+                        Sample existing;
+                        if (timeline.TryGetValue(at, out existing))
+                        {
+                            if (existing.Used != used || existing.Reset != reset) return result;
+                        }
+                        else timeline.Add(at, new Sample { At = at, Used = used, Reset = reset });
+                    }
+                    samples = new List<Sample>(timeline.Values);
+                    string segment = null;
+                    foreach (var sample in samples) if (sample.Segment != null) { segment = sample.Segment; break; }
+                    foreach (var sample in samples)
+                    {
+                        if (sample.Segment == null) sample.Segment = segment;
+                        else segment = sample.Segment;
+                    }
+                    if (samples.Count > 0)
+                    {
+                        var lower = samples[0].At;
+                        var upper = samples[samples.Count - 1].At;
+                        if (result["coverageStartAt"] == null || lower < DateTimeOffset.Parse((string)result["coverageStartAt"], CultureInfo.InvariantCulture))
+                            result["coverageStartAt"] = lower.ToString("o", CultureInfo.InvariantCulture);
+                        if (result["coverageEndAt"] == null || upper > DateTimeOffset.Parse((string)result["coverageEndAt"], CultureInfo.InvariantCulture))
+                            result["coverageEndAt"] = upper.ToString("o", CultureInfo.InvariantCulture);
+                    }
+                }
                 if (samples.Count == 0) return result;
                 var first = samples[0]; var last = samples[samples.Count - 1];
                 result["sampledStartAt"] = first.At.ToString("o", CultureInfo.InvariantCulture);

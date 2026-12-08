@@ -1,0 +1,371 @@
+# Windows PowerShell 5.1. Only synthetic logs, group credentials and quota samples.
+$ErrorActionPreference = 'Stop'
+$project = Split-Path -Parent $PSScriptRoot
+$source = [IO.File]::ReadAllText((Join-Path $project 'native-patch/CodexNativeQuotaPatch.cs'))
+function Section([string]$begin, [string]$end) {
+    $first = $source.IndexOf($begin, [StringComparison]::Ordinal)
+    if ($first -lt 0) { throw "Missing production section $begin" }
+    $last = $source.IndexOf($end, $first + $begin.Length, [StringComparison]::Ordinal)
+    if ($last -lt 0) { throw "Missing production section end $end" }
+    $source.Substring($first, $last - $first)
+}
+$code = (Section 'using System;' '[assembly:') + "internal static class UsageSyncRegressions {" +
+    (Section '    private static bool ReadSyncQuery(' '    private static async Task MainAsync()') +
+    (Section '    private sealed class ConsoleRequest' '    private static Dictionary<string, object> HttpErrorPayload(') +
+    (Section '    private static bool IsCodexPageUrl(' '    private static bool IsLocalCdpWebSocket(') +
+    (Section '    private static class RecentUsage' '    private static Dictionary<string, object> ReadQuotaResponse') +
+    (Section '    private static bool NumberValue(' '    private static bool BooleanValue(') +
+    (Section '    private static string StringValue(' '    private static CdpTarget TargetFromEvent(') +
+    (Section '    private static IWebProxy SettingsProxy(' '    private static Dictionary<string, object> ChangeNetworkSettings(')
+$code += @'
+    static JavaScriptSerializer Json { get { return new JavaScriptSerializer { MaxJsonLength = 16777216 }; } }
+    const int IoDeadlineMilliseconds = 15000;
+    static Map MigrateNetworkSettings() { throw new Exception("Test network settings missing"); }
+    static int backgroundErrors;
+    static void LogStartup(string stage,int pid,Exception error) { Interlocked.Increment(ref backgroundErrors); }
+    static readonly DateTimeOffset Epoch = new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero);
+    static int checks;
+    static void Check(bool pass,string name) { if (!pass) throw new Exception(name); checks++; }
+    static void Reject(Action run,string name) {
+        try { run(); } catch(Exception e) when (e is InvalidDataException || e is CryptographicException || e is FormatException) { checks++; return; }
+        throw new Exception(name);
+    }
+    static string B64(byte[] data) { return Convert.ToBase64String(data).Replace('+','-').Replace('/','_').TrimEnd('='); }
+    static byte[] Bytes(string s) { return Convert.FromBase64String(s.Replace('-','+').Replace('_','/').PadRight((s.Length+3)/4*4,'=')); }
+    static string Invite(Map obj) { return "codexbar-sync://v1/"+B64(Encoding.UTF8.GetBytes(Json.Serialize(obj))); }
+    static string Unprotect(Map cfg,string name) { return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String((string)cfg[name+"Protected"]),null,DataProtectionScope.CurrentUser)); }
+    // Independent envelope producer: the zip bomb must pass MAC verification and AES decryption.
+    static string Envelope(byte[] plain,byte[] key,string group,string member) {
+        using(var sha=SHA256.Create()) using(var aes=new AesManaged()) using(var packed=new MemoryStream()) {
+            aes.Key=sha.ComputeHash(Encoding.UTF8.GetBytes("codex-bar-sync-enc-v1:").Concat(key).ToArray());
+            aes.IV=Enumerable.Range(0,16).Select(i=>(byte)i).ToArray();
+            using(var gzip=new System.IO.Compression.GZipStream(packed,System.IO.Compression.CompressionMode.Compress,true)) gzip.Write(plain,0,plain.Length);
+            using(var enc=aes.CreateEncryptor()) using(var mac=new HMACSHA256(sha.ComputeHash(Encoding.UTF8.GetBytes("codex-bar-sync-mac-v1:").Concat(key).ToArray()))) {
+                var cipher=enc.TransformFinalBlock(packed.ToArray(),0,(int)packed.Length);
+                var tag=mac.ComputeHash(Encoding.UTF8.GetBytes("v1|"+group+"|"+member+"|").Concat(aes.IV).Concat(cipher).ToArray());
+                return "e1."+B64(aes.IV)+"."+B64(cipher)+"."+B64(tag);
+            }
+        }
+    }
+    static void Crypto(string account) {
+        var key=Enumerable.Range(0,32).Select(i=>(byte)i).ToArray();
+        var sample=new Map { {"format","codex-bar-sync"},{"v",1},{"accountHash",account},{"memberId","M"},{"nickname","A"},
+            {"bucketSeconds",300},{"updatedAt",900},{"retentionDays",90},{"models",new[]{"gpt-6-astra"}},
+            {"buckets",new[]{new long[]{600,0,23,4,1,1,10,1}}},{"partialDays",new string[0]} };
+        var json=Json.Serialize(sample);
+        var blob=UsageSync.Encrypt(json,key,"G","M");
+        Check(Json.Serialize(UsageSync.Decrypt(blob,key,"G","M",account))==json,"E2EE round trip");
+        Check(blob!=UsageSync.Encrypt(json,key,"G","M"),"Fresh IV");
+        Check((string)UsageSync.Decrypt(Envelope(Encoding.UTF8.GetBytes(json),key,"G","M"),key,"G","M",account)["nickname"]=="A","Independent envelope interoperability");
+        foreach(var index in new[]{1,2,3}) {
+            var parts=blob.Split('.'); var bytes=Bytes(parts[index]); bytes[0]^=1; parts[index]=B64(bytes);
+            Reject(()=>UsageSync.Decrypt(string.Join(".",parts),key,"G","M",account),"Tampered IV/cipher/MAC accepted");
+        }
+        Reject(()=>UsageSync.Decrypt(blob,key,"G","other",account),"Cross-member substitution");
+        Reject(()=>UsageSync.Decrypt(blob,key,"other","M",account),"Cross-group substitution");
+        Reject(()=>UsageSync.Decrypt(blob,key,"G","M","other"),"Cross-account substitution");
+        var bad=new Map(sample); bad["memberId"]="other";
+        Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Plaintext impersonation");
+        var bomb=Envelope(Encoding.UTF8.GetBytes(json.PadRight(2097153)),key,"G","M");
+        try { UsageSync.Decrypt(bomb,key,"G","M",account); throw new Exception("Over-cap GZip accepted"); }
+        catch(InvalidDataException e) { Check(e.Message=="Sync response too large","Bounded gunzip"); }
+        foreach(var row in new object[][] { new object[]{600,1,2,1,0,1,0,1},new object[]{601,0,2,1,0,1,0,1},
+            new object[]{600,0,2,3,0,1,0,1},new object[]{600,0,2,1,2,1,0,1},new object[]{600,0,2,1,0,2,0,1},
+            new object[]{600,0,-1,0,0,1,0,1},new object[]{600,0,9007199254740992L,0,0,1,0,1},new object[]{600,0,"2",0,0,1,0,1} }) {
+            bad=new Map(sample); bad["buckets"]=new[]{row};
+            Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Invalid numeric bucket accepted");
+        }
+        bad=new Map(sample); bad["prompt"]="PRIVATE-CONTENT";
+        Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Unexpected plaintext field accepted");
+    }
+    static string keyA, keyOther, account, url, admin, baseRoot;
+    sealed class LoginSession { public string Scope,AccountKey; }
+    sealed class CdpSocket { public LoginSession Login; }
+    static LoginSession CurrentLogin;
+    static string observedUrl, replyExpression;
+    static bool throwContextError;
+    static string ConfigurationRoot() { return Path.Combine(baseRoot,"synthetic-logs"); }
+    static Map SendCommand(CdpSocket socket,string method,Map parameters) {
+        Check(method=="Runtime.evaluate" && object.Equals(parameters["contextId"],42),"Use originating execution context");
+        if (throwContextError) throw new InvalidOperationException("CDP command failed");
+        if ((string)parameters["expression"]!="this===this.top?this.location.href:null") {
+            Check(observedUrl=="app://-/index.html" && (string)parameters["expression"]=="globalThis.__codexQuotaTakeSyncRequest?.(\"sync-test-1\")","Read query only from verified page");
+            return new Map{{"result",new Map{{"value","{\"action\":\"status\"}"}}}};
+        }
+        return new Map{{"result",new Map{{"value",observedUrl}}}};
+    }
+    static void Evaluate(CdpSocket socket,string expression) { replyExpression=expression; }
+    static void Ipc() {
+        CurrentLogin=new LoginSession{Scope="test-scope",AccountKey=keyA};
+        var args=new[]{new Map{{"type","string"},{"value","__codexQuotaSyncRequest__"}},
+            new Map{{"type","string"},{"value","sync-test-1"}}};
+        var parameters=new Map{{"args",args}};
+        var raw=new Map{{"method","Runtime.consoleAPICalled"},{"params",parameters}};
+        Check(ReadConsoleRequest(raw)==null,"Ignore sync requests without a CDP context");
+        parameters["executionContextId"]=42;
+        var message=ReadConsoleRequest(raw);
+        Check(message!=null && message.Name=="__codexQuotaSyncRequest__" && message.Query==null,"Console event carries only request identity");
+        var socket=new CdpSocket{Login=CurrentLogin};
+        foreach(var untrusted in new string[]{null,"https://example.test","app://-/index.html?initialRoute=overlay"}) {
+            observedUrl=untrusted;Check(!ReadSyncQuery(socket,message),"Reject embedded or non-main page context");
+        }
+        throwContextError=true;
+        Check(!ReadSyncQuery(socket,message),"Reject dead or navigated CDP context without throwing");
+        throwContextError=false;
+        observedUrl="app://-/index.html";
+        Check(ReadSyncQuery(socket,message) && (string)message.Query["action"]=="status","Read matching sync request on owning session");
+        PublishSyncSettings(socket,message);
+        Check(replyExpression.Contains("__codexQuotaUpdateSync") && replyExpression.Contains("sync-test-1") &&
+            replyExpression.Contains("test-scope") && replyExpression.Contains("\"configured\":false"),"Scoped and ID-correlated sync callback");
+    }
+    static Map Act(string device,string action,Map args=null,string key=null,string error=null) {
+        args=args??new Map(); args["action"]=action;
+        var result=UsageSync.Handle(Path.Combine(baseRoot,device),Path.Combine(baseRoot,device,"logs"),key??keyA,args,()=>true);
+        Check(error==null ? object.Equals(result["ok"],true) : object.Equals(result["ok"],false) && (string)result["errorCode"]==error,
+            action+" expected "+(error??"success")+", got "+(result.ContainsKey("errorCode")?result["errorCode"]:"success"));
+        Check(!result.ContainsKey("memberToken")&&!result.ContainsKey("groupKey")&&!result.ContainsKey("adminSecret")&&result.ContainsKey("members") &&
+            result.ContainsKey("configured") && (action=="create_invite"&&error==null)==result.ContainsKey("inviteCode"),"Status field allowlist");
+        return result;
+    }
+    static string Event(DateTimeOffset at,int units,int n) {
+        Func<int,object> counts=i=>new {input_tokens=units*i,cached_input_tokens=2*i,cache_write_input_tokens=i,output_tokens=3*i,reasoning_output_tokens=0,total_tokens=(units+3)*i};
+        return Json.Serialize(new {type="event_msg",timestamp=at.ToString("o"),payload=new {type="token_count",info=new {total_token_usage=counts(n),last_token_usage=counts(1)},rate_limits=new {plan_type="pro"}}});
+    }
+    static void Logs(string device,string model,int units,DateTimeOffset bucket) {
+        var root=Path.Combine(baseRoot,device,"logs");
+        var meta=Json.Serialize(new {type="session_meta",payload=new {id="PRIVATE-THREAD",session_id="PRIVATE-SESSION",model_provider="openai",cwd="C:/PRIVATE-PATH",hostname="PRIVATE-HOST"}});
+        var context=Json.Serialize(new {type="turn_context",payload=new {root_turn_id="PRIVATE-TURN",model=model}});
+        var lines=new[]{meta,context,"{\"type\":\"response_item\",\"payload\":{\"text\":\"PRIVATE-CHAT\",\"prompt\":\"PRIVATE-PROMPT\"}}",Event(bucket.AddSeconds(11),units,1),Event(bucket.AddSeconds(51),units,2)};
+        foreach(var folder in new[]{"sessions","archived_sessions"}) {
+            var dir=Directory.CreateDirectory(Path.Combine(root,folder)).FullName;
+            File.WriteAllLines(Path.Combine(dir,"PRIVATE-FILENAME.jsonl"),lines,new UTF8Encoding(false));
+        }
+        File.WriteAllLines(Path.Combine(root,"sessions","old.jsonl"),new[]{meta,context,Event(bucket.AddDays(-91),units,1)},new UTF8Encoding(false));
+        var stats=LocalUsage.ReadSyncBuckets(root,DateTimeOffset.UtcNow);
+        var rows=(List<long[]>)stats["buckets"];
+        Check(rows.Count==1 && rows[0].SequenceEqual(new long[]{(long)(bucket-Epoch).TotalSeconds,0,2*units,4,2,1,6,2}),"UTC buckets, archive dedup, retention");
+        Check(!Json.Serialize(stats).Contains("PRIVATE")&&!Json.Serialize(stats).Contains(baseRoot),"No chat, ids, path, or hostname");
+    }
+    static Map Stored(string device,string name) { return (Map)Json.DeserializeObject(File.ReadAllText(Path.Combine(baseRoot,device,name))); }
+    static Map Cache(string device) { return Stored(device,Path.Combine("sync-cache",account+".json")); }
+    static void Sample(string device,DateTimeOffset time,double used,long reset,bool clock=false) {
+        var quota=new Map{{"windows",new List<object>{new Map{{"label","Weekly"},{"usedPercent",used},{"resetAt",reset}}}}};
+        RecentUsage.Record(Path.Combine(baseRoot,device),keyA,device,quota,time,clock);
+    }
+    static Map Interval(string device,DateTimeOffset from,DateTimeOffset to) {
+        var root=Path.Combine(baseRoot,device); var logs=Path.Combine(root,"logs");
+        var usage=LocalUsage.Read(logs,from.UtcDateTime.ToString("yyyy-MM-dd"),to.UtcDateTime.ToString("yyyy-MM-dd"),DateTimeOffset.UtcNow,from.ToString("o"),to.ToString("o"),timeZone:"UTC");
+        var interval=(Map)usage["interval"]; interval["account"]=RecentUsage.Read(root,keyA,from,to);
+        UsageSync.AttachInterval(root,logs,keyA,interval,from,to,()=>false);
+        return interval;
+    }
+    static void Group(string device,string modelLocal,string modelPeer,int localTokens,int peerTokens,DateTimeOffset from,DateTimeOffset to) {
+        var group=(Map)Interval(device,from,to)["group"];
+        var members=((IEnumerable<Map>)group["members"]).ToArray(); var combined=(Map)group["combined"];
+        Check(members.Length==2 && (bool)members[0]["isLocal"] && !(bool)members[1]["isLocal"],"Two devices, correct identity");
+        var local=((IEnumerable<Map>)members[0]["models"]).Single(); var peer=((IEnumerable<Map>)members[1]["models"]).Single();
+        Check((string)local["model"]==modelLocal && Convert.ToInt64(local["totalTokens"])==localTokens && (string)peer["model"]==modelPeer && Convert.ToInt64(peer["totalTokens"])==peerTokens,"Exact per-member models and totals");
+        var all=((IEnumerable<Map>)combined["models"]).ToArray();
+        Check(all.Length==2 && all.Sum(m=>Convert.ToInt64(m["totalTokens"]))==localTokens+peerTokens &&
+            all.Sum(m=>Convert.ToInt64(m["cachedInputTokens"]))==8 && all.Sum(m=>Convert.ToInt64(m["cacheWriteInputTokens"]))==4 &&
+            all.All(m=>(bool)m["cacheWriteKnown"]) && Convert.ToInt64(combined["eventCount"])==4 && !(bool)combined["partial"],"Exact combined token, cache, write and event totals");
+    }
+'@
+$code += @'
+    public static int Main(string[] args) {
+        try { Run(args); return 0; }
+        catch(Exception e) {
+            Console.Error.WriteLine("FAIL after "+checks+" checks: "+e.GetType().Name+(e.GetType()==typeof(Exception)?" "+e.Message:""));
+            return 1;
+        }
+    }
+    static void BackgroundChecks(Map sourceConfig,Map sourceCache,DateTimeOffset from,DateTimeOffset to) {
+        // The new temp install has a fresh in-process cache, as after a Helper restart.
+        var root=Directory.CreateDirectory(Path.Combine(baseRoot,"cooldown")).FullName;
+        var cfg=new Map(sourceConfig);var cache=new Map(sourceCache);
+        Action saveConfig=()=>File.WriteAllText(Path.Combine(root,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,cfg}}}}));
+        saveConfig();
+        var path=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"sync-cache")).FullName,account+".json");
+        var old=DateTimeOffset.UtcNow.AddMinutes(-2).ToString("o");
+        cache["lastAttemptAt"]=cache["lastSyncAt"]=old;
+        cache["lastUploadAt"]=DateTimeOffset.UtcNow.ToString("o");
+        File.WriteAllText(path,Json.Serialize(cache));
+        var local=new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}};
+        Func<Map> attach=()=> {
+            var range=new Map{{"local",local},{"account",new Map{{"status","ok"}}}};
+            UsageSync.AttachInterval(root,Path.Combine(root,"nonexistent-log-root"),keyA,range,from,to,()=>true);
+            return (Map)range["group"];
+        };
+        var peer=(Map)((object[])cache["peers"])[0];var originalTime=peer["relayUpdatedAt"];
+        foreach(var offset in new[]{-601,-600}) {
+            peer["relayUpdatedAt"]=to.AddSeconds(offset).ToString("o");
+            var payload=UsageSync.BuildGroupPayload(cfg,cache,local,from,to);
+            Check(Convert.ToInt32(((Map)payload["combined"])["staleMembers"])==(offset==-601?1:0),"Ten-minute stale cutoff");
+        }
+        peer["relayUpdatedAt"]=null;
+        Check(Convert.ToInt32(((Map)UsageSync.BuildGroupPayload(cfg,cache,local,from,to)["combined"])["staleMembers"])==1,"Missing peer timestamp is stale");
+        peer["relayUpdatedAt"]=originalTime;
+        Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Cached group immediately restored");
+        Func<Map> status=()=>UsageSync.Handle(root,"",keyA,new Map{{"action","status"}},()=>true);
+        Check(SpinWait.SpinUntil(()=>(string)status()["lastSyncAt"]!=old,5000) && status()["lastError"]==null,"Due pull with upload still in cooldown skips log scan");
+        var at=(string)status()["lastSyncAt"];
+        attach();Thread.Sleep(100);
+        Check((string)status()["lastSyncAt"]==at,"Recent pull is throttled");
+        var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
+        try {
+            root=Directory.CreateDirectory(Path.Combine(baseRoot,"slow")).FullName;
+            cfg["relayUrl"]="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port;
+            saveConfig();
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(root,"sync-cache")).FullName,account+".json"),Json.Serialize(cache));
+            var reply=Task.Run(attach);
+            Check(reply.Wait(3000) && ((IEnumerable<Map>)reply.Result["members"]).Count()==2,"Interval never waits for relay response");
+            Check(SpinWait.SpinUntil(()=>listener.Pending(),5000),"Background request reached stalled relay");
+            var during=Task.Run(status);
+            Check(during.Wait(1500) && (bool)during.Result["ok"],"Settings status remains responsive during network I/O");
+            Check(SpinWait.SpinUntil(()=>object.Equals(status()["lastError"],"REQUEST_TIMEOUT"),20000),"Fifteen-second whole-response timeout");
+            Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Timeout preserves cached peers");
+        } finally { listener.Stop(); }
+    }
+    static void Run(string[] args) {
+        baseRoot=args[0];url=args[1];admin=args[2];
+        WebRequest.DefaultWebProxy=new WebProxy();
+        CurrentNetworkDiagnosis=new Map{{"fixture",true}};
+        using(var h=SHA256.Create()) { keyA=Convert.ToBase64String(h.ComputeHash(new byte[]{1}));keyOther=Convert.ToBase64String(h.ComputeHash(new byte[]{2})); }
+        account=B64(Convert.FromBase64String(keyA));
+        Ipc();
+        Crypto(account); Console.WriteLine("PASS authenticated encryption, independent wire format, input bounds");
+        foreach(var relay in new[]{"https://example.test/base/","http://localhost:555","http://[::1]:555/",url})
+            Check(UsageSync.RelayUrl(relay)==relay.TrimEnd('/'),"Allowed relay URL");
+        foreach(var relay in new[]{"http://example.test","https://user@host","https://user:pass@host","https://host/?","https://host/#fragment","file:///foo",new string('x',257)})
+            Act("A","create_group",new Map{{"relayUrl",relay}},error:"SYNC_RELAY_URL_INVALID");
+        Check(!(bool)Act("A","status")["configured"],"Fresh account unconfigured");
+        Act("A","status",key:"",error:"SYNC_ACCOUNT_REQUIRED");
+        Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","incorrect"},{"nickname","A"}},error:"SYNC_AUTH_FAILED");
+        var owner=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","  "+admin+"  "},{"nickname","   "}});
+        Check((string)owner["role"]=="admin" && (bool)owner["enabled"] && (string)owner["nickname"]=="Owner" && owner["lastSyncAt"]!=null && owner["lastError"]==null,"Created owner trims secret, defaults blank nickname, and runs initial sync");
+        var other=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","Other"}},keyOther);
+        Check((string)other["groupId"]!=(string)owner["groupId"] && (string)Act("A","status")["memberId"]==(string)owner["memberId"],"Account A/B isolated and A restored");
+        var inviteReply=Act("A","create_invite",new Map{{"label","Member B"}});
+        var invitation=(string)inviteReply["inviteCode"];
+        var invite=(Map)Json.DeserializeObject(Encoding.UTF8.GetString(Bytes(invitation.Substring("codexbar-sync://v1/".Length))));
+        Check((string)inviteReply["invitedMemberId"]==(string)invite["m"] && (string)inviteReply["memberId"]==(string)owner["memberId"],"Invite response distinguishes self memberId and invitedMemberId");
+        Check(invite.Keys.OrderBy(k=>k).SequenceEqual(new[]{"a","g","k","m","n","t","u","v"}),"Invite schema");
+        Check((string)UsageSync.DecodeInvite(invitation,account)["g"]==(string)owner["groupId"] && Bytes((string)invite["k"]).Length==32,"Invite round trip");
+        Act("B","join_invite",new Map{{"inviteCode",invitation}},keyOther,"SYNC_ACCOUNT_MISMATCH");
+        Act("B","join_invite",new Map{{"inviteCode","invalid"}},error:"SYNC_INVITE_INVALID");
+        var badKey=new Map(invite);badKey["k"]="AA";
+        var missing=new Map(invite);missing.Remove("m");
+        foreach(var bad in new[]{badKey,missing}) Act("B","join_invite",new Map{{"inviteCode",Invite(bad)}},error:"SYNC_INVITE_INVALID");
+        var badUrl=new Map(invite);badUrl["u"]="http://remote.invalid";
+        Act("B","join_invite",new Map{{"inviteCode",Invite(badUrl)}},error:"SYNC_RELAY_URL_INVALID");
+        var member=Act("B","join_invite",new Map{{"inviteCode",invitation},{"nickname","   "}});
+        Check((string)member["role"]=="member" && (string)member["nickname"]=="Member B" && member["lastSyncAt"]!=null && member["lastError"]==null && ((Map[])member["members"]).Length==2,"Invited identity defaults blank nickname and immediately syncs peers");
+        Act("B","create_invite",error:"SYNC_AUTH_FAILED");
+        var accounts=(Map)Stored("A","sync-config.json")["accounts"];var config=(Map)accounts[account];
+        var ownerToken=Unprotect(config,"memberToken");var groupKey=Unprotect(config,"groupKey");
+        var secrets=new[]{admin,ownerToken,(string)invite["t"],groupKey};
+        var configs=File.ReadAllText(Path.Combine(baseRoot,"A","sync-config.json"))+File.ReadAllText(Path.Combine(baseRoot,"B","sync-config.json"));
+        Check(accounts.Count==2 && groupKey==(string)invite["k"] && Unprotect(config,"adminSecret")==admin && secrets.All(s=>!configs.Contains(s)),"DPAPI and per-account storage");
+        var status=Json.Serialize(Act("A","status")); Check(secrets.All(s=>!status.Contains(s)),"Status excludes all secrets");
+        Act("A","update_settings",new Map{{"nickname","Owner"},{"shareSamples",true}});
+        Act("B","update_settings",new Map{{"shareSamples",true}});
+        var bucket=Epoch.AddSeconds(((long)(DateTimeOffset.UtcNow-Epoch).TotalSeconds/300-2)*300);
+        var from=bucket;var to=bucket.AddMinutes(5);var reset=(long)(to.AddDays(2)-Epoch).TotalSeconds;
+        Logs("A","gpt-6-astra",20,bucket);Logs("B","gpt-6-sol",30,bucket);
+        Sample("A",from.AddMinutes(2),12,reset);
+        Sample("B",from,10,reset);Sample("B",from.AddMinutes(1),11,reset);Sample("B",to,15,reset);
+        var history=Directory.GetFiles(Path.Combine(baseRoot,"A","account-usage-history"),"*.jsonl",SearchOption.AllDirectories).Single();
+        var before=File.ReadAllBytes(history);
+        Act("A","sync_now");Act("B","sync_now");Act("A","sync_now");Act("B","sync_now");
+        Group("A","gpt-6-astra","gpt-6-sol",46,66,from,to);Group("B","gpt-6-sol","gpt-6-astra",66,46,from,to);
+        var roster=(Map[])Act("A","list_members")["members"];
+        Check(roster.Length==2 && roster.All(m=>DateTimeOffset.ParseExact((string)m["updatedAt"],"o",CultureInfo.InvariantCulture).Offset==TimeSpan.Zero),"Relay epoch milliseconds to ISO UTC");
+        var cache=Cache("A");var peerSnap=(Map)((object[])cache["peers"])[0];
+        Check(((object[])peerSnap["accountSamples"]).Length==2,"Five-minute sample spacing");
+        Check(secrets.All(s=>!Json.Serialize(cache).Contains(s))&&!Json.Serialize(cache).Contains("PRIVATE"),"Secret-free peer cache");
+        var merged=(Map)Interval("A",from,to)["account"];
+        Check(object.Equals(merged["mergedFromSync"],true) && (bool)merged["fullWindow"] && (double)merged["usedPercent"]==5 &&
+            File.ReadAllBytes(history).SequenceEqual(before),"Cross-device gap filled with byte-identical history");
+        var nextGroup=(Map)Interval("A",to,to.AddSeconds(1))["group"];
+        Check(((IEnumerable<Map>)nextGroup["members"]).Where(m=>!(bool)m["isLocal"]).All(m=>Convert.ToInt64(m["eventCount"])==0),"Adjacent interval excludes bucket ending at start");
+        var raw=File.ReadAllText(Path.Combine(baseRoot,"relay-data.json"));
+        Check(raw.Contains("e1.")&&!raw.Contains("gpt-6-")&&!raw.Contains("accountSamples")&&secrets.All(s=>!raw.Contains(s)),"Only opaque snapshots and hashed tokens on relay");
+        var req=(HttpWebRequest)WebRequest.Create(url+"/v1/groups/"+owner["groupId"]+"/snapshots");
+        req.Proxy=null;req.Timeout=5000;req.Headers["Authorization"]="Bearer "+ownerToken;req.Headers["If-None-Match"]=(string)cache["etag"];
+        try { using(var response=(HttpWebResponse)req.GetResponse()) Check((int)response.StatusCode==304,"Live ETag response"); }
+        catch(WebException e) { using(var response=e.Response as HttpWebResponse) Check(response!=null && (int)response.StatusCode==304,"Live ETag 304"); }
+        var hash=(string)cache["lastUploadHash"];var uploaded=(string)cache["lastUploadAt"];
+        System.Threading.Thread.Sleep(1050);Act("A","sync_now");
+        var next=Cache("A");
+        Check((string)next["lastUploadHash"]==hash && (string)next["lastUploadAt"]==uploaded && (string)next["etag"]==(string)cache["etag"] && ((object[])next["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
+        BackgroundChecks(config,cache,from,to);
+        var corrections=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,50,reset},new object[]{(long)(to-Epoch).TotalSeconds,15,reset}};
+        Check((string)RecentUsage.Read(Path.Combine(baseRoot,"A"),keyA,from,to,corrections)["status"]=="counter_decreased","Peer merge preserves counter corrections");
+        Sample("clock",from.AddMinutes(-20),1,reset); Sample("clock",to.AddMinutes(1),25,reset);
+        Sample("clock",from.AddMinutes(2),3,reset,true); Sample("clock",to,9,reset,true);
+        var clock=RecentUsage.Read(Path.Combine(baseRoot,"clock"),keyA,from,to,corrections);
+        Check((bool)clock["clockChanged"] && !(bool)clock["fullWindow"] && (double)clock["usedPercent"]==6,"External samples cannot cross a local clock rollback");
+        var transition=(long)(from.AddMinutes(1)-Epoch).TotalSeconds;
+        var resetPoints=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,99,transition},new object[]{(long)(to-Epoch).TotalSeconds,1,reset}};
+        var crossing=RecentUsage.Read(Path.Combine(baseRoot,"empty"),keyA,from,to,resetPoints);
+        Check((bool)crossing["crossReset"] && crossing["usedPercent"]==null,"No cross-reset subtraction in a peer-only interval");
+        Act("A","update_settings",new Map{{"shareSamples",false}});
+        Check(!((Map)Interval("A",from,to)["account"]).ContainsKey("mergedFromSync"),"Disabled sample merging");
+        Act("A","sync_now");Act("B","sync_now");
+        var noSamples=(Map)((object[])Cache("B")["peers"])[0];
+        Check(!noSamples.ContainsKey("accountSamples"),"Disabled sharing omits samples on wire");
+        Act("A","revoke_member",new Map{{"memberId",member["memberId"]}});
+        var revoked=Act("B","sync_now",error:"SYNC_AUTH_FAILED");
+        Check((string)revoked["lastError"]=="SYNC_AUTH_FAILED","Revocation reported to member");
+        Act("A","sync_now");
+        var remaining=(Map)Interval("A",from,to)["group"];
+        Check(((IEnumerable<Map>)remaining["members"]).Count()==1 && Convert.ToInt64(((Map)remaining["combined"])["eventCount"])==2,"Revoked member removed from group totals");
+        var revokedRow=((Map[])Act("A","list_members")["members"]).Single(m=>(string)m["memberId"]==(string)member["memberId"]);
+        Check(DateTimeOffset.ParseExact((string)revokedRow["revokedAt"],"o",CultureInfo.InvariantCulture).Offset==TimeSpan.Zero,"Revocation timestamp");
+        for(int i=0;i<31;i++) Act("A","create_invite",new Map{{"label","limit"}});
+        Act("A","create_invite",new Map{{"label","overflow"}},error:"SYNC_MEMBER_LIMIT");
+        Check(CurrentNetworkDiagnosis.Count==1 && object.Equals(CurrentNetworkDiagnosis["fixture"],true),"Official network diagnosis untouched");
+        Act("A","leave_group");
+        Check(!(bool)Act("A","status")["configured"] && (bool)Act("A","status",key:keyOther)["configured"] && !File.Exists(Path.Combine(baseRoot,"A","sync-cache",account+".json")),"Leave isolates accounts and evicts cache");
+        Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
+    }
+}
+'@
+$tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+$stage = Join-Path $tempRoot ('usage-sync-regression-' + [guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($stage) | Out-Null
+$relay = $null
+try {
+    $testSource = Join-Path $stage 'harness.cs'
+    $exe = Join-Path $stage 'harness.exe'
+    [IO.File]::WriteAllText($testSource,$code,(New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText((Join-Path $stage 'network-settings.json'),'{"version":1,"mode":"system","source":"explicit"}')
+    $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $csc = & $vswhere -latest -products '*' -find 'MSBuild/Current/Bin/Roslyn/csc.exe' | Select-Object -First 1
+    if (-not $csc) { throw 'Visual Studio Roslyn compiler unavailable' }
+    & $csc /nologo /codepage:65001 /target:exe "/out:$exe" /reference:System.dll /reference:System.Core.dll /reference:System.Management.dll /reference:System.Web.Extensions.dll /reference:System.Security.dll /reference:System.Runtime.Serialization.dll /reference:System.Xml.dll $testSource
+    if ($LASTEXITCODE -ne 0) { throw 'UsageSync harness compilation failed' }
+    $secret = 'regression-' + [guid]::NewGuid().ToString('N')
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = (Get-Command node -CommandType Application | Select-Object -First 1).Source
+    $start.WorkingDirectory = $project
+    $start.Arguments = 'sync-relay/src/node-server.mjs --host 127.0.0.1 --port 0 --admin-secret ' + $secret + ' --data-file "' + (Join-Path $stage 'relay-data.json') + '"'
+    $start.CreateNoWindow = $true
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $relay = [Diagnostics.Process]::Start($start)
+    $ready = $relay.StandardOutput.ReadLineAsync()
+    if (-not $ready.Wait(10000) -or $ready.Result -notmatch '^Relay listening on 127\.0\.0\.1 port (\d+)$') { throw 'Test relay did not start' }
+    & $exe $stage "http://127.0.0.1:$($Matches[1])" $secret
+    if ($LASTEXITCODE -ne 0) { throw 'UsageSync regressions failed' }
+} finally {
+    if ($relay) {
+        if (-not $relay.HasExited) { $relay.Kill(); $relay.WaitForExit() }
+        $relay.Dispose()
+    }
+    $resolved = (Resolve-Path -LiteralPath $stage).Path
+    if ([IO.Path]::GetDirectoryName($resolved) -eq $tempRoot.TrimEnd('\') -and
+        [IO.Path]::GetFileName($resolved) -match '^usage-sync-regression-[a-f0-9]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
+}

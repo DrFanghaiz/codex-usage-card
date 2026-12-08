@@ -171,7 +171,7 @@
     window.removeEventListener("resize", hideRefreshMessageOnMove);
     window.removeEventListener("scroll", hideRefreshMessageOnMove, true);
     const panel = document.getElementById("cq-settings");
-    if (panel) { panel.onclose = null; panel.remove(); }
+    if (panel) { panel.cqCloseSync?.(); panel.onclose = null; panel.remove(); }
   };
   const hideRefreshMessageOnMove = (event) => {
     const owner = document.getElementById("cq-refresh-message")?.cqOwner;
@@ -661,6 +661,204 @@
       (buildLines ? "\n" + buildLines : "");
   };
 
+  const syncAge = stamp => {
+    if (!releaseDate(stamp)) return words("待同步", "Pending sync");
+    const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(stamp)) / 60000));
+    if (!minutes) return words("刚刚", "Just now");
+    if (minutes < 60) return words(`${minutes}分钟前`, `${minutes} min ago`);
+    return new Intl.RelativeTimeFormat(navigator.language).format(
+      -Math.floor(minutes / (minutes < 1440 ? 60 : 1440)), minutes < 1440 ? "hour" : "day");
+  };
+  const syncError = code => {
+    switch (code) {
+      case "SYNC_ACCOUNT_REQUIRED": return words("需登录 ChatGPT 账号", "ChatGPT account required");
+      case "SYNC_ACCOUNT_MISMATCH": return words("该邀请码属于另一个 ChatGPT 账号", "Invite belongs to a different ChatGPT account");
+      case "SYNC_INVITE_INVALID": return words("邀请码格式无效", "Invalid invite code");
+      case "SYNC_RELAY_URL_INVALID": return words("中继地址需为 HTTPS（或本机回环地址）", "Relay URL must be HTTPS (or localhost)");
+      case "SYNC_AUTH_FAILED": return words("密钥无效或成员已被移出", "Invalid credential or member revoked");
+      case "SYNC_MEMBER_LIMIT": return words("合用组成员数量已达上限", "Member limit reached");
+      case "SYNC_DISABLED": return words("合用同步已关闭", "Shared sync is disabled");
+      case "SYNC_NETWORK_ERROR": case "REQUEST_TIMEOUT": case "TIMEOUT":
+        return words("网络连接失败，请检查中继地址或代理", "Network error; check relay URL or proxy");
+      default: return words("同步操作失败", "Sync action failed");
+    }
+  };
+  const createSyncSection = panel => {
+    const section = document.createElement("section");
+    section.className = "cq-sync";
+    const controls = document.createElement("fieldset"), feedback = document.createElement("p");
+    controls.setAttribute("aria-label", words("合用同步", "Shared sync"));
+    feedback.setAttribute("role", "status");
+    section.append(controls, feedback);
+    const add = (parent, tag, text) => {
+      const el = document.createElement(tag);
+      if (text) el.textContent = text;
+      parent.append(el);
+      return el;
+    };
+    const field = (parent, name, label, placeholder = "", type = "text") => {
+      const wrap = add(parent, "label", label);
+      wrap.className = "cq-sync-field";
+      const input = add(wrap, "input");
+      input.type = type;
+      input.name = name;
+      input.placeholder = placeholder;
+      input.autocomplete = "off";
+      return input;
+    };
+    const button = (parent, label, click, fields = []) => {
+      const el = add(parent, "button", label);
+      el.type = "button";
+      el.onclick = click;
+      for (const input of fields) input.onkeydown = event => {
+        if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); el.click(); }
+      };
+      return el;
+    };
+    const confirmButton = (parent, label, confirm, query) => {
+      const el = button(parent, label, () => {
+        if (el.textContent === confirm) { el.textContent = label; send(query); }
+        else el.textContent = confirm;
+      });
+      el.onblur = () => { el.textContent = label; };
+    };
+    let pending, timer, inviteMember, inviteCode = "", syncChanged = false;
+    const send = query => {
+      if (pending || localOnly) return;
+      const id = `sync-${requestEpoch}-${++requestSequence}`;
+      pending = id;
+      controls.disabled = true;
+      feedback.textContent = words("处理中…", "Working…");
+      timer = setTimeout(() => globalThis.__codexQuotaUpdateSync?.({ok:false, errorCode:"TIMEOUT"}, id), 20000);
+      // The console retains arguments. Pass credentials only to the Helper's one-time read.
+      globalThis.__codexQuotaTakeSyncRequest = requestId => {
+        if (id !== requestId || pending !== id || !query) return null;
+        delete globalThis.__codexQuotaTakeSyncRequest;
+        const text = JSON.stringify(query);
+        query = null;
+        return text;
+      };
+      console.debug("__codexQuotaSyncRequest__", id);
+    };
+    const render = data => {
+      const membersOpen = controls.querySelector(".cq-sync-members")?.open;
+      controls.replaceChildren();
+      if (!data.configured) {
+        inviteCode = "";
+        const invite = field(controls, "sync-invite", words("邀请码", "Invite code"), "codexbar-sync://v1/...");
+        const nickname = field(controls, "sync-join-nickname", words("昵称（可选）", "Nickname (optional)"));
+        button(controls, words("加入合用组", "Join group"), () => {
+          const name = nickname.value.trim();
+          send({action:"join_invite", inviteCode:invite.value.trim(), ...(name && {nickname:name})});
+        }, [invite, nickname]);
+        const admin = add(controls, "details");
+        admin.className = "cq-sync-admin-setup";
+        add(admin, "summary", words("创建合用组（管理员）", "Create group (Admin)"));
+        const relay = field(admin, "sync-relay-url", words("中继地址", "Relay URL"), "https://...");
+        const secret = field(admin, "sync-admin-secret", words("管理员密钥", "Admin secret"), "", "password");
+        const owner = field(admin, "sync-owner-nickname", words("昵称", "Nickname"));
+        add(admin, "p", words("端到端加密。只同步 5 分钟用量桶与昵称，不同步聊天内容和凭据。",
+          "End-to-end encrypted. Syncs 5-min usage buckets and nicknames only. Chats and credentials stay private."));
+        button(admin, words("创建并启用", "Create & enable"), () =>
+          send({action:"create_group", relayUrl:relay.value.trim(), adminSecret:secret.value, nickname:owner.value.trim()}), [relay, secret, owner]);
+        return;
+      }
+      const members = data.members.filter(member => member && !member.revokedAt);
+      const save = () => send({action:"update_settings", enabled:enabled.checked, shareSamples:samples.checked, nickname:nickname.value.trim()});
+      const toggle = (name, label, checked) => {
+        const row = add(controls, "label", label);
+        row.className = "cq-setting-row";
+        const wrap = add(row, "span");
+        wrap.className = "cq-switch";
+        const input = add(wrap, "input");
+        input.type = "checkbox";
+        input.name = name;
+        input.setAttribute("role", "switch");
+        input.defaultChecked = checked === true;
+        input.onchange = save;
+        const track = add(wrap, "span");
+        track.className = "cq-switch-track";
+        track.setAttribute("aria-hidden", "true");
+        return input;
+      };
+      const enabled = toggle("sync-enabled", words("启用合用同步", "Enable shared sync"), data.enabled);
+      const samples = toggle("sync-share-samples", words("合并官方采样", "Merge official samples"), data.shareSamples);
+      const row = add(controls, "div");
+      row.className = "cq-sync-inline";
+      const nickname = field(row, "sync-nickname", words("昵称", "Nickname"));
+      nickname.value = data.nickname || "";
+      button(row, words("保存", "Save"), save, [nickname]);
+      button(controls, words("立即同步", "Sync now"), () => send({action:"sync_now"}));
+      const peers = members.filter(member => !member.isLocal).length;
+      const last = data.lastError ? syncError(data.lastError) : words("上次同步", "Last sync") + " " + syncAge(data.lastSyncAt);
+      add(controls, "p", words(`${peers} 位其他成员`, `${peers} peer${peers === 1 ? "" : "s"}`) + " · " + last);
+      if (data.role === "admin") {
+        const admin = add(controls, "details");
+        admin.className = "cq-sync-members";
+        admin.open = membersOpen || false;
+        add(admin, "summary", words("成员与邀请", "Members & invites"));
+        const label = field(admin, "sync-new-member", words("新成员昵称", "New member nickname"));
+        button(admin, words("生成邀请码", "Create invite"), () => send({action:"create_invite", label:label.value.trim()}), [label]);
+        if (inviteCode) {
+          const output = field(admin, "sync-created-invite", words("邀请码", "Invite code"));
+          output.readOnly = true;
+          output.value = inviteCode;
+          button(admin, words("复制邀请码", "Copy invite"), async () => {
+            try { await navigator.clipboard.writeText(output.value); }
+            catch { if (output.isConnected) { output.select(); feedback.textContent = words("请手动复制邀请码", "Select and copy the invite manually"); } return; }
+            if (output.isConnected) feedback.textContent = words("已复制", "Copied");
+          }, [output]);
+        }
+        for (const member of members) {
+          const item = add(admin, "div");
+          item.className = "cq-sync-inline";
+          const name = add(item, "span", member.nickname);
+          add(name, "small", syncAge(member.updatedAt));
+          if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
+            words("确认移出", "Confirm"), {action:"revoke_member", memberId:member.memberId});
+        }
+        button(admin, words("刷新成员", "Refresh"), () => send({action:"list_members"}));
+      }
+      confirmButton(controls, words("退出合用组", "Leave group"), words("确认退出", "Confirm"), {action:"leave_group"});
+    };
+    section.cqOpen = () => {
+      if (localOnly) { feedback.textContent = syncError("SYNC_ACCOUNT_REQUIRED"); return; }
+      const scope = globalThis.__codexQuotaSessionScope;
+      globalThis.__codexQuotaUpdateSync = (data, id) => {
+        if (disposed || !section.isConnected || !pending || id !== pending || scope !== globalThis.__codexQuotaSessionScope) return;
+        clearTimeout(timer);
+        pending = null;
+        delete globalThis.__codexQuotaTakeSyncRequest;
+        controls.disabled = false;
+        if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
+          feedback.textContent = syncError(data?.errorCode);
+          for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
+          if (!controls.children.length) button(controls, words("重试", "Retry"), () => send({action:"status"}));
+          return;
+        }
+        feedback.textContent = "";
+        if (["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
+        if (data.action === "create_invite") { inviteCode = data.inviteCode; inviteMember = data.invitedMemberId || data.memberId; }
+        else if (data.action === "revoke_member" && !data.members.some(member => member?.memberId === inviteMember && !member.revokedAt)) inviteCode = "";
+        animateLocalLayout(panel, () => render(data));
+      };
+      send({action:"status"});
+    };
+    panel.cqSyncDirty = () => { const dirty = syncChanged; syncChanged = false; return dirty; };
+    panel.cqCloseSync = () => {
+      clearTimeout(timer);
+      pending = null;
+      inviteCode = "";
+      inviteMember = null;
+      delete globalThis.__codexQuotaTakeSyncRequest;
+      delete globalThis.__codexQuotaUpdateSync;
+      controls.replaceChildren();
+      controls.disabled = false;
+      feedback.textContent = "";
+    };
+    return section;
+  };
+
   const openSettings = (opener, referenceTarget) => {
     const existing = document.getElementById("cq-settings");
     const popup = document.getElementById("codex-quota-popover");
@@ -855,9 +1053,12 @@
       catch { feedback.textContent = words("复制失败，请选中文字手动复制。", "Copy failed; select the diagnostic text to copy manually."); }
     };
     panel.cqReturn = () => {
+      const refreshAfterSync = panel.cqSyncDirty?.();
+      panel.cqCloseSync();
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
       diagnosisRequest = null;
       animatePane(host, panel, false);
+      if (refreshAfterSync) requestLocalUsage(host);
       (opener.isConnected ? opener : host.querySelector(".cq-settings-button"))?.focus({preventScroll: true});
     };
     panel.querySelector("form").onsubmit = event => {
@@ -931,12 +1132,15 @@
     };
     syncNetworkFields();
     tools.append(network);
+    const syncSection = createSyncSection(panel);
     const choices=[
       ["display",words("通用","General"),displayOptions],
       ["alerts",words("提醒","Alerts"),alertOptions],
-      ["reference",words("参考","Reference"),reference],
+      ["reference",words("参考","Ref"),reference],
+      ["sync",words("同步","Sync"),syncSection],
       ["tools",words("维护","Tools"),tools],
     ];
+    tabs.style.setProperty("--cq-period-count", String(choices.length));
     const marker=document.createElement("i");marker.setAttribute("aria-hidden","true");tabs.append(marker);
     panel.cqShowSettings=active=>{
       for(const [key,,area] of choices)if(area)area.hidden=key!==active;
@@ -948,6 +1152,8 @@
         ? words("提醒等待兼容的 Helper 与浏览器连接。", "Alerts require a compatible helper and browser connection.") : "";
       syncQuotaRetry();
       if (active === "tools") requestNetwork({});
+      if (active === "sync") syncSection.cqOpen();
+      else panel.cqCloseSync();
     };
     for(const [key,label,area] of choices) {
       if(!area)continue;
@@ -1526,6 +1732,7 @@
   };
   globalThis.__codexQuotaLocalUsageCleanup = () => {
     clearTimeout(localUsageTimer);
+    document.getElementById("cq-settings")?.cqCloseSync?.();
     finishLocalLayout();
     const panel = document.getElementById("cq-local-usage");
     if (panel) {stopLocalMotions(panel);panel.remove();}
@@ -1786,6 +1993,7 @@
       addText("span","",words("采样首末时间","Sample bounds"),sampling);
       addText("span","",intervalStamp(account.sampledStartAt,account.sampledEndAt),sampling);
       const notes=[words("官方周进度差值 · 含其他设备","Change in official weekly usage · Includes other devices")];
+      if (account.mergedFromSync === true) notes.push(words("含成员合并采样", "Includes merged member samples"));
       if (account.clockChanged === true) notes.push(words("跨时钟回拨，仅计回拨后采样","Clock moved backward; includes newer samples only"));
       else if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
       if (account.crossReset===true)notes.push(words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
@@ -1818,6 +2026,47 @@
       const exactTime = intervalStamp(observed.firstAt, observed.lastAt);
       const span = Date.parse(observed.firstAt) === Date.parse(observed.lastAt) ? last : first === last ? exactTime : `${first} — ${last}`;
       addText("span", "", span, context).title = exactTime;
+    }
+    const group = row.group;
+    if (!localOnly && group?.enabled === true && Array.isArray(group.members) && group.members.length &&
+        validLocalModels(group.combined?.models) && group.members.every(member => validLocalModels(member?.models))) {
+      const {members, combined} = group;
+      const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
+      const total = tokens(combined.models);
+      const combinedEstimate = localEstimateText(localQuotaEstimate(combined.models));
+      const fold = addText("details", "cq-group-usage", "");
+      fold.open = foldStates.get("cq-group-usage") ?? members.length > 1;
+      const summary = addText("summary", "", "", fold);
+      const label = addText("span", "", words(`合用成员 (${members.length})`, `Members (${members.length})`), summary);
+      if (combined.partial || combined.staleMembers > 0) addText("small", "cq-account-partial", words("部分", "Partial"), label);
+      addText("strong", "", combinedEstimate, summary);
+      summary.append(toolIcon("back", "cq-local-detail-arrow"));
+      const sorted = members.map(member => ({member, count:tokens(member.models)}))
+        .sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
+      for (const {member, count} of sorted) {
+        const entry = addText("div", "cq-group-member", "", fold);
+        const header = addText("div", "cq-group-heading", "", entry);
+        const name = addText("span", "", member.nickname, header);
+        if (member.isLocal) addText("small", "", words(" (本机)", " (This PC)"), name);
+        addText("strong", "", member.eventCount === 0 ? words("无记录", "No records") :
+          localEstimateText(localQuotaEstimate(member.models)), header);
+        const share = total ? count / total * 100 : 0;
+        const track = addText("div", "cq-group-track", "", entry);
+        track.setAttribute("aria-hidden", "true");
+        addText("i", "", "", track).style.width = Math.min(share, 100) + "%";
+        const meta = addText("div", "cq-group-meta", "", entry);
+        addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
+        addText("span", "", compactLocalTokens(count).text, meta).title = `${numberText(count)} token`;
+        const age = addText("span", "", " · " + syncAge(member.updatedAt) +
+          (member.stale ? words("（滞后）", " (stale)") : ""), meta);
+        if (releaseDate(member.updatedAt)) age.title = stamp(member.updatedAt);
+        age.toggleAttribute("data-cq-warning", member.stale === true);
+      }
+      const notes = [words("5 分钟汇总", "5-min buckets"), words("已同步合计", "Synced total") + " " + combinedEstimate];
+      if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
+      if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 位成员数据滞后`,
+        `${combined.staleMembers} stale member${combined.staleMembers === 1 ? "" : "s"}`));
+      addText("p", "cq-group-reconciliation", notes.join(" · "), fold);
     }
     const methods=addText('details','cq-local-estimate-methods','');methods.hidden=localOnly || !estimate.range;
     const methodsSummary=addText('summary','',words('估算明细','Estimate details'),methods);methodsSummary.append(toolIcon('back','cq-local-detail-arrow'));
@@ -2899,6 +3148,29 @@
       #cq-settings .cq-network p:empty { display:none; }
       #cq-settings .cq-network-actions { display:flex; justify-content:flex-end; padding:4px 8px; }
       #cq-settings .cq-network-actions button { min-height:24px; padding:2px 9px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); }
+      #cq-settings .cq-sync fieldset { min-inline-size:0; margin:0; padding:0; border:0; }
+      #cq-settings .cq-sync-field { display:grid; gap:2px; min-width:0; margin:4px 0; color:var(--cq-muted); }
+      #cq-settings .cq-sync-field input { box-sizing:border-box; width:100%; min-width:0; height:28px; padding:2px 6px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font:inherit; }
+      #cq-settings .cq-sync button { min-height:26px; padding:2px 6px; border-radius:6px; color:var(--cq-ink); background:transparent; font:inherit; font-weight:600; }
+      #cq-settings .cq-sync button:hover { background:var(--cq-hover); }
+      #cq-settings .cq-sync :is(button,input,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:2px; }
+      #cq-settings .cq-sync details { margin:6px 0; padding:6px 0; border-block:1px solid var(--cq-s6); }
+      #cq-settings .cq-sync summary { cursor:pointer; font-weight:600; padding:3px 0; }
+      #cq-settings .cq-sync-inline { display:flex; align-items:end; justify-content:space-between; gap:6px; margin:4px 0; overflow-wrap:anywhere; }
+      #cq-settings .cq-sync-inline button { flex:none; }
+      #cq-settings .cq-sync-inline small { display:block; color:var(--cq-muted); }
+      #cq-settings .cq-sync p { margin:4px 0; color:var(--cq-muted); overflow-wrap:anywhere; }
+      #cq-settings .cq-sync p:empty { display:none; }
+      #cq-local-usage .cq-group-usage { margin:8px 0; border-block:1px solid var(--cq-s6); overflow-wrap:anywhere; }
+      #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }
+      #cq-local-usage .cq-group-usage > summary { grid-template-columns:minmax(0,1fr) minmax(0,auto) 12px; align-items:center; min-height:28px; cursor:pointer; font-weight:600; }
+      #cq-local-usage .cq-group-usage strong { text-align:right; font-size:11px; font-weight:600; }
+      #cq-local-usage .cq-group-member { padding:5px 0; }
+      #cq-local-usage .cq-group-track { height:4px; margin:3px 0; background:var(--cq-s4); border-radius:4px; overflow:hidden; }
+      #cq-local-usage .cq-group-track i { display:block; height:100%; background:var(--cq-s11); }
+      #cq-local-usage .cq-group-usage :is(small,.cq-group-meta,.cq-group-reconciliation) { color:var(--cq-muted); font-size:10.5px; line-height:15px; }
+      #cq-local-usage .cq-group-reconciliation { margin:4px 0 6px; }
+      #cq-local-usage .cq-group-meta [data-cq-warning] { color:var(--cq-warning); }
       #cq-settings .cq-setting-row :is(select,input[type=number]) { max-width:52%; min-width:0; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
       @supports (appearance:base-select) and selector(::picker(select)) {
         #codex-quota-popover select,
@@ -2949,6 +3221,8 @@
         #codex-quota-popover { --cq-s3:Canvas; --cq-s4:ButtonFace; --cq-s5:ButtonFace; --cq-s6:ButtonBorder; --cq-s7:ButtonBorder; --cq-s8:ButtonBorder; --cq-s10:GrayText; --cq-s11:CanvasText; --cq-s12:CanvasText; }
         #codex-quota-popover { border-color:ButtonBorder; }
         #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:CanvasText; }
+        #cq-local-usage .cq-group-track { forced-color-adjust:none; background:Canvas; outline:1px solid ButtonBorder; }
+        #cq-local-usage .cq-group-track i { background:Highlight; }
         #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings .cq-settings-tabs i { background:Highlight; }
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings .cq-settings-tabs button[aria-pressed=true] { color:HighlightText; forced-color-adjust:none; }
         #cq-local-usage .cq-interval-actions [type=submit], #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:Highlight; color:HighlightText; forced-color-adjust:none; }
@@ -3607,6 +3881,7 @@
         queueMicrotask(startOpen);
       } else {
         openingPending = false;
+        popup.querySelector("#cq-settings")?.cqCloseSync?.();
         clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
         diagnosisRequest = null;
         popup.removeAttribute("data-cq-opening");
@@ -3702,7 +3977,7 @@
       scheduleTurnScan(0);
       syncLocalClock();
       document.querySelectorAll('#cq-settings input[type="checkbox"]').forEach(input => {
-        input.checked = preferences[input.name];
+        if (Object.hasOwn(preferences, input.name)) input.checked = preferences[input.name];
       });
       const panel=document.getElementById("cq-settings");
       if (panel) {

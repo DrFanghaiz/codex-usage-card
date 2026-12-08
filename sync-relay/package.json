@@ -1,0 +1,6 @@
+{
+  "name": "codex-bar-sync-relay",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" }
+}

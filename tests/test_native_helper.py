@@ -130,12 +130,15 @@ class NativeHelperTests(unittest.TestCase):
         self.assertIn("'scripts\\official_shortcuts.ps1'", ROOT_INSTALL_SCRIPT)
 
     def test_release_metadata_matches_documented_installation(self):
-        tag = re.search(r"\$releaseTag = '(v\d+\.\d+\.\d+)'", ROOT_INSTALL_SCRIPT)
+        tag = re.search(r"\$releaseTag = '(v\d+\.\d+\.\d+)(-dev)?'", ROOT_INSTALL_SCRIPT)
         digest = re.search(r"\$expectedSha256 = '([A-F0-9]{64})'", ROOT_INSTALL_SCRIPT)
         self.assertIsNotNone(tag)
         self.assertIsNotNone(digest)
         self.assertIn(f"/{tag[1]}/install.ps1", (ROOT / 'README.md').read_text(encoding='utf-8'))
-        self.assertIn(digest[1], (ROOT / 'docs' / 'releases' / f'{tag[1]}.md').read_text(encoding='utf-8'))
+        version = tag[1] + (tag[2] or '')
+        notes = (ROOT / 'docs' / 'releases' / f'{version}.md').read_text(encoding='utf-8')
+        self.assertIn(f"/{version}/install.ps1", notes)
+        self.assertIn(digest[1], notes)
 
 
 if __name__ == "__main__":

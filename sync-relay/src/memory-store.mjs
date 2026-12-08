@@ -1,0 +1,89 @@
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+function storedMember({ groupId, memberId, label, createdAt, tokenHash }) {
+  return { groupId, memberId, label, createdAt, token_hash: tokenHash, revokedAt: null };
+}
+
+export function createMemoryStore({ dataFile } = {}) {
+  let state = { groups: [], members: [], snapshots: [] };
+  if (dataFile) {
+    mkdirSync(dirname(dataFile), { recursive: true });
+    try {
+      state = JSON.parse(readFileSync(dataFile, 'utf8'));
+      if (![state.groups, state.members, state.snapshots].every(Array.isArray)) {
+        throw new Error('Invalid relay data file');
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+  }
+
+  function commit(changes) {
+    const next = { ...state, ...changes };
+    if (dataFile) {
+      // One process owns the file. Publish the new state only after the rename succeeds.
+      const temporary = dataFile + '.tmp';
+      writeFileSync(temporary, JSON.stringify(next), { mode: 0o600 });
+      renameSync(temporary, dataFile);
+    }
+    state = next;
+  }
+
+  function active(groupId, memberId) {
+    return state.members.some(m => m.groupId === groupId && m.memberId === memberId && m.revokedAt === null);
+  }
+
+  return {
+    createGroup(accountHash, owner) {
+      const { groupId, createdAt } = owner;
+      commit({
+        groups: [...state.groups, { groupId, accountHash, createdAt }],
+        members: [...state.members, storedMember(owner)],
+      });
+    },
+    hasGroup(groupId) {
+      return state.groups.some(g => g.groupId === groupId);
+    },
+    addMember(member) {
+      const count = state.members.filter(m => m.groupId === member.groupId && m.revokedAt === null).length;
+      if (count >= 32) return false;
+      commit({ members: [...state.members, storedMember(member)] });
+      return true;
+    },
+    findMember(tokenHash) {
+      const member = state.members.find(m => m.token_hash === tokenHash);
+      if (!member) return null;
+      const { groupId, memberId, revokedAt } = member;
+      return { groupId, memberId, revokedAt };
+    },
+    listMembers(groupId) {
+      return state.members.filter(m => m.groupId === groupId).map(({ memberId, label, createdAt, revokedAt }) => ({
+        memberId, label, createdAt, revokedAt,
+        lastSyncedAt: state.snapshots.find(s => s.groupId === groupId && s.memberId === memberId)?.updatedAt ?? null,
+      }));
+    },
+    revokeMember(groupId, memberId, now) {
+      const member = state.members.find(m => m.groupId === groupId && m.memberId === memberId);
+      if (!member) return null;
+      if (member.revokedAt !== null) return member.revokedAt;
+      commit({
+        members: state.members.map(m => m === member ? { ...m, revokedAt: now } : m),
+        snapshots: state.snapshots.filter(s => s.groupId !== groupId || s.memberId !== memberId),
+      });
+      return now;
+    },
+    putSnapshot(groupId, memberId, snapshot) {
+      if (!active(groupId, memberId)) return false;
+      const others = state.snapshots.filter(s => s.groupId !== groupId || s.memberId !== memberId);
+      commit({ snapshots: [...others, { groupId, memberId, ...snapshot }] });
+      return true;
+    },
+    listSnapshots(groupId, memberId) {
+      if (!active(groupId, memberId)) return null;
+      return state.snapshots.filter(s => s.groupId === groupId && active(groupId, s.memberId))
+        .map(({ memberId, updatedAt, contentHash, blob }) => ({ memberId, updatedAt, contentHash, blob }))
+        .sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
+    },
+  };
+}

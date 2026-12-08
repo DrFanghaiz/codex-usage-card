@@ -1020,6 +1020,274 @@ test('every rail exit frame keeps content attached to the fading material',async
   }finally{await close(page);}
 });
 
+test('group-free and disabled replies keep the original statistics and geometry', async () => {
+  const page = await pageFor();
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    await updateLocalUsage(page, data, id);
+    const layout = () => page.locator('.cq-local-result').evaluate(result => [...result.children].map(el => {
+      const {width, height, x, y} = el.getBoundingClientRect();
+      return [el.className, el.textContent, width, height, x, y];
+    }));
+    const original = await layout();
+    assert.equal(await page.locator('.cq-group-usage').count(), 0);
+    for (const enabled of [false, 'true', undefined, true]) {
+      data.interval.group = {enabled, members:enabled === true ? [] : [{models:data.models}], combined:{models:data.models}};
+      await updateLocalUsage(page, data, id);
+      assert.deepEqual(await layout(), original);
+    }
+  } finally { await close(page); }
+});
+
+test('shared members reconcile real estimates, shares, freshness and sample bounds at native widths', async () => {
+  for (const locale of ['zh-CN', 'en-US']) for (const dark of [false, true]) for (const width of [228, 260]) {
+    const page = await pageFor(officialPayload(), {width:width + 24, height:850}, {locale});
+    try {
+      if (dark) await page.addStyleTag({content:':root{color-scheme:dark;--color-surface-elevated-secondary:#262724;--color-text:#eeeeec}'});
+      await page.locator('#profile-menu').evaluate((el, w) => el.style.width = w + 'px', width);
+      await page.locator('#profile').click();
+      await settle(page);
+      await showLocalUsage(page);
+      assert.equal((await geometry(page)).popup.width, width);
+      assert.equal(await page.locator('#codex-quota-popover').evaluate(el => el.hasAttribute('data-cq-dark')), dark);
+      const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+      const models = factor => [{model:'gpt-6-astra', inputTokens:1e6 * factor, cachedInputTokens:1e6 * factor,
+        cacheWriteInputTokens:0, cacheWriteKnown:true, outputTokens:0, totalTokens:1e6 * factor}];
+      data.reference.models = {'gpt-6-astra':1e8};
+      data.reference.apiModels = {'gpt-6-astra':50};
+      data.interval.account = {status:'ok', usedPercent:2.75, sampledStartAt:range.intervalStart,
+        sampledEndAt:range.intervalEnd, mergedFromSync:true};
+      const other = {nickname:'Peer', memberId:'other', models:models(1), eventCount:1, updatedAt:new Date(Date.now()-360000).toISOString(), stale:true};
+      const self = {...other, memberId:'self', nickname:'Me', isLocal:true, stale:false, updatedAt:new Date().toISOString()};
+      data.interval.group = {enabled:true, members:[other, self, {...other, nickname:'LargestMemberWithoutSpaces'.repeat(2), models:models(2)},
+        {...other, nickname:'Empty', models:[], eventCount:0, updatedAt:null, stale:false}], combined:{models:models(4), eventCount:3, partial:true, staleMembers:2}};
+      await updateLocalUsage(page, data, id);
+      const fold = page.locator('.cq-local-recent + .cq-group-usage'), zh = locale === 'zh-CN';
+      assert.equal(await fold.evaluate(el => el.open), true);
+      assert.match(await fold.locator('summary').innerText(), /≈ 4–8%/);
+      assert.equal(await fold.locator('summary small').innerText(), zh ? '部分' : 'Partial');
+      const entries = fold.locator('.cq-group-member');
+      assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 2–4%', '≈ 1–2%', '≈ 1–2%', zh ? '无记录' : 'No records']);
+      assert.match(await entries.nth(1).innerText(), zh ? /Me \(本机\)/ : /Me \(This PC\)/);
+      assert.match(await entries.nth(2).innerText(), zh ? /25% · 100万 · 6分钟前（滞后）/ : /25% · 1M · 6 min ago \(stale\)/);
+      assert.equal(await entries.nth(2).locator('[title]').first().getAttribute('title'), '1,000,000 token');
+      assert.ok((await entries.nth(2).locator('[title]').nth(1).getAttribute('title')).length > 0);
+      assert.match(await entries.last().innerText(), zh ? /待同步/ : /Pending sync/);
+      assert.deepEqual(await entries.locator('i').evaluateAll(bars => bars.map(bar =>
+        Math.round(100 * bar.getBoundingClientRect().width / bar.parentElement.getBoundingClientRect().width))), [50, 25, 25, 0]);
+      assert.match(await fold.locator('p').innerText(), zh ? /5 分钟汇总 · 已同步合计 ≈ 4–8% · 账号实测 \+2.75 pp · 2 位成员数据滞后/ :
+        /5-min buckets · Synced total ≈ 4–8% · Account measured \+2.75 pp · 2 stale members/);
+      await page.locator('.cq-account-sampling > summary').click();
+      assert.match(await page.locator('.cq-account-coverage').innerText(), zh ? /含成员合并采样/ : /Includes merged member samples/);
+      assert.equal(await fold.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => n.clientWidth).every(n => n.scrollWidth <= n.clientWidth)), true);
+      await fold.locator('summary').click();
+      await updateLocalUsage(page, data, id);
+      assert.equal(await fold.evaluate(el => el.open), false);
+      delete data.interval.group;
+      await updateLocalUsage(page, data, id);
+      data.interval.group = {enabled:true, members:[self], combined:{models:self.models}};
+      await updateLocalUsage(page, data, id);
+      assert.equal(await fold.evaluate(el => el.open), false);
+    } finally { await close(page); }
+  }
+});
+
+const syncOff = {ok:true, configured:false, enabled:false, role:'', members:[]};
+const syncSelf = {memberId:'self', nickname:'Owner', isLocal:true, updatedAt:new Date().toISOString()};
+const syncOn = {ok:true, configured:true, enabled:true, role:'admin', memberId:'self', nickname:'Owner', shareSamples:true,
+  lastSyncAt:new Date().toISOString(), members:[syncSelf]};
+async function openSync(page) {
+  await page.evaluate(() => {
+    window.syncCalls = [];
+    const debug = console.debug;
+    console.debug = (...args) => {
+      if (args[0] === '__codexQuotaSyncRequest__') {
+        if (args.length !== 2) throw new Error('Sync query leaked into console arguments');
+        const take = window.__codexQuotaTakeSyncRequest;
+        if (take('wrong-id') !== null) throw new Error('Uncorrelated sync query');
+        syncCalls.push({id:args[1], query:JSON.parse(take(args[1]))});
+        if (window.__codexQuotaTakeSyncRequest || take(args[1]) !== null) throw new Error('Sync query retained after read');
+      }
+      else debug(...args);
+    };
+  });
+  await open(page);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=sync]').click();
+}
+async function syncReply(page, query, response) {
+  const call = await page.evaluate(() => syncCalls.shift());
+  assert.deepEqual(call?.query, query);
+  await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
+}
+
+test('five settings segments fit in both locales and an invited teammate can retry and join', async () => {
+  for (const locale of ['zh-CN', 'en-US']) {
+    const page = await pageFor(officialPayload(), {width:252, height:720}, {locale});
+    try {
+      await openSync(page);
+      await syncReply(page, {action:'status'}, syncOff);
+      assert.equal((await geometry(page)).popup.width, 228);
+      const tabs = page.locator('.cq-settings-tabs');
+      assert.deepEqual(await tabs.locator('button').evaluateAll(els => els.map(el => el.dataset.settings)), ['display','alerts','reference','sync','tools']);
+      assert.deepEqual(await tabs.locator('button').allTextContents(), locale === 'zh-CN' ? ['通用','提醒','参考','同步','维护'] : ['General','Alerts','Ref','Sync','Tools']);
+      const markerError = await tabs.evaluate(el => {
+        const rect = selector => el.querySelector(selector).getBoundingClientRect();
+        return Math.max(...['left','right'].map(edge => Math.abs(rect('i')[edge] - rect('[aria-pressed=true]')[edge])));
+      });
+      assert.ok(markerError < 0.2);
+      assert.equal(await tabs.locator('button').evaluateAll(els => els.every(el => el.scrollWidth === el.clientWidth)), true);
+      const section = page.locator('.cq-sync'), setup = section.locator('details');
+      assert.equal(await setup.evaluate(el => el.open), false);
+      await setup.locator('summary').click();
+      assert.equal(await section.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => n.clientWidth).every(n => n.scrollWidth <= n.clientWidth)), true);
+      const invite = 'codexbar-sync://v1/test-invite', join = section.getByRole('button',{name:locale === 'zh-CN' ? '加入合用组' : 'Join group'});
+      await section.locator('[name=sync-invite]').fill(invite);
+      await join.click();
+      await syncReply(page, {action:'join_invite',inviteCode:invite}, {ok:false,errorCode:'SYNC_ACCOUNT_MISMATCH'});
+      assert.equal(await section.getByRole('status').innerText(), locale === 'zh-CN' ? '该邀请码属于另一个 ChatGPT 账号' : 'Invite belongs to a different ChatGPT account');
+      await section.locator('[name=sync-join-nickname]').fill('Teammate');
+      await section.locator('[name=sync-join-nickname]').press('Enter');
+      await syncReply(page, {action:'join_invite',inviteCode:invite,nickname:'Teammate'}, {...syncOn,role:'member',nickname:'Teammate'});
+      assert.equal(await section.locator('.cq-sync-members,[name=sync-invite]').count(), 0);
+      assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
+    } finally { await close(page); }
+  }
+});
+
+test('admin sync actions use correlated IPC, ephemeral invites and inline confirmations', async () => {
+  const {context, pages:[page]} = await sharedPages(1, {locale:'en-US'});
+  try {
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {value:{writeText:async value => window.testClipboard = value}}));
+    await openSync(page);
+    await page.evaluate(() => __codexQuotaUpdateSync({ok:true,configured:true,members:[]}, 'wrong-id'));
+    await syncReply(page, {action:'status'}, syncOff);
+    const section = page.locator('.cq-sync'), click = name => section.getByRole('button',{name,exact:true}).click();
+    await section.locator('.cq-sync-admin-setup > summary').click();
+    const relay = 'https://example.test', secret = 'synthetic-admin-secret', invite = 'codexbar-sync://v1/synthetic-member-secret';
+    await section.locator('[name=sync-relay-url]').fill(relay);
+    assert.equal(await section.locator('[name=sync-admin-secret]').getAttribute('type'), 'password');
+    await section.locator('[name=sync-admin-secret]').fill(secret);
+    await section.locator('[name=sync-owner-nickname]').fill('Owner');
+    await click('Create & enable');
+    await syncReply(page, {action:'create_group',relayUrl:relay,adminSecret:secret,nickname:'Owner'}, syncOn);
+    await section.getByRole('switch',{name:'Merge official samples'}).uncheck();
+    const saved = {...syncOn,shareSamples:false};
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Owner'}, saved);
+    await section.locator('[name=sync-nickname]').fill('Host');
+    await click('Save');
+    saved.nickname = 'Host';
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Host'}, saved);
+    await click('Sync now');
+    await syncReply(page, {action:'sync_now'}, {...saved,lastError:'SYNC_DISABLED'});
+    assert.match(await section.innerText(), /Shared sync is disabled/);
+    await click('Sync now');
+    await syncReply(page, {action:'sync_now'}, {...saved,lastError:'private server detail'});
+    assert.match(await section.innerText(), /Sync action failed/);
+    assert.doesNotMatch(await section.innerText(), /private server detail/);
+    await section.locator('.cq-sync-members > summary').click();
+    await section.locator('[name=sync-new-member]').fill('Peer');
+    await click('Create invite');
+    const peer = {memberId:'peer',nickname:'Peer',isLocal:false,updatedAt:null};
+    const members = {...saved,members:[syncSelf,peer]};
+    await syncReply(page, {action:'create_invite',label:'Peer'}, {...members,memberId:'self',invitedMemberId:'peer',inviteCode:invite});
+    const output = section.locator('[name=sync-created-invite]');
+    assert.equal(await output.inputValue(), invite);
+    assert.equal(await output.evaluate(el => el.readOnly), true);
+    await click('Copy invite');
+    assert.equal(await page.evaluate(() => testClipboard), invite);
+    assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 1);
+    assert.match(await section.innerText(), /1 peer · Last sync/);
+    assert.equal(await section.evaluate(el => [el,...el.querySelectorAll('*')].filter(n => n.clientWidth && n.tagName !== 'INPUT')
+      .every(n => n.scrollWidth <= n.clientWidth)), true);
+    await click('Refresh');
+    await syncReply(page, {action:'list_members'}, members);
+    await click('Remove');
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+    await click('Confirm');
+    await syncReply(page, {action:'revoke_member',memberId:'peer'}, {...saved,members:[syncSelf,{...peer,revokedAt:new Date().toISOString()}]});
+    assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 0);
+    assert.equal(await output.count(), 0);
+    await section.locator('[name=sync-new-member]').fill('Peer');
+    await click('Create invite');
+    await syncReply(page, {action:'create_invite',label:'Peer'}, {...members,memberId:'self',invitedMemberId:'peer',inviteCode:invite});
+    await page.evaluate(() => {
+      window.localRefreshes = 0;
+      const info = console.info;
+      console.info = (...args) => { if (args[0] === '__codexQuotaLocalUsageRequest__') window.localRefreshes++; info(...args); };
+    });
+    await click('Sync now');
+    const stale = await page.evaluate(() => syncCalls.shift().id);
+    await page.locator('#cq-settings header button').click();
+    assert.equal(await page.evaluate(() => window.localRefreshes), 1);
+    assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+    assert.equal(await page.locator('[name=sync-created-invite]').count(), 0);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=sync]').click();
+    await page.evaluate(({id,data}) => __codexQuotaUpdateSync(data,id), {id:stale,data:{...members,action:'create_invite',inviteCode:invite}});
+    await syncReply(page, {action:'status'}, members);
+    assert.equal(await output.count(), 0);
+    await click('Leave group');
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+    await click('Confirm');
+    await syncReply(page, {action:'leave_group'}, syncOff);
+    assert.equal(await section.locator('[name=sync-invite]').inputValue(), '');
+    const storage = await page.evaluate(() => JSON.stringify([localStorage,sessionStorage]));
+    for (const sensitive of [secret,invite]) assert.ok(!storage.includes(sensitive));
+    await page.evaluate(source);
+    assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+  } finally { await context.close(); }
+});
+
+test('local-only sync requires a signed-in account and issues no sync request', async () => {
+  const page = await pageFor(null);
+  try {
+    await page.evaluate(() => { __codexQuotaResetSession(); __codexQuotaMode = 'local'; });
+    await page.evaluate(source);
+    await openSync(page);
+    assert.match(await page.locator('.cq-sync').innerText(), /需登录 ChatGPT 账号/);
+    assert.equal(await page.locator('.cq-sync input,.cq-sync button').count(), 0);
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+  } finally { await close(page); }
+});
+
+test('sync timeouts restore confirmed switches and late replies cannot cross panel or session boundaries', async () => {
+  const page = await pageFor(officialPayload(), {width:500, height:720}, {locale:'en-US'});
+  try {
+    await page.clock.install();
+    await openSync(page);
+    await syncReply(page, {action:'status'}, syncOn);
+    const enabled = page.locator('[name=sync-enabled]');
+    await enabled.uncheck();
+    const timedOut = await page.evaluate(() => syncCalls.shift());
+    assert.deepEqual(timedOut.query, {action:'update_settings', enabled:false, nickname:'Owner', shareSamples:true});
+    await page.clock.fastForward(20001);
+    assert.equal(await page.locator('.cq-sync [role=status]').innerText(), 'Network error; check relay URL or proxy');
+    assert.equal(await enabled.isChecked(), true);
+    await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:syncOff,id:timedOut.id});
+    assert.equal(await enabled.isChecked(), true);
+    for (const cleanup of ['dismiss', 'reinject', 'reset']) {
+      await page.locator('.cq-sync').getByRole('button', {name:'Sync now'}).click();
+      await page.evaluate(({reason,data}) => {
+        const callback = __codexQuotaUpdateSync, {id} = syncCalls.shift();
+        if (reason === 'dismiss') document.querySelector('#codex-quota-popover').hidePopover();
+        if (reason === 'reset') __codexQuotaResetSession();
+        window.lateSync = () => callback(data, id);
+      }, {reason:cleanup,data:{...syncOn,action:'create_invite',inviteCode:'late-invite'}});
+      if (cleanup === 'reinject') await page.evaluate(source);
+      await page.evaluate(() => lateSync());
+      assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+      assert.equal(await page.locator('[name=sync-created-invite]').count(), 0);
+      if (cleanup === 'reset') break;
+      if (cleanup === 'dismiss') await open(page);
+      await page.locator('.cq-settings-button').click();
+      await page.locator('[data-settings=sync]').click();
+      await syncReply(page, {action:'status'}, syncOn);
+    }
+  } finally { await close(page); }
+});
+
 const releasePayload=(overrides={})=>({currentVersion:'2.7.0',latestVersion:'2.8.0',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.8.0',lastSuccessAt:new Date().toISOString(),lastAttemptAt:new Date().toISOString(),nextCheckAt:new Date(Date.now()+86400000).toISOString(),errorCode:null,...overrides});
 async function releaseProbe(page){
   await page.evaluate(()=>{const info=console.info;globalThis.__releaseRequests=[];console.info=(...args)=>{if(args[0]==='__codexQuotaReleaseRequest__')__releaseRequests.push(args[1]);info.apply(console,args);};});
@@ -1110,7 +1378,7 @@ test('self-drawn switches expose only relevant controls and survive host reset a
   const {context,pages:[page,other]}=await sharedPages(2);try{
     await page.addStyleTag({content:'input[type=checkbox]{appearance:none;background:transparent;border:0}'});
     await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();
-    assert.deepEqual(await page.locator('.cq-settings-tabs button').allTextContents(),['通用','提醒','参考','维护']);
+    assert.deepEqual(await page.locator('.cq-settings-tabs button').allTextContents(),['通用','提醒','参考','同步','维护']);
     assert.equal(await page.locator('[name=hour12]').isVisible(),true);
     await page.locator('[data-settings=alerts]').click();
     assert.equal(await page.locator('#cq-settings .cq-alert-options input[type=checkbox][role=switch]').count(),3);

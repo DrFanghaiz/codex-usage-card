@@ -25,3 +25,7 @@ official-shortcuts/
 /.tmp-edge/
 /backups/
 /native-patch/*.tmp
+sync-config.json
+sync-config.json.*.tmp
+sync-cache/
+sync-relay/wrangler.local.toml
