@@ -22,6 +22,6 @@ Codex Windows 客户端中的本机用量浮层，帮助用户在所选时间范
 
 ## 权威来源与发布状态
 
-产品口径以 [统一用量主页面](docs/unified-usage-20261104.md) 与 [原生入口分析](docs/native-analysis-20261104.md) 为依据；本轮视觉以 [实现指令](docs/codex-implementation-brief-20261104.md) 及后续 [视觉预览](docs/local-usage-preview-20261117.html) 为依据，已实现令牌记录在 [DESIGN.md](DESIGN.md)。
+产品口径见 [统一用量主页面](docs/unified-usage-20261104.md) 与 [原生入口分析](docs/native-analysis-20261104.md)。视觉和交互规范见 [DESIGN.md](DESIGN.md)。
 
-当前发布版本为 v3.2.6。安装方式见 [发布记录](docs/releases/v3.2.6.md)，候选版的验证见 [开发迭代路线](docs/fix-and-iteration-roadmap-20261207.md)。
+当前发布版本为 v3.2.8。安装方式见 [发布记录](docs/releases/v3.2.8.md)。
