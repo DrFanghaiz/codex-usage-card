@@ -1338,6 +1338,64 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
   } finally { await close(page); }
 });
 
+test('more than four members collapse by default in both usage drawer and admin sync card', async () => {
+  const page = await pageFor(officialPayload(), {width:284,height:780}, {locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page);
+    const models = count => [{model:'gpt-6-astra', inputTokens:count, cachedInputTokens:0, outputTokens:0, totalTokens:count}];
+    const now = new Date().toISOString();
+    const tenMembers = Array.from({length:10}, (_, i) => ({
+      memberId: `m${i}`,
+      nickname: i === 7 ? 'Me-PC' : `Peer-${i + 1}`,
+      isLocal: i === 7,
+      eventCount: 1,
+      updatedAt: now,
+      stale: false,
+      models: models((10 - i) * 100000),
+    }));
+    const data = localUsagePayload(range);
+    data.interval.group = {enabled:true, members:tenMembers, combined:{models:models(5500000), eventCount:10, partial:false, staleMembers:0}};
+    await updateLocalUsage(page, data, id);
+    const fold = page.locator('.cq-group-usage');
+    await fold.locator('summary').click();
+    const visibleDrawerMembers = fold.locator('.cq-group-member:not([hidden])');
+    assert.equal(await visibleDrawerMembers.count(), 4);
+    assert.equal(await visibleDrawerMembers.locator('.cq-mini-tag').innerText(), '本机');
+    const drawerMore = fold.locator('.cq-group-more');
+    assert.equal(await drawerMore.innerText(), '展开其余 6 人');
+    await drawerMore.click();
+    assert.equal(await visibleDrawerMembers.count(), 10);
+    assert.equal(await drawerMore.innerText(), '收起成员');
+    await drawerMore.click();
+    assert.equal(await visibleDrawerMembers.count(), 4);
+
+    await page.locator('.cq-settings-button').click();
+    await page.evaluate(() => {
+      globalThis.syncCalls = [];
+      const debug = console.debug;
+      console.debug = (...args) => {
+        if (args[0] === '__codexQuotaSyncRequest__') syncCalls.push({id:args[1], query:JSON.parse(__codexQuotaTakeSyncRequest(args[1]))});
+        debug.apply(console, args);
+      };
+    });
+    await page.locator('[data-settings=sync]').click();
+    await syncReply(page, {action:'status'}, {...syncOn, members:tenMembers});
+    const adminCard = page.locator('.cq-sync-admin-card');
+    assert.equal(await adminCard.locator(':scope > :first-child').evaluate(el => el.className), 'cq-sync-composer');
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 4);
+    assert.equal(await adminCard.locator('.cq-sync-member').first().locator('.cq-mini-tag').innerText(), '本机');
+    const adminMore = adminCard.locator('.cq-sync-members-toggle');
+    assert.equal(await adminMore.innerText(), '展开其余 6 人');
+    await adminMore.click();
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 10);
+    assert.equal(await adminMore.innerText(), '收起成员');
+    await adminMore.click();
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 4);
+    assert.ok(await adminCard.evaluate(el => el.scrollWidth <= el.clientWidth));
+  } finally { await close(page); }
+});
+
 test('local-only sync requires a signed-in account and issues no sync request', async () => {
   const page = await pageFor(null);
   try {

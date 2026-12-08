@@ -722,7 +722,7 @@
       });
       el.onblur = () => { el.textContent = label; delete el.dataset.confirm; };
     };
-    let pending, timer, inviteCode = "", syncChanged = false;
+    let pending, timer, inviteCode = "", syncChanged = false, membersExpanded = false;
     const send = query => {
       if (pending || localOnly || !section.isConnected || !globalThis.__codexQuotaUpdateSync) return;
       const id = `sync-${requestEpoch}-${++requestSequence}`;
@@ -837,15 +837,6 @@
         refresh(head, words("刷新成员", "Refresh members"), "list_members", true);
         const adminCard = add(admin, "div");
         adminCard.className = "cq-sync-admin-card";
-        for (const member of members) {
-          const item = add(adminCard, "div");
-          item.className = "cq-sync-member";
-          const name = add(item, "span", member.nickname);
-          if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
-          add(name, "small", syncAge(member.updatedAt));
-          if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
-            words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
-        }
         const bar = add(adminCard, "div");
         bar.className = "cq-sync-composer";
         const label = add(bar, "input");
@@ -866,6 +857,27 @@
           output.value = inviteCode;
           button(row, words("复制", "Copy"), () => copyInvite(output, status), [output]);
           if (data.action === "create_invite") copyInvite(output, status, true);
+        }
+        const ordered = [...members].sort((a, b) => Number(b.isLocal === true) - Number(a.isLocal === true));
+        const limit = 4;
+        if (ordered.length <= limit) membersExpanded = false;
+        const shown = membersExpanded || ordered.length <= limit ? ordered : ordered.slice(0, limit);
+        for (const member of shown) {
+          const item = add(adminCard, "div");
+          item.className = "cq-sync-member";
+          const name = add(item, "span", member.nickname);
+          if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
+          add(name, "small", syncAge(member.updatedAt));
+          if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
+            words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
+        }
+        if (ordered.length > limit) {
+          const hiddenCount = ordered.length - limit;
+          const toggleMore = button(adminCard,
+            membersExpanded ? words("收起成员", "Show fewer") : words(`展开其余 ${hiddenCount} 人`, `Show ${hiddenCount} more`),
+            () => { membersExpanded = !membersExpanded; animateLocalLayout(panel, () => render({...data, action:"toggle_members"})); });
+          toggleMore.className = "cq-sync-members-toggle";
+          toggleMore.setAttribute("aria-expanded", String(membersExpanded));
         }
       }
       const more = add(controls, "details");
@@ -910,6 +922,7 @@
       clearTimeout(timer);
       pending = null;
       inviteCode = "";
+      membersExpanded = false;
       delete globalThis.__codexQuotaTakeSyncRequest;
       delete globalThis.__codexQuotaUpdateSync;
       controls.replaceChildren();
@@ -2275,9 +2288,25 @@
       const drawer = addText("div", "cq-group-drawer", "", fold);
       const sorted = members.map(member => ({member, count:tokens(member.models)}))
         .sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
-      for (const {member, count} of sorted) {
+      const limit = 4;
+      if (sorted.length <= limit) delete result.dataset.cqGroupAll;
+      const expanded = result.dataset.cqGroupAll === "true";
+      const visibleSet = new Set();
+      if (sorted.length > limit) {
+        const top = sorted.slice(0, limit);
+        const selfItem = sorted.find(item => item.member.isLocal === true);
+        if (selfItem && !top.includes(selfItem)) top[limit - 1] = selfItem;
+        for (const item of top) visibleSet.add(item);
+      }
+      const extraEntries = [];
+      for (const item of sorted) {
+        const {member, count} = item;
         const entry = addText("div", "cq-group-member", "", drawer);
         entry.toggleAttribute("data-self", member.isLocal === true);
+        if (sorted.length > limit && !visibleSet.has(item)) {
+          entry.hidden = !expanded;
+          extraEntries.push(entry);
+        }
         const header = addText("div", "cq-group-heading", "", entry);
         const name = addText("span", "", member.nickname, header);
         if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
@@ -2299,6 +2328,19 @@
         const age = addText("span", "", syncAge(member.updatedAt), meta);
         if (releaseDate(member.updatedAt)) age.title = member.updatedAt;
         age.toggleAttribute("data-cq-warning", member.stale === true);
+      }
+      if (extraEntries.length) {
+        const moreBtn = addText("button", "cq-group-more",
+          expanded ? words("收起成员", "Show fewer") : words(`展开其余 ${extraEntries.length} 人`, `Show ${extraEntries.length} more`), drawer);
+        moreBtn.type = "button";
+        moreBtn.setAttribute("aria-expanded", String(expanded));
+        moreBtn.onclick = () => animateLocalLayout(panel, () => {
+          const open = result.dataset.cqGroupAll !== "true";
+          if (open) result.dataset.cqGroupAll = "true"; else delete result.dataset.cqGroupAll;
+          for (const node of extraEntries) node.hidden = !open;
+          moreBtn.setAttribute("aria-expanded", String(open));
+          moreBtn.textContent = open ? words("收起成员", "Show fewer") : words(`展开其余 ${extraEntries.length} 人`, `Show ${extraEntries.length} more`);
+        });
       }
       const notes = [];
       if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
@@ -3257,6 +3299,8 @@
       #cq-settings .cq-sync-composer { padding:7px 8px; }
       #cq-settings .cq-sync-composer button { height:26px; }
       #cq-settings .cq-sync-invite-bar { display:grid; gap:4px; padding:8px; background:var(--cq-solid); }
+      #cq-settings .cq-sync-members-toggle { width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }
+      #cq-settings .cq-sync-members-toggle:hover { background:var(--cq-hover); color:var(--cq-ink); }
       #cq-settings .cq-sync-more button { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
       #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-warning-bg); color:var(--cq-warning); }
       #cq-settings .cq-sync-skeleton { padding:8px 10px; }
@@ -3274,7 +3318,9 @@
       #cq-local-usage .cq-group-track i { display:block; height:100%; border-radius:inherit; background:var(--cq-s8); transition:width 240ms cubic-bezier(.22,1,.36,1); }
       #cq-local-usage .cq-group-member[data-self] i { background:var(--cq-ink); }
       #cq-local-usage .cq-group-meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:0 6px; font-size:10px; line-height:14px; color:var(--cq-muted); }
-      #cq-local-usage .cq-group-drawer > * + * { border-top:1px solid var(--cq-s6); }
+      #cq-local-usage .cq-group-drawer > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
+      #cq-local-usage .cq-group-more { display:flex; align-items:center; justify-content:center; width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }
+      #cq-local-usage .cq-group-more:hover { background:var(--cq-hover); color:var(--cq-ink); }
       #cq-local-usage .cq-group-drawer .cq-group-reconciliation { margin:0; padding:6px 10px; color:var(--cq-muted); font-size:10px; }
       @keyframes cq-sync-spin { to { transform:rotate(360deg); } }
       @media (prefers-reduced-motion:no-preference) {
