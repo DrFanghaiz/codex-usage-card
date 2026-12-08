@@ -7,7 +7,7 @@ const {chromium} = require('playwright');
 const source = readFileSync(process.env.QUOTA_SCRIPT || join(__dirname, '../native-patch/native_patch.js'), 'utf8');
 // Reduced November host fixture: native usage meter and profile share the bottom rail stack.
 const shell = `<!doctype html><html lang="zh"><head><style>
-*{box-sizing:border-box}body{margin:0;font:13px 'Segoe UI',sans-serif;display:flex;height:100vh;background:#f4f1e8}
+*{box-sizing:border-box}svg{display:block}body{margin:0;font:13px 'Segoe UI',sans-serif;display:flex;height:100vh;background:#f4f1e8}
 :root{--spacing:.25rem;--radius-2xl:20px;color-scheme:light;--color-surface-elevated-secondary:#f5f3eb;--color-text:#202522;--color-text-secondary:#63675d;--color-border:#e1ded5;--color-background-primary-ghost-hover:#e3e0d8}
 nav[data-app-navigation-rail]{width:51px;display:flex;flex-direction:column;align-items:center;padding-bottom:8px;background:#eae7de;flex:none}
 .rail-top{flex:1}.w-9{width:36px}.flex{display:flex}.flex-col{flex-direction:column}.items-center{align-items:center}.rail-stack{gap:8px}.profile{width:100%}
@@ -1324,6 +1324,7 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     assert.ok(await section.evaluate(el => el.scrollWidth <= el.clientWidth));
     for (const [action,label] of [['sync_now','Sync'],['list_members','Refresh members']]) {
       const btn = section.getByRole('button',{name:label,exact:true});
+      assert.equal(await btn.evaluate(el => el.scrollHeight <= el.clientHeight && el.getBoundingClientRect().height <= 26), true);
       await btn.click();
       assert.equal(await btn.locator('svg').evaluate(svg => getComputedStyle(svg).animationName),'cq-sync-spin');
       await syncReply(page,{action},syncOn);

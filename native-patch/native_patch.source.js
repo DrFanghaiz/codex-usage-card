@@ -3231,7 +3231,7 @@
       #cq-settings .cq-sync :is(.cq-sync-field,.cq-sync-composer,.cq-sync-invite-bar) input { flex:1; min-width:0; height:26px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); font:inherit; }
       #cq-settings .cq-sync .cq-sync-form-card input, #cq-settings .cq-sync-form-card button { height:30px; }
       #cq-settings .cq-sync input:is([name=sync-invite],[readonly]) { font-family:ui-monospace,Consolas,monospace; }
-      #cq-settings .cq-sync button { flex:none; border-radius:6px; transition:background-color 140ms,color 140ms; }
+      #cq-settings .cq-sync button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex:none; white-space:nowrap; border-radius:6px; transition:background-color 140ms,color 140ms; }
       #cq-settings .cq-sync .cq-sync-primary { padding:0 9px; color:var(--cq-solid); background:var(--cq-ink); font-weight:600; }
       #cq-settings .cq-sync .cq-sync-primary:hover { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
       #cq-settings .cq-sync :is(button,input,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
@@ -3248,9 +3248,8 @@
       #cq-settings .cq-sync [data-cq-warning] { color:var(--cq-warning); }
       #cq-settings .cq-sync .cq-switch { width:30px; }
       #cq-settings .cq-sync .cq-switch input:checked + .cq-switch-track::after { transform:translateX(12px); }
-      #cq-settings .cq-sync-refresh { width:13px; height:13px; vertical-align:middle; }
+      #cq-settings .cq-sync-refresh { flex:none; width:12px; height:12px; }
       #cq-settings [data-action=list_members] { width:22px; height:22px; padding:0; color:var(--cq-muted); }
-      #cq-settings [data-action=sync_now] svg { margin-inline-end:4px; }
       #cq-settings .cq-sync-member, #cq-settings .cq-sync-composer, #cq-settings .cq-sync-invite-bar > div { display:flex; align-items:center; justify-content:space-between; gap:6px; }
       #cq-settings .cq-sync-member { min-height:40px; padding:6px 10px; overflow-wrap:anywhere; }
       #cq-settings .cq-sync-member small { display:block; line-height:13px; }
@@ -3258,7 +3257,7 @@
       #cq-settings .cq-sync-composer { padding:7px 8px; }
       #cq-settings .cq-sync-composer button { height:26px; }
       #cq-settings .cq-sync-invite-bar { display:grid; gap:4px; padding:8px; background:var(--cq-solid); }
-      #cq-settings .cq-sync-more button { display:block; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
+      #cq-settings .cq-sync-more button { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
       #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-warning-bg); color:var(--cq-warning); }
       #cq-settings .cq-sync-skeleton { padding:8px 10px; }
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
@@ -3342,7 +3341,7 @@
       #cq-settings .cq-threshold-field { margin-inline-end:-6px; }
       #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):hover { background:var(--cq-hover); }
       #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):focus { background:var(--cq-solid); border-color:var(--cq-border); }
-      #cq-settings .cq-network-actions button, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button), #cq-local-usage .cq-local-report-actions button { flex:none; min-height:24px; height:24px; padding:0 8px; border:1px solid var(--cq-s6); border-radius:6px; color:var(--cq-ink); background:var(--cq-solid); }
+      #cq-settings .cq-network-actions button, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button), #cq-local-usage .cq-local-report-actions button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex:none; white-space:nowrap; min-height:24px; height:24px; padding:0 8px; border:1px solid var(--cq-s6); border-radius:6px; color:var(--cq-ink); background:var(--cq-solid); }
       #cq-settings .cq-network-actions button:hover, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button):hover, #cq-local-usage .cq-local-report-actions button:hover { background:var(--cq-hover); }
       #cq-local-usage .cq-local-recent-row .cq-account-sampling > summary, #cq-local-usage .cq-local-highlights { margin:0 -5px; padding:2px 5px; border-radius:6px; }
       #cq-local-usage .cq-group-usage > summary { padding:2px 0; border-radius:6px; }
