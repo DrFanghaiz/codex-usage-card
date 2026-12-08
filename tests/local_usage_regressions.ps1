@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
 $start = $source.IndexOf('    private static class LocalUsage')
 $end = $source.IndexOf('    private static async Task MainAsync()', $start)
-$methods = $source.Substring($start, $end - $start)
+$methods = $source.Substring($start, $end - $start).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory')
 $start = $source.IndexOf('    private static string StringValue(')
 $end = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $start)
 $strings = $source.Substring($start, $end - $start)
@@ -20,7 +20,8 @@ using System.Web.Script.Serialization;
 public static class LocalUsageRegressions
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-    private static void Check(bool ok, string label) { if (!ok) throw new Exception(label); }
+    private static int checks;
+    private static void Check(bool ok, string label) { if (!ok) throw new Exception(label); checks++; }
     private static string Stamp(int day, int minute) { return new DateTime(2026, 9, day, 12, minute, 0, DateTimeKind.Local).ToUniversalTime().ToString("o"); }
     private static Dictionary<string, object> C(long input, long cache, long output) { return new Dictionary<string, object> { { "input_tokens", input }, { "cached_input_tokens", cache }, { "output_tokens", output }, { "total_tokens", input + output }, { "reasoning_output_tokens", output } }; }
     private static string E(int day, int minute, Dictionary<string, object> total, Dictionary<string, object> last, string plan)
@@ -107,8 +108,10 @@ public static class LocalUsageRegressions
         try { Read(root,start,end); throw new Exception("Invalid date range accepted"); }
         catch(ArgumentException) { }
     }
+    private static string TestIndexDirectory;
     public static void Run(string root)
     {
+        TestIndexDirectory = root;
         Directory.CreateDirectory(root);
         var sessions=Dir(root,"sessions");
         var a=E(1,0,C(100,80,10),C(100,80,10),"pro");
@@ -120,6 +123,30 @@ public static class LocalUsageRegressions
         Check(Total(result)==180 && (int)result["eventCount"]==2,"Cumulative snapshots deduplicate repeats");
         Check(Total(Read(root,"2026-09-02","2026-09-02"))==70,"Daily counts use event date and incremental delta");
         Check(!(bool)result["partial"],"Complete log not marked partial");
+        var indexRoot = Dir(root,"index-fixture");
+        var indexLog = Path.Combine(Dir(indexRoot,"sessions"),"structural.jsonl");
+        const string secret = "synthetic-secret-at-tail-PRIVATE";
+        string response = "{\"timestamp\":\"2026-09-01\",\"type\" : \"response_item\",\"payload\":{\"text\":\"token_count " + secret + "\"}}\n";
+        File.WriteAllText(indexLog,response + text + response,new UTF8Encoding(true));
+        var indexed = Read(indexRoot);
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var localType = typeof(LocalUsage);
+        var version = localType.GetField("ScanVersion", flags);
+        long originalVersion = (long)version.GetValue(null);
+        LocalUsage.Read(indexRoot,"2026-09-01","2026-09-02",DateTimeOffset.UtcNow,timeZone:"America/New_York");
+        LocalUsage.ReadSyncBuckets(indexRoot,DateTimeOffset.UtcNow);
+        Check((long)version.GetValue(null)==originalVersion && Total(indexed)==180,"Zone changes and sync reuse the parsed logs");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        var indexPath=Path.Combine(root,"local-usage-index.v1.bin");
+        var bytes=File.ReadAllBytes(indexPath);
+        var encoded=Encoding.UTF8.GetString(bytes);
+        Check(!encoded.Contains(secret) && !encoded.Contains(indexRoot) && !encoded.Contains("structural.jsonl"),
+            "Index excludes paths, file names and response text even in the EOF anchor");
+        localType.GetField("Root",flags).SetValue(null,null);
+        Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)==originalVersion,"Hydrated summaries survive anchor validation without rescanning");
+        bytes[bytes.Length-1]^=1; File.WriteAllBytes(indexPath,bytes);
+        localType.GetField("Root",flags).SetValue(null,null);
+        Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,"Corrupt index falls back to source logs");
         var archive=Dir(root,"archived_sessions");
         File.WriteAllText(Path.Combine(archive,"copy.jsonl"),text,new UTF8Encoding(false));
         Check(Total(Read(root))==180,"Archived copies are deduplicated");
@@ -574,7 +601,14 @@ public static class LocalUsageRegressions
             bool rejected=false;try{TurnRead(turnRoot,invalid);}catch(ArgumentException){rejected=true;}Check(rejected,"Invalid turn request rejected");
             rejected=false;try{ConversationRead(turnRoot,invalid);}catch(ArgumentException){rejected=true;}Check(rejected,"Invalid conversation anchors rejected");
         }
+        var beforeRestart=Json.Serialize(TurnRead(turnRoot,"root-7","root-8"));
+        var beforeConversation=Json.Serialize(ConversationRead(turnRoot,"root-8"));
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        localType.GetField("Root",flags).SetValue(null,null);
+        Check(Json.Serialize(TurnRead(turnRoot,"root-7","root-8"))==beforeRestart &&
+            Json.Serialize(ConversationRead(turnRoot,"root-8"))==beforeConversation,"Index preserves turn records, activity and ownership across restart");
         BenchmarkConversation(Dir(root,"conversation-benchmark"));
+        Console.WriteLine("Local usage regressions: {0} checks passed.",checks);
     }
     private static void BenchmarkConversation(string root)
     {
@@ -620,7 +654,6 @@ Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll,System.Core.d
 $root=Join-Path ([IO.Path]::GetTempPath()) ('codex-local-usage-test-'+[Guid]::NewGuid().ToString('N'))
 try {
     [LocalUsageRegressions]::Run($root)
-    'Local usage regressions: 97 existing groups plus per-turn and conversation attribution, deduplication, incremental and bounds regressions passed (cumulative, date range, identified copies, independent threads, nested fork history, missing/restored ancestors, cyclic ancestry, warm EOF, append, subsets, truncation, unknown model/provider, inherited baseline, API exclusion, malformed/oversized tails, arbitrary precise intervals, exact partial-day buckets and metadata, unchanged day buckets, interval validation, response privacy).'
 } finally {
     $resolved=[IO.Path]::GetFullPath($root)
     if ($resolved.StartsWith([IO.Path]::GetFullPath([IO.Path]::GetTempPath()),[StringComparison]::OrdinalIgnoreCase) -and [IO.Path]::GetFileName($resolved).StartsWith('codex-local-usage-test-')) {

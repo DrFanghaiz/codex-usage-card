@@ -29,3 +29,5 @@ sync-config.json
 sync-config.json.*.tmp
 sync-cache/
 sync-relay/wrangler.local.toml
+local-usage-index.v1.bin
+local-usage-index.v1.bin.*.tmp

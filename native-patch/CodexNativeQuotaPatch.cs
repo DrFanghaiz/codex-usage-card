@@ -86,6 +86,7 @@ internal static class CodexNativeQuotaPatch
                 NativeScript = File.ReadAllText(
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "native_patch.js"),
                     Encoding.UTF8);
+                Task.Run(() => LocalUsage.Prewarm(ConfigurationRoot()));
                 Task.Run(() => ModelDialReferences.RunAsync(AppDomain.CurrentDomain.BaseDirectory));
                 using (var shortcuts = new OfficialShortcutMonitor())
                     MainAsync().GetAwaiter().GetResult();
@@ -1117,36 +1118,25 @@ internal static class CodexNativeQuotaPatch
                 number = 0;
                 object raw;
                 if (!value.TryGetValue(key, out raw) || !(raw is int || raw is long || raw is decimal || raw is double)) return false;
+                if (raw is int) { number = (int)raw; return number >= 0; }
+                if (raw is long) { number = (long)raw; return number >= 0 && number <= 9007199254740991L; }
                 return Int64.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.None, CultureInfo.InvariantCulture, out number) &&
                     number >= 0 && number <= 9007199254740991L;
             }
-            public static string Fingerprint(object raw)
+            public static string Fingerprint(object raw, Counts parsed)
             {
-                var data = raw as Dictionary<string, object>;
-                if (data == null) return null;
-                var builder = new StringBuilder();
-                foreach (var field in new[] { "input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens" })
-                {
-                    if (field == "cache_write_input_tokens" && !data.ContainsKey(field))
-                    {
-                        builder.Append("-/");
-                        continue;
-                    }
-                    long count;
-                    if (!Counter(data, field, out count)) return null;
-                    builder.Append(count.ToString(CultureInfo.InvariantCulture)).Append('/');
-                }
-                var parsed = Parse(raw);
+                if (parsed == null) return null;
+                var data = (Dictionary<string, object>)raw;
                 long reported, reasoning;
-                if (parsed == null || !Counter(data, "total_tokens", out reported) || reported != parsed.Total ||
+                if (!Counter(data, "total_tokens", out reported) || reported != parsed.Total ||
                     !Counter(data, "reasoning_output_tokens", out reasoning) || reasoning > parsed.Output) return null;
-                return builder.ToString();
+                return parsed.Key + "/" + (parsed.WriteKnown ? parsed.Written.ToString(CultureInfo.InvariantCulture) : "-") +
+                    "/" + reasoning.ToString(CultureInfo.InvariantCulture) + "/" + reported.ToString(CultureInfo.InvariantCulture) + "/";
             }
             public string Key { get { return Input + "/" + Cached + "/" + Output; } }
         }
         private sealed class Entry
         {
-            public DateTime Day;
             public DateTimeOffset At;
             public string Model, Key, RootTurn, Thread, LastKey;
             public Counts Usage;
@@ -1181,10 +1171,11 @@ internal static class CodexNativeQuotaPatch
         }
         private sealed class Log
         {
-            public long Offset;
+            public long Offset, Length;
+            public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
-            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, RootTurn;
+            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn;
             public int HistoryStart;
             public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail;
             public DateTimeOffset? MetadataAt;
@@ -1278,12 +1269,250 @@ internal static class CodexNativeQuotaPatch
             { "Pacific/Auckland", "New Zealand Standard Time" },
         };
         private static readonly Dictionary<string, Log> Logs = new Dictionary<string, Log>(StringComparer.OrdinalIgnoreCase);
-        private const int CacheIdleMilliseconds = 5 * 60 * 1000;
-        private static int LastReadTick;
-        private static readonly Timer CacheIdle = new Timer(_ => {
-            lock (Gate)
-                if (unchecked((uint)(Environment.TickCount - LastReadTick)) >= CacheIdleMilliseconds) Logs.Clear();
-        }, null, Timeout.Infinite, Timeout.Infinite);
+        [ThreadStatic] private static JavaScriptSerializer parser;
+        private static JavaScriptSerializer Parser { get { return parser ?? (parser = new JavaScriptSerializer { MaxJsonLength = 16777216 }); } }
+        private static readonly System.Threading.Tasks.ParallelOptions ScanOptions = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
+        private static long ScanVersion, MergedVersion = -1;
+        private static Dictionary<string, Entry> Selected;
+        private static Dictionary<string, string> History;
+        private static HashSet<string> Inherited;
+        private static Dictionary<string, DateTimeOffset> Snapshots;
+        private static List<Issue> Issues;
+        private static Entry[] Timeline;
+        private static int BucketStart, BucketEnd;
+        private static Dictionary<string, object> BucketRows;
+
+        public static void Prewarm(string root)
+        {
+            var thread = Thread.CurrentThread;
+            var priority = thread.Priority;
+            try
+            {
+                thread.Priority = ThreadPriority.BelowNormal;
+                if (Directory.Exists(root)) ReadSyncBuckets(root, DateTimeOffset.UtcNow);
+            }
+            finally { thread.Priority = priority; }
+        }
+        private static readonly string IndexPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local-usage-index.v1.bin");
+        private static readonly Timer IndexTimer = new Timer(_ => SaveIndex(), null, Timeout.Infinite, Timeout.Infinite);
+
+        // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
+        private sealed class IndexCodec
+        {
+            private readonly BinaryReader reader;
+            private readonly BinaryWriter writer;
+            private readonly Dictionary<string, int> ids = new Dictionary<string, int>(StringComparer.Ordinal);
+            private readonly List<string> strings = new List<string>();
+            public IndexCodec(BinaryReader input) { reader = input; }
+            public IndexCodec(BinaryWriter output) { writer = output; }
+            private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
+            private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
+            private void Field(ref bool v) { if (reader == null) writer.Write(v); else v = reader.ReadBoolean(); }
+            private void Field(ref double v) { if (reader == null) writer.Write(v); else v = reader.ReadDouble(); }
+            private void Field(ref string v)
+            {
+                if (reader != null)
+                {
+                    int id = reader.ReadInt32();
+                    if (id == strings.Count) strings.Add(reader.ReadString());
+                    if (id < -1 || id >= strings.Count) throw new InvalidDataException();
+                    v = id == -1 ? null : strings[id];
+                    return;
+                }
+                if (v == null) { writer.Write(-1); return; }
+                int existing;
+                if (ids.TryGetValue(v, out existing)) { writer.Write(existing); return; }
+                writer.Write(ids.Count);
+                ids.Add(v, ids.Count);
+                writer.Write(v);
+            }
+            private void Field(ref DateTimeOffset v)
+            {
+                var ticks = v.UtcTicks; Field(ref ticks);
+                if (reader != null) v = new DateTimeOffset(ticks, TimeSpan.Zero);
+            }
+            private void Field(ref DateTime v)
+            {
+                var ticks = v.Ticks; Field(ref ticks);
+                if (reader != null) v = new DateTime(ticks, DateTimeKind.Utc);
+            }
+            private void Field(ref DateTimeOffset? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private void Field(ref DateTime? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private void Field(ref long? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private delegate void Item<T>(ref T value);
+            private void Items<T>(ICollection<T> list, Item<T> scan)
+            {
+                var count = list.Count; Field(ref count);
+                if (reader != null)
+                {
+                    if (count < 0 || count > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException();
+                    for (int i = 0; i < count; i++) { T row = default(T); scan(ref row); list.Add(row); }
+                }
+                else foreach (var item in list) { var row = item; scan(ref row); }
+            }
+            private void Field(ref Counts v)
+            {
+                var has = v != null; Field(ref has);
+                if (!has) return;
+                if (reader != null) v = new Counts();
+                Field(ref v.Input); Field(ref v.Cached); Field(ref v.Written); Field(ref v.Output); Field(ref v.WriteKnown);
+            }
+            private void Field(ref Issue v)
+            {
+                if (reader != null) v = new Issue();
+                Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
+                Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
+                Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
+            }
+            private void Field(ref Entry v)
+            {
+                if (reader != null) v = new Entry();
+                Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
+                Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
+            }
+            private void Field(ref Snapshot v)
+            {
+                if (reader != null) v = new Snapshot();
+                Field(ref v.Session); Field(ref v.Thread); Field(ref v.Parent); Field(ref v.Key); Field(ref v.EventKey);
+                Field(ref v.HistoryKey); Field(ref v.Fingerprint); Field(ref v.At); Field(ref v.Startup); Field(ref v.ConfirmedConsumption);
+            }
+            private void Field(ref TurnRecord v)
+            {
+                if (reader != null) v = new TurnRecord();
+                Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
+            }
+            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); }
+            public void FileSummary(Log log)
+            {
+                Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
+                // The last 64 bytes can contain chat or a secret. Persist their digest and validate the same bytes after restart.
+                if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
+                else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
+                Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
+                Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
+                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.MetadataAt); Field(ref log.Previous);
+                var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
+                Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
+                Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
+                var weekly = log.WeeklySamples != null; Field(ref weekly);
+                if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field); }
+                var n = log.TurnActivities.Count; Field(ref n);
+                if (reader != null)
+                {
+                    if (n < 0) throw new InvalidDataException();
+                    for (int i = 0; i < n; i++) {
+                        string key = null; var v = new TurnActivity();
+                        Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At); log.TurnActivities.Add(key, v);
+                    }
+                }
+                else foreach (var pair in log.TurnActivities) {
+                    var key = pair.Key; var v = pair.Value;
+                    Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At);
+                }
+            }
+        }
+
+        private static string PathId(string path)
+        {
+            return Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(path.ToUpperInvariant())));
+        }
+        private static void LoadIndex(Dictionary<string, Log> indexed)
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(IndexPath);
+                using (var stream = new MemoryStream(bytes, false))
+                using (var r = new BinaryReader(stream))
+                {
+                    if (r.ReadInt32() != 0x31555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    var frames = new List<ArraySegment<byte>>();
+                    while (stream.Position < stream.Length)
+                    {
+                        var length = r.ReadInt32();
+                        if (length <= 0 || length > stream.Length-stream.Position-32) throw new InvalidDataException();
+                        stream.Position += 32;
+                        frames.Add(new ArraySegment<byte>(bytes, (int)stream.Position, length));
+                        stream.Position += length;
+                    }
+                    frames.Sort((a,b) => b.Count.CompareTo(a.Count));
+                    var hydrated = new Log[frames.Count];
+                    System.Threading.Tasks.Parallel.For(0, frames.Count, ScanOptions, i => {
+                        var frame = frames[i];
+                        var checksum = Hasher.ComputeHash(bytes, frame.Offset, frame.Count);
+                        for (int n = 0; n < checksum.Length; n++)
+                            if (checksum[n] != bytes[frame.Offset - checksum.Length + n]) throw new InvalidDataException();
+                        using (var part = new MemoryStream(frame.Array, frame.Offset, frame.Count, false))
+                        using (var input = new BinaryReader(part))
+                        {
+                            var log = new Log(); new IndexCodec(input).FileSummary(log);
+                            if (part.Position != part.Length || log.Offset < 0 || log.Offset > log.Length) throw new InvalidDataException();
+                            hydrated[i] = log;
+                        }
+                    });
+                    foreach (var log in hydrated) indexed.Add(log.FileId, log);
+                }
+            }
+            catch (AggregateException error)
+            {
+                error.Handle(e => e is IOException || e is ArgumentException || e is InvalidDataException || e is FormatException);
+                indexed.Clear();
+            }
+            catch (IOException) { indexed.Clear(); }
+            catch (InvalidDataException) { indexed.Clear(); }
+            catch (ArgumentException) { indexed.Clear(); }
+            catch (FormatException) { indexed.Clear(); }
+            catch (UnauthorizedAccessException) { indexed.Clear(); }
+        }
+
+        private static readonly object IndexWriteGate = new object();
+        private static void SaveIndex()
+        {
+            lock (IndexWriteGate)
+            {
+                var tmp = IndexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    string root; bool mode; long version; Log[] logs;
+                    lock (Gate) { root = Root; mode = LocalOnly; version = ScanVersion; logs = Logs.Values.ToArray(); }
+                    using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var w = new BinaryWriter(stream))
+                    {
+                        w.Write(0x31555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        using (var frame = new MemoryStream())
+                        using (var output = new BinaryWriter(frame))
+                        foreach (var log in logs)
+                        {
+                            lock (Gate)
+                            {
+                                if (version != ScanVersion || root != Root || mode != LocalOnly) return;
+                                if (log.Anchor == null) continue;
+                                frame.SetLength(0); new IndexCodec(output).FileSummary(log); output.Flush();
+                            }
+                            w.Write((int)frame.Length);
+                            w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));
+                            w.Write(frame.GetBuffer(), 0, (int)frame.Length);
+                        }
+                    }
+                    if (File.Exists(IndexPath)) File.Replace(tmp, IndexPath, null);
+                    else File.Move(tmp, IndexPath);
+                }
+                catch (IOException) { /* An optional index may live in a read-only or busy installation. */ }
+                catch (UnauthorizedAccessException) { }
+                finally { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+            }
+        }
         private static string OriginalEventKey(Dictionary<string, string> history, string key)
         {
             string parent;
@@ -1347,50 +1576,62 @@ internal static class CodexNativeQuotaPatch
             }
             lock (Gate)
             {
-                LastReadTick = Environment.TickCount;
-                CacheIdle.Change(CacheIdleMilliseconds, Timeout.Infinite);
                 root = Path.GetFullPath(root);
                 if (!localOnly && !Directory.Exists(root)) throw new DirectoryNotFoundException();
-                if (!String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly || !zone.Equals(LocalZone))
-                { Logs.Clear(); Root = root; LocalOnly = localOnly; LocalZone = zone; }
+                var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
+                if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
+                LocalZone = zone;
+                var files = new List<FileInfo>();
+                var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
+                var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
+                if (reload)
+                    System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
+                else ListFiles(root, files, readErrors);
+                var changed = 0;
                 var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var queryIssues = new List<Issue>();
-                foreach (var directory in new[] { "sessions", "archived_sessions" })
+                files.RemoveAll(file => !present.Add(file.FullName));
+                foreach (var file in files)
                 {
-                    var path = Path.Combine(root, directory);
-                    if (!Directory.Exists(path)) continue;
-                    try
-                    {
-                        foreach (var file in Directory.EnumerateFiles(path, "*.jsonl", SearchOption.AllDirectories))
-                        {
-                            present.Add(file);
-                            Log log;
-                            if (!Logs.TryGetValue(file, out log)) { log = new Log { FileKey = file }; Logs[file] = log; }
-                            try { Update(file, log); }
-                            catch (IOException) { queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = file }); }
-                            catch (UnauthorizedAccessException) { queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = file }); }
-                        }
-                    }
-                    catch (IOException) { queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = path }); }
-                    catch (UnauthorizedAccessException) { queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = path }); }
+                    if (Logs.ContainsKey(file.FullName)) continue;
+                    var id = PathId(file.FullName);
+                    Log log;
+                    if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
+                    else { log = new Log { FileId = id }; changed = 1; }
+                    log.FileKey = file.FullName;
+                    Logs.Add(file.FullName, log);
                 }
-                var removed = new List<string>();
-                foreach (var file in Logs.Keys) if (!present.Contains(file)) removed.Add(file);
-                foreach (var file in removed) Logs.Remove(file);
-                var selected = new Dictionary<string, Entry>();
-                var entries = new List<Entry>();
-                var snapshots = new Dictionary<string, DateTimeOffset>();
-                var allSnapshots = new List<Snapshot>();
+                if (indexed != null && indexed.Count != 0) changed = 1;
+                foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
+                { Logs.Remove(removed); changed = 1; }
+                System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
+                    var log = Logs[file.FullName];
+                    try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
+                    catch (IOException) { readErrors.Add(file.FullName); }
+                    catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
+                });
+                foreach (var path in readErrors)
+                {
+                    Log failed;
+                    if (Logs.TryGetValue(path, out failed) && failed.Updating)
+                    { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
+                }
+                if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+                if (MergedVersion != ScanVersion) Merge(present, syncBuckets ? now.AddMinutes(-5) : now);
+                var selected = Selected;
+                var history = History;
+                var inherited = Inherited;
+                var snapshots = Snapshots;
+                var queryIssues = new List<Issue>(Issues);
+                foreach (var path in readErrors.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+                    queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = path });
                 var firstObserved = Int64.MaxValue;
                 var lastObserved = Int64.MinValue;
                 double? lastObservedUsed = null;
                 var startTicks = selectedStart.UtcTicks;
                 var endTicks = selectedEnd.UtcTicks;
-                foreach (var file in present)
+                if (hasInterval) foreach (var log in Logs.Values)
                 {
-                    Log log;
-                    if (!Logs.TryGetValue(file, out log)) continue;
-                    if (hasInterval && log.WeeklySamples != null)
+                    if (log.WeeklySamples != null)
                     {
                         foreach (var sample in log.WeeklySamples)
                         {
@@ -1404,49 +1645,6 @@ internal static class CodexNativeQuotaPatch
                             else if (sample.UtcTicks == lastObserved && lastObservedUsed != sample.Used) lastObservedUsed = null;
                         }
                     }
-                    queryIssues.AddRange(log.Issues);
-                    allSnapshots.AddRange(log.Snapshots);
-                    foreach (var snapshot in log.Snapshots)
-                    {
-                        if (String.IsNullOrEmpty(snapshot.Session)) continue;
-                        var key = snapshot.Session + "/" + snapshot.Key;
-                        DateTimeOffset earliest;
-                        if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
-                    }
-                    if (log.Tail != null) queryIssues.Add(log.Tail);
-                    entries.AddRange(log.Entries);
-                }
-                var history = new Dictionary<string, string>();
-                foreach (var snapshot in allSnapshots)
-                    if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
-                var confirmed = new Dictionary<string, List<Snapshot>>();
-                foreach (var snapshot in allSnapshots)
-                {
-                    if (!snapshot.ConfirmedConsumption || snapshot.Startup || snapshot.Fingerprint == null) continue;
-                    List<Snapshot> matching;
-                    if (!confirmed.TryGetValue(snapshot.Fingerprint, out matching)) { matching = new List<Snapshot>(); confirmed[snapshot.Fingerprint] = matching; }
-                    matching.Add(snapshot);
-                }
-                var inherited = new HashSet<string>();
-                foreach (var snapshot in allSnapshots)
-                {
-                    if (!snapshot.Startup || snapshot.HistoryKey != null || snapshot.Fingerprint == null) continue;
-                    List<Snapshot> matching;
-                    if (!confirmed.TryGetValue(snapshot.Fingerprint, out matching)) continue;
-                    foreach (var prior in matching)
-                    {
-                        if (prior.At < snapshot.At && (prior.Thread == snapshot.Parent || prior.Parent == snapshot.Parent))
-                        { inherited.Add(snapshot.EventKey); break; }
-                    }
-                }
-                foreach (var entry in entries)
-                {
-                    var key = OriginalEventKey(history, entry.Key);
-                    if (inherited.Contains(entry.Key) || inherited.Contains(key)) continue;
-                    Entry existing;
-                    if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
-                    else selected[key] = !existing.HasBaseline && entry.HasBaseline
-                        ? entry.WithDetailsFrom(existing) : existing.WithDetailsFrom(entry);
                 }
                 if (turnIds != null) return TurnPayload(turnIds, selected, present, queryIssues, history, inherited, snapshots);
                 if (conversationTurnIds != null) return ConversationPayload(conversationTurnIds, selected, present, queryIssues, history, inherited, snapshots);
@@ -1454,22 +1652,29 @@ internal static class CodexNativeQuotaPatch
                 var intervalBucket = hasInterval ? new Bucket() : null;
                 var intervalDays = hasInterval ? new SortedDictionary<DateTime, Bucket>() : null;
                 var days = new SortedDictionary<DateTime, Bucket>();
-                if (!syncBuckets) foreach (var entry in selected.Values)
+                var earliestDay = first.AddDays(-1).Ticks;
+                var latestDay = last.AddDays(2).Ticks;
+                var left = hasInterval ? Math.Min(earliestDay, selectedStart.UtcTicks) : earliestDay;
+                var right = hasInterval ? Math.Max(latestDay, selectedEnd.UtcTicks + 1) : latestDay;
+                if (!syncBuckets) for (int i = LowerBound(left), endIndex = LowerBound(right); i < endIndex; i++)
                 {
+                    var entry = Timeline[i];
                     var inInterval = hasInterval && entry.At > selectedStart && entry.At <= selectedEnd;
-                    if (inInterval) { intervalBucket.Add(entry); DayBucket(intervalDays, entry.Day).Add(entry); }
-                    if (!entry.Usage.WriteKnown && (inInterval || (entry.Day >= first && entry.Day <= last)))
+                    var entryDay = TimeZoneInfo.ConvertTime(entry.At, zone).Date;
+                    if (inInterval) { intervalBucket.Add(entry); DayBucket(intervalDays, entryDay).Add(entry); }
+                    if (!entry.Usage.WriteKnown && (inInterval || (entryDay >= first && entryDay <= last)))
                         queryIssues.Add(new Issue { Code = "CACHE_WRITE_UNRECORDED", Key = entry.Key,
-                        Day = entry.Day, At = entry.At, Missing = 0, AffectsTotals = false });
-                    if (entry.Day < first || entry.Day > last) continue;
+                        Day = entryDay, At = entry.At, Missing = 0, AffectsTotals = false });
+                    if (entryDay < first || entryDay > last) continue;
                     overall.Add(entry);
-                    DayBucket(days, entry.Day).Add(entry);
+                    DayBucket(days, entryDay).Add(entry);
                 }
                 var issueKeys = new HashSet<string>();
                 var syncPartial = syncBuckets ? new SortedSet<DateTime>() : null;
                 foreach (var issue in queryIssues)
                 {
-                    if (issue.Day.HasValue && (issue.Day.Value < first || (!issue.Before && issue.Day.Value > last)) &&
+                    var issueDay = issue.At != default(DateTimeOffset) ? TimeZoneInfo.ConvertTime(issue.At, zone).Date : issue.Day;
+                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last)) &&
                         !(hasInterval && (issue.Before ? issue.At >= selectedStart : issue.At > selectedStart && issue.At <= selectedEnd))) continue;
                     var key = OriginalEventKey(history, issue.Key);
                     if (inherited.Contains(issue.Key) || inherited.Contains(key)) continue;
@@ -1486,28 +1691,34 @@ internal static class CodexNativeQuotaPatch
                         {
                             var earliest = now.UtcDateTime.AddMinutes(-5).AddDays(-90).Date;
                             var latest = now.UtcDateTime.Date;
-                            var lower = !issue.Day.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date;
-                            var upper = issue.Day.HasValue && issue.At.UtcDateTime.Date < latest ? issue.At.UtcDateTime.Date : latest;
+                            var lower = !issueDay.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date;
+                            var upper = issueDay.HasValue && issue.At.UtcDateTime.Date < latest ? issue.At.UtcDateTime.Date : latest;
                             for (var day = lower < earliest ? earliest : lower; day <= upper; day = day.AddDays(1)) syncPartial.Add(day);
                         }
                         continue;
                     }
-                    if (hasInterval && (!issue.Day.HasValue || (issue.Before ? issue.At >= selectedStart :
+                    if (hasInterval && (!issueDay.HasValue || (issue.Before ? issue.At >= selectedStart :
                         issue.At > selectedStart && issue.At <= selectedEnd)))
                     {
                         intervalBucket.Add(issue);
-                        var affectedFirst = issue.Day.HasValue && !issue.Before ? issue.Day.Value : intervalFirst;
-                        var affectedLast = issue.Day.HasValue && issue.Day.Value < intervalLast ? issue.Day.Value : intervalLast;
+                        var affectedFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : intervalFirst;
+                        var affectedLast = issueDay.HasValue && issueDay.Value < intervalLast ? issueDay.Value : intervalLast;
                         for (var day = affectedFirst; day <= affectedLast; day = day.AddDays(1)) DayBucket(intervalDays, day).Add(issue);
                     }
-                    if (issue.Day.HasValue && (issue.Day.Value < first || (!issue.Before && issue.Day.Value > last))) continue;
+                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last))) continue;
                     overall.Add(issue);
-                    var issueFirst = issue.Day.HasValue && !issue.Before ? issue.Day.Value : first;
-                    var issueLast = issue.Day.HasValue ? (issue.Day.Value < last ? issue.Day.Value : last) : last;
+                    var issueFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : first;
+                    var issueLast = issueDay.HasValue ? (issueDay.Value < last ? issueDay.Value : last) : last;
                     // Unknown dates affect every possibly covered day; issue-only days are never represented as confirmed zeroes.
                     for (var day = issueFirst; day <= issueLast; day = day.AddDays(1)) DayBucket(days, day).Add(issue);
                 }
-                if (syncBuckets) return SyncBuckets(selected.Values, syncPartial, now.AddMinutes(-5));
+                if (syncBuckets)
+                {
+                    PrepareBuckets(now.AddMinutes(-5));
+                    var result = new Dictionary<string, object>(BucketRows);
+                    result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
+                    return result;
+                }
                 var daily = new List<Dictionary<string, object>>();
                 foreach (var day in days)
                 {
@@ -1549,45 +1760,167 @@ internal static class CodexNativeQuotaPatch
                 return payload;
             }
         }
+        private static string[] ScanDirectories = new string[0];
+        private static void ListFiles(string root, List<FileInfo> files, System.Collections.Concurrent.ConcurrentBag<string> errors)
+        {
+            var contents = new Dictionary<string, FileSystemInfo[]>(StringComparer.OrdinalIgnoreCase);
+            var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var first = new[] { Path.Combine(root, "sessions"), Path.Combine(root, "archived_sessions") };
+            var pending = ScanDirectories.Length == 0 ? first : ScanDirectories;
+            var visited = new List<string>();
+            var level = new[] { new List<string> { first[0] }, new List<string> { first[1] } };
+            var archived = new List<FileInfo>();
+            // Both trees are enumerated afresh. Last scan's directory names let independent directories start together.
+            while (level[0].Count + level[1].Count != 0)
+            {
+                var found = new FileSystemInfo[pending.Length][];
+                System.Threading.Tasks.Parallel.For(0, pending.Length, ScanOptions, i => {
+                    try { found[i] = new DirectoryInfo(pending[i]).GetFileSystemInfos(); }
+                    catch (DirectoryNotFoundException) { }
+                    catch (IOException) { failures[pending[i]] = true; }
+                    catch (UnauthorizedAccessException) { failures[pending[i]] = true; }
+                });
+                for (int i = 0; i < pending.Length; i++) contents[pending[i]] = found[i];
+                var missing = new List<string>();
+                for (int tree = 0; tree < level.Length; tree++)
+                {
+                    var next = new List<string>();
+                    foreach (var path in level[tree])
+                    {
+                        visited.Add(path);
+                        var children = contents[path];
+                        if (children == null) { if (failures.ContainsKey(path)) errors.Add(path); continue; }
+                        foreach (var child in children)
+                        {
+                            if (child is DirectoryInfo)
+                            {
+                                next.Add(child.FullName);
+                                if (!contents.ContainsKey(child.FullName)) missing.Add(child.FullName);
+                            }
+                            else if (child.Extension.Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
+                                (tree == 0 ? files : archived).Add((FileInfo)child);
+                        }
+                    }
+                    level[tree] = next;
+                }
+                pending = missing.ToArray();
+            }
+            ScanDirectories = visited.ToArray();
+            files.AddRange(archived);
+        }
+        private static void Merge(HashSet<string> present, DateTimeOffset now)
+        {
+            var queryIssues = new List<Issue>();
+            var selected = new Dictionary<string, Entry>();
+            var entries = new List<Entry>();
+            var snapshots = new Dictionary<string, DateTimeOffset>();
+            var allSnapshots = new List<Snapshot>();
+            foreach (var file in present)
+            {
+                Log log;
+                if (!Logs.TryGetValue(file, out log)) continue;
+                queryIssues.AddRange(log.Issues);
+                allSnapshots.AddRange(log.Snapshots);
+                if (log.Tail != null) queryIssues.Add(log.Tail);
+                entries.AddRange(log.Entries);
+            }
+            var history = new Dictionary<string, string>();
+            var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
+                .GroupBy(issue => issue.Session).ToDictionary(group => group.Key, group => new HashSet<string>(group.Select(issue => issue.BaselineKey)));
+            foreach (var snapshot in allSnapshots)
+            {
+                if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
+                HashSet<string> keys;
+                if (snapshot.Session == null || !baselines.TryGetValue(snapshot.Session, out keys) || !keys.Contains(snapshot.Key)) continue;
+                var key = snapshot.Session + "/" + snapshot.Key;
+                DateTimeOffset earliest;
+                if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
+            }
+            var starts = allSnapshots.Where(snapshot => snapshot.Startup && snapshot.HistoryKey == null && snapshot.Fingerprint != null)
+                .ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
+            var inherited = new HashSet<string>();
+            if (starts.Count != 0) foreach (var prior in allSnapshots)
+            {
+                if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
+                foreach (var startup in starts[prior.Fingerprint])
+                    if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
+                        inherited.Add(startup.EventKey);
+            }
+            foreach (var entry in entries)
+            {
+                var key = OriginalEventKey(history, entry.Key);
+                if (inherited.Contains(entry.Key) || inherited.Contains(key)) continue;
+                Entry existing;
+                if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
+                else selected[key] = !existing.HasBaseline && entry.HasBaseline
+                    ? entry.WithDetailsFrom(existing) : existing.WithDetailsFrom(entry);
+            }
+            Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
+            Timeline = selected.Values.ToArray();
+            Array.Sort(Timeline, (left, right) => left.At.UtcTicks.CompareTo(right.At.UtcTicks));
+            BucketRows = null;
+            // A narrow local query may fit even when the shared 90-day totals overflow.
+            // A sync read repeats the checked aggregation and surfaces that error to its caller.
+            try { PrepareBuckets(now); }
+            catch (OverflowException) { BucketRows = null; }
+            MergedVersion = ScanVersion;
+        }
         public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now)
         {
             var through = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
             {
+                if (!Directory.Exists(root)) return new Dictionary<string, object> {
+                    { "models", new List<string>() }, { "buckets", new List<long[]>() }, { "partialDays", new string[0] } };
                 var zone = LocalZone ?? TimeZoneInfo.Local;
                 return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: true, syncBuckets: true);
+                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly, syncBuckets: true);
             }
         }
 
-        private static Dictionary<string, object> SyncBuckets(IEnumerable<Entry> entries, SortedSet<DateTime> partialDays, DateTimeOffset now)
+        private static int LowerBound(long utcTicks)
         {
-            var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
-            var buckets = new SortedDictionary<long, SortedDictionary<string, long[]>>();
-            var names = new SortedSet<string>(StringComparer.Ordinal);
-            var first = now.AddDays(-90);
-            var last = now.AddMinutes(5);
-            foreach (var entry in entries)
+            int low = 0, high = Timeline.Length;
+            while (low < high)
             {
-                if (entry.At < first || entry.At > last) continue;
-                var at = (long)(entry.At - epoch).TotalSeconds / 300 * 300;
-                // Local model identifiers may contain filesystem paths. Share simple names only.
-                var model = Regex.IsMatch(entry.Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? entry.Model : "unknown";
-                names.Add(model);
-                SortedDictionary<string, long[]> group;
-                if (!buckets.TryGetValue(at, out group)) buckets[at] = group = new SortedDictionary<string, long[]>(StringComparer.Ordinal);
+                int mid = low + (high-low)/2;
+                if (Timeline[mid].At.UtcTicks < utcTicks) low = mid+1; else high = mid;
+            }
+            return low;
+        }
+        private static void PrepareBuckets(DateTimeOffset now)
+        {
+            int first = LowerBound(now.AddDays(-90).UtcTicks), end = LowerBound(now.AddMinutes(5).UtcTicks + 1);
+            if (BucketRows != null && first == BucketStart && end == BucketEnd) return;
+            var grouped = new SortedDictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
+            var byModel = new Dictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
+            for (int i = first; i < end; i++)
+            {
+                var entry = Timeline[i];
+                var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
+                Dictionary<long, long[]> buckets;
+                if (!byModel.TryGetValue(entry.Model, out buckets))
+                {
+                    // Different private model paths all contribute to the same anonymous model.
+                    var model = Regex.IsMatch(entry.Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? entry.Model : "unknown";
+                    if (!grouped.TryGetValue(model, out buckets)) grouped.Add(model, buckets = new Dictionary<long, long[]>());
+                    byModel.Add(entry.Model, buckets);
+                }
                 long[] row;
-                if (!group.TryGetValue(model, out row)) group[model] = row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 };
+                if (!buckets.TryGetValue(at, out row)) buckets.Add(at, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 });
                 checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
                     row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
             }
-            var models = names.ToList();
-            var indices = models.Select((name, index) => new { name, index }).ToDictionary(item => item.name, item => item.index);
+            var models = new List<string>();
             var rows = new List<long[]>();
-            foreach (var bucket in buckets.Values)
-                foreach (var model in bucket) { model.Value[1] = indices[model.Key]; rows.Add(model.Value); }
-            return new Dictionary<string, object> { { "models", models }, { "buckets", rows },
-                { "partialDays", partialDays.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray() } };
+            foreach (var model in grouped)
+            {
+                foreach (var row in model.Value.Values) { row[1] = models.Count; rows.Add(row); }
+                models.Add(model.Key);
+            }
+            rows.Sort((left, right) => left[0] == right[0] ? left[1].CompareTo(right[1]) : left[0].CompareTo(right[0]));
+            BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
+            BucketStart = first; BucketEnd = end;
         }
 
         private static bool ValidTurnId(string id)
@@ -1757,13 +2090,19 @@ internal static class CodexNativeQuotaPatch
             }
             return new Dictionary<string, object> { { "turns", turns } };
         }
-        private static void Update(string path, Log log)
+        private static bool Update(FileInfo file, Log log)
         {
-            var file = new FileInfo(path);
+            var path = file.FullName;
+            var previousTail = log.Tail;
+            var previousOffset = log.Offset;
+            var same = log.Length == file.Length && log.Written == file.LastWriteTimeUtc && log.Created == file.CreationTimeUtc;
             // A complete JSON record read at EOF can change if a writer continues that line.
-            if (file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
+            var reset = file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
                 !AnchorMatches(path, log) || (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
-                (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc))
+                (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc);
+            if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
+            log.Updating = true;
+            if (reset)
             {
                 log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
                 log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
@@ -1771,9 +2110,9 @@ internal static class CodexNativeQuotaPatch
                 log.CompleteTokenTail = false;
             }
             log.Tail = null;
+            log.Length = file.Length;
             log.Created = file.CreationTimeUtc;
             log.Written = file.LastWriteTimeUtc;
-            if (log.Offset > 0 && log.Offset == file.Length) return;
             using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 input.Seek(log.Offset, SeekOrigin.Begin);
@@ -1783,6 +2122,10 @@ internal static class CodexNativeQuotaPatch
                     int read;
                     long position = log.Offset;
                     var oversized = false;
+                    var skipped = false;
+                    var inspected = false;
+                    var prefix = new byte[512];
+                    int held = 0;
                     string oversizedPrefix = null;
                     while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
@@ -1791,13 +2134,30 @@ internal static class CodexNativeQuotaPatch
                         {
                             var newline = Array.IndexOf(buffer, (byte)10, index, read - index);
                             var count = (newline < 0 ? read : newline) - index;
-                            if (!oversized && line.Length + count > 16777216)
+                            if (!inspected)
+                            {
+                                var take = Math.Min(count, prefix.Length - held);
+                                if (held == 0 && (newline >= 0 || take == prefix.Length))
+                                    skipped = ResponsePrefix(buffer, index, take);
+                                else
+                                {
+                                    Buffer.BlockCopy(buffer, index, prefix, held, take);
+                                    held += take;
+                                    if (newline < 0 && held < prefix.Length) { position += count; break; }
+                                    skipped = ResponsePrefix(prefix, 0, held);
+                                    if (!skipped) line.Write(prefix, 0, held);
+                                    index += take; position += take; count -= take;
+                                    held = 0;
+                                }
+                                inspected = true;
+                            }
+                            if (!skipped && !oversized && line.Length + count > 16777216)
                             {
                                 oversized = true;
-                                oversizedPrefix = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)Math.Min(2048, line.Length));
+                                oversizedPrefix = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)Math.Min(2048, line.Length)).TrimStart('\uFEFF');
                                 line.SetLength(0);
                             }
-                            if (!oversized) line.Write(buffer, index, count);
+                            if (!skipped && !oversized) line.Write(buffer, index, count);
                             position += count;
                             if (newline < 0) break;
                             position++;
@@ -1810,10 +2170,13 @@ internal static class CodexNativeQuotaPatch
                                 Consume(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimStart('\uFEFF'), log);
                             line.SetLength(0);
                             oversized = false;
+                            skipped = false;
+                            inspected = false;
                             log.Offset = position;
                             index = newline + 1;
                         }
                     }
+                    if (held > 0 && !ResponsePrefix(prefix, 0, held)) line.Write(prefix, 0, held);
                     // Only an unfinished token event affects usage; a chat/tool line cannot change token totals.
                     if (oversized)
                     {
@@ -1821,11 +2184,11 @@ internal static class CodexNativeQuotaPatch
                     }
                     else if (line.Length != 0)
                     {
-                        var text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length);
+                        var text = Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimStart('\uFEFF');
                         if (IsTokenLine(text))
                         {
                             Dictionary<string, object> record = null;
-                            try { record = Json.DeserializeObject(text) as Dictionary<string, object>; }
+                            try { record = Parser.DeserializeObject(text) as Dictionary<string, object>; }
                             catch (ArgumentException) { /* The writer may still be filling the record. */ }
                             if (record == null) log.Tail = ParseIssue(text, log, "INVALID_TOKEN_EVENT");
                             else
@@ -1837,22 +2200,103 @@ internal static class CodexNativeQuotaPatch
                             }
                         }
                     }
+                    log.Length = Math.Max(log.Length, position);
+                    log.AnchorHashed = false;
                     log.Anchor = new byte[(int)Math.Min(64, log.Offset)];
                     input.Seek(log.Offset - log.Anchor.Length, SeekOrigin.Begin);
                     if (input.Read(log.Anchor, 0, log.Anchor.Length) != log.Anchor.Length) throw new IOException("Usage file changed during scan");
                 }
             }
+            log.Updating = false;
+            return !same || reset || previousOffset != log.Offset || !SameTail(previousTail, log.Tail);
         }
         private static bool AnchorMatches(string path, Log log)
         {
             if (log.Anchor == null || log.Offset == 0) return true;
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
             {
                 if (file.Length < log.Offset) return false;
-                file.Seek(log.Offset - log.Anchor.Length, SeekOrigin.Begin);
-                foreach (var value in log.Anchor) if (file.ReadByte() != value) return false;
+                var tail = new byte[Math.Min(64, log.Offset)];
+                file.Seek(log.Offset - tail.Length, SeekOrigin.Begin);
+                if (file.Read(tail, 0, tail.Length) != tail.Length) return false;
+                if (!log.AnchorHashed) return tail.SequenceEqual(log.Anchor);
+                if (!Digest(tail).SequenceEqual(log.Anchor)) return false;
+                log.Anchor = tail;
+                log.AnchorHashed = false;
                 return true;
             }
+        }
+        private static bool SameTail(Issue a, Issue b)
+        {
+            return a == null || b == null ? a == b : a.Key == b.Key && a.Code == b.Code && a.At == b.At && a.RootTurn == b.RootTurn;
+        }
+        [ThreadStatic] private static System.Security.Cryptography.SHA256 threadHash;
+        private static System.Security.Cryptography.SHA256 Hasher
+        {
+            get { return threadHash ?? (threadHash = new System.Security.Cryptography.SHA256CryptoServiceProvider()); }
+        }
+        private static byte[] Digest(byte[] value) { return Hasher.ComputeHash(value); }
+        // Recognize ordinary rollout headers only. Nested, escaped and reordered forms fall back to the JSON parser.
+        private static bool ResponsePrefix(byte[] bytes, int start, int count)
+        {
+            int i = start, end = i + count;
+            if (count >= 3 && bytes[i] == 0xef && bytes[i+1] == 0xbb && bytes[i+2] == 0xbf) i += 3;
+            if (!Take(bytes, ref i, end, '{')) return false;
+            do
+            {
+                int key, keyLength;
+                if (!StringToken(bytes, ref i, end, out key, out keyLength) || !Take(bytes, ref i, end, ':')) return false;
+                if (!Literal(bytes, key, keyLength, "type"))
+                {
+                    if (!SkipHeaderValue(bytes, ref i, end)) return false;
+                    continue;
+                }
+                int value, size;
+                if (!StringToken(bytes, ref i, end, out value, out size)) return false;
+                return Literal(bytes, value, size, "response_item");
+            } while (Take(bytes, ref i, end, ','));
+            return false;
+        }
+        private static bool SkipHeaderValue(byte[] bytes, ref int i, int end)
+        {
+            // Rollouts may put numeric sequence IDs or routing metadata before the record type.
+            var depth = 0;
+            var quoted = false;
+            for (; i < end; i++)
+            {
+                var c = bytes[i];
+                if (quoted)
+                {
+                    if (c == '\\') i++;
+                    else if (c == '"') quoted = false;
+                }
+                else if (c == '"') quoted = true;
+                else if (c == '{' || c == '[') depth++;
+                else if (c == '}' || c == ']') { if (depth == 0) return false; depth--; }
+                else if (c == ',' && depth == 0) return true;
+            }
+            return false;
+        }
+        private static bool Take(byte[] bytes, ref int i, int end, char c)
+        {
+            while (i < end && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\r')) i++;
+            if (i == end || bytes[i] != c) return false;
+            i++; return true;
+        }
+        private static bool StringToken(byte[] bytes, ref int i, int end, out int start, out int length)
+        {
+            start = i; length = 0;
+            if (!Take(bytes, ref i, end, '"')) return false;
+            start = i;
+            while (i < end && bytes[i] != '"' && bytes[i] != '\\') i++;
+            length = i - start;
+            return i < end && bytes[i++] == '"';
+        }
+        private static bool Literal(byte[] bytes, int start, int length, string value)
+        {
+            if (length != value.Length) return false;
+            for (int n = 0; n < length; n++) if (bytes[start+n] != value[n]) return false;
+            return true;
         }
         private static bool IsTokenLine(string line)
         {
@@ -1863,7 +2307,7 @@ internal static class CodexNativeQuotaPatch
         {
             DateTimeOffset time;
             return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out time)
-                ? (DateTime?)TimeZoneInfo.ConvertTime(time, LocalZone).Date : null;
+                ? (DateTime?)time.UtcDateTime.Date : null;
         }
         private static Issue ParseIssue(string line, Log log, string code)
         {
@@ -1871,7 +2315,7 @@ internal static class CodexNativeQuotaPatch
             var day = match.Success ? EventDay(match.Groups[1].Value) : null;
             DateTimeOffset at;
             DateTimeOffset.TryParse(match.Success ? match.Groups[1].Value : null, CultureInfo.InvariantCulture, DateTimeStyles.None, out at);
-            return new Issue { Code = code, Key = (log.Thread ?? log.FileKey) + "/" + log.Line.ToString(CultureInfo.InvariantCulture) + "/" + (match.Success ? match.Groups[1].Value : "unknown"),
+            return new Issue { Code = code, Key = (log.Thread ?? "file:" + log.FileId) + "/" + log.Line.ToString(CultureInfo.InvariantCulture) + "/" + (match.Success ? Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(match.Groups[1].Value))) : "unknown"),
                 Day = day, At = at, Line = log.Line, RootTurn = log.RootTurn };
         }
         private static bool OfficialWindow(object raw)
@@ -1945,20 +2389,13 @@ internal static class CodexNativeQuotaPatch
             if (samples.Count == 0 || samples[samples.Count - 1].UtcTicks != sample.UtcTicks || samples[samples.Count - 1].Used != sample.Used)
                 samples.Add(sample);
         }
+        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete))""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
-            if (line.IndexOf("\"session_meta\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"turn_context\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"token_count\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"token_usage_record\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"task_started\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"turn_started\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"task_complete\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"turn_complete\"", StringComparison.Ordinal) < 0 &&
-                line.IndexOf("\"turn_aborted\"", StringComparison.Ordinal) < 0) return;
+            if (record == null && !UsageMarker.IsMatch(line)) return;
             try
             {
-                var root = record ?? Json.DeserializeObject(line) as Dictionary<string, object>;
+                var root = record ?? Parser.DeserializeObject(line) as Dictionary<string, object>;
                 if (root == null) return;
                 object raw;
                 var data = root.TryGetValue("payload", out raw) ? raw as Dictionary<string, object> : null;
@@ -1967,6 +2404,7 @@ internal static class CodexNativeQuotaPatch
                 if (type == "session_meta")
                 {
                     log.Provider = StringValue(data, "model_provider");
+                    if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
                     DateTimeOffset created;
                     log.MetadataAt = DateTimeOffset.TryParse(StringValue(data, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out created) ? (DateTimeOffset?)created : null;
                     var session = StringValue(data, "session_id");
@@ -2023,8 +2461,8 @@ internal static class CodexNativeQuotaPatch
                     var response = StringValue(data, "response_id");
                     var usage = Counts.Parse(data.TryGetValue("usage", out raw) ? raw : null);
                     if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrEmpty(response) && response.Length <= 200 && usage != null)
-                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = response, Key = usage.Key });
-                    else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileKey + "/turn/" + log.Line, RootTurn = rootTurn });
+                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response))), Key = usage.Key });
+                    else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
                     return;
                 }
                 if (type != "event_msg" || StringValue(data, "type") != "token_count") return;
@@ -2034,19 +2472,19 @@ internal static class CodexNativeQuotaPatch
                 if (hasStamp && !LocalOnly) ObserveWeeklyLogQuota(log, data, timestamp, stamp);
                 var info = data.TryGetValue("info", out raw) ? raw as Dictionary<string, object> : null;
                 if (info == null) return; // A limit-only update reports no token consumption.
-                var day = EventDay(timestamp);
+                var day = hasStamp ? (DateTime?)stamp.UtcDateTime.Date : null;
                 var total = Counts.Parse(info.TryGetValue("total_token_usage", out raw) ? raw : null);
                 var current = Counts.Parse(info.TryGetValue("last_token_usage", out raw) ? raw : null);
                 var previous = log.Previous;
                 if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                var eventSuffix = timestamp + "/" + total.Key;
+                var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + total.Key;
                 var eventKey = log.Thread == null ? eventSuffix : log.Thread + "/" + eventSuffix;
                 // Only declared history from before the child existed belongs to its parent.
                 var historyKey = log.Thread != null && log.Parent != null && log.Thread != log.Parent && log.Subagent &&
                     !log.NewRequestSeen && log.HistoryStart >= log.Line && hasStamp && log.MetadataAt.HasValue && stamp < log.MetadataAt.Value
                     ? log.Parent + "/" + eventSuffix : null;
-                var fingerprintTotal = Counts.Fingerprint(info.TryGetValue("total_token_usage", out raw) ? raw : null);
-                var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null);
+                var fingerprintTotal = Counts.Fingerprint(info.TryGetValue("total_token_usage", out raw) ? raw : null, total);
+                var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
                 var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = total.Key, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
                     Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line };
@@ -2080,7 +2518,7 @@ internal static class CodexNativeQuotaPatch
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
-                log.Entries.Add(new Entry { Day = day.Value, At = stamp, Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key });
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }

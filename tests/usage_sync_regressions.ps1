@@ -141,9 +141,19 @@ $code += @'
             File.WriteAllLines(Path.Combine(dir,"PRIVATE-FILENAME.jsonl"),lines,new UTF8Encoding(false));
         }
         File.WriteAllLines(Path.Combine(root,"sessions","old.jsonl"),new[]{meta,context,Event(bucket.AddDays(-91),units,1)},new UTF8Encoding(false));
+        var day=DateTimeOffset.Now.ToString("yyyy-MM-dd");
+        LocalUsage.Read(root,day,day);
+        var version=typeof(LocalUsage).GetField("ScanVersion",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static);
+        var before=version.GetValue(null);
         var stats=LocalUsage.ReadSyncBuckets(root,DateTimeOffset.UtcNow);
+        LocalUsage.Read(root,day,day);
+        Check(before.Equals(version.GetValue(null)),"Sync and UI retain the same parsed log cache");
         var rows=(List<long[]>)stats["buckets"];
         Check(rows.Count==1 && rows[0].SequenceEqual(new long[]{(long)(bucket-Epoch).TotalSeconds,0,2*units,4,2,1,6,2}),"UTC buckets, archive dedup, retention");
+        var boundary=bucket.AddDays(90).AddSeconds(11);
+        Check(((List<long[]>)LocalUsage.ReadSyncBuckets(root,boundary)["buckets"]).Single()[7]==2 &&
+            ((List<long[]>)LocalUsage.ReadSyncBuckets(root,boundary.AddTicks(1))["buckets"]).Single()[7]==1,
+            "A cached five-minute bucket drops only the expired event at the exact retention boundary");
         Check(!Json.Serialize(stats).Contains("PRIVATE")&&!Json.Serialize(stats).Contains(baseRoot),"No chat, ids, path, or hostname");
     }
     static Map Stored(string device,string name) { return (Map)Json.DeserializeObject(File.ReadAllText(Path.Combine(baseRoot,device,name))); }
