@@ -27,7 +27,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.7";
+    internal const string ProductVersion = "3.2.8";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;

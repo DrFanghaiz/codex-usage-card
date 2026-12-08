@@ -187,7 +187,7 @@
   const isChinese = /^zh\b/i.test(navigator.language || "");
   const settingsKey = "codex-usage-card.settings.v2";
   const usageTimeZones = new Map([
-    ["", ["跟随系统", "System time zone"]],
+    ["", ["跟随系统", "Follow system"]],
     ["UTC", ["协调世界时", "UTC"]],
     ["Asia/Shanghai", ["北京时间", "Beijing"]],
     ["Asia/Tokyo", ["日本", "Japan"]],
@@ -667,16 +667,15 @@
     const host = opener.closest("#cq-local-usage");
     if (!popup || !host) return;
     const reveal = panel => {
-      const reference = panel.querySelector(".cq-local-reference"), body = panel.querySelector(".cq-settings-body");
+      const body = panel.querySelector(".cq-settings-body");
       const back = panel.querySelector("header button");
       const tab = referenceTarget === ".cq-doctor" || referenceTarget === ".cq-release-link" || !referenceTarget && hasNewRelease() &&
-        document.querySelector(".cq-settings-button[data-cq-update]") ? "tools" : referenceTarget ? "reference" : "alerts";
+        document.querySelector(".cq-settings-button[data-cq-update]") ? "tools" : referenceTarget ? "reference" : "display";
       panel.cqShowSettings(tab);
-      if (tab === "reference" && referenceTarget === ":scope > summary" && reference) reference.open = true;
       animatePane(host, panel, true);
       syncReleaseUI();
       syncQuotaRetry();
-      const target = referenceTarget && (referenceTarget === ":scope > summary" ? reference?.querySelector(referenceTarget) : panel.querySelector(referenceTarget));
+      const target = referenceTarget && panel.querySelector(referenceTarget);
       body.scrollTop = 0;
       const scale = body.offsetWidth && body.getBoundingClientRect().width/body.offsetWidth || 1;
       if (target) body.scrollTop = (target.getBoundingClientRect().top - body.getBoundingClientRect().top)/scale - 8;
@@ -686,7 +685,7 @@
     const panel = document.createElement("div");
     panel.id = "cq-settings";
     panel.innerHTML = `<form method="dialog"><header><h2 id="cq-settings-title"></h2><button value="close" formnovalidate></button></header>
-      <div class="cq-options"><div class="cq-option-group cq-display-options" role="group"><h3></h3></div><div class="cq-option-group cq-alert-options" role="group"><h3></h3></div></div>
+      <div class="cq-display-options" role="group"></div><div class="cq-alert-options" role="group"></div>
       <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a></div>
       <p class="cq-settings-feedback" role="status"></p>
       <pre id="cq-diagnosis" role="status"></pre></form>`;
@@ -697,7 +696,6 @@
     back.append(toolIcon("back", "cq-back-icon"));
     panel.querySelector("header").prepend(back);
     const feedback = panel.querySelector(".cq-settings-feedback");
-    if (!navigator.locks || !globalThis.__codexQuotaSessionScope) feedback.textContent = words("提醒等待兼容的 Helper 与浏览器连接。", "Alerts require a compatible helper and browser connection.");
     const save = () => {
       try { localStorage.setItem(settingsKey, JSON.stringify(preferences)); feedback.textContent = words("已保存", "Saved"); }
       catch { feedback.textContent = words("无法保存设置，本次窗口内有效。", "Storage unavailable; settings apply to this window only."); }
@@ -709,9 +707,8 @@
     };
     const displayOptions = panel.querySelector(".cq-display-options");
     const alertOptions = panel.querySelector(".cq-alert-options");
-    displayOptions.setAttribute("aria-label", words("显示", "Display"));
+    displayOptions.setAttribute("aria-label", words("通用", "General"));
     alertOptions.setAttribute("aria-label", words("提醒", "Alerts"));
-    for (const group of [displayOptions, alertOptions]) group.querySelector("h3").remove();
     const rowClass = "cq-setting-row";
     for (const [key, label] of [["alerts", words("低额度提醒", "Low quota alerts")],
       ["recovery", words("额度恢复提醒", "Quota recovery alerts")], ["system", words("系统通知", "System notifications")],
@@ -758,9 +755,12 @@
       label.append(select); area.append(label);
       return select;
     };
-    const turnUnit = addChoice(displayOptions, "turnUnit", words("用量单位","Usage unit"),
-      [["weekly", localOnly ? words("本机用量","Local usage") : words("周额度 %","Weekly quota %")],
+    const turnUnit = addChoice(displayOptions, "turnUnit", words("回复显示口径","Reply usage unit"),
+      [["weekly", localOnly ? words("本机用量","Local usage") : words("周额度 %","Weekly %")],
         ["tokens","Token"],["api",words("API 等值","API equivalent")]]);
+    const turnUnitRow=turnUnit.closest("label");
+    turnUnitRow.classList.add("cq-setting-subrow");
+    displayOptions.firstElementChild.after(turnUnitRow);
     const timeZone = addChoice(displayOptions, "timeZone", words("统计时区", "Statistics time zone"),
       [...usageTimeZones].map(([id, label]) => [id, words(...label)]));
     timeZone.onchange = () => {
@@ -770,7 +770,9 @@
     };
     const budget = document.createElement("details"), budgetHeading = document.createElement("summary");
     budget.className = "cq-budget";
-    budgetHeading.textContent = words("本机预算","Local budget");
+    const budgetLabel = document.createElement("span"), budgetSummary = document.createElement("span");
+    budgetLabel.textContent = words("本机预算","Local budget");
+    budgetHeading.append(budgetLabel,budgetSummary,toolIcon("back","cq-local-detail-arrow"));
     budget.append(budgetHeading);
     const budgetPeriod = addChoice(budget, "budgetPeriod", words("周期","Period"),
       [["off",words("关闭","Off")],["today",words("每日","Daily")],["week",words("每周","Weekly")]]);
@@ -787,16 +789,17 @@
     budgetRow.append(budgetLimit); budget.append(budgetRow); alertOptions.append(budget);
     const testNotification = document.createElement("button");
     testNotification.type = "button";
-    testNotification.className = rowClass;
-    testNotification.textContent = words("发送测试提醒", "Send test notification");
+    testNotification.className = rowClass + " cq-setting-subrow";
+    testNotification.textContent = words("发送测试通知", "Send test notification");
     testNotification.onclick = () => {
       const sent = notifySystem(words("这是一条测试提醒。", "This is a test notification."), "codex-usage-card-test");
       feedback.textContent = sent ? words("已发送", "Sent") : words("系统通知不可用", "System notification unavailable");
     };
-    alertOptions.append(testNotification);
+    const systemRow = alertOptions.querySelector('input[name="system"]').closest("label");
+    systemRow.after(testNotification);
     const thresholdRow = document.createElement("label");
     thresholdRow.className = rowClass;
-    thresholdRow.classList.add("cq-threshold-row");
+    thresholdRow.classList.add("cq-setting-subrow");
     thresholdRow.textContent = words("提醒阈值", "Thresholds");
     const input = document.createElement("input");
     input.name = "thresholds";
@@ -821,9 +824,8 @@
     thresholdRow.append(field); alertOptions.querySelector("label").after(thresholdRow);
     panel.cqSyncOptions=()=>{
       thresholdRow.hidden=localOnly || !preferences.alerts;
-      const system = panel.querySelector('input[name="system"]').closest("label");
-      system.hidden=!((!localOnly && (preferences.alerts || preferences.recovery)) || preferences.budgetPeriod !== "off");
-      testNotification.hidden = system.hidden || !preferences.system;
+      systemRow.hidden=!((!localOnly && (preferences.alerts || preferences.recovery)) || preferences.budgetPeriod !== "off");
+      testNotification.hidden = systemRow.hidden || !preferences.system;
       turnUnit.value = ["weekly","tokens","api"].includes(preferences.turnUnit) ? preferences.turnUnit : "weekly";
       timeZone.value = preferences.timeZone;
       turnUnit.parentElement.hidden = !preferences.turnBadges;
@@ -831,6 +833,8 @@
       budgetUnit.value = preferences.budgetUnit === "api" ? "api" : "tokens";
       budgetUnit.parentElement.hidden = budgetRow.hidden = budgetPeriod.value === "off";
       budgetLimit.value = preferences.budgetLimit > 0 ? String(preferences.budgetLimit) : "";
+      budgetSummary.textContent = budgetPeriod.value === "off" ? "" : budgetPeriod.selectedOptions[0].textContent +
+        (preferences.budgetLimit > 0 ? " · " + (budgetUnit.value === "api" ? moneyText(preferences.budgetLimit) : compactLocalTokens(preferences.budgetLimit).text + " token") : "");
     };
     panel.cqSyncOptions();
     const doctor = panel.querySelector(".cq-doctor");
@@ -878,7 +882,8 @@
     tools.querySelector(".cq-tools").append(checkRelease);
     const network = document.createElement("section");
     network.className = "cq-network";
-    network.innerHTML = '<label><span></span><select name="proxy-mode"></select></label><label><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><button type="button"></button><p role="status"></p>';
+    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><button type="button"></button></div><p role="status"></p></div>';
+    network.querySelector("h3").textContent = words("网络连接", "Network connection");
     const proxyMode = network.querySelector("select"), proxyAddress = network.querySelector("input");
     const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("p");
     proxyMode.previousElementSibling.textContent = words("连接方式", "Connection");
@@ -925,12 +930,12 @@
       requestNetwork({mode:"proxy",endpoint:url.origin});
     };
     syncNetworkFields();
+    tools.append(network);
     const choices=[
-      ["alerts",words("提醒","Alerts"),panel.querySelector(".cq-options")],
-      ["display",words("显示","Display"),displayOptions],
+      ["display",words("通用","General"),displayOptions],
+      ["alerts",words("提醒","Alerts"),alertOptions],
       ["reference",words("参考","Reference"),reference],
       ["tools",words("维护","Tools"),tools],
-      ["network",words("网络","Network"),network],
     ];
     const marker=document.createElement("i");marker.setAttribute("aria-hidden","true");tabs.append(marker);
     panel.cqShowSettings=active=>{
@@ -939,8 +944,10 @@
       slideSelection(marker,index,!panel.hidden);
       for(const button of tabs.querySelectorAll("button"))button.setAttribute("aria-pressed",String(button.dataset.settings===active));
       body.scrollTop=0;
+      feedback.textContent=active==="alerts" && (!navigator.locks || !globalThis.__codexQuotaSessionScope)
+        ? words("提醒等待兼容的 Helper 与浏览器连接。", "Alerts require a compatible helper and browser connection.") : "";
       syncQuotaRetry();
-      if (active === "network") requestNetwork({});
+      if (active === "tools") requestNetwork({});
     };
     for(const [key,label,area] of choices) {
       if(!area)continue;
@@ -965,7 +972,8 @@
   let localReferencePlan="", localReferenceScope=globalThis.__codexQuotaSessionScope;
   localReferencePlan=globalThis.__codexQuotaReferencePlan || "";
   if (!proReferencePlans.includes(localReferencePlan)) localReferencePlan="";
-  // OpenAI Standard short-context USD per million tokens, checked 2026-12-07.
+  // OpenAI Standard short-context USD per million tokens.
+  const localApiPriceCheckedAt = "2026-12-07";
   const localApiPrices = new Map([
     ["gpt-6.2-astra", [8, .4, 40, 10, 20]], ["gpt-6.2-sol", [2, .1, 10, 2.5, 5]],
     ["gpt-6-astra", [10, 1, 50, 12.5, 25]], ["gpt-6.1-sol", [2, .1, 10, 2.5, 5]],
@@ -1249,10 +1257,11 @@
       placeholder.setAttribute("aria-label",words("正在读取本机日志…","Reading local logs…"));
       const skeleton=document.createElement("div");skeleton.className="cq-local-skeleton";skeleton.setAttribute("aria-hidden","true");
       const reading='<span class="cq-local-metric-label">&nbsp;</span><strong>&nbsp;</strong>';
-      skeleton.innerHTML=`<section class="cq-local-recent"><div class="cq-local-recent-row"><div class="cq-local-recent-local">${reading}</div><div class="cq-local-recent-account">${reading}</div></div>
-        <div class="cq-local-credit-row">${reading}</div><div class="cq-local-credit-row">${reading}</div></section>
+      const {start,end}=globalThis.__codexQuotaLocalUsageRange;
+      const showDays=panel.cqPeriod==="week" || panel.cqPeriod==="custom" && start!==end;
+      skeleton.innerHTML=`<section class="cq-local-recent">${localOnly ? '<i class="cq-local-skeleton-meta"></i>' : `<div class="cq-local-recent-row"><div class="cq-local-recent-local">${reading}</div><div class="cq-local-recent-account">${reading}</div></div>`}</section>
         <i class="cq-local-skeleton-meta"></i>
-        ${panel.cqPeriod==="week" ? '<i class="cq-local-skeleton-chart"></i>' : panel.cqPeriod!=="hour" ? '<i class="cq-local-skeleton-mix"></i>' : ""}`;
+        ${showDays ? '<i class="cq-local-skeleton-chart"></i><i class="cq-local-skeleton-meta"></i>' : '<i class="cq-local-skeleton-mix"></i>'}`;
       placeholder.append(skeleton);
     } else {
       const label=document.createElement("p");label.textContent=words("本机用量暂不可用","Local usage unavailable");
@@ -1264,23 +1273,29 @@
     }
     result.append(placeholder);
   };
-  const renderLocalComposition = (data,chart,addText,compact=false) => {
+  const renderLocalComposition = (totals,chart,addText,compact=false) => {
     chart.classList.add("cq-local-composition");
-    if(!data.eventCount){addText("p","cq-local-day-note",data.partial?words("暂不可用","Unavailable"):words("无记录","No records"),chart);return;}
-    const values=[["input",words("非缓存输入","Uncached input"),data.models.reduce((sum,row)=>sum+row.inputTokens-row.cachedInputTokens,0)],
-      ["cache",words("缓存输入","Cached input"),data.models.reduce((sum,row)=>sum+row.cachedInputTokens,0)],
-      ["output",words("输出","Output"),data.models.reduce((sum,row)=>sum+row.outputTokens,0)]];
-    const total=values.reduce((sum,row)=>sum+row[2],0),track=addText("div","cq-local-composition-track","",chart);
-    track.setAttribute("role","img");track.setAttribute("aria-label",words("总 token 构成","Total token composition"));
+    const values=[["input",words("非缓存输入","Uncached input"),totals.input-totals.cache],
+      ["cache",words("缓存输入","Cached input"),totals.cache],["output",words("输出","Output"),totals.output]];
+    const total=totals.input+totals.output;
+    const track=compact ? addText("div","cq-local-composition-track","",chart) : null;
+    if (track) {
+      track.setAttribute("role","img");
+      track.setAttribute("aria-label",words("总 token 构成","Total token composition"));
+    }
     const list=addText("dl","cq-local-composition-values","",chart);
     for(const [kind,label,value] of values) {
-      const segment=addText("i","","",track);segment.dataset.kind=kind;segment.style.flexGrow=String(value);segment.hidden=!value;segment.title=`${label} ${numberText(value)} token`;
+      const quantity=`${label} ${numberText(value)} token`;
+      if (track) {
+        const segment=addText("i","","",track);
+        segment.dataset.kind=kind;segment.style.flexGrow=String(value);segment.hidden=!value;segment.title=quantity;
+      }
       const row=addText("div","","",list);row.dataset.compositionKind=kind;
       const share=total ? value/total*100 : null;
       const compactShare=share===null ? "—" : share>0 && share<1 ? "<1%" : share>99 && share<100 ? ">99%" : `${Math.round(share)}%`;
       addText("dt","",compact && kind!=="output" ? kind==="input" ? words("非缓存","Uncached") : words("缓存","Cached") : label,row);
-      addText("dd","",compact ? compactShare : compactLocalTokens(value).text,row).title=segment.title;
-      row.setAttribute("aria-label",`${segment.title}${share!==null ? ` · ${words("占总 token","of total tokens")} ${localPercent(share)}%` : ""}`);
+      addText("dd","",compact ? compactShare : numberText(value),row).title=quantity;
+      row.setAttribute("aria-label",`${quantity}${share!==null ? ` · ${words("占总 token","of total tokens")} ${localPercent(share)}%` : ""}`);
     }
   };
   const renderLocalModelRows = (models, parent, addText) => {
@@ -1321,26 +1336,28 @@
     const chart = addText("section", "cq-local-daily", "", group);
     chart.setAttribute("aria-label", words("每日 token 用量", "Daily token usage"));
     const heading = addText("div", "cq-local-chart-heading", "", chart);
-    addText("span", "cq-local-chart-title", words("每日", "Daily"), heading);
     const dayDate=document.createElement("span");dayDate.className="cq-local-day-date";
     if (!data.daily) {addText("p", "cq-local-day-note", words("每日明细暂不可用，请更新 Helper。", "Daily details unavailable; update the helper."),chart);return;}
+    const legend = addText("div", "cq-local-chart-legend", "", heading);
+    const peak = addText("span", "cq-local-chart-scale", "", heading);
     const navigation = addText("span", "cq-local-chart-nav", "", heading);
-    const previous = addText("button", "", "", navigation), next = addText("button", "", "", navigation);
+    const previous = addText("button", "", "", navigation);
+    const pageLabel = addText("span", "cq-local-chart-range", "", navigation);
+    const next = addText("button", "", "", navigation);
     previous.type = next.type = "button";
     previous.append(toolIcon("back", ""));next.append(toolIcon("back", "cq-local-chart-next"));
     previous.setAttribute("aria-label", words("查看更早日期", "Earlier dates"));next.setAttribute("aria-label",words("查看更晚日期", "Later dates"));
     const detail = addText("div", "cq-local-day-detail", "", chart);detail.append(dayDate);
     detail.setAttribute("role","status");detail.setAttribute("aria-atomic","true");
-    const pageLabel = addText("div", "cq-local-chart-scale", "", chart);
     const plot = addText("div", "cq-local-chart-plot", "", chart);
     plot.setAttribute("role","group");plot.setAttribute("aria-label",words("按日期选择用量", "Select a usage date"));
     const selection = addText("span", "cq-local-day-selection", "", plot);selection.setAttribute("aria-hidden","true");
     plot.after(detail);
-    const legend = addText("div", "cq-local-chart-legend", "", chart);
     for (const [kind,label] of [["input",words("非缓存", "Uncached")],["cache",words("缓存", "Cached")],["output",words("输出", "Output")]]) {
       const item = addText("span", "", label, legend);item.dataset.kind = kind;
     }
     const first = localDayIndex(data.start), last = localDayIndex(data.end),today=localDayIndex(localDate(new Date()));
+    const weekday = new Intl.DateTimeFormat(navigator.language,{weekday:"short",timeZone:"UTC"});
     if(weekly)chart.dataset.week="";
     let count = 5, chartWidth = 0;
     const days = new Map(data.daily.map(day=>[day.date,day]));
@@ -1366,7 +1383,7 @@
       const day = days.get(date), tokens = dailyTotal(day);
       const modelsOpen = detail.querySelector("details")?.open;
       detail.replaceChildren(dayDate);
-      dayDate.textContent=`${date.slice(5)}${day?.partial ? words(" · 不完整", " · Incomplete") : ""}`;
+      dayDate.textContent=`${weekday.format(new Date(localDayIndex(date)*86400000))} · ${date.slice(5)}${day?.partial ? words(" · 不完整", " · Incomplete") : ""}`;
       const values = addText("div", "cq-local-day-values", "", detail);
       const token = addText("div", "", "", values), api = addText("div", "", "", values);
       const tokenValue = addText("strong", "", day?.eventCount ? compactLocalTokens(tokens).text : day?.partial ? words("暂不可用", "Unavailable") : words("无记录", "No records"), token);
@@ -1411,8 +1428,9 @@
       for (let index=pageStart;index<=displayEnd;index++) visible.push(localDayKey(index));
       const maximum = Math.max(0,...visible.map(date=>dailyTotal(days.get(date))));
       pageLabel.textContent = pageStart===pageEnd ? "" : `${localDayKey(pageStart).slice(5).replace("-",".")} – ${localDayKey(pageEnd).slice(5).replace("-",".")}`;
-      pageLabel.toggleAttribute("data-single",pageStart===pageEnd);
-      addText("span", "", maximum ? `${compactLocalTokens(maximum).text} token` : words("无已知计数", "No recorded counts"), pageLabel);
+      peak.hidden = !visible.some(date=>days.get(date)?.eventCount);
+      peak.textContent = words(`峰值 ${compactLocalTokens(maximum).text}`,`Peak ${compactLocalTokens(maximum).text}`);
+      peak.title = `${numberText(maximum)} token`;
       plot.style.gridTemplateColumns = `repeat(${visible.length},minmax(0,1fr))`;
       const bars=[];
       for (const [slot,date] of visible.entries()) {
@@ -1487,7 +1505,7 @@
       } else chartWidth=width;
       positionSelection(false);
     };
-    heading.append(legend);chart.append(detail);
+    chart.append(detail);
     chart.cqResize();
   };
   const closeLocalUsage = () => {
@@ -1498,7 +1516,8 @@
   const syncLocalRefresh = panel => {
     const button=panel.querySelector(".cq-local-refresh"), glyphs=[button.firstElementChild,...panel.querySelectorAll('.cq-range-spinner')];
     const busy=panel.querySelector(".cq-local-result").getAttribute("aria-busy")==="true";
-    button.disabled=busy; button.setAttribute("aria-busy",String(busy));
+    button.disabled=busy || !panel.querySelector(".cq-interval-controls").hidden;
+    button.setAttribute("aria-busy",String(busy));
     for(const glyph of glyphs) {
       if(busy && quotaShell?.trigger.getAttribute("aria-expanded")==="true" && !reducedMotion.matches && document.visibilityState==="visible" && glyph.getClientRects().length) {
         if(!motions.has(glyph))move(glyph,{transform:["rotate(0deg)","rotate(360deg)"]},{duration:.9,ease:"linear",repeat:Infinity},()=>glyph.style.removeProperty("transform"));
@@ -1534,11 +1553,15 @@
     animateLocalLayout(panel,()=>{
       change();
       if (!result.dataset.loaded) showLocalPlaceholder(panel,true);
+      const replacingRange = Boolean(result.dataset.loaded) && panel.cqPeriod === "custom" &&
+        panel.querySelector(".cq-local-result-stamp").dataset.appliedInterval !== `${interval.intervalStart} — ${interval.intervalEnd} · ${usageZoneId()}`;
+      panel.toggleAttribute("data-cq-range-pending",replacingRange);
       result.setAttribute("aria-busy", "true");
       const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("读取中…", "Reading…");query.setAttribute("aria-busy","true");
       panel.querySelector(".cq-local-estimate-tag").textContent=words("读取中", "Reading");
       syncLocalRefresh(panel);
-      panel.querySelector(".cq-local-status").setAttribute("data-cq-quiet", "");
+      panel.querySelector(".cq-local-status").toggleAttribute("data-cq-quiet",!replacingRange);
+      panel.querySelector(".cq-local-status").removeAttribute("data-cq-warning");
       panel.querySelector(".cq-local-status").textContent = words("正在读取本机日志…", "Reading local logs…");
     });
     const id = localUsageRequestId;
@@ -1550,8 +1573,6 @@
     if (!panel || requestId !== localUsageRequestId) return;
     clearTimeout(localUsageTimer);
     const result = panel.querySelector(".cq-local-result"), status = panel.querySelector(".cq-local-status");
-    result.setAttribute("aria-busy", "false");
-    syncLocalRefresh(panel);
     const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
     const range = globalThis.__codexQuotaLocalUsageRange;
     if (reply?.referencePlanSaveError || range?.saveReferencePlan && reply?.errorCode && reply?.referencePlanSaved !== true) {
@@ -1567,6 +1588,9 @@
       validLocalIssues(data.issues) && validLocalDaily(data);
     if (!valid) {
       animateLocalLayout(panel,()=>{
+      panel.removeAttribute("data-cq-range-pending");
+      result.setAttribute("aria-busy", "false");
+      syncLocalRefresh(panel);
       if (!result.dataset.loaded) showLocalPlaceholder(panel,false,reply?.errorCode);
       panel.querySelector(".cq-local-estimate-tag").textContent="";
       status.toggleAttribute("data-cq-quiet",!result.dataset.loaded);
@@ -1584,6 +1608,9 @@
     panel.cqLastReadAt = Date.now();
     const settings=document.getElementById("cq-settings");
     animateLocalLayout(settings && !settings.hidden ? settings : panel, () => {
+    panel.removeAttribute("data-cq-range-pending");
+    result.setAttribute("aria-busy", "false");
+    syncLocalRefresh(panel);
     panel.querySelector(".cq-local-estimate-tag").textContent="";
     const reference=document.querySelector("#codex-quota-popover .cq-reference-pane");
     reference.querySelector(".cq-local-estimate-methods")?.remove();
@@ -1647,8 +1674,11 @@
     if (["today","week"].includes(budgetPeriod) && panel.cqPeriod === budgetPeriod &&
         localDate(new Date(row.end)) === localDate(new Date()) && budgetLimit > 0 && budgetAmount >= budgetLimit) {
       const label = budgetUnit === "api" ? moneyText(budgetLimit) : `${numberText(budgetLimit)} token`;
-      const message = words(`已达到本机预算 ${label}`, `Local budget reached: ${label}`);
-      addText("p","cq-local-budget-status",message,recent).setAttribute("role","status");
+      const message = budgetPeriod === "today" ? words(`已达到今日预算 ${label}`,`Daily budget reached: ${label}`) :
+        words(`已达到本周预算 ${label}`,`Weekly budget reached: ${label}`);
+      const banner=addText("p","cq-local-budget-status",message,recent);
+      banner.prepend(toolIcon("warning",""));
+      banner.setAttribute("role","status");
       const periodKey = `${budgetPeriod}/${localDate(new Date(row.start))}/${budgetUnit}/${budgetLimit}`;
       if (preferences.system && navigator.locks) void navigator.locks.request("codex-usage-card.local-budget", () => {
         if (disposed || timeZone !== preferences.timeZone || budgetPeriod !== preferences.budgetPeriod ||
@@ -1673,12 +1703,13 @@
     editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
     editRange.setAttribute("aria-controls","cq-interval-controls");
     editRange.setAttribute("aria-expanded",panel.querySelector('[data-period="custom"]').getAttribute("aria-expanded"));
-    editRange.textContent={
-      hour:words("近 10 分钟 · 本机估算","Last 10 minutes · Estimate"),
-      today:words("今日 · 本机估算","Today · Estimate"),
-      week:words("本周 · 本机估算","This week · Estimate"),
-      custom:words("自选 · 本机估算","Custom · Estimate"),
+    const title = localOnly || panel.cqPeriod==="custom" ? dateText : {
+      hour:words("近 10 分钟 · 周额度估算","Last 10m · Weekly estimate"),
+      today:words("今日 · 周额度估算","Today · Weekly estimate"),
+      week:words("本周 · 周额度估算","This week · Weekly estimate"),
     }[panel.cqPeriod];
+    addText("span","",title,editRange);
+    editRange.append(toolIcon("calendar",""));
     editRange.onclick=()=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end});
     addText("i","cq-range-spinner","",intervalLabel).setAttribute("aria-hidden","true");
     addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
@@ -1693,19 +1724,23 @@
     const intervalValue=addText("strong","cq-local-primary-estimate","",local);
     if(estimate.range) {
       const [low,high]=estimate.range.map(localPercent);
-      addText("span","",`${low}${low===high ? "%" : "–"}`,intervalValue);
+      const lower=addText("span","","",intervalValue);
+      addText("span","cq-local-approx","≈ ",lower);
+      lower.append(`${low}${low===high ? "%" : "–"}`);
       if(low!==high){intervalValue.append(document.createElement("wbr"));addText("span","",`${high}%`,intervalValue);}
     } else {
-      intervalValue.textContent=!row.local.eventCount ? row.local.partial ? words("暂不可用","Unavailable") : words("无记录","No records") : "—";
+      intervalValue.textContent=!row.local.eventCount ? row.local.partial ? words("暂不可用","Unavailable") : words("暂无记录","No records") : "—";
       intervalValue.toggleAttribute("data-unavailable",!row.local.eventCount);
       partialShown=!row.local.eventCount && row.local.partial;
     }
     intervalValue.toggleAttribute("data-range",Boolean(estimate.range && estimate.range[0]!==estimate.range[1]));
     if(!estimate.range) {
       if(row.local.eventCount && data.reference?.status==="needs_plan") {
-        const choose=addText("button","cq-choose-reference",words("选择参考套餐","Choose reference tier"),local);choose.type="button";
-        choose.onclick=()=>openSettings(choose,"select");
+        const choose=addText("button","cq-choose-reference",words("选择 Pro 参考套餐","Choose Pro reference tier"),local);choose.type="button";
+        choose.append(toolIcon("back","cq-local-detail-arrow"));
+        choose.onclick=()=>openSettings(choose,".cq-local-reference-plan");
       } else if(row.local.eventCount) addText("small","",words("无可比基准","No comparable reference"),local);
+      else if(!row.local.partial) addText("small","",words("该时段未记录本机用量","No local usage recorded in this range"),local);
     } else if(estimate.exemptOnly)addText("small","",words("自动审核不占周额度","Automatic review uses no weekly quota"),local);
     else if(row.local.partial || estimate.partial) {
       const count=row.local.models.length;
@@ -1738,7 +1773,7 @@
     const coverage=accountAvailable ? addText("details","cq-account-sampling","",values) : null;
     if (coverage) coverage.open=foldStates.get("cq-account-sampling") ?? false;
     const accountRow=addText(coverage ? "summary" : "div","cq-local-recent-account","",coverage || values);
-    const accountLabel=addText("span","cq-local-metric-label",words("账号周额度","Account weekly quota"),accountRow);
+    const accountLabel=addText("span","cq-local-metric-label",words("账号实测变化","Account delta"),accountRow);
     const measured=addText("strong","",accountAvailable ? `${used>0 ? "+" : ""}${localPercent(used)}` : "",accountRow);
     if (accountAvailable) {
       const partial=account.status==="partial" || account.hasGaps;
@@ -1750,7 +1785,7 @@
       const sampling=addText("div","cq-account-coverage","",coverage);
       addText("span","",words("采样首末时间","Sample bounds"),sampling);
       addText("span","",intervalStamp(account.sampledStartAt,account.sampledEndAt),sampling);
-      const notes=[words("含其他设备","Includes other devices")];
+      const notes=[words("官方周进度差值 · 含其他设备","Change in official weekly usage · Includes other devices")];
       if (account.clockChanged === true) notes.push(words("跨时钟回拨，仅计回拨后采样","Clock moved backward; includes newer samples only"));
       else if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
       if (account.crossReset===true)notes.push(words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
@@ -1763,30 +1798,9 @@
       measured.title=reason;
       measured.setAttribute("aria-label",reason);
     }
-    let creditTotal=0, creditModels=0;
-    for (const model of data.models) {
-      const rates=localCreditRates.get(model.model);
-      if (!rates) continue;
-      creditModels++;
-      creditTotal+=((model.inputTokens-model.cachedInputTokens)*rates[0]+model.cachedInputTokens*rates[1]+model.outputTokens*rates[2])/1e6;
-    }
-    const creditRow=addText("div","cq-local-credit-row","",recent);
-    addText("span","",words("本机 Credits 等值","Local credit equivalent"),creditRow);
-    const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(creditTotal)}`
-      : !row.local.eventCount && !row.local.partial ? words("无记录","No records") : words("未计价","Not priced");
-    const creditPartial=creditModels && (row.local.partial || creditModels<data.models.length);
-    addText("strong","",creditAmount+(creditPartial ? words("（部分）"," (partial)") : ""),creditRow);
-    creditRow.title=words("按当前官方标准速率计算，适用于比较本机用量。", "Uses current official Standard rates to compare local usage.");
-    const chargedRow=addText("div","cq-local-credit-row","",recent);
-    addText("span","",words("账号实扣 Credits","Account credits charged"),chargedRow);
-    const officialUsage=addText("a","cq-official-usage-link",words("查看官方明细","View official details"),chargedRow);
-    officialUsage.href="https://chatgpt.com/codex/settings/usage";
-    officialUsage.target="_blank";
-    officialUsage.rel="noopener noreferrer";
     if (localOnly) {
       recent.setAttribute("aria-label",words("所选时间区间","Selected time range"));
-      editRange.textContent = dateText;
-      values.remove();creditRow.remove();chargedRow.remove();
+      values.remove();
     }
     let logQuota;
     const observed = row.logQuota;
@@ -1795,9 +1809,9 @@
         Date.parse(observed.lastAt) <= Date.parse(row.end) &&
         (observed.latestUsedPercent === null || Number.isFinite(observed.latestUsedPercent) && observed.latestUsedPercent >= 0 && observed.latestUsedPercent <= 100)) {
       logQuota = addText("div", "cq-local-log-quota", "", recent);
-      addText("span", "cq-local-metric-label", words("日志记录", "Log observation"), logQuota);
+      addText("span", "cq-local-metric-label", words("日志末次记录", "Last log reading"), logQuota);
       const used = observed.latestUsedPercent;
-      addText("strong", "", used === null ? "—" : `${localPercent(used)}%`, logQuota);
+      addText("strong", "", used === null ? "—" : words(`周已用 ${localPercent(used)}%`,`${localPercent(used)}% weekly used`), logQuota);
       const context=addText("div","cq-interval-coverage cq-log-context","",logQuota);
       addText("span", "", used === null ? words("读数不一致 · 账号未核验", "Conflicting readings · account unverified") : words("账号未核验", "Account unverified"), context);
       const first = localShortStamp(observed.firstAt), last = localShortStamp(observed.lastAt);
@@ -1805,7 +1819,7 @@
       const span = Date.parse(observed.firstAt) === Date.parse(observed.lastAt) ? last : first === last ? exactTime : `${first} — ${last}`;
       addText("span", "", span, context).title = exactTime;
     }
-    const methods=addText('details','cq-local-estimate-methods','');methods.hidden=!estimate.range;
+    const methods=addText('details','cq-local-estimate-methods','');methods.hidden=localOnly || !estimate.range;
     const methodsSummary=addText('summary','',words('估算明细','Estimate details'),methods);methodsSummary.append(toolIcon('back','cq-local-detail-arrow'));
     const methodValues=addText('dl','cq-local-method-values','',methods);
     for(const [label,value] of [['Token',estimate.token===null ? '—' : `≈ ${localPercent(estimate.token)}%`],[words('API 等值','API equivalent'),estimate.api ? localEstimateText({range:estimate.api}) : '—']]) {
@@ -1818,13 +1832,15 @@
       usageDetails.open=foldStates.get("cq-local-usage-details") ?? false;
       const highlights = addText("summary", "cq-local-highlights", "", usageDetails);
       highlights.title=words("查看用量明细","View usage details");
-      const tokenRow=addText("div","cq-local-total","",highlights);
+      const metrics=addText("div","cq-local-highlight-metrics","",highlights);
+      const tokenRow=addText("div","cq-local-total","",metrics);
       addText("span","cq-local-metric-label",words("总 token","Total tokens"),tokenRow);
       const totalValue=addText("strong","","",tokenRow), total=compactLocalTokens(totals.tokens);
       addText("span","cq-local-value-number",total.number,totalValue);
       if(total.unit)addText("span","cq-local-value-unit",total.unit,totalValue);
+      addText("span","cq-local-value-unit"," token",totalValue).setAttribute("aria-hidden","true");
       totalValue.title=`${numberText(totals.tokens)} token`;
-      const costRow = addText("div", "cq-local-cost", "", highlights);
+      const costRow = addText("div", "cq-local-cost", "", metrics);
       const partialCost=unpriced || priced.some(item=>item.row.cacheWriteKnown===false);
       addText("span", "cq-local-metric-label", partialCost ? words("部分 API 等值", "Partial API equivalent") : words("API 等值", "API equivalent"), costRow);
       const costValue = addText("strong", "", "", costRow);
@@ -1840,11 +1856,13 @@
         costValue.title = `${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""} USD`;
         if(partialCost)addText("span","cq-local-value-unit",words("（部分）"," (partial)"),costRow).setAttribute("aria-hidden","true");
       } else {costValue.textContent = words("未计价", "Not priced");costValue.dataset.unavailable = "";}
+      const detailsAction=addText("span","cq-local-details-action",words("明细","Details"),highlights);
+      detailsAction.append(toolIcon("back","cq-local-detail-arrow"));
       const hasDaily=panel.cqPeriod==="week" || panel.cqPeriod==="custom" && data.start!==data.end;
       const usageGroup = addText("div", "cq-local-usage-group", "", usageDetails);
-      renderLocalComposition(data,usageGroup,addText);
-      if(!hasDaily && panel.cqPeriod!=="hour" && totals.tokens>0)
-        renderLocalComposition(data,addText("section","cq-local-mix","",result),addText,true);
+      renderLocalComposition(totals,usageGroup,addText);
+      if(!hasDaily && totals.tokens>0)
+        renderLocalComposition(totals,addText("section","cq-local-mix","",result),addText,true);
       if(hasDaily)renderLocalDaily(data,result,addText,previousBars);
       if(logQuota)usageDetails.append(logQuota);
       const cacheRate = totals.input ? totals.cache / totals.input * 100 : null;
@@ -1862,13 +1880,35 @@
       const breakdown = addText("details", "cq-local-models", "", usageDetails);
       breakdown.open=foldStates.get("cq-local-models") ?? false;
       const modelSummary = addText("summary", "", "", breakdown);
-      addText("span", "", words("按模型查看", "Usage by model"), modelSummary);
+      addText("span", "", words(`按模型查看 (${data.models.length})`,`Usage by model (${data.models.length})`), modelSummary);
       modelSummary.append(toolIcon("back", "cq-local-detail-arrow"));
       renderLocalModelRows(data.models,breakdown,addText);
-      const reports = addText("details","cq-local-reports","",usageDetails);
-      reports.open = foldStates.get("cq-local-reports") ?? false;
-      const reportHeading = addText("summary","",words("导出用量","Export usage"),reports);
-      reportHeading.append(toolIcon("back","cq-local-detail-arrow"));
+      if (!localOnly) {
+        let creditTotal=0, creditModels=0;
+        for (const model of data.models) {
+          const rates=localCreditRates.get(model.model);
+          if (!rates) continue;
+          creditModels++;
+          creditTotal+=((model.inputTokens-model.cachedInputTokens)*rates[0]+model.cachedInputTokens*rates[1]+model.outputTokens*rates[2])/1e6;
+        }
+        const credits=addText("div","cq-local-credits","",usageDetails);
+        const creditRow=addText("div","cq-local-credit-row","",credits);
+        addText("span","",words("本机 Credits 等值","Local credit equivalent"),creditRow);
+        const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(creditTotal)}`
+          : words("未计价","Not priced");
+        const creditPartial=creditModels && (row.local.partial || creditModels<data.models.length);
+        addText("strong","",creditAmount+(creditPartial ? words("（部分）"," (partial)") : ""),creditRow);
+        creditRow.title=words("按官方 Standard 速率折算本机用量", "Local usage converted at official Standard rates");
+        const chargedRow=addText("div","cq-local-credit-row","",credits);
+        addText("span","",words("账号实扣 Credits","Account credits charged"),chargedRow);
+        const officialUsage=addText("a","cq-official-usage-link",words("查看官方明细","View official details"),chargedRow);
+        officialUsage.href="https://chatgpt.com/codex/settings/usage";
+        officialUsage.target="_blank";
+        officialUsage.rel="noopener noreferrer";
+      }
+      const reports = addText("div","cq-local-reports","",usageDetails);
+      reports.setAttribute("role","group");
+      reports.setAttribute("aria-label",words("导出用量","Export usage"));
       const actions = addText("div","cq-local-report-actions","",reports);
       const feedback = addText("span","","",reports);
       feedback.setAttribute("role","status");
@@ -2033,8 +2073,7 @@
     panel.addEventListener("focusout",event=>{if(event.relatedTarget&&!form.contains(event.relatedTarget))close(false);});
   };
   const installIntervalControls = panel => {
-    const form=panel.querySelector(".cq-interval-controls"), inputs=[form.elements.intervalStart,form.elements.intervalEnd], times=[form.elements.intervalStartTime,form.elements.intervalEndTime], sliders=[...form.querySelectorAll('[type="range"]')];
-    const format=date=>localWallStamp(date).replace("T"," ");
+    const form=panel.querySelector(".cq-interval-controls"), inputs=[form.elements.intervalStart,form.elements.intervalEnd], times=[form.elements.intervalStartTime,form.elements.intervalEndTime];
     const selectedDates=[];
     const parse=(text, previous)=>{
       const match=/^(\d{4})-(\d\d)-(\d\d)[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/.exec(text.trim());
@@ -2059,19 +2098,50 @@
     });
     form.querySelector('[type="submit"]').textContent=words("应用", "Apply");
     form.setAttribute("aria-label",words("统计时间区间", "Statistics time range"));
-    sliders.forEach((slider,index)=>slider.setAttribute("aria-label",index ? words("区间结束", "Interval end") : words("区间开始", "Interval start")));
-    const presets=form.querySelector('.cq-interval-presets'), marker=document.createElement('span');
-    marker.className='cq-interval-preset-marker';marker.hidden=true;marker.setAttribute('aria-hidden','true');presets.append(marker);
-    presets.setAttribute('aria-label',words('快捷时长','Quick duration'));
-    let selectedPreset=-1;
-    const durations=[30,60,180,300];
-    const presetButtons=durations.map((minutes,index)=>{
-      const button=document.createElement('button');button.type='button';button.dataset.intervalMinutes=String(minutes);
-      button.textContent=minutes===30 ? words("30分","30 min") : words(`${minutes/60}小时`,`${minutes/60} hr`);
-      button.setAttribute('aria-pressed','false');button.setAttribute('aria-label',words(`最近 ${minutes} 分钟`,`Last ${minutes} minutes`));
-      button.onclick=()=>{panel.cqCloseCalendar?.(false);const end=new Date(Math.floor(Date.now()/1000)*1000);set(0,new Date(end.getTime()-minutes*60000));set(1,end);sync();};
-      button.onkeydown=event=>{let next=index;if(event.key==='ArrowLeft')next=Math.max(0,index-1);else if(event.key==='ArrowRight')next=Math.min(3,index+1);else if(event.key==='Home')next=0;else if(event.key==='End')next=3;else return;event.preventDefault();presetButtons[next].focus({preventScroll:true});presetButtons[next].click();};
-      presets.append(button);return button;
+    const presetDates = value => {
+      const end=new Date(Math.floor(Date.now()/1000)*1000);
+      if (value !== "yesterday") return [new Date(end.getTime()-Number(value)*60000),end];
+      const today=localDayIndex(localDate(end));
+      return [localDayStart(today-1),new Date(localDayStart(today).getTime()-1000)];
+    };
+    const presets = [
+      [words("快捷时长","Quick durations"), [["30",words("30分","30 min")],["60",words("1小时","1 hr")],
+        ["180",words("3小时","3 hr")],["300",words("5小时","5 hr")]]],
+      [words("常用日期区间","Date range presets"), [["yesterday",words("昨日","Yesterday")],["1440",words("近24h","24h"),words("近 24 小时","Last 24 hours")],
+        ["10080",words("近7天","7d"),words("近 7 天","Last 7 days")],["43200",words("近30天","30d"),words("近 30 天","Last 30 days")]]],
+    ];
+    const groups=[...form.querySelectorAll(".cq-interval-presets")].map((group,row)=>{
+      const [label,choices]=presets[row];
+      group.setAttribute("aria-label",label);
+      const marker=document.createElement("span");
+      marker.className="cq-interval-preset-marker";
+      marker.hidden=true;
+      marker.setAttribute("aria-hidden","true");
+      group.append(marker);
+      const buttons=choices.map(([value,label,name],index)=>{
+        const button=document.createElement("button");
+        button.type="button";button.value=value;button.textContent=label;
+        if (name) button.setAttribute("aria-label",name);
+        if (value==="yesterday") button.dataset.intervalPreset=value;
+        else button.dataset.intervalMinutes=value;
+        button.setAttribute("aria-pressed","false");
+        button.onclick=()=>{
+          panel.cqCloseCalendar?.(false);
+          presetDates(value).forEach((date,index)=>set(index,date));
+          form.setAttribute("data-cq-dirty","");
+          sync();
+        };
+        button.onkeydown=event=>{
+          const next={ArrowLeft:Math.max(0,index-1),ArrowRight:Math.min(choices.length-1,index+1),Home:0,End:choices.length-1}[event.key];
+          if (next === undefined) return;
+          event.preventDefault();
+          buttons[next].focus({preventScroll:true});
+          buttons[next].click();
+        };
+        group.append(button);
+        return button;
+      });
+      return {marker,buttons};
     });
     const read=(report=false)=>{
       const dates=inputs.map((input,index)=>parse(`${input.value.trim()} ${times[index].value.trim()}`,selectedDates[index]));
@@ -2084,28 +2154,23 @@
       if(![...inputs,...times].every(input=>input.validity.valid)){if(report)form.reportValidity();return null;}
       return dates;
     };
-    let lower,upper;
-    const paint=()=>{
-      const values=sliders.map(slider=>Number(slider.value));
-      sliders.forEach((slider,index)=>slider.setAttribute("aria-valuetext",format(new Date(values[index]*1000))));
-      const seconds=values[1]-values[0];
-      form.querySelector("output").textContent=new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(seconds>=3600 ? seconds/3600 : seconds/60)+ (seconds>=3600 ? words(" 小时", " h") : words(" 分钟", " min"));
-      const next=Date.now()-values[1]*1000 < 2000 ? durations.indexOf(seconds/60) : -1;
-      if(next!==selectedPreset){
-        const animate=!marker.hidden;
-        selectedPreset=next;
-        presetButtons.forEach((button,index)=>button.setAttribute('aria-pressed',String(index===next)));
+    const sync=(dates=read())=>{
+      const seconds=dates ? (dates[1]-dates[0])/1000 : 0;
+      form.querySelector("output").textContent=dates
+        ? new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(seconds>=3600 ? seconds/3600 : seconds/60) +
+          (seconds>=3600 ? words(" 小时"," h") : words(" 分钟"," min"))
+        : "";
+      const selected = !dates ? "" : Date.now()-dates[1].getTime()<2000 ? String(seconds/60) :
+        presetDates("yesterday").every((date,index)=>date.getTime()===dates[index].getTime()) ? "yesterday" : "";
+      for (const {marker,buttons} of groups) {
+        const next=buttons.findIndex(button=>button.value===selected);
+        if ((next<0 && marker.hidden) || buttons[next]?.getAttribute("aria-pressed")==="true") continue;
+        const animate=!marker.hidden && !form.hidden;
+        buttons.forEach((button,index)=>button.setAttribute("aria-pressed",String(index===next)));
         marker.hidden=next<0;
-        if(marker.hidden)stopMotion(marker);
+        if (marker.hidden) stopMotion(marker);
         else slideSelection(marker,next,animate);
       }
-    };
-    const sync=(dates=read())=>{
-      if(!dates)return;
-      const first=localDayStart(localDayIndex(localDate(dates[0])));
-      const next=localDayStart(localDayIndex(localDate(dates[1]))+1);
-      lower=first.getTime()/1000;upper=Math.min(Math.floor(Date.now()/1000),next.getTime()/1000-1);
-      sliders.forEach((slider,index)=>{slider.min=String(lower);slider.max=String(upper);slider.value=String(dates[index].getTime()/1000);});paint();
     };
     const setNow = document.createElement("button");
     setNow.type = "button";
@@ -2113,47 +2178,24 @@
     setNow.setAttribute("aria-label",words("结束时间设为现在", "Set end time to now"));
     setNow.onclick = () => {
       set(1,new Date(Math.floor(Date.now()/1000)*1000));
+      form.setAttribute("data-cq-dirty","");
       sync();
     };
     form.querySelector('[type=submit]').before(setNow);
-    const calendarPresets = document.createElement("select");
-    calendarPresets.className = "cq-calendar-presets";
-    calendarPresets.setAttribute("aria-label",words("常用日期区间","Date range presets"));
-    for (const [value,label] of [["",words("常用区间","Presets")],["yesterday",words("昨日","Yesterday")],
-      ["24",words("近 24 小时","Last 24 hours")],["168",words("近 7 天","Last 7 days")],["720",words("近 30 天","Last 30 days")]]) {
-      calendarPresets.add(new Option(label,value,false,!value));
-    }
-    calendarPresets.onchange = () => {
-      const value = calendarPresets.value;
-      if (!value) return;
-      panel.cqCloseCalendar?.(false);
-      let end = new Date(Math.floor(Date.now()/1000)*1000), start;
-      if (value === "yesterday") {
-        const today=localDayIndex(localDate(end));
-        end=new Date(localDayStart(today).getTime()-1000);
-        start=localDayStart(today-1);
-      } else start=new Date(end.getTime()-Number(value)*3600000);
-      set(0,start);set(1,end);sync();
-    };
-    presets.after(calendarPresets);
     for(const input of [...inputs,...times]){
       input.oninput=()=>{
+        form.setAttribute("data-cq-dirty","");
         selectedDates[Math.max(inputs.indexOf(input),times.indexOf(input))]=null;
         [...inputs,...times].forEach(field=>field.setCustomValidity(""));
       };
       input.onchange=()=>{
         const dates=read();
-        if(dates){dates.forEach((date,index)=>set(index,date));sync(dates);}
+        if(dates)dates.forEach((date,index)=>set(index,date));
+        sync(dates);
       };
     }
-    sliders.forEach((slider,index)=>{
-      slider.oninput=()=>{
-        slider.value=String(index ? Math.max(Number(slider.value),Number(sliders[0].value)+1) : Math.min(Number(slider.value),Number(sliders[1].value)-1));
-        set(index,new Date(Number(slider.value)*1000));[...inputs,...times].forEach(input=>input.setCustomValidity(""));paint();
-      };
-    });
     panel.cqSetInterval=range=>{
-      calendarPresets.value="";
+      form.removeAttribute("data-cq-dirty");
       for (const input of inputs) input.max=localDate(new Date());
       set(0,new Date(range.intervalStart));set(1,new Date(range.intervalEnd));sync();
     };
@@ -2162,7 +2204,8 @@
       event.preventDefault();const dates=read(true);if(!dates)return;sync(dates);
       const range=globalThis.__codexQuotaLocalUsageRange;
       if(form.querySelector('[type="submit"]').getAttribute('aria-busy')==='true' && dates[0].toISOString()===range?.intervalStart && dates[1].toISOString()===range?.intervalEnd)return;
-      panel.cqAppliedInterval={intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()};panel.cqSelectPeriod("custom");
+      panel.cqAppliedInterval={intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()};
+      panel.cqPeriod="custom";
       requestLocalUsage(panel,()=>panel.cqSetIntervalEditor(false));
     };
     sync();
@@ -2179,7 +2222,14 @@
     panel.setAttribute("aria-labelledby", "cq-local-title");
     panel.innerHTML = `<header><h2 id="cq-local-title"></h2></header>
       <div class="cq-local-periods" role="group"><span class="cq-local-period-marker" aria-hidden="true"></span><button type="button" data-period="hour"></button><button type="button" data-period="today"></button><button type="button" data-period="week"></button><button type="button" data-period="custom" aria-controls="cq-interval-controls" aria-expanded="false"></button></div>
-      <form id="cq-interval-controls" class="cq-interval-controls" hidden><div class="cq-interval-endpoints"><div class="cq-interval-endpoint"><div class="cq-interval-heading"><label for="cq-interval-start-date"></label><button type="button" data-date-field="intervalStart"></button></div><input id="cq-interval-start-date" name="intervalStart" type="text" placeholder="YYYY-MM-DD" autocomplete="off" inputmode="numeric" required><input name="intervalStartTime" type="text" placeholder="HH:mm:ss" autocomplete="off" inputmode="numeric" required><input type="range" name="fromSlider" step="1"></div><div class="cq-interval-endpoint"><div class="cq-interval-heading"><label for="cq-interval-end-date"></label><button type="button" data-date-field="intervalEnd"></button></div><input id="cq-interval-end-date" name="intervalEnd" type="text" placeholder="YYYY-MM-DD" autocomplete="off" inputmode="numeric" required><input name="intervalEndTime" type="text" placeholder="HH:mm:ss" autocomplete="off" inputmode="numeric" required><input type="range" name="toSlider" step="1"></div></div><div class="cq-interval-presets" role="group"></div><div class="cq-interval-actions"><output></output><button type="submit"></button></div></form>
+      <form id="cq-interval-controls" class="cq-interval-controls" hidden>
+        <div class="cq-interval-presets" role="group"></div><div class="cq-interval-presets" role="group"></div>
+        <div class="cq-interval-endpoints">
+          <div class="cq-interval-endpoint"><div class="cq-interval-heading"><label for="cq-interval-start-date"></label><button type="button" data-date-field="intervalStart"></button></div><input id="cq-interval-start-date" name="intervalStart" type="text" placeholder="YYYY-MM-DD" autocomplete="off" inputmode="numeric" required><input name="intervalStartTime" type="text" placeholder="HH:mm:ss" autocomplete="off" inputmode="numeric" required></div>
+          <div class="cq-interval-endpoint"><div class="cq-interval-heading"><label for="cq-interval-end-date"></label><button type="button" data-date-field="intervalEnd"></button></div><input id="cq-interval-end-date" name="intervalEnd" type="text" placeholder="YYYY-MM-DD" autocomplete="off" inputmode="numeric" required><input name="intervalEndTime" type="text" placeholder="HH:mm:ss" autocomplete="off" inputmode="numeric" required></div>
+          <div class="cq-interval-actions"><output></output><button type="submit"></button></div>
+        </div>
+      </form>
       <div class="cq-local-result" role="region" aria-busy="false"></div><p class="cq-local-status" role="status"></p>
       <footer class="cq-local-foot"><span class="cq-local-result-stamp"></span><button type="button" class="cq-local-version"></button></footer>
       <section class="cq-reference-pane" hidden><div class="cq-reference-links"></div><p class="cq-local-reference-status" role="status"></p><details class="cq-local-reference"><summary></summary><p></p></details></section>`;
@@ -2210,7 +2260,7 @@
     referenceText("span","","token",weeklyHeading);
     const baselineTable=referenceText("dl","cq-local-baselines","",weeklyReference);
     const links=panel.querySelector(".cq-reference-links"), planRow=referenceText("label","",words("参考套餐","Reference tier"),links);
-    planRow.hidden=true;
+    planRow.hidden=globalThis.__codexQuotaOfficialPayload?.planName!=="pro";
     const planChoice=referenceText("select","cq-local-reference-plan","",planRow);
     planChoice.setAttribute("aria-label",words("Pro 参考套餐", "Pro reference tier"));
     for(const [value,label] of [["",words("选择 Pro 套餐", "Choose Pro tier")],["pro100","Pro $100"],["pro200-current",words("Pro $200 · 现行","Pro $200 · Current")],["pro200","Pro $200 · 20x"],["pro500","Pro $500"]]) {
@@ -2226,7 +2276,7 @@
     referenceText("section","cq-local-reference-section cq-local-api-reference","");
     for (const [className,label,status,url] of [
       ["cq-modeldial-link","ModelDial","","https://modeldial.com/subscriptions?period=week&view=insights"],
-      ["",words("OpenAI 价格","OpenAI pricing"),"2026.11.19","https://developers.openai.com/api/docs/pricing"],
+      ["",words("OpenAI 价格","OpenAI pricing"),localApiPriceCheckedAt.replaceAll("-","."),"https://developers.openai.com/api/docs/pricing"],
     ]) {
       const link=referenceText("a",className,"",links);link.href=url;link.target="_blank";link.rel="noopener noreferrer";
       referenceText("span","",label,link);referenceText("span","",status,link);
@@ -2244,14 +2294,16 @@
     panel.cqSetIntervalEditor=open=>{
       const restoreFocus=!open && form.contains(document.activeElement);
       form.hidden=!open;
+      panel.querySelector(".cq-local-result").hidden=open;
+      panel.querySelector(".cq-local-status").hidden=open;
+      panel.querySelector(".cq-local-estimate-tag").hidden=open;
+      panel.querySelector(".cq-local-result-stamp").hidden=open;
       custom.setAttribute("aria-expanded",String(open));
       panel.querySelector(".cq-range-dates")?.setAttribute("aria-expanded",String(open));
-      if(restoreFocus)custom.focus({preventScroll:true});
-    };
-    panel.cqSelectPeriod=period=>{
-      panel.cqPeriod=period;
-      for(const button of periods)button.setAttribute("aria-pressed",String(button.dataset.period===period));
+      for (const button of periods) button.setAttribute("aria-pressed",String(button.dataset.period===(open ? "custom" : panel.cqPeriod)));
       syncLocalPeriod(panel);
+      syncLocalRefresh(panel);
+      if(restoreFocus)custom.focus({preventScroll:true});
     };
     const choose = (period, range = panel.cqAppliedInterval) => {
       panel.cqCloseCalendar?.(false);
@@ -2264,23 +2316,18 @@
         if(open)form.elements.intervalStart.focus({preventScroll:true});
         return;
       }
-      panel.cqSelectPeriod(period);
+      panel.cqPeriod=period;
       requestLocalUsage(panel,()=>panel.cqSetIntervalEditor(false));
     };
     panel.cqEditInterval=range=>choose("custom",range);
     for(const button of periods) {
-      button.textContent={hour:words("10分钟","10 min"),today:words("今日","Today"),week:words("本周","Week"),custom:words("自选","Custom")}[button.dataset.period];
+      button.textContent={hour:words("10分","10 min"),today:words("今日","Today"),week:words("本周","Week"),custom:words("自选","Custom")}[button.dataset.period];
       if(button.dataset.period==="week")button.title=words("从本地周一开始","Starts Monday in local time");
       button.onclick=()=>choose(button.dataset.period);
     }
     installLocalDetails(panel);
     popup.append(panel);syncReleaseUI();
     installIntervalControls(panel);
-    const endpoints=form.querySelector(".cq-interval-endpoints");
-    endpoints.before(form.querySelector(".cq-interval-presets"));endpoints.append(form.querySelector(".cq-interval-actions"));
-    const fine=document.createElement("details");fine.className="cq-interval-fine";
-    const summary=document.createElement("summary");summary.textContent=words("精细调整","Fine adjustment");summary.append(toolIcon("back","cq-local-detail-arrow"));fine.append(summary);
-    const fineBody=document.createElement("div");fineBody.className="cq-interval-fine-sliders";fineBody.append(...form.querySelectorAll('[type="range"]'));fine.append(fineBody);endpoints.after(fine);
     installLocalCalendar(panel);
     choose("today");
     return panel;
@@ -2452,28 +2499,6 @@
       #cq-local-usage .cq-calendar-footer { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--cq-border); }
       #cq-local-usage .cq-calendar-footer button { color: var(--cq-muted); padding: 2px 4px; }
       @media (forced-colors: active) { #cq-local-usage .cq-local-calendar { background: Canvas; color: CanvasText; border-color: CanvasText; } #cq-local-usage .cq-calendar-grid button[aria-selected=true] { forced-color-adjust: none; background: Highlight; color: HighlightText; } }
-      #cq-local-usage .cq-interval-controls { position: relative; margin: 8px 16px 0 8px; }
-      #cq-local-usage .cq-interval-endpoints { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 8px; }
-      #cq-local-usage .cq-interval-endpoint { min-width: 0; }
-      #cq-local-usage .cq-interval-heading { display: flex; align-items: center; justify-content: space-between; min-height: 24px; color: var(--cq-muted); font-size: 11px; }
-      #cq-local-usage .cq-interval-heading button { width: 24px; height: 24px; padding: 4px; color: var(--cq-muted); }
-      #cq-local-usage .cq-interval-controls [type=text] { padding: 4px; margin-top: 4px; font-variant-numeric: tabular-nums; }
-      #cq-local-usage .cq-interval-controls [name$=Time] { font-size: 12px; font-weight: 500; }
-      #cq-local-usage .cq-interval-controls [type=range] { appearance: none; width: 100%; height: 24px; margin: 4px 0 0; padding: 0; border: 0; opacity: 1; background: transparent; cursor: ew-resize; }
-      #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-runnable-track { height: 2px; border-radius: 99px; background: var(--cq-track); }
-      #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-thumb { appearance: none; width: 16px; height: 16px; margin-top: -7px; border: 2px solid var(--cq-solid); border-radius: 99px; background: var(--cq-ink); box-shadow: 0 1px 3px #0003; }
-      #cq-local-usage .cq-interval-controls [type=range]:focus-visible { outline: 0; }
-      #cq-local-usage .cq-interval-controls [type=range]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
-      #cq-local-usage .cq-interval-actions { display: flex; gap: 8px; align-items: center; margin-top: 8px; font-size: 11px; line-height: 20px; color: var(--cq-muted); }
-      #cq-local-usage .cq-interval-presets { position: relative; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); margin-top: 8px; padding: 3px; border-radius: 7px; background: color-mix(in srgb,var(--cq-ink) 4%,transparent); }
-      #cq-local-usage .cq-interval-presets button { position: relative; min-width: 0; padding: 4px 0; border-radius: 4px; font-size: 11px; line-height: 16px; white-space: nowrap; color: var(--cq-muted); }
-      #cq-local-usage .cq-interval-presets button[aria-pressed=true] { color: var(--cq-ink); font-weight: 600; background: transparent; }
-      #cq-local-usage .cq-interval-preset-marker { position: absolute; left: 0; top: 3px; bottom: 3px; border-radius: 4px; background: var(--cq-solid); box-shadow: 0 1px 3px #0001; pointer-events: none; }
-      #cq-local-usage .cq-interval-actions output { margin-right: auto; font-variant-numeric: tabular-nums; }
-      #cq-local-usage .cq-calendar-presets { width:100%; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:6px; font:inherit; }
-      #cq-local-usage .cq-interval-actions button { min-width: 72px; background: var(--cq-ink); color: var(--cq-solid); }
-      #cq-local-usage .cq-interval-actions button:hover { background: color-mix(in srgb,var(--cq-ink) 88%,var(--cq-solid)); }
-      @media (forced-colors: active) { #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-runnable-track { background: GrayText; forced-color-adjust: none; } #cq-local-usage .cq-interval-controls [type=range]::-webkit-slider-thumb { background: Highlight; border-color: Canvas; box-shadow: none; forced-color-adjust: none; } #cq-local-usage .cq-interval-preset-marker { background: Highlight; box-shadow: none; forced-color-adjust: none; } #cq-local-usage .cq-interval-presets button[aria-pressed=true] { color: HighlightText; forced-color-adjust: none; } }
       #cq-local-usage .cq-local-recent { padding-top: 16px; }
       #cq-local-usage .cq-local-recent-plan { margin-bottom: 8px; background: var(--cq-hover); }
       #cq-local-usage .cq-local-recent-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); column-gap: 16px; align-items: baseline; padding: 8px 0; font-variant-numeric: tabular-nums; }
@@ -2543,8 +2568,6 @@
       #cq-local-usage .cq-local-day-values strong { display: block; font-size: clamp(12px,8cqi,16px); line-height: 20px; font-weight: 600; overflow-wrap: anywhere; }
       #cq-local-usage .cq-local-day-values > div > span { display: block; font-size: 10px; line-height: 16px; color: var(--cq-muted); margin-top: 2px; }
       #cq-local-usage .cq-local-day-note { margin: 6px 0 0; color: var(--cq-muted); font-size: 10px; line-height: 16px; }
-      #cq-local-usage .cq-local-chart-scale { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px; font-size: 11px; line-height: 16px; color: var(--cq-muted); }
-      #cq-local-usage .cq-local-chart-scale[data-single] { justify-content: flex-end; }
       #cq-local-usage .cq-local-chart-plot { position: relative; isolation: isolate; display: grid; gap: 0; height: 110px; margin-top: 4px; background: repeating-linear-gradient(to top,transparent 0,transparent 29px,var(--cq-border) 29px,var(--cq-border) 30px); background-size: 100% 90px; background-repeat: no-repeat; }
       #cq-local-usage .cq-local-day-selection { position: absolute; top: 0; left: 0; height: 90px; border-radius: 4px; background: color-mix(in srgb,var(--cq-ink) 6%,transparent); pointer-events: none; z-index: -1; }
       #cq-local-usage .cq-local-day { position: relative; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; width: 100%; height: 110px; padding: 0 2px; border-radius: 4px; }
@@ -2614,21 +2637,18 @@
       #cq-settings :is(button,a):active { background: var(--cq-hover); color: var(--cq-ink); }
       #cq-settings .cq-settings-feedback { margin: 8px 16px 0 8px; color: var(--cq-muted); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
       #cq-settings .cq-settings-feedback:empty { display: none; }
-      #cq-settings .cq-options { padding: 0 16px 0 8px; }
-      #cq-settings .cq-option-group + .cq-option-group { margin-top: 8px; border-top: 1px solid var(--cq-border); padding-top: 16px; }
       #cq-settings h3 { margin: 0 0 8px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--cq-muted); }
       #cq-settings .cq-setting-row { display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; min-height: 32px; padding: 8px 0; gap: 8px; font-size: 12px; line-height: 16px; cursor: pointer; }
-      #cq-settings .cq-threshold-row { color: var(--cq-muted); font-size: 11px; }
       #cq-settings :is(input,select) { min-width: 0; accent-color: var(--cq-ink); }
       #cq-settings .cq-threshold-field { position: relative; display: flex; align-items: center; flex: none; width: 72px; }
       #cq-settings .cq-threshold-field > span { position: absolute; right: 8px; pointer-events: none; font-size: 11px; }
       #cq-settings input:not([type=checkbox]) { width: 100%; height: 24px; padding: 0 20px 0 8px; border: 1px solid var(--cq-border); border-radius: 4px; background: color-mix(in srgb, var(--cq-ink) 3%, transparent); color: var(--cq-ink); font-size: 11px; font-variant-numeric: tabular-nums; }
-      #cq-settings .cq-switch { position: relative; display: inline-flex; flex: none; width: 28px; height: 16px; }
+      #cq-settings .cq-switch { position: relative; display: inline-flex; flex: none; width: 32px; height: 18px; }
       #cq-settings .cq-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
-      #cq-settings .cq-switch-track { width: 28px; height: 16px; border-radius: 99px; background: #cfc9ba; pointer-events: none; transition: background 130ms ease; }
-      #cq-settings .cq-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 99px; background: #fdfcf8; box-shadow: 0 1px 2px #20252240; transition: transform 130ms ease; }
-      #cq-settings .cq-switch input:checked + .cq-switch-track { background: var(--cq-fill); }
-      #cq-settings .cq-switch input:checked + .cq-switch-track::after { transform: translateX(12px); }
+      #cq-settings .cq-switch-track { width:100%; height:100%; border-radius:99px; background:var(--cq-s7); pointer-events:none; transition:background 130ms ease; }
+      #cq-settings .cq-switch-track::after { content:""; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:99px; background:var(--cq-solid); box-shadow:0 1px 2px #0003; transition:transform 130ms ease; }
+      #cq-settings .cq-switch input:checked + .cq-switch-track { background:var(--cq-ink); }
+      #cq-settings .cq-switch input:checked + .cq-switch-track::after { transform:translateX(14px); }
       #cq-settings .cq-switch input:focus-visible + .cq-switch-track { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
       #cq-local-usage .cq-local-recent { padding-top:0; }
       #cq-local-usage .cq-local-recent-row { column-gap:12px; padding:4px 0 12px; }
@@ -2644,8 +2664,6 @@
       #cq-local-usage .cq-choose-reference { padding:0; min-height:20px; font-size:10px; color:var(--cq-muted); text-decoration:underline; text-underline-offset:3px; }
       #cq-local-usage .cq-local-usage-group { padding:0 0 12px; margin:0; background:transparent; }
       #cq-local-usage .cq-local-daily { margin:0 0 12px; }
-      #cq-local-usage .cq-interval-fine-sliders { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-      #cq-local-usage .cq-interval-controls > .cq-interval-presets { margin:0 0 12px; }
       #cq-local-usage .cq-local-usage-details, #cq-local-usage .cq-local-models { border-top:1px solid var(--cq-border); }
       #cq-settings .cq-local-reference { margin:12px 16px 0 8px; }
       #cq-settings .cq-local-reference summary { display:flex; align-items:center; gap:8px; min-height:36px; list-style:none; cursor:pointer; font-size:12px; color:var(--cq-ink); }
@@ -2660,19 +2678,20 @@
       @media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } }
       #cq-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--default-font-family, sans-serif); margin: 8px 16px 0 8px; user-select: text; }
       #cq-settings pre:empty { display: none; }
-      #codex-quota-popover {
+      :is(#codex-quota-popover,#cq-conversation-total) {
         --cq-s1:#fdfdfc; --cq-s2:#f9f9f8; --cq-s3:#f1f0ef; --cq-s4:#e9e8e6; --cq-s5:#e2e1de; --cq-s6:#dad9d6;
         --cq-s7:#cfceca; --cq-s8:#bcbbb5; --cq-s9:#8d8d86; --cq-s10:#82827c; --cq-s11:#63635e; --cq-s12:#21201c;
         --cq-solid:var(--color-surface-elevated-secondary,var(--cq-s2)); --cq-ink:var(--cq-s12); --cq-muted:var(--cq-s11); --cq-border:var(--cq-s7); --cq-hover:var(--cq-s4); --cq-track:var(--cq-s3);
         --cq-warning:#ce2c31; --cq-warning-bg:#feebec; --cq-warning-border:#f4a9aa; --cq-fill:var(--cq-s12);
-        --cq-pane-height:calc(var(--cq-available-height,calc(100dvh - 24px)) - 2px);
         --cq-selection:var(--cq-s1);
-        --cq-switch-on:#34c759;
+      }
+      #codex-quota-popover {
+        --cq-pane-height:calc(var(--cq-available-height,calc(100dvh - 24px)) - 2px);
         padding:0; border:1px solid transparent; border-radius:22px; background:var(--cq-solid); backdrop-filter:none; overflow:hidden;
         box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040;
       }
-      #codex-quota-popover[data-cq-dark] {
-        --cq-switch-on:#30d158; --cq-selection:var(--cq-s5);
+      :is(#codex-quota-popover,#cq-conversation-total)[data-cq-dark] {
+        --cq-selection:var(--cq-s5);
         --cq-s1:#111110; --cq-s2:#191918; --cq-s3:#222221; --cq-s4:#2a2a28; --cq-s5:#31312e; --cq-s6:#3b3a37;
         --cq-s7:#494844; --cq-s8:#62605b; --cq-s9:#6f6d66; --cq-s10:#7c7b74; --cq-s11:#b5b3ad; --cq-s12:#eeeeec;
         --cq-warning:#ff9592; --cq-warning-bg:#3b1219; --cq-warning-border:#8c333a;
@@ -2693,7 +2712,6 @@
       #cq-local-usage button { min-height:23px; font-size:10.5px; }
       #cq-local-usage button:active { background:var(--cq-s5); }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets), #cq-settings .cq-settings-tabs { --cq-period-count:4; --cq-segment-inset:2px; position:relative; display:grid; grid-template-columns:repeat(var(--cq-period-count),minmax(0,1fr)); flex:none; margin:8px var(--cq-grid-margin) 0; padding:var(--cq-segment-inset); border-radius:9px; background:var(--cq-track); }
-      #cq-settings .cq-settings-tabs { --cq-period-count:5; }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button, #cq-settings .cq-settings-tabs button { position:relative; z-index:1; height:24px; min-height:24px; min-width:0; padding:0 2px; border-radius:7px; color:var(--cq-ink); font-size:11px; font-weight:500; line-height:1; background:transparent; }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings .cq-settings-tabs button[aria-pressed=true] { font-weight:600; background:transparent; box-shadow:none; }
       #cq-local-usage [data-period=custom] { gap:2px; padding-inline:2px; }
@@ -2701,11 +2719,15 @@
       :is(#cq-local-usage,#cq-settings) { display:flex; flex-direction:column; max-height:var(--cq-pane-height); min-height:0; padding:12px 0; }
       #cq-local-usage > :is(header,.cq-local-periods,.cq-local-foot) { flex:none; }
       #cq-local-usage .cq-local-body, #cq-settings .cq-settings-body { position:relative; min-height:0; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:var(--cq-border) transparent; }
+      #cq-local-usage .cq-local-body { container:cq-usage-body / inline-size; }
       #cq-local-usage .cq-local-result { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); column-gap:var(--cq-grid-gutter); padding:0 var(--cq-grid-margin); }
       #cq-local-usage .cq-local-result > * { grid-column:1/-1; min-width:0; }
+      #cq-local-usage[data-cq-range-pending] :is(.cq-local-result,.cq-local-result-stamp) { display:none; }
+      #cq-local-usage .cq-local-refresh:disabled { opacity:.45; background:transparent; cursor:default; }
       #cq-local-usage .cq-local-recent { padding:16px 0 0; }
       #cq-local-usage .cq-local-interval-range { display:flex; align-items:center; gap:8px; margin:0; font-size:11px; line-height:15px; }
-      #cq-local-usage .cq-range-dates { min-width:0; min-height:16px; padding:0 2px; margin-left:-2px; color:var(--cq-muted); font:inherit; text-align:left; overflow-wrap:anywhere; }
+      #cq-local-usage .cq-range-dates { display:inline-flex; align-items:center; gap:4px; min-width:0; min-height:20px; padding:0 2px; margin-left:-2px; color:var(--cq-muted); font:inherit; text-align:left; overflow-wrap:anywhere; }
+      #cq-local-usage .cq-range-dates svg { flex:none; width:11px; height:11px; }
       #cq-local-usage .cq-range-loading { white-space:nowrap; }
       #cq-local-usage :is(.cq-range-spinner,.cq-range-loading) { display:none; }
       #cq-local-usage .cq-range-spinner { width:9px; height:9px; flex:none; margin-left:auto; border:1.4px solid var(--cq-muted); border-top-color:transparent; border-radius:50%; }
@@ -2713,12 +2735,14 @@
       #cq-local-usage .cq-local-recent-row, #cq-local-usage .cq-local-recent-row > div { display:block; padding:0; text-align:left; }
       #cq-local-usage .cq-local-recent-row .cq-local-primary-estimate { display:block; max-width:100%; margin:2px 0 0; text-align:left; font-size:26px; font-weight:700; line-height:1.1; letter-spacing:-.022em; white-space:normal; overflow-wrap:anywhere; }
       #cq-local-usage .cq-local-primary-estimate > span { white-space:nowrap; }
+      #cq-local-usage .cq-local-approx { color:var(--cq-muted); font-size:.75em; font-weight:500; }
       #cq-local-usage .cq-local-recent-row .cq-local-primary-estimate[data-unavailable] { font-size:16px; font-weight:600; color:var(--cq-muted); }
       #cq-local-usage .cq-local-recent-local small, #cq-local-usage .cq-choose-reference { margin:3px 0 0; padding:0; font-size:10.5px; line-height:15px; }
+      #cq-local-usage .cq-choose-reference { display:inline-flex; align-items:center; gap:3px; text-decoration:underline; text-underline-offset:2px; }
       #cq-local-usage .cq-local-recent-row .cq-local-recent-account { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; margin:6px 0 0; color:var(--cq-muted); line-height:16px; text-align:left; }
       #cq-local-usage .cq-local-recent-account .cq-local-metric-label { display:inline; margin:0; font:inherit; }
       #cq-local-usage .cq-local-recent-row .cq-local-recent-account strong { margin:0; font:inherit; letter-spacing:0; text-align:right; }
-      #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:var(--cq-ink); font-weight:600; }
+      #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:color-mix(in srgb,var(--cq-chart-cache) 62%,var(--cq-ink)); font-weight:600; }
       #cq-local-usage .cq-account-unit { margin-left:4px; color:inherit; font-size:inherit; }
       #cq-local-usage .cq-local-recent-row .cq-account-sampling > summary { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:4px; cursor:pointer; text-align:left; }
       #cq-local-usage .cq-account-sampling > summary::-webkit-details-marker { display:none; }
@@ -2726,36 +2750,40 @@
       #cq-local-usage .cq-account-sampling strong[data-cq-measured] { white-space:nowrap; text-align:right; }
       #cq-local-usage .cq-account-coverage { display:grid; gap:2px; padding:6px 0 4px; color:var(--cq-muted); text-align:left; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; }
       #cq-local-usage .cq-official-usage-link { color:var(--cq-ink); text-decoration:underline; text-underline-offset:2px; }
-      #cq-local-usage .cq-local-credit-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; margin-top:4px; color:var(--cq-muted); font-variant-numeric:tabular-nums; }
+      #cq-local-usage .cq-local-credits { display:grid; gap:4px; margin:8px 0; padding:6px 8px; border-radius:8px; background:var(--cq-track); }
+      #cq-local-usage .cq-local-credit-row { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:8px; color:var(--cq-muted); font-variant-numeric:tabular-nums; }
       #cq-local-usage .cq-local-credit-row > :last-child { text-align:right; }
       #cq-local-usage .cq-local-credit-row strong { color:var(--cq-ink); font-weight:600; }
-      #cq-local-usage .cq-account-unit { margin-left:4px; color:inherit; font-size:inherit; }
       #cq-local-usage .cq-local-log-quota { display:flex; flex-wrap:wrap; gap:0 4px; margin-top:8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
       #cq-local-usage .cq-local-log-quota :is(strong,.cq-local-metric-label) { margin:0; font:inherit; }
       #cq-local-usage .cq-local-log-quota .cq-log-context { display:contents; }
       #cq-local-usage .cq-log-context > span::before { content:" · "; }
       #cq-local-usage .cq-local-result > .cq-local-usage-details { margin:0; border:0; }
-      #cq-local-usage .cq-local-highlights { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 4px; margin:2px 0 0; padding:0; border:0; color:var(--cq-muted); font-size:11px; line-height:15px; }
-      #cq-local-usage .cq-local-highlights > div { min-width:0; }
-      #cq-local-usage .cq-local-highlights > :not(:first-child)::before { content:"·"; margin-right:4px; }
+      #cq-local-usage .cq-local-highlights { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:baseline; gap:6px; margin:2px -4px 0; padding:3px 4px; border:0; border-radius:6px; color:var(--cq-muted); font-size:11px; line-height:15px; }
+      #cq-local-usage .cq-local-highlight-metrics { display:flex; flex-wrap:wrap; gap:0 4px; min-width:0; }
+      #cq-local-usage .cq-local-cost::before { content:"·"; margin-right:4px; }
+      #cq-local-usage .cq-local-details-action { display:inline-flex; align-items:center; gap:2px; font-size:10.5px; }
+      #cq-local-usage .cq-local-details-action svg { width:10px; height:10px; }
       #cq-local-usage .cq-local-highlights .cq-local-metric-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
       #cq-local-usage .cq-local-highlights :is(strong,.cq-local-value-unit,.cq-local-value-number) { display:inline; margin:0; color:inherit; font:inherit; }
       #cq-local-usage .cq-local-highlights .cq-local-price-part { display:inline; }
-      #cq-local-usage .cq-local-highlights:hover { text-decoration:underline dotted; text-underline-offset:2px; }
+      #cq-local-usage .cq-local-highlights:hover { background:var(--cq-hover); }
       #cq-local-usage .cq-local-highlights:focus-visible { outline-offset:0; border-radius:4px; }
       #cq-local-usage .cq-local-usage-details > .cq-local-detail-body { padding-top:8px; }
-      #cq-conversation-trigger { anchor-name:--cq-conversation; -webkit-app-region:no-drag; flex:0 1 auto; min-width:0; max-width:30vw; min-height:24px; margin-inline-start:4px; border:0; border-radius:6px; padding:0 6px; background:transparent; color:var(--color-text-secondary, CanvasText); font:inherit; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+      #cq-conversation-trigger { anchor-name:--cq-conversation; -webkit-app-region:no-drag; display:inline-flex; align-items:center; gap:4px; flex:0 1 auto; min-width:0; max-width:30vw; min-height:24px; margin-inline-start:4px; border:0; border-radius:6px; padding:0 6px; background:transparent; color:var(--color-text-secondary, CanvasText); font:inherit; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; cursor:pointer; }
+      #cq-conversation-trigger svg { flex:none; width:11px; height:11px; }
+      #cq-conversation-trigger span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       #cq-conversation-trigger:hover, #cq-conversation-trigger[aria-expanded="true"] { background:var(--color-background-primary-ghost-hover, ButtonFace); }
       #cq-conversation-trigger:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
-      #cq-conversation-total { position:fixed; position-anchor:--cq-conversation; inset:auto; top:anchor(bottom); left:clamp(12px,anchor(left),max(12px,calc(100% - 240px))); box-sizing:border-box; width:min(228px,calc(100vw - 24px)); margin:6px 0 0; padding:12px; border:1px solid var(--color-border, ButtonBorder); border-radius:12px; background:var(--color-surface-elevated-secondary, Canvas); color:var(--color-text, CanvasText); box-shadow:var(--shadow-dropdown-overlay, 0 6px 18px #0002); font:inherit; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+      #cq-conversation-total { --cq-conversation-width:240px; position:fixed; position-anchor:--cq-conversation; inset:auto; top:anchor(bottom); left:clamp(12px,anchor(left),calc(100% - var(--cq-conversation-width) - 12px)); box-sizing:border-box; width:min(var(--cq-conversation-width),calc(100vw - 24px)); margin:6px 0 0; padding:12px; border:1px solid var(--cq-border); border-radius:16px; background:var(--cq-solid); color:var(--cq-ink); box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040; font:11px/16px var(--default-font-family,"Segoe UI Variable","Segoe UI",sans-serif); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
       #cq-conversation-total dl, #cq-conversation-total dd { margin:0; }
       #cq-conversation-total dl > div { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:baseline; }
       #cq-conversation-total dl > div + div { margin-top:4px; }
-      #cq-conversation-total dt, #cq-conversation-total p { color:var(--color-text-secondary, CanvasText); }
+      #cq-conversation-total dt, #cq-conversation-total p { color:var(--cq-muted); }
       #cq-conversation-total dd { text-align:right; }
-      #cq-conversation-total .cq-conversation-estimate { display:block; margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid var(--color-border, ButtonBorder); }
-      #cq-conversation-total .cq-conversation-estimate dd { margin-top:2px; font-size:18px; line-height:24px; font-weight:600; text-align:left; }
-      #cq-conversation-total p { margin:6px 0 0; }
+      #cq-conversation-total .cq-conversation-estimate dd { font-size:14px; font-weight:700; }
+      #cq-conversation-total p { margin:6px 0 0; font-size:10.5px; }
+      #cq-conversation-total dl + p { padding-top:6px; border-top:1px solid var(--cq-s6); }
       #cq-local-usage .cq-local-mix { margin-top:12px; }
       #cq-local-usage .cq-local-mix .cq-local-composition-track { height:8px; margin:0; border-radius:99px; }
       #cq-local-usage .cq-local-mix .cq-local-composition-values { display:flex; flex-wrap:wrap; gap:2px 8px; margin:6px 0 0; }
@@ -2764,13 +2792,13 @@
       #cq-local-usage .cq-local-mix .cq-local-composition-values dt { gap:4px; }
       #cq-local-usage .cq-local-mix .cq-local-composition-values dt::before { border-radius:50%; }
       #cq-local-usage .cq-local-daily { margin:12px 0 0; padding:0; border:0; border-radius:0; background:transparent; }
-      #cq-local-usage .cq-local-chart-heading { justify-content:flex-start; gap:6px; margin-bottom:7px; min-height:15px; font-size:10.5px; line-height:15px; color:var(--cq-muted); }
-      #cq-local-usage .cq-local-chart-nav { order:3; gap:0; }
-      #cq-local-usage .cq-local-chart-nav button { width:18px; min-height:18px; height:18px; padding:3px; }
-      #cq-local-usage .cq-local-chart-legend { margin:0 0 0 auto; gap:8px; font-size:9.5px; line-height:14px; color:var(--cq-muted); }
+      #cq-local-usage .cq-local-chart-heading { justify-content:flex-start; flex-wrap:wrap; gap:4px 8px; margin-bottom:7px; min-height:15px; font-size:10.5px; line-height:15px; color:var(--cq-muted); }
+      #cq-local-usage .cq-local-chart-nav { flex:1 0 100%; align-items:center; justify-content:flex-end; gap:4px; }
+      #cq-local-usage .cq-local-chart-nav button { width:22px; min-height:22px; height:22px; padding:4px; }
+      #cq-local-usage .cq-local-chart-legend { margin:0; gap:8px; font-size:9.5px; line-height:14px; color:var(--cq-muted); }
       #cq-local-usage .cq-local-chart-legend span { gap:3px; }
       #cq-local-usage .cq-local-chart-legend span::before { width:6px; height:6px; border-radius:1px; transform:translateY(.5px); box-shadow:0 0 0 1px color-mix(in srgb,var(--cq-ink) 14%,transparent); }
-      #cq-local-usage .cq-local-chart-scale { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+      #cq-local-usage .cq-local-chart-scale { margin-inline-start:auto; font-size:10px; font-variant-numeric:tabular-nums; white-space:nowrap; }
       #cq-local-usage .cq-local-chart-plot { height:64px; margin:0; background:none; }
       #cq-local-usage .cq-local-day { height:64px; min-height:64px; padding:0 4px; border-radius:4px; }
       #cq-local-usage .cq-local-day-rail { height:46px; }
@@ -2785,6 +2813,7 @@
       #cq-local-usage .cq-local-day[data-future] .cq-local-day-rail::after { opacity:.45; }
       #cq-local-usage .cq-local-day[data-future] .cq-local-day-label { color:var(--cq-s10); }
       #cq-local-usage .cq-local-day-detail { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px; min-height:16px; margin:8px 0 0; padding:0; font-size:11px; line-height:16px; color:var(--cq-muted); }
+      #cq-local-usage .cq-local-day-models { flex:1 0 100%; min-width:0; }
       #cq-local-usage .cq-local-day-date { flex:none; font:inherit; }
       #cq-local-usage .cq-local-day-values { display:flex; flex-wrap:wrap; min-width:0; gap:0 4px; }
       #cq-local-usage .cq-local-day-values > div + div::before { content:"·"; order:-2; }
@@ -2816,7 +2845,7 @@
       #cq-local-usage .cq-local-model-value { font-size:10.5px; }
       #cq-local-usage .cq-local-model-track i { opacity:1; }
       #cq-local-usage .cq-local-foot { display:flex; align-items:baseline; justify-content:space-between; margin:8px var(--cq-grid-margin) 0; padding:6px 0 0; border-top:1px solid var(--cq-s6); font-size:10.5px; line-height:15px; color:var(--cq-muted); }
-      #cq-local-usage .cq-local-foot button { min-height:16px; padding:0; font:inherit; color:inherit; }
+      #cq-local-usage .cq-local-foot button { min-height:16px; margin-inline-start:auto; padding:0; font:inherit; color:inherit; }
       #cq-local-usage .cq-local-status:not([data-cq-quiet]):not(:empty) { max-height:none; margin:0; padding:var(--cq-space-tight) var(--cq-grid-margin); border-top:1px solid var(--cq-s6); font-size:10.5px; }
       #cq-local-usage .cq-local-status[data-cq-warning]:not([data-cq-quiet]) { border-color:var(--cq-warning-border); background:var(--cq-warning-bg); }
       #cq-local-usage .cq-local-placeholder { padding:var(--cq-space-item) 0; font-size:10.5px; line-height:15px; }
@@ -2826,27 +2855,36 @@
       #cq-local-usage .cq-local-skeleton :is(.cq-local-metric-label,strong,i) { display:block; width:52%; height:12px; margin:0; background:var(--cq-s4); border-radius:4px; color:transparent; }
       #cq-local-usage .cq-local-skeleton .cq-local-recent-local strong { width:72%; height:29px; margin:4px 0; }
       #cq-local-usage .cq-local-skeleton .cq-local-recent-account strong { width:48px; }
-      #cq-local-usage .cq-local-skeleton .cq-local-credit-row strong { width:42px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-meta { width:68%; margin-top:6px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-mix { width:100%; margin-top:12px; }
       #cq-local-usage .cq-local-skeleton .cq-local-skeleton-chart { width:100%; height:96px; margin-top:12px; }
       #cq-local-usage .cq-interval-controls { margin:12px var(--cq-grid-margin) 0; padding:0; background:transparent; border:0; }
-      #cq-local-usage .cq-interval-endpoints { grid-template-columns:auto minmax(0,1.5fr) minmax(0,1fr) 28px; gap:0 4px; margin-top:8px; border-radius:10px; background:var(--cq-track); }
+      #cq-local-usage .cq-interval-endpoints { display:grid; grid-template-columns:auto minmax(0,1.5fr) minmax(0,1fr) 28px; gap:0 4px; margin-top:8px; border-radius:10px; background:var(--cq-track); }
       #cq-local-usage .cq-interval-endpoints > * { grid-column:1/-1; }
-      #cq-local-usage .cq-interval-endpoint { display:grid; grid-template-columns:subgrid; align-items:center; min-height:32px; padding:0 8px; }
+      #cq-local-usage .cq-interval-endpoint { display:grid; grid-template-columns:subgrid; align-items:center; min-width:0; min-height:32px; padding:0 8px; }
       #cq-local-usage .cq-interval-endpoint + .cq-interval-endpoint { border-top:1px solid var(--cq-s6); }
       #cq-local-usage .cq-interval-heading { display:contents; }
       #cq-local-usage .cq-interval-heading label { grid-column:1; grid-row:1; font-size:11px; }
       #cq-local-usage .cq-interval-heading button { grid-column:4; grid-row:1; width:28px; height:28px; padding:4px; color:var(--cq-muted); }
       #cq-local-usage .cq-interval-endpoint > input:not([name$=Time]) { grid-column:2; grid-row:1; }
       #cq-local-usage .cq-interval-endpoint > input[name$=Time] { grid-column:3; grid-row:1; }
-      #cq-local-usage .cq-interval-controls input[type=text] { height:28px; border:0; padding:0; background:transparent; color:var(--cq-muted); font-size:11.5px; text-align:right; }
+      #cq-local-usage .cq-interval-controls input[type=text] { height:28px; border:0; padding:0 2px; background:transparent; color:var(--cq-ink); font-size:11.5px; text-align:right; font-variant-numeric:tabular-nums; }
+      @container cq-usage-body (width < 230px) {
+        #cq-local-usage .cq-interval-presets button { padding-inline:0; font-size:10.5px; overflow-wrap:anywhere; }
+        #cq-local-usage .cq-interval-endpoints { grid-template-columns:minmax(0,1fr) minmax(0,1fr) 28px; }
+        #cq-local-usage .cq-interval-heading label { grid-column:1/3; }
+        #cq-local-usage .cq-interval-heading button { grid-column:3; }
+        #cq-local-usage .cq-interval-endpoint > input:not([name$=Time]) { grid-column:1; grid-row:2; text-align:left; }
+        #cq-local-usage .cq-interval-endpoint > input[name$=Time] { grid-column:2/4; grid-row:2; }
+      }
       #cq-local-usage .cq-interval-presets { margin:0; }
-      #cq-local-usage .cq-interval-fine > summary { padding:6px 0; font-size:10.5px; }
-      #cq-local-usage .cq-interval-fine .cq-local-detail-body { padding:0; }
-      #cq-local-usage .cq-interval-actions { min-height:32px; margin:0; padding:0 8px; border-top:1px solid var(--cq-s6); font-size:11px; }
-      #cq-local-usage .cq-interval-actions button:hover { background:var(--cq-hover); }
-      #cq-local-usage .cq-interval-actions button { min-width:0; padding:2px; color:var(--cq-ink); background:transparent; font-size:11px; font-weight:600; }
+      #cq-local-usage .cq-interval-presets + .cq-interval-presets { margin-top:4px; }
+      #cq-local-usage .cq-interval-actions { display:flex; align-items:center; gap:4px; min-height:36px; padding:4px 8px; border-top:1px solid var(--cq-s6); color:var(--cq-muted); font-size:11px; }
+      #cq-local-usage .cq-interval-actions output { margin-inline-end:auto; font-variant-numeric:tabular-nums; }
+      #cq-local-usage .cq-interval-actions button { flex:none; min-width:0; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; }
+      #cq-local-usage .cq-interval-actions [type=submit] { background:var(--cq-ink); color:var(--cq-solid); }
+      #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
+      #cq-local-usage .cq-interval-controls[data-cq-dirty] [type=submit]::before { content:""; display:inline-block; width:4px; height:4px; margin-inline-end:4px; border-radius:50%; background:currentColor; vertical-align:middle; }
       #cq-local-usage .cq-local-calendar { position:static; inset:auto; grid-column:1/-1; width:100%; margin-top:var(--cq-space-tight); max-height:none; padding:8px; border-radius:8px; box-shadow:none; }
       #cq-local-usage .cq-calendar-heading button { width:28px; height:28px; }
       #cq-local-usage .cq-calendar-grid button { height:28px; font-size:11.5px; border-radius:4px; }
@@ -2855,9 +2893,12 @@
       #cq-settings form { display:flex; flex-direction:column; min-height:0; }
       #cq-settings .cq-settings-body { padding:12px var(--cq-grid-margin) 0; }
       #cq-quota-retry { margin:0 0 8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
-      #cq-settings .cq-network label { display:grid; gap:4px; margin-bottom:10px; }
-      #cq-settings .cq-network :is(input,select) { width:100%; min-width:0; padding:4px 6px; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
-      #cq-settings .cq-network p { color:var(--cq-muted); font-size:11px; line-height:16px; }
+      #cq-settings .cq-network { margin-top:12px; }
+      #cq-settings .cq-network label:has(input) { display:grid; gap:4px; padding-block:6px; }
+      #cq-settings .cq-network p { margin:0; padding:6px 8px; color:var(--cq-muted); font-size:10.5px; line-height:15px; }
+      #cq-settings .cq-network p:empty { display:none; }
+      #cq-settings .cq-network-actions { display:flex; justify-content:flex-end; padding:4px 8px; }
+      #cq-settings .cq-network-actions button { min-height:24px; padding:2px 9px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); }
       #cq-settings .cq-setting-row :is(select,input[type=number]) { max-width:52%; min-width:0; color:var(--cq-ink); background:var(--cq-solid); border:1px solid var(--cq-border); border-radius:5px; }
       @supports (appearance:base-select) and selector(::picker(select)) {
         #codex-quota-popover select,
@@ -2879,9 +2920,14 @@
         #codex-quota-popover select option:is(:hover,:focus-visible) { background:var(--cq-hover); }
         #codex-quota-popover select option::checkmark { order:1; margin-inline-start:auto; }
       }
-      #cq-settings .cq-budget { padding:0 8px; }
-      #cq-settings .cq-budget > summary { padding:8px 0; cursor:pointer; }
-      #cq-local-usage .cq-local-budget-status { color:var(--cq-warning); font-size:11px; margin:0 0 6px; }
+      #cq-settings .cq-budget > summary { display:flex; align-items:center; gap:6px; min-height:32px; padding:4px 8px; list-style:none; cursor:pointer; }
+      #cq-settings .cq-budget > summary::-webkit-details-marker { display:none; }
+      #cq-settings .cq-budget > summary span:nth-child(2) { margin-inline-start:auto; color:var(--cq-muted); }
+      #cq-settings .cq-budget > summary span:nth-child(2):empty { display:none; }
+      #cq-settings .cq-budget > summary span:not(:empty) + .cq-local-detail-arrow { margin-inline-start:0; }
+      #cq-settings .cq-budget[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
+      #cq-local-usage .cq-local-budget-status { display:flex; align-items:center; gap:5px; margin:0 0 8px; padding:5px 8px; border:1px solid var(--cq-warning-border); border-radius:8px; color:var(--cq-warning); background:var(--cq-warning-bg); font-size:11px; }
+      #cq-local-usage .cq-local-budget-status svg { flex:none; width:13px; height:13px; }
       #cq-settings .cq-reference-pane > .cq-local-reference { margin:8px 0 0; border:0; }
       #cq-settings .cq-local-reference summary { min-height:28px; padding:4px 0; font-size:11px; line-height:16px; }
       #cq-settings .cq-local-reference-section { margin:6px 0 12px; font-size:11px; }
@@ -2889,26 +2935,23 @@
       #cq-settings .cq-reference-links > * { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--cq-ink); text-decoration:none; }
       #cq-settings .cq-reference-links a > span:last-child { color:var(--cq-muted); font-size:11px; text-align:right; }
       #cq-settings .cq-reference-links a[data-cq-warning] > span:last-child, #cq-settings .cq-local-reference-status[data-cq-warning] { color:var(--cq-warning); }
-      #cq-settings .cq-options { padding:0; }
-      #cq-settings :is(.cq-alert-options,.cq-tools,.cq-reference-links) { margin:0; padding:0; border:0; border-radius:10px; background:var(--cq-track); }
+      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card) { margin:0; padding:0; border:0; border-radius:10px; background:var(--cq-track); }
       #cq-settings .cq-tools { display:block; }
       #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *) { min-height:32px; width:100%; padding:0 8px; font-size:11px; line-height:16px; }
       #cq-settings .cq-tools :is(button,a) { text-align:left; }
-      #cq-settings :is(.cq-alert-options,.cq-tools,.cq-reference-links) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
+      #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
+      #cq-settings :is(.cq-setting-subrow,.cq-budget .cq-setting-row) { padding-inline-start:16px; color:var(--cq-muted); }
       #cq-settings :is(.cq-settings-feedback,pre) { margin:8px 2px 0; font-size:11px; }
       #cq-settings .cq-settings-feedback:empty { display:none; }
-      #cq-settings .cq-switch, #cq-settings .cq-switch-track { width:40px; height:24px; }
-      #cq-settings .cq-switch-track { background:var(--cq-s5); }
-      #cq-settings .cq-switch-track::after { width:20px; height:20px; }
-      #cq-settings .cq-switch input:checked + .cq-switch-track { background:var(--cq-switch-on); }
-      #cq-settings .cq-switch input:checked + .cq-switch-track::after { transform:translateX(16px); }
+      #cq-settings pre { margin-inline:0; padding:8px; border-radius:8px; background:var(--cq-track); }
       @media (forced-colors:active) {
-        #codex-quota-popover, #codex-quota-popover[data-cq-dark] { --cq-solid:Canvas; --cq-ink:CanvasText; --cq-muted:CanvasText; --cq-border:ButtonBorder; --cq-hover:ButtonFace; --cq-track:GrayText; --cq-warning:CanvasText; --cq-fill:Highlight; }
+        :is(#codex-quota-popover,#cq-conversation-total), :is(#codex-quota-popover,#cq-conversation-total)[data-cq-dark] { --cq-solid:Canvas; --cq-ink:CanvasText; --cq-muted:CanvasText; --cq-border:ButtonBorder; --cq-hover:ButtonFace; --cq-track:Canvas; --cq-warning:CanvasText; --cq-warning-bg:Canvas; --cq-warning-border:ButtonBorder; --cq-fill:Highlight; }
         #codex-quota-popover { --cq-s3:Canvas; --cq-s4:ButtonFace; --cq-s5:ButtonFace; --cq-s6:ButtonBorder; --cq-s7:ButtonBorder; --cq-s8:ButtonBorder; --cq-s10:GrayText; --cq-s11:CanvasText; --cq-s12:CanvasText; }
         #codex-quota-popover { border-color:ButtonBorder; }
         #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:CanvasText; }
         #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings .cq-settings-tabs i { background:Highlight; }
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings .cq-settings-tabs button[aria-pressed=true] { color:HighlightText; forced-color-adjust:none; }
+        #cq-local-usage .cq-interval-actions [type=submit], #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:Highlight; color:HighlightText; forced-color-adjust:none; }
       }
       #codex-quota-trigger { position: relative; gap: 8px; font-variant-numeric: tabular-nums; --cq-alert-ink: #b42318; --cq-alert-label: #8f453e; --cq-alert-surface: #fbe4e1; --cq-alert-border: #dca29b; }
       #codex-quota-trigger[data-cq-dark] { --cq-alert-ink: #ff958c; --cq-alert-label: #e0aaa4; --cq-alert-surface: #4a2929; --cq-alert-border: #965654; }
@@ -3155,7 +3198,8 @@
   const columnSelector = ".sidebar-navigation";
   const railSelector = 'nav[data-app-navigation-rail="true"]';
   let anchors = null;
-  let profileMenuWidth = 228;
+  const localPopoverMinWidth = 260;
+  let profileMenuWidth = localPopoverMinWidth;
   let quotaShell = null;
   const clipsOverflow = value => /^(hidden|clip|scroll|auto)$/.test(value);
   const visibleRect = (node) => {
@@ -3212,7 +3256,7 @@
     const popup = quotaShell?.popup, trigger = quotaShell?.trigger;
     if (paneMotion || localLayout || !popup?.matches(":popover-open") || !visible(trigger)) { syncInlineAlert(); return; }
     const rect = trigger.getBoundingClientRect();
-    popup.style.width = profileMenuWidth + "px";
+    popup.style.width = Math.max(localPopoverMinWidth,profileMenuWidth) + "px";
     popup.style.maxWidth = "none";
     const cssWidth = parseFloat(getComputedStyle(popup).width);
     // Client rectangles include CSS zoom; fixed-position styles use unscaled CSS units.
@@ -3413,7 +3457,7 @@
     const railStyle = getComputedStyle(anchors.rail);
     const dark = railStyle.colorScheme === "dark" || document.documentElement.classList.contains("dark") ||
       (railStyle.colorScheme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-    for (const node of [document.getElementById("codex-quota-trigger"), document.getElementById("codex-quota-popover"), document.getElementById("cq-local-usage")].filter(Boolean)) {
+    for (const node of [document.getElementById("codex-quota-trigger"), document.getElementById("codex-quota-popover"), document.getElementById("cq-local-usage"), document.getElementById("cq-conversation-total")].filter(Boolean)) {
       node.toggleAttribute("data-cq-dark", dark);
       node.style.colorScheme = dark ? "dark" : "light";
       // Scoped theme variables may live on the shell rather than :root.
@@ -3511,6 +3555,7 @@
         event.stopPropagation();
         const settings = popup.querySelector("#cq-settings");
         if (settings && !settings.hidden && !settings.inert) settings.cqReturn();
+        else if (popup.querySelector('.cq-interval-controls:not([hidden])')) popup.querySelector('[data-period="custom"]').click();
         else { escapeClose = true; popup.hidePopover(); }
       } else if (event.key === "Tab" && popup.matches(":popover-open")) {
         const targets = [...popup.querySelectorAll("button,input,select,textarea,a[href],summary,[tabindex]")]
@@ -3769,7 +3814,9 @@
   const conversationTitleSelector = `${toolbarSelector} .text-conversation-title`;
   const turnKeySelector = '[data-content-search-turn-key]';
   const conversationTrigger = document.createElement("button");
+  const conversationText = document.createElement("span");
   const conversationOutput = document.createElement("div");
+  const maxConversationAnchors = 50;
   const conversationName = words("本对话累计用量", "Conversation usage total");
   const conversationLabel = words("累计用量", "Total usage");
   const turnSelector = `${turnKeySelector} .text-size-chat.text-secondary > button`;
@@ -3806,7 +3853,7 @@
     turnScanTimer = setTimeout(scanTurns, delay);
   };
   const setConversationSummary = (summary = '') => {
-    conversationTrigger.textContent=summary || conversationLabel;
+    conversationText.textContent=summary || conversationLabel;
     conversationTrigger.setAttribute("aria-label",summary ? `${conversationName} · ${summary}` : conversationName);
   };
   const resetConversationUsage = () => {
@@ -3834,7 +3881,7 @@
       if (conversationOutput.matches(":popover-open") && !CSS.supports("top: anchor(bottom)")) {
         const rect=conversationTrigger.getBoundingClientRect();
         conversationOutput.style.top=`${rect.bottom}px`;
-        conversationOutput.style.left=`${Math.max(12,Math.min(rect.left,innerWidth-240))}px`;
+        conversationOutput.style.left=`${Math.max(12,Math.min(rect.left,innerWidth-conversationOutput.offsetWidth-12))}px`;
       }
     }
   };
@@ -3869,7 +3916,7 @@
           if (!popup.matches(':popover-open')) popup.showPopover();
           requestAnimationFrame(() => {
             const opener = popup.querySelector('#cq-local-usage .cq-settings-button');
-            if (opener && popup.matches(':popover-open')) openSettings(opener, ':scope > summary');
+            if (opener && popup.matches(':popover-open')) openSettings(opener, '.cq-local-reference-plan');
           });
         };
       }
@@ -3923,7 +3970,7 @@
   };
   const requestConversationUsage = () => {
     const transcripts=[...document.querySelectorAll('[data-thread-find-target]')].filter(node=>node.getClientRects().length);
-    const nodes=transcripts.length===1 ? [...transcripts[0].querySelectorAll(turnKeySelector)].slice(-50) :
+    const nodes=transcripts.length===1 ? [...transcripts[0].querySelectorAll(turnKeySelector)].slice(-maxConversationAnchors) :
       transcripts.length===0 ? turnButtons().map(button=>button.closest(turnKeySelector)) : [];
     const anchors=new Map(nodes.filter(node=>/^[a-zA-Z0-9-]{1,80}$/.test(node.dataset.contentSearchTurnKey))
       .map(node=>[node.dataset.contentSearchTurnKey,node]));
@@ -3951,7 +3998,7 @@
     const tokenText=compactLocalTokens(tokens).text;
     const range=estimate.range ? localEstimateText(estimate) : "";
     const fields=[];
-    if(range) fields.push([estimate.proxy ? words("本机间接估算","Local proxy estimate") : words("本机额度估算","Local quota estimate"),range,"cq-conversation-estimate"]);
+    if(range) fields.push([estimate.proxy ? words("周额度间接估算","Weekly proxy estimate") : words("周额度估算","Weekly estimate"),range,"cq-conversation-estimate"]);
     fields.push(["Token",tokenText,""]);
     if(costs.length) {
       const equivalent=moneyText(cost[0])+(cost[1]>cost[0] ? `–${moneyText(cost[1])}` : "");
@@ -3969,7 +4016,7 @@
       readings.append(row);
     }
     conversationOutput.replaceChildren(readings);
-    if(data.partial || estimate.partial) {
+    if (data.partial || estimate.partial) {
       const note=document.createElement("p");
       note.textContent=data.partial ? words("统计不完整","Incomplete usage data") : words("估算不完整","Partial estimate");
       conversationOutput.append(note);
@@ -4057,19 +4104,24 @@
       const localSuffix = running ? words(" · 进行中"," · In progress") : partialApi ? words(" · 部分"," · Partial") : "";
       const display = {tokens:tokenText+(running ? localSuffix : row.partial ? words(" · 部分"," · Partial") : ""),
         api:api ? api+localSuffix : words("API 等值不可用","API equivalent unavailable")};
+      const input = row.models.reduce((sum,model)=>sum+model.inputTokens,0);
+      const cached = row.models.reduce((sum,model)=>sum+model.cachedInputTokens,0);
+      const cache = input ? words(`缓存命中 ${localPercent(cached/input*100)}%`,`Cache hit ${localPercent(cached/input*100)}%`) : "";
+      const title = [display.tokens,cache,api ? words(`${partialApi ? "部分 " : ""}API 等值 ≈ ${api}`,`${partialApi ? "Partial " : ""}API equivalent ≈ ${api}`) : display.api]
+        .filter(Boolean).join(" · ") + "\n" + turnDescription;
       if (localOnly) {
-        turnRows.set(id,{text:[tokenText,api].filter(Boolean).join(" · ")+localSuffix,display,title:turnDescription,retryAt});
+        turnRows.set(id,{text:[tokenText,api].filter(Boolean).join(" · ")+localSuffix,display,title,retryAt});
         continue;
       }
       const estimate = localQuotaEstimate(row.models, baselines, apiBaselines);
       if (!estimate.range) {
-        turnRows.set(id, {text:words('估算缺少基准','Estimate needs reference'),display,title:turnDescription,retryAt,
+        turnRows.set(id, {text:words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
           chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro'});
       } else {
         const partial = row.partial || estimate.partial || !estimate.api && !estimate.exemptOnly;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
-        const text = `${estimate.proxy ? words('间接估算','Proxy est.') : words('估算','Est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
-        turnRows.set(id, {text,display,retryAt,title:`${turnDescription}${estimate.proxy ? words('；按已有模型的周 API 等值间接推算','; approximated from weekly API equivalents of established models') : ''}${estimate.exempt ? words('；自动审核不占周额度','; automatic review uses no weekly quota') : ''}${partial ? words('；部分记录或参考缺失','; incomplete records or reference') : ''}`});
+        const text = `${estimate.proxy ? words('周额度间接估算','Weekly proxy est.') : words('周估算','Weekly est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
+        turnRows.set(id, {text,display,retryAt,title:`${title}${estimate.proxy ? words(' · 按已有模型的周 API 等值间接推算',' · Approximated from weekly API equivalents of established models') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
       }
     }
     renderTurns();
@@ -4082,6 +4134,7 @@
     conversationTrigger.type="button";
     conversationTrigger.setAttribute("popovertarget","cq-conversation-total");
     conversationTrigger.title=conversationName;
+    conversationTrigger.replaceChildren(toolIcon("usage",""),conversationText);
     conversationOutput.id="cq-conversation-total";
     conversationOutput.setAttribute("popover","auto");
     conversationOutput.setAttribute("role","status");

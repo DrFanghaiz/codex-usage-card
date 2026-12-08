@@ -82,7 +82,7 @@ test('preview grid separates the primary estimate, account readout and visible u
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);const data=localUsagePayload(range);
   await updateLocalUsage(page,data,id);
   assert.equal(await page.locator('.cq-local-tabs,[role=tablist],.cq-local-page,.cq-local-dates').count(),0);
-  assert.equal(await page.locator('[data-period]').count(),4);assert.match(await page.locator('.cq-local-recent-local').innerText(),/本机.*估算/);
+  assert.equal(await page.locator('[data-period]').count(),4);assert.match(await page.locator('.cq-local-recent-local').innerText(),/周额度估算/);
   assert.match(await page.locator('.cq-local-recent-local strong').innerText(),/2/);
   assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'27,921,500 token');
   assert.match(await page.locator('.cq-local-cost strong').textContent(),/41\.60/);
@@ -136,7 +136,7 @@ test('conversation totals are on demand, anchored to the title and discard stale
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.2-sol':100000000},apiModels:{'gpt-6.2-sol':200}};
   const result={reference,conversation:{eventCount:3,partial:true,models:[model],issues:[]}};
   await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
-  assert.deepEqual(await output.locator('dt').allTextContents(),['本机额度估算','Token','API 等值']);
+  assert.deepEqual(await output.locator('dt').allTextContents(),['周额度估算','Token','API 等值']);
   assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.1–1.5%','110万','≈ $3.00']);
   assert.equal(await output.locator('p').textContent(),'统计不完整');
   const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
@@ -163,6 +163,20 @@ test('conversation totals are on demand, anchored to the title and discard stale
   assert.equal(await output.isVisible(),false);
   assert.equal(await output.textContent(),'');
   assert.equal(await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length),2);
+  await page.evaluate(()=>{
+   document.querySelector('[data-thread-find-target]').innerHTML=Array.from({length:51},(_,i)=>
+    `<div data-content-search-turn-key="history-${i}">历史轮次</div>`).join('');
+  });
+  await trigger.click();
+  await page.waitForFunction(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length===3);
+  const long=await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).at(-1));
+  assert.deepEqual(long.query.conversationTurnIds,Array.from({length:50},(_,i)=>`history-${i+1}`));
+  const complete={reference,conversation:{...result.conversation,eventCount:51,partial:false,models:[
+   {...model,inputTokens:5000000,outputTokens:500000,totalTokens:5500000},
+  ]}};
+  await page.evaluate(({complete,id})=>__codexQuotaUpdateTurnUsage(complete,id),{complete,id:long.id});
+  assert.equal(await output.locator('dd').nth(1).textContent(),'550万');
+  assert.equal(await output.locator('p').count(),0,'the anchors identify the conversation; the helper supplies its total');
  }finally{await close(page);}
 });
 
@@ -277,8 +291,8 @@ test('the last ten minutes roll across midnight and the displayed result opens i
   await edit.press('Enter');
   assert.equal((await localUsageRequest(page)).id,loading.id);
   assert.equal(await edit.getAttribute('aria-expanded'),'true');
-  assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'true');
-  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'false');
+  assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'false');
+  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
   assert.equal(await form.locator('[name=intervalStart]').inputValue(),'2026-11-03');
   assert.equal(await form.locator('[name=intervalEnd]').inputValue(),'2026-11-04');
   assert.equal(await form.locator('[name=intervalStart]').evaluate(el=>el===document.activeElement),true);
@@ -302,20 +316,41 @@ test('the last ten minutes roll across midnight and the displayed result opens i
  } finally {await close(page);}
 });
 
-test('custom editor, quick durations, calendar and fine sliders remain drafts until Apply',async()=>{
- const page=await pageFor(officialPayload(),{width:390,height:800});try{
+test('custom editor hides results until Apply and Escape restores the applied range',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
   await showLocalUsage(page);let request=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(request.range),request.id);
-  await page.locator('[data-period=custom]').click();const form=page.locator('.cq-interval-controls');
+  const original=await page.locator('.cq-local-interval-range').getAttribute('title');
+  const custom=page.locator('[data-period=custom]'), form=page.locator('.cq-interval-controls');
+  const result=page.locator('.cq-local-result'), refresh=page.locator('.cq-local-refresh');
+  await custom.click();
   assert.equal(await form.isVisible(),true);assert.equal((await localUsageRequest(page)).id,request.id);
-  assert.equal(await page.locator('[data-period=today]').getAttribute('aria-pressed'),'true');
-  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-expanded'),'true');
-  for(const minutes of [30,60,180,300]){await form.locator(`[data-interval-minutes="${minutes}"]`).click();assert.equal((await localUsageRequest(page)).id,request.id);const range=await page.evaluate(()=>document.getElementById('cq-local-usage').cqGetInterval(false));assert.equal(Date.parse(range.intervalEnd)-Date.parse(range.intervalStart),minutes*60000);}
-  const fine=form.locator('.cq-interval-fine');assert.equal(await fine.evaluate(el=>el.open),false);await fine.locator('summary').click();assert.equal(await form.locator('[name=fromSlider]').isVisible(),true);assert.equal(await form.locator('[name=toSlider]').isVisible(),true);assert.deepEqual(await fine.locator('[type=range]').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).appearance)),['none','none']);
-  await form.locator('[name=fromSlider]').focus();await page.keyboard.press('ArrowLeft');assert.equal((await localUsageRequest(page)).id,request.id);
+  assert.equal(await custom.getAttribute('aria-pressed'),'true');
+  assert.equal(await custom.getAttribute('aria-expanded'),'true');
+  assert.equal(await result.isVisible(),false);
+  assert.equal(await refresh.isDisabled(),true);
+  for(const minutes of [30,60,180,300,1440,10080,43200]){await form.locator(`[data-interval-minutes="${minutes}"]`).click();assert.equal((await localUsageRequest(page)).id,request.id);const range=await page.evaluate(()=>document.getElementById('cq-local-usage').cqGetInterval(false));assert.equal(Date.parse(range.intervalEnd)-Date.parse(range.intervalStart),minutes*60000);}
+  await form.locator('[data-interval-preset=yesterday]').click();
+  assert.deepEqual(await page.evaluate(()=>document.getElementById('cq-local-usage').cqGetInterval(false)),{
+   intervalStart:'2026-11-02T16:00:00.000Z',intervalEnd:'2026-11-03T15:59:59.000Z',
+  });
+  await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+  assert.equal(await result.isVisible(),false,'a reply cannot show usage while editing');
+  assert.equal(await refresh.isDisabled(),true);
+  await page.keyboard.press('Escape');
+  assert.equal(await form.isVisible(),false);
+  assert.equal(await result.isVisible(),true);
+  assert.equal(await refresh.isDisabled(),false);
+  assert.equal(await page.locator('.cq-local-interval-range').getAttribute('title'),original);
+  assert.equal((await localUsageRequest(page)).id,request.id);
+  await custom.click();
   await fillInterval(form,'2026-10-01 08:13:21','2026-10-05 17:18:19');await form.locator('[data-date-field=intervalStart]').click();assert.equal(await page.locator('.cq-local-calendar').isVisible(),true);await page.keyboard.press('Escape');assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);assert.equal(await form.locator('[name=intervalStartTime]').inputValue(),'08:13:21');
-  await form.locator('[type=submit]').click();request=await localUsageRequest(page);assert.equal(await form.isVisible(),false);assert.equal(request.range.start,'2026-10-01');assert.equal(request.range.end,'2026-10-05');assert.equal(Date.parse(request.range.intervalStart),Date.parse('2026-10-01T08:13:21'));
-  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
+  await form.locator('[type=submit]').click();request=await localUsageRequest(page);assert.equal(await form.isVisible(),false);assert.equal(request.range.start,'2026-10-01');assert.equal(request.range.end,'2026-10-05');assert.equal(request.range.intervalStart,'2026-10-01T00:13:21.000Z');
+  assert.equal(await custom.getAttribute('aria-pressed'),'true');
+  assert.equal(await result.isVisible(),false,'the previous range stays hidden during a different custom query');
   await updateLocalUsage(page,localUsagePayload(request.range),request.id);assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/2026-10-01/);
+  assert.equal(await result.isVisible(),true);
+  assert.equal(await page.locator('.cq-local-chart-scale').isVisible(),true);
  }finally{await close(page);}
 });
 
@@ -384,21 +419,21 @@ test('6.2 uses Standard API prices and the matching predecessor until a direct r
   const set=(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:models.length,reference:ref}),id);
   const estimate=page.locator('.cq-local-primary-estimate');
   await set([astra,sol]);
-  assert.equal(await estimate.textContent(),'6.84–7.84%');
+  assert.equal(await estimate.textContent(),'≈ 6.84–7.84%');
   assert.match(await page.locator('.cq-local-cost strong').textContent(),/60\.40.*70\.40/);
   assert.match(await page.locator('.cq-local-method-note').textContent(),/间接估算/);
   await set([sol],{...reference,apiModels:{'gpt-6.1-sol':200}});
-  assert.equal(await estimate.textContent(),'1%','a matching reference is enough');
+  assert.equal(await estimate.textContent(),'≈ 1%','a matching reference is enough');
   await set([astra],{...reference,apiModels:{'gpt-6.1-sol':200}});
   assert.equal(await estimate.textContent(),'—','the Sol reference cannot replace the Astra reference');
   await set([astra],{...reference,models:{...reference.models,[astra.model]:20000000},apiModels:{...reference.apiModels,[astra.model]:500}});
-  assert.equal(await estimate.textContent(),'11.68–20%');
+  assert.equal(await estimate.textContent(),'≈ 11.68–20%');
   assert.equal(await page.locator('.cq-local-method-note').count(),0);
  }finally{await close(page);}
 });
 
-test('long dual-estimate ranges stay aligned inside a narrow 228px popup',async()=>{
- const page=await pageFor(officialPayload(),{width:390,height:800});try{
+test('long dual-estimate ranges stay aligned when the viewport narrows the popup',async()=>{
+ const page=await pageFor(officialPayload(),{width:252,height:800});try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
   const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':1/2.0909}}});
@@ -452,15 +487,15 @@ test('account sampling shows one compact readout and preserves missing and parti
       assert.equal(await coverage.isVisible(),false);
     }
     assert.equal(await row.locator(':scope > *').count(),2);
-    assert.match(await row.locator('.cq-local-metric-label').innerText(),/^账号周额度/);
+    assert.match(await row.locator('.cq-local-metric-label').innerText(),/^账号实测变化/);
     assert.deepEqual(await row.evaluate(el=>{
       const value=el.querySelector('strong'),label=el.firstElementChild, box=el.getBoundingClientRect(), end=value.getBoundingClientRect(), shell=el.closest('#codex-quota-popover');
       return {sameRow:Math.abs(label.getBoundingClientRect().top-end.top)<1,aligned:Math.abs(box.right-end.right)<1&&getComputedStyle(label).textAlign==='left',
-        neutral:!value.hasAttribute('data-cq-measured')||getComputedStyle(value).color===getComputedStyle(document.querySelector('#cq-local-usage')).color,
+        measuredColor:value.hasAttribute('data-cq-measured')&&getComputedStyle(value).color!==getComputedStyle(label).color,
         hostSurface:getComputedStyle(shell).backgroundColor===getComputedStyle(document.querySelector('#profile-menu')).backgroundColor};
-    }),{sameRow:true,aligned:true,neutral:true,hostSurface:true});
+    }),{sameRow:true,aligned:true,measuredColor:measured,hostSurface:true});
     assert.doesNotMatch(await row.innerText(),/有间断|采样首末时间/);
-    const rows=await page.locator('.cq-local-highlights > div').evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size);
+    const rows=await page.locator('.cq-local-highlight-metrics > div').evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size);
     assert.equal(rows,1,'token and API equivalents fit together');
   }
   const boundary=Date.parse(segment.startAt)+(Date.parse(segment.endAt)-Date.parse(segment.startAt))/2;
@@ -488,7 +523,7 @@ test('local log quota is a dated observation independent of account sampling', a
   const log = page.locator('.cq-local-log-quota');
   await page.locator('.cq-local-highlights').click();
   assert.equal(await log.isVisible(),true);
-  assert.match(await log.innerText(), /日志记录[\s\S]*0%[\s\S]*账号未核验/);
+  assert.match(await log.innerText(), /日志末次记录[\s\S]*周已用 0%[\s\S]*账号未核验/);
   assert.equal(await page.locator('#cq-local-usage').evaluate(n => n.scrollWidth <= n.clientWidth + 1), true);
   logQuota.latestUsedPercent = null;
   await updateLocalUsage(page, data, id);
@@ -534,7 +569,6 @@ test('daily models and report downloads use the applied interval data without an
   assert.match(await dailyModels.innerText(),/GPT-6\.1-sol[\s\S]*缓存[\s\S]*API 等值/);
   await page.locator('.cq-local-highlights').click();
   const reports=page.locator('.cq-local-reports');
-  await reports.locator('summary').click();
   await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
     writeText(text){globalThis.copiedUsage=text;return Promise.resolve();}
   }}));
@@ -562,6 +596,8 @@ test('composition and model folds preserve precise quantities and semantic share
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
   await page.locator('.cq-local-usage-details > summary').click();await page.locator('.cq-local-models > summary').click();
   assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-values > div').count(),3);assert.equal(await page.locator('.cq-local-day').count(),0);
+  assert.deepEqual(await page.locator('.cq-local-usage-group .cq-local-composition-values dd').allTextContents(),['2,000,200','25,001,000','920,300']);
+  assert.equal(await page.locator('.cq-local-composition-track:visible').count(),1);
   assert.equal(await page.locator('.cq-local-cache-track').getAttribute('role'),'meter');assert.match(await page.locator('.cq-local-cache-track').getAttribute('title'),/25,001,000.*2,000,200/);
   assert.equal(await page.locator('.cq-local-model').count(),3);assert.equal(await page.locator('.cq-local-model-share').count(),0);assert.equal(await page.locator('.cq-local-model-track[role=meter]').count(),3);
   await page.locator('.cq-local-usage-details > summary').click();await updateLocalUsage(page,localUsagePayload(range),id);
@@ -645,8 +681,8 @@ test('fold animations reverse on the visible frame and leave no layers after clo
   await showLocalUsage(page);const r=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(r.range),r.id);await finishAnimations(page);
   await page.locator('.cq-local-usage-details > summary').click();await finishAnimations(page);
   const summary=page.locator('.cq-local-usage-details > summary');await summary.click();await page.waitForTimeout(40);await summary.click();await page.waitForTimeout(30);await summary.click();await finishAnimations(page);
-  assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-track').isVisible(),false);await summary.press('Enter');await finishAnimations(page);
-  assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-track').isVisible(),true);
+  assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-values').isVisible(),false);await summary.press('Enter');await finishAnimations(page);
+  assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-values').isVisible(),true);
   await collapse(page);await finishAnimations(page);await assertMotionClean(page);
   await page.evaluate(source);await settle(page);assert.equal(await page.locator('#codex-quota-trigger').count(),1);assert.equal(await page.locator('.cq-shared-layer,.cq-shared-surface').count(),0);
  }finally{await close(page);}
@@ -658,7 +694,7 @@ test('empty, partial and tiny local usage remain distinct and session reset reje
   await updateLocalUsage(page,localUsagePayload(range),id);
   const empty=localUsagePayload(range,{models:[],eventCount:0});
   await updateLocalUsage(page,empty,id);
-  assert.equal(await page.locator('.cq-local-recent-local strong').innerText(),'无记录');
+  assert.equal(await page.locator('.cq-local-recent-local strong').innerText(),'暂无记录');
   assert.equal(await page.locator('.cq-local-summary-details').count(),0);
   assert.doesNotMatch(await page.locator('.cq-local-result').innerText(),/未计价|总 token/);
   await updateLocalUsage(page,localUsagePayload(range,{partial:true}),id);assert.match(await page.locator('.cq-local-status').innerText(),/统计不完整/);
@@ -699,12 +735,14 @@ test('local Standard credit equivalents stay separate from account charges and w
   };
   for(const [models,partial,expected] of [
     [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
-    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'], [[],false,'无记录'],
+    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'],
   ]){
     await render(models,partial);
+    const details=page.locator('.cq-local-highlights');
+    if (!await rows.first().isVisible()) await details.click();
     assert.equal(await rows.nth(0).locator('strong').innerText(),expected);
     assert.match(await rows.nth(1).innerText(),/账号实扣 Credits\s+查看官方明细/);
-    assert.match(await page.locator('.cq-local-recent-account').innerText(),/账号周额度\s+\+2百分点/);
+    assert.match(await page.locator('.cq-local-recent-account').innerText(),/账号实测变化\s+\+2百分点/);
   }
   const link=rows.nth(1).getByRole('link',{name:'查看官方明细'});
   const officialUsage='https://chatgpt.com/codex/settings/usage';
@@ -714,6 +752,10 @@ test('local Standard credit equivalents stay separate from account charges and w
   const [destination]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
   await destination.waitForURL(officialUsage);
   await destination.close();
+  await page.locator('.cq-local-highlights').click();
+  assert.equal(await rows.first().isVisible(),false);
+  await render([]);
+  assert.equal(await rows.count(),0);
  }finally{await close(page);}
 });
 
@@ -908,6 +950,7 @@ test('low quota has a shape cue and exposes details on rail hover and keyboard f
  const {context,pages:[page]}=await sharedPages();
  try {
   await open(page);await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=alerts]').click();
   await page.locator('label').filter({has:page.locator('input[name=alerts]')}).click();
   await page.locator('#cq-settings header button').click();await collapse(page);
   const trigger=page.locator('#codex-quota-trigger'),original=await trigger.boundingBox();
@@ -1014,7 +1057,7 @@ test('DPR and CSS zoom preserve the native-sized popup gap, clipping and indepen
       const g=await geometry(page);
       assert.ok(g.popup.left>=12-1&&g.popup.right<=720-12+1&&g.popup.top>=12-1&&g.popup.bottom<=800-12+1,JSON.stringify({dpr,zoom,g}));
       assert.ok(Math.abs(g.popup.left-g.trigger.right-4*zoom)<1,`native gap drifted at DPR ${dpr}, zoom ${zoom}: ${JSON.stringify(g)}`);
-      assert.ok(Math.abs(g.popup.width-228*zoom)<1);
+      assert.ok(Math.abs(g.popup.width-260*zoom)<1);
       assert.ok(g.trigger.bottom<=g.help.top);
     }finally{await close(page);}
   }
@@ -1041,7 +1084,7 @@ test('replaced native anchors and streamed main content preserve a single stable
 test('late notification permission cannot override a newer toggle or resurrect a disposed settings view',async()=>{
   for(const action of ['turn-off','other-window','reinjection','leave-settings']){
     const {context,pages:[page,other]}=await sharedPages(action==='other-window'?2:1);try{
-      await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();await page.locator('[name=alerts]').check();
+      await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();await page.locator('[data-settings=alerts]').click();await page.locator('[name=alerts]').check();
       await page.evaluate(()=>Object.defineProperty(Notification,'requestPermission',{configurable:true,value:()=>new Promise(resolve=>globalThis.permissionReply=resolve)}));
       await page.locator('[name=system]').check();
       if(action==='turn-off')await page.locator('[name=system]').uncheck();
@@ -1067,8 +1110,11 @@ test('self-drawn switches expose only relevant controls and survive host reset a
   const {context,pages:[page,other]}=await sharedPages(2);try{
     await page.addStyleTag({content:'input[type=checkbox]{appearance:none;background:transparent;border:0}'});
     await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();
+    assert.deepEqual(await page.locator('.cq-settings-tabs button').allTextContents(),['通用','提醒','参考','维护']);
+    assert.equal(await page.locator('[name=hour12]').isVisible(),true);
+    await page.locator('[data-settings=alerts]').click();
     assert.equal(await page.locator('#cq-settings .cq-alert-options input[type=checkbox][role=switch]').count(),3);
-    assert.equal(await page.locator('[name=hour12]').isVisible(),false,'time format belongs in Display');
+    assert.equal(await page.locator('[name=hour12]').isVisible(),false,'time format belongs in General');
     assert.equal(await page.locator('[name=thresholds]').isVisible(),false);
     assert.equal(await page.locator('[name=system]').isVisible(),false);
     assert.equal(await page.locator('.cq-copy').isVisible(),false);
@@ -1078,11 +1124,11 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     assert.equal(await page.locator('[name=thresholds]').isVisible(),true);
     assert.equal(await page.locator('[name=system]').isVisible(),true);
     for(const current of await page.locator('.cq-switch-track:visible').all()){
-      const box=await current.boundingBox();assert.equal(box.width,40);assert.equal(box.height,24);
-      assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').width),'20px');assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').height),'20px');
+      const box=await current.boundingBox();assert.equal(box.width,32);assert.equal(box.height,18);
+      assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').width),'14px');assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').height),'14px');
     }
     assert.notEqual(await track.evaluate(el=>getComputedStyle(el).backgroundColor),off);
-    assert.equal(await track.evaluate(el=>new DOMMatrixReadOnly(getComputedStyle(el,'::after').transform).m41),16);
+    assert.equal(await track.evaluate(el=>new DOMMatrixReadOnly(getComputedStyle(el,'::after').transform).m41),14);
     assert.equal(await track.evaluate(el=>getComputedStyle(el).outlineWidth),'2px');
     assert.equal(await track.evaluate(el=>getComputedStyle(el,'::after').transitionDuration),'0s');
     await page.emulateMedia({reducedMotion:'no-preference'});assert.equal(await track.evaluate(el=>getComputedStyle(el,'::after').transitionDuration),'0.13s');await page.emulateMedia({reducedMotion:'reduce'});
@@ -1100,7 +1146,7 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     await page.locator('[name=thresholds]').fill(' 20，10 ');
     await page.locator('[name=thresholds]').press('Tab');
     assert.equal(await page.locator('[name=thresholds]').inputValue(),'20,10');
-    assert.ok(await page.locator('.cq-threshold-row').evaluate(el=>parseFloat(getComputedStyle(el).borderTopWidth)>0));
+    assert.ok(await page.locator('label:has([name=thresholds])').evaluate(el=>parseFloat(getComputedStyle(el).borderTopWidth)>0));
     assert.equal(await page.locator('.cq-tools').isVisible(),false);
     await page.emulateMedia({forcedColors:'active'});assert.equal(await track.isVisible(),true);
     assert.notEqual(await track.evaluate(el=>getComputedStyle(el).backgroundColor),await page.locator('[name=system] + .cq-switch-track').evaluate(el=>getComputedStyle(el).backgroundColor));
@@ -1198,7 +1244,7 @@ test('proxy settings send only validated endpoints and retry local transport fai
     });
     await open(page);
     await page.locator('.cq-settings-button').click();
-    await page.locator('[data-settings=network]').click();
+    await page.locator('[data-settings=tools]').click();
     assert.deepEqual(await page.evaluate(()=>networkRequests[0].query),{});
     await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkRequests[0].id));
     await page.locator('[name=proxy-mode]').selectOption('proxy');
@@ -1250,11 +1296,11 @@ test('display and local budget settings use loaded usage without extra account r
       };
     });
     await page.locator('[name=system]').check();
-    await page.getByRole('button',{name:'发送测试提醒'}).click();
+    await page.getByRole('button',{name:'发送测试通知'}).click();
     assert.deepEqual(await page.evaluate(()=>testNotificationTags),['codex-usage-card-test']);
     await page.locator('#cq-settings header button').click();
     await updateLocalUsage(page,localUsagePayload(pending.range),pending.id);
-    assert.match(await page.locator('.cq-local-budget-status').innerText(),/已达到本机预算.*1,000 token/);
+    assert.match(await page.locator('.cq-local-budget-status').innerText(),/已达到今日预算.*1,000 token/);
     assert.match(await page.locator('.cq-local-result-stamp').innerText(),/下午|AM|PM/);
     assert.equal((await localUsageRequest(page)).id,pending.id);
     assert.equal(await page.evaluate(()=>Boolean(globalThis.__codexQuotaOfficialRequestId)),false);
@@ -1390,14 +1436,11 @@ test('all usage-card pickers share the theme, fit a short window and dismiss bef
   await inspectPicker(budgetPeriod);
   await budgetPeriod.selectOption('today');
   await inspectPicker(page.locator('[name=budgetUnit]'));
-  await page.locator('[data-settings=network]').click();
+  await page.locator('[data-settings=tools]').click();
   await inspectPicker(page.locator('[name=proxy-mode]'));
   await page.locator('[data-settings=reference]').click();
   await inspectPicker(page.locator('.cq-local-reference-plan'));
   await page.locator('#cq-settings header button').click();
-  await page.locator('[data-period=custom]').click();
-  await inspectPicker(page.locator('.cq-calendar-presets'));
-  await page.locator('[data-period=custom]').click();
   await page.locator('.cq-settings-button').click();
   await page.locator('[data-settings=display]').click();
   await picker.click();
@@ -1427,21 +1470,22 @@ test('settings body keeps a thin scroll indicator and a fixed header',async()=>{
 });
 
 
-test('popup uses the avatar menu width across host zoom and ignores the wider quota menu',async()=>{
+test('popup uses a 260px minimum across host zoom and follows wider avatar menus',async()=>{
  for(const zoom of [1,1.25,1.5]){const page=await pageFor(officialPayload(),{width:720,height:800});try{
   await page.evaluate(zoom=>{document.body.style.zoom=String(zoom);document.body.style.height=(innerHeight/zoom)+'px';},zoom);await settle(page);
+  await page.locator('#native-menu').evaluate(el=>el.style.width='320px');
   await page.locator('#help').click();await settle(page);
   await page.locator('#codex-quota-trigger').click();await settle(page);
-  assert.ok(Math.abs((await geometry(page)).popup.width-228*zoom)<1,'the quota menu does not supply the width');
+  assert.ok(Math.abs((await geometry(page)).popup.width-260*zoom)<1,'the quota menu does not supply the width');
   await collapse(page);
-  for(const width of [228,248]){
+  for(const width of [228,300]){
    await page.locator('#profile-menu').evaluate((el,width)=>el.style.width=width+'px',width);
    await page.locator('#profile').click();await settle(page);
    const nativeWidth=(await page.locator('#profile-menu').boundingBox()).width;
    await page.locator('#codex-quota-trigger').click();await settle(page);
    assert.equal(await page.locator('#profile-menu').evaluate(el=>el.matches(':popover-open')),false);
    const popup=(await geometry(page)).popup;
-   assert.ok(Math.abs(popup.width-nativeWidth)<1,JSON.stringify({zoom,width,nativeWidth,popup}));
+   assert.ok(Math.abs(popup.width-Math.max(260*zoom,nativeWidth))<1,JSON.stringify({zoom,width,nativeWidth,popup}));
    assert.ok(popup.left>=11&&popup.right<=709);
    await collapse(page);
   }
@@ -1561,6 +1605,7 @@ test('a Pro reply without a reference opens reference settings by keyboard',asyn
     await badge.press('Enter');
     await page.locator('#cq-settings .cq-reference-pane').waitFor();
     assert.equal(await page.locator('[data-settings=reference]').getAttribute('aria-pressed'),'true');
+    assert.equal(await page.locator('.cq-local-reference-plan').evaluate(el=>el===document.activeElement),true);
   } finally {await close(page);}
 });
 
@@ -1583,6 +1628,9 @@ test('turn estimates follow native duration controls and reject stale or incompl
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}};
   const row=(turnId,other={})=>({turnId,models:[model],eventCount:1,partial:false,issues:[],status:'complete',...other});
   await page.evaluate(({req,reference,row1,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1,row2]},req.id),{req,reference,row1:row('turn-1'),row2:row('turn-2',{partial:true})});
+  const badge=page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage');
+  assert.match(await badge.innerText(),/周估算/);
+  assert.match(await badge.getAttribute('title'),/11万 token · 缓存命中 50% · API 等值 ≈ \$/);
   await page.waitForTimeout(300);
   assert.match(await page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage').innerText(),/估算.*%/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/不完整/);
@@ -1653,7 +1701,7 @@ test('shared columns, selection markers and popup animation edges align under CS
      time:compare('[name=intervalStartTime]','[name=intervalEndTime]',['left','right']),
      icons:Math.abs(center(rect('.cq-settings-button svg'))-center(rect('.cq-local-refresh svg'))),
      period:compare('[data-period][aria-pressed=true]','.cq-local-period-marker',['left','top','right','bottom']),
-     preset:compare('[data-interval-minutes][aria-pressed=true]','.cq-interval-preset-marker',['left','top','right','bottom']),
+     preset:compare('[data-interval-minutes][aria-pressed=true]','.cq-interval-preset-marker:not([hidden])',['left','top','right','bottom']),
     };
    });
    for(const [name,error] of Object.entries(alignment))assert.ok(error<.2,`${zoom} ${name} is off by ${error}px`);
@@ -1726,7 +1774,7 @@ test('settings inherits the visible opening frame when today loads mid-animation
 });
 
 test('preview panes follow their content and keep the full date editor reachable in short windows',async()=>{
- const page=await pageFor(officialPayload(),{width:390,height:720},{timezoneId:'Asia/Shanghai'});try{
+ const page=await pageFor(officialPayload(),{width:390,height:720},{timezoneId:'Asia/Shanghai',locale:'en-US'});try{
   await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
   await showLocalUsage(page);let {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
   const today=(await geometry(page)).popup;
@@ -1739,46 +1787,15 @@ test('preview panes follow their content and keep the full date editor reachable
    assert.equal(await page.locator(`[data-settings=${section}]`).getAttribute('aria-pressed'),'true');
   }
   await page.locator('#cq-settings header button').click();
-  await page.setViewportSize({width:390,height:360});await settle(page);
-  await page.locator('[data-period=custom]').click();await page.locator('[data-date-field=intervalEnd]').click();await settle(page);
+  await page.setViewportSize({width:224,height:360});await settle(page);
+  await page.locator('[data-period=custom]').click();
+  assert.equal(await page.locator('.cq-interval-presets button').evaluateAll(nodes=>nodes.every(node=>node.scrollWidth<=node.clientWidth+1)),true);
+  await page.locator('[data-date-field=intervalEnd]').click();await settle(page);
   const small=(await geometry(page)).popup;
-  assert.ok(small.top>=11&&small.bottom<=349&&small.height<=336,JSON.stringify(small));
+  assert.ok(small.top>=11&&small.bottom<=349&&small.height<=336&&small.left>=11&&small.right<=213,JSON.stringify(small));
   const scroller=page.locator('.cq-local-body');
   assert.ok(await scroller.evaluate(el=>el.scrollHeight>el.clientHeight&&getComputedStyle(el).scrollbarWidth==='thin'));
   await page.locator('.cq-local-calendar [data-close]').click();await page.locator('.cq-interval-actions [type=submit]').click();
   assert.notEqual((await localUsageRequest(page)).id,id);
- }finally{await close(page);}
-});
-
-test('local Standard credit equivalents stay separate from account charges and weekly sampling',async()=>{
- const page=await pageFor();try{
-  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
-  const astra={model:'gpt-6.2-astra',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
-  const sol={...astra,model:'gpt-6.2-sol',cacheWriteInputTokens:0,cacheWriteKnown:false};
-  const review={...astra,model:'codex-auto-review'};
-  const unpriced={...astra,model:'unknown-model'};
-  const rows=page.locator('.cq-local-credit-row');
-  const render=async(models,partial=false)=>{
-    const data=localUsagePayload(range,{models,partial,eventCount:models.length});
-    data.interval.account={status:'ok',usedPercent:2,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
-    await updateLocalUsage(page,data,id);
-  };
-  for(const [models,partial,expected] of [
-    [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
-    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'], [[],false,'无记录'],
-  ]){
-    await render(models,partial);
-    assert.equal(await rows.nth(0).locator('strong').innerText(),expected);
-    assert.match(await rows.nth(1).innerText(),/账号实扣 Credits\s+查看官方明细/);
-    assert.match(await page.locator('.cq-local-recent-account').innerText(),/账号周额度\s+\+2百分点/);
-  }
-  const link=rows.nth(1).getByRole('link',{name:'查看官方明细'});
-  const officialUsage='https://chatgpt.com/codex/settings/usage';
-  assert.equal(await link.getAttribute('href'),officialUsage);
-  assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
-  await page.context().route(officialUsage,route=>route.fulfill({body:'Official usage fixture'}));
-  const [destination]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
-  await destination.waitForURL(officialUsage);
-  await destination.close();
  }finally{await close(page);}
 });
