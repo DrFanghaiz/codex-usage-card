@@ -873,7 +873,8 @@
         return;
       }
       const members = data.members.filter(member => member && !member.revokedAt);
-      const save = () => send({action:"update_settings", enabled:enabled.checked, shareSamples:samples.checked, nickname:nickname.value.trim()});
+      const save = () => send({action:"update_settings", enabled:enabled.checked, shareSamples:samples.checked,
+        nickname:nickname.value.trim(), syncIntervalMinutes:Number(interval.value)});
       const toggle = (parent, name, label, checked) => {
         const row = add(parent, "label", label);
         row.className = "cq-setting-row";
@@ -909,6 +910,18 @@
       nickname.value = data.nickname || "";
       nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(); };
       nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
+      const cadenceRow = add(card, "label");
+      cadenceRow.className = "cq-setting-row";
+      add(cadenceRow, "span", words("同步节奏", "Sync cadence"));
+      const interval = add(cadenceRow, "select");
+      interval.name = "sync-interval";
+      interval.setAttribute("aria-label", words("同步节奏", "Sync cadence"));
+      for (const [value, zh, en] of [[0,"仅打开时","On open"],[2,"每 2 分钟","Every 2 min"],[5,"每 5 分钟","Every 5 min"],[15,"每 15 分钟","Every 15 min"],[30,"每 30 分钟","Every 30 min"]])
+        interval.add(new Option(words(zh, en), String(value)));
+      const confirmedInterval = String([0, 2, 5, 15, 30].includes(data.syncIntervalMinutes) ? data.syncIntervalMinutes : 5);
+      interval.value = confirmedInterval;
+      interval.dataset.confirmed = confirmedInterval;
+      interval.onchange = save;
       const bottom = add(card, "div");
       bottom.className = "cq-setting-row";
       const lastSync = add(bottom, "small", data.lastError ? syncError(data.lastError) :
@@ -997,6 +1010,7 @@
         if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
           feedback.textContent = syncError(data?.errorCode);
           for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
+          for (const select of controls.querySelectorAll("select[data-confirmed]")) select.value = select.dataset.confirmed;
           skeleton.remove();
           if (!controls.children.length) button(controls, words("重试", "Retry"), () => send({action:"status"}));
           return;
@@ -3373,7 +3387,7 @@
       #cq-settings .cq-sync button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex:none; white-space:nowrap; border-radius:6px; transition:background-color 140ms,color 140ms; }
       #cq-settings .cq-sync .cq-sync-primary { padding:0 9px; color:var(--cq-solid); background:var(--cq-ink); font-weight:600; }
       #cq-settings .cq-sync .cq-sync-primary:hover { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
-      #cq-settings .cq-sync :is(button,input,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
+      #cq-settings .cq-sync :is(button,input,select,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
       #cq-settings .cq-sync p { margin:5px 0 0; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-sync p:empty { display:none; }
       #cq-settings .cq-sync p.cq-sync-privacy { margin-top:8px; text-align:center; font-size:10px; }

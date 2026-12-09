@@ -770,12 +770,15 @@ try {
         private const string InvitePrefix = "codexbar-sync://v1/";
         private const int MaxPlaintext = 2 * 1024 * 1024;
         private const long MaxCount = 9007199254740991L;
+        private const int DefaultSyncIntervalMinutes = 5;
+        private static readonly int[] AllowedSyncIntervals = new[] { 0, 2, 5, 15, 30 };
         private static readonly DateTimeOffset Epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly object StoreGate = new object();
         private static readonly Dictionary<string, object> Operations = new Dictionary<string, object>();
         private static readonly HashSet<string> Background = new HashSet<string>();
         private static readonly Dictionary<string, Map> Caches = new Dictionary<string, Map>();
+        private static readonly Dictionary<string, Action> Schedulers = new Dictionary<string, Action>(StringComparer.Ordinal);
 
         private sealed class SyncError : Exception
         {
@@ -1091,6 +1094,31 @@ try {
         {
             return new Map { { "memberId", id }, { "nickname", label }, { "isLocal", local }, { "updatedAt", at }, { "revokedAt", revoked } };
         }
+        private static int SyncIntervalMinutes(Map cfg)
+        {
+            var raw = Field(cfg, "syncIntervalMinutes");
+            if (raw is int || raw is long)
+            {
+                var minutes = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
+                if (AllowedSyncIntervals.Contains(minutes)) return minutes;
+            }
+            return DefaultSyncIntervalMinutes;
+        }
+        private static int ParseSyncIntervalMinutes(object raw)
+        {
+            if (raw is int || raw is long)
+            {
+                var minutes = Convert.ToInt32(raw, CultureInfo.InvariantCulture);
+                if (AllowedSyncIntervals.Contains(minutes)) return minutes;
+            }
+            throw new InvalidDataException();
+        }
+        private static void Reschedule(string account)
+        {
+            Action arm;
+            lock (StoreGate) Schedulers.TryGetValue(account, out arm);
+            if (arm != null) arm();
+        }
         private static Map Status(string action, Map cfg, Map cache)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
@@ -1104,6 +1132,7 @@ try {
             return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", object.Equals(Field(cfg,"shareSamples"), true) },
+                { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "members", members.Values.ToArray() } };
         }
         private static string GroupsUrl(Map cfg)
@@ -1154,6 +1183,7 @@ try {
                         if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
                         var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
                             { "nickname", nick }, { "enabled", true }, { "shareSamples", object.Equals(Field(query, "shareSamples"), true) },
+                            { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
                             { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
                         if (admin) created["adminSecretProtected"] = Protect(secret);
                         CheckLogin(active);
@@ -1162,21 +1192,28 @@ try {
                         cache = Cache(path, cfg);
                         try { Sync(root, logs, key, account, path, cfg, cache, true, active); }
                         catch { /* Config is already persisted; cache.lastError records any transient initial sync error. */ }
+                        Reschedule(account);
                     }
                     else
                     {
                         if (cfg == null) throw new SyncError("SYNC_ACCOUNT_REQUIRED");
-                        if (action == "leave_group") { SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; }
+                        if (action == "leave_group") { SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account); }
                         else if (action == "update_settings")
                         {
                             foreach (var flag in new[] { "enabled", "shareSamples" })
                                 if (query.ContainsKey(flag)) { if (!(query[flag] is bool)) throw new InvalidDataException(); cfg[flag] = query[flag]; }
                             if (query.ContainsKey("nickname")) cfg["nickname"] = Label(Str(query, "nickname"));
+                            if (query.ContainsKey("syncIntervalMinutes")) cfg["syncIntervalMinutes"] = ParseSyncIntervalMinutes(query["syncIntervalMinutes"]);
                             SaveConfig(root, account, cfg);
+                            Reschedule(account);
                         }
                         else if (action == "sync_now")
                         {
-                            if (object.Equals(cfg["enabled"], true)) Sync(root, logs, key, account, path, cfg, cache, true, active);
+                            if (object.Equals(cfg["enabled"], true))
+                            {
+                                Sync(root, logs, key, account, path, cfg, cache, true, active);
+                                Reschedule(account);
+                            }
                             else throw new SyncError("SYNC_DISABLED");
                         }
                         else
@@ -1242,10 +1279,13 @@ try {
             return !DateTimeOffset.TryParseExact(Str(cache, key), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at > now || (now - at).TotalSeconds >= seconds;
         }
-        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active)
+        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active, bool scheduled = false)
         {
             var now = DateTimeOffset.UtcNow;
-            if (!manual && !Due(cache, "lastAttemptAt", now, 60)) return;
+            var intervalSeconds = SyncIntervalMinutes(cfg) * 60;
+            var attemptCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Max(30, intervalSeconds - 5) : 60);
+            var uploadCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Min(115, Math.Max(30, intervalSeconds - 5)) : 120);
+            if (!manual && !Due(cache, "lastAttemptAt", now, attemptCooldown)) return;
             cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
             try
             {
@@ -1253,7 +1293,7 @@ try {
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
                 var key = Un64(Secret(cfg, "groupKey"));
-                if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, 120))
+                if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown))
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now);
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = 1;
@@ -1310,6 +1350,110 @@ try {
                 throw;
             }
             finally { SaveCache(path, cache); }
+        }
+        private sealed class NoopDisposable : IDisposable
+        {
+            public static readonly NoopDisposable Instance = new NoopDisposable();
+            public void Dispose() { }
+        }
+        private sealed class SyncScheduler : IDisposable
+        {
+            private readonly string root, logs, key, account, path;
+            private readonly Func<bool> active;
+            private readonly int initialGraceMs;
+            private readonly int? testIntervalMs;
+            private readonly object gate = new object();
+            private readonly Timer timer;
+            private readonly Action reschedule;
+            private bool disposed;
+
+            public SyncScheduler(string root, string logs, string key, string account, Func<bool> active, int initialGraceMs, int? testIntervalMs)
+            {
+                this.root = root; this.logs = logs; this.key = key; this.account = account;
+                this.path = CachePath(root, account);
+                this.active = active;
+                this.initialGraceMs = Math.Max(10, initialGraceMs);
+                this.testIntervalMs = testIntervalMs;
+                timer = new Timer(Tick, null, Timeout.Infinite, Timeout.Infinite);
+                reschedule = () => Arm(false);
+                lock (StoreGate) Schedulers[account] = reschedule;
+                Arm(true);
+            }
+
+            private void Arm(bool initial)
+            {
+                lock (gate)
+                {
+                    if (disposed) return;
+                    if (!active()) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    Map cfg;
+                    try { cfg = Config(root, account); }
+                    catch { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    if (cfg == null || !object.Equals(cfg["enabled"], true)) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    var minutes = SyncIntervalMinutes(cfg);
+                    if (minutes <= 0) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    var intervalMs = testIntervalMs ?? (minutes * 60 * 1000);
+                    var now = DateTimeOffset.UtcNow;
+                    var delayMs = initial ? Math.Min(initialGraceMs, intervalMs) : intervalMs;
+                    try
+                    {
+                        var cache = Cache(path, cfg);
+                        DateTimeOffset last;
+                        if (DateTimeOffset.TryParseExact(Str(cache, "lastAttemptAt"), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) && last <= now)
+                        {
+                            var remaining = intervalMs - (long)(now - last).TotalMilliseconds;
+                            delayMs = remaining <= 0 ? (initial ? Math.Min(initialGraceMs, intervalMs) : (testIntervalMs ?? 1000))
+                                : (int)Math.Min(int.MaxValue, remaining);
+                        }
+                        if (!initial && Str(cache, "lastError") != null)
+                            delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(intervalMs, 120000));
+                    }
+                    catch { delayMs = Math.Max(delayMs, testIntervalMs ?? (initial ? initialGraceMs : 120000)); }
+                    timer.Change(Math.Max(10, delayMs), Timeout.Infinite);
+                }
+            }
+
+            private void Tick(object state)
+            {
+                lock (gate) { if (disposed || !active()) return; }
+                lock (StoreGate) if (!Background.Add(path)) { Arm(false); return; }
+                try
+                {
+                    lock (Operation(path))
+                    {
+                        var current = Config(root, account);
+                        if (current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
+                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active, scheduled: true);
+                    }
+                }
+                catch (Exception e) { LogStartup("usage-sync-scheduled-failed", 0, e); }
+                finally
+                {
+                    lock (StoreGate) Background.Remove(path);
+                    Arm(false);
+                }
+            }
+
+            public void Dispose()
+            {
+                lock (StoreGate)
+                {
+                    Action current;
+                    if (Schedulers.TryGetValue(account, out current) && ReferenceEquals(current, reschedule))
+                        Schedulers.Remove(account);
+                }
+                lock (gate)
+                {
+                    if (disposed) return;
+                    disposed = true;
+                    timer.Dispose();
+                }
+            }
+        }
+        public static IDisposable StartScheduler(string root, string logs, string key, Func<bool> active, int initialGraceMs = 15000, int? testIntervalMs = null)
+        {
+            if (String.IsNullOrWhiteSpace(key)) return NoopDisposable.Instance;
+            return new SyncScheduler(root, logs, key, AccountHash(key), active, initialGraceMs, testIntervalMs);
         }
         private static void TriggerBackgroundSync(string root, string logs, string key, string account, string path, Map cfg, Map cache, Func<bool> active)
         {
@@ -2901,9 +3045,11 @@ try {
                     await WaitForLoginConfigurationChangeAsync();
                     continue;
                 }
+                var login = CurrentLogin;
                 using (var sessions = new PageSessions())
                 using (var loginWatcher = WatchLoginConfiguration(sessions.Close, true))
                 using (var networkWatcher = WatchNetworkConfiguration(sessions.NetworkChanged))
+                using (var syncScheduler = UsageSync.StartScheduler(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, () => CurrentLogin == login))
                 {
                     foreach (var target in targets) sessions.Start(target);
                     if (await sessions.Ready.Task) retrySeconds = 1;

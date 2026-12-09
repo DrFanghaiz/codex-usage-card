@@ -235,6 +235,36 @@ $code += @'
             Check(SpinWait.SpinUntil(()=>object.Equals(status()["lastError"],"REQUEST_TIMEOUT"),20000),"Fifteen-second whole-response timeout");
             Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Timeout preserves cached peers");
         } finally { listener.Stop(); }
+        // Periodic background scheduler respects cadence (0 = on-open only, >0 = periodic auto sync) and dynamic rescheduling.
+        var schedRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler")).FullName;
+        var schedCfg=new Map(sourceConfig);
+        schedCfg["syncIntervalMinutes"]=0;
+        File.WriteAllText(Path.Combine(schedRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,schedCfg}}}}));
+        var schedCachePath=Path.Combine(Directory.CreateDirectory(Path.Combine(schedRoot,"sync-cache")).FullName,account+".json");
+        var stale=DateTimeOffset.UtcNow.AddMinutes(-10).ToString("o");
+        var schedCache=new Map(sourceCache);
+        schedCache["lastAttemptAt"]=schedCache["lastSyncAt"]=stale;
+        schedCache["lastUploadAt"]=DateTimeOffset.UtcNow.ToString("o");
+        File.WriteAllText(schedCachePath,Json.Serialize(schedCache));
+        Func<Map> schedStatus=()=>UsageSync.Handle(schedRoot,"",keyA,new Map{{"action","status"}},()=>true);
+        Check(Convert.ToInt32(schedStatus()["syncIntervalMinutes"])==0,"On-open cadence persisted");
+        using(var sched=UsageSync.StartScheduler(schedRoot,Path.Combine(schedRoot,"nonexistent-log-root"),keyA,()=>true,initialGraceMs:50,testIntervalMs:80)) {
+            Thread.Sleep(220);
+            Check((string)schedStatus()["lastSyncAt"]==stale,"On-open cadence does not fire background timer");
+            var updated=UsageSync.Handle(schedRoot,"",keyA,new Map{{"action","update_settings"},{"syncIntervalMinutes",2}},()=>true);
+            Check(object.Equals(updated["ok"],true) && Convert.ToInt32(updated["syncIntervalMinutes"])==2,"Cadence update succeeds");
+            Check(SpinWait.SpinUntil(()=>(string)schedStatus()["lastSyncAt"]!=stale,5000) && schedStatus()["lastError"]==null,"Enabling periodic cadence reschedules and syncs in background without opening popup");
+        }
+        var inactiveRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler-inactive")).FullName;
+        var activeCfg=new Map(sourceConfig);activeCfg["syncIntervalMinutes"]=5;
+        File.WriteAllText(Path.Combine(inactiveRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,activeCfg}}}}));
+        var inactiveCachePath=Path.Combine(Directory.CreateDirectory(Path.Combine(inactiveRoot,"sync-cache")).FullName,account+".json");
+        var inactiveCache=new Map(sourceCache);inactiveCache["lastAttemptAt"]=inactiveCache["lastSyncAt"]=stale;
+        File.WriteAllText(inactiveCachePath,Json.Serialize(inactiveCache));
+        using(var sched=UsageSync.StartScheduler(inactiveRoot,Path.Combine(inactiveRoot,"nonexistent-log-root"),keyA,()=>false,initialGraceMs:30,testIntervalMs:50)) {
+            Thread.Sleep(180);
+            Check((string)UsageSync.Handle(inactiveRoot,"",keyA,new Map{{"action","status"}},()=>true)["lastSyncAt"]==stale,"Inactive session never runs scheduled sync");
+        }
     }
     static void Run(string[] args) {
         baseRoot=args[0];url=args[1];admin=args[2];
@@ -252,7 +282,7 @@ $code += @'
         Act("A","status",key:"",error:"SYNC_ACCOUNT_REQUIRED");
         Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","incorrect"},{"nickname","A"}},error:"SYNC_AUTH_FAILED");
         var owner=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","  "+admin+"  "},{"nickname","   "}});
-        Check((string)owner["role"]=="admin" && (bool)owner["enabled"] && (string)owner["nickname"]=="Owner" && owner["lastSyncAt"]!=null && owner["lastError"]==null,"Created owner trims secret, defaults blank nickname, and runs initial sync");
+        Check((string)owner["role"]=="admin" && (bool)owner["enabled"] && (string)owner["nickname"]=="Owner" && Convert.ToInt32(owner["syncIntervalMinutes"])==5 && owner["lastSyncAt"]!=null && owner["lastError"]==null,"Created owner trims secret, defaults blank nickname, defaults 5-minute cadence, and runs initial sync");
         var other=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","Other"}},keyOther);
         Check((string)other["groupId"]!=(string)owner["groupId"] && (string)Act("A","status")["memberId"]==(string)owner["memberId"],"Account A/B isolated and A restored");
         var inviteReply=Act("A","create_invite",new Map{{"label","Member B"}});
@@ -277,7 +307,11 @@ $code += @'
         var configs=File.ReadAllText(Path.Combine(baseRoot,"A","sync-config.json"))+File.ReadAllText(Path.Combine(baseRoot,"B","sync-config.json"));
         Check(accounts.Count==2 && groupKey==(string)invite["k"] && Unprotect(config,"adminSecret")==admin && secrets.All(s=>!configs.Contains(s)),"DPAPI and per-account storage");
         var status=Json.Serialize(Act("A","status")); Check(secrets.All(s=>!status.Contains(s)),"Status excludes all secrets");
-        Act("A","update_settings",new Map{{"nickname","Owner"},{"shareSamples",true}});
+        Act("A","update_settings",new Map{{"nickname","Owner"},{"shareSamples",true},{"syncIntervalMinutes",15}});
+        Check(Convert.ToInt32(Act("A","status")["syncIntervalMinutes"])==15,"Custom sync cadence persisted");
+        foreach(var badCadence in new object[]{-1,1,7,60,"5",true})
+            Act("A","update_settings",new Map{{"syncIntervalMinutes",badCadence}},error:"SYNC_NETWORK_ERROR");
+        Act("A","update_settings",new Map{{"syncIntervalMinutes",5}});
         Act("B","update_settings",new Map{{"shareSamples",true}});
         var bucket=Epoch.AddSeconds(((long)(DateTimeOffset.UtcNow-Epoch).TotalSeconds/300-2)*300);
         var from=bucket;var to=bucket.AddMinutes(5);var reset=(long)(to.AddDays(2)-Epoch).TotalSeconds;
