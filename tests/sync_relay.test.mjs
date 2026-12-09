@@ -148,7 +148,7 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(members.length, 2);
     for (const { memberId, label, createdAt } of [owner, user]) {
       assert.deepEqual(members.find(m => m.memberId === memberId), {
-        memberId, label, createdAt, revokedAt: null, lastSyncedAt: null,
+        memberId, label, createdAt, revokedAt: null, lastSyncedAt: null, lastSeenAt: null, activity: null,
       });
     }
   });
@@ -198,9 +198,16 @@ for (const backend of ['memory', 'D1']) {
     const lines = snapshots.map(s => [s.memberId, s.updatedAt, s.contentHash].join(':')).join('\n');
     assert.equal(etag, '"' + sha256(lines).slice(0, 32) + '"');
     assert.equal(response.headers.get('etag'), etag);
-    const conditional = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag });
+    const conditional = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
     status(conditional, 304);
     assert.equal(conditional.headers.get('etag'), etag);
+    const presencePayload = JSON.parse(Buffer.from(conditional.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
+    assert.ok(Array.isArray(presencePayload.presence));
+    const presenceA = presencePayload.presence.find(row => row[0] === a.memberId);
+    const presenceB = presencePayload.presence.find(row => row[0] === b.memberId);
+    assert.equal(presenceA[2], 'a');
+    assert.equal(presenceA[1], uploadA.updatedAt);
+    assert.equal(presenceB[1], uploadB.updatedAt);
     const list = () => call('GET', base + '/members', admin);
     assert.equal(status(await list(), 200).members.find(m => m.memberId === b.memberId).lastSyncedAt, uploadB.updatedAt);
 
@@ -219,6 +226,34 @@ for (const backend of ['memory', 'D1']) {
     const member = status(await list(), 200).members.find(m => m.memberId === b.memberId);
     assert.equal(member.revokedAt, revoked.revokedAt);
     assert.equal(member.lastSyncedAt, null);
+  });
+
+  test(backend + ' throttles unchanged presence writes to 3 minutes while writing activity changes immediately', async t => {
+    let clock = 1700000000000;
+    const { call, savedMembers } = setup(t, { now: () => clock });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId;
+    const first = status(await call('GET', base + '/snapshots', a.memberToken, undefined, { 'X-Codex-Activity': 'idle' }), 200);
+    const etag = first.etag;
+    assert.equal(first.presence.find(p => p.memberId === a.memberId).lastSeenAt, clock);
+    assert.equal(first.presence.find(p => p.memberId === a.memberId).activity, 'idle');
+    const seen1 = clock;
+    clock += 60000;
+    const second = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'idle' });
+    status(second, 304);
+    const rowAfterThrottle = savedMembers().find(m => (m.memberId ?? m.member_id) === a.memberId);
+    assert.equal(rowAfterThrottle.lastSeenAt ?? rowAfterThrottle.last_seen_at, seen1,
+      'Unchanged idle heartbeat within 3 minutes does not rewrite D1/store');
+    clock += 1000;
+    const activeResp = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
+    status(activeResp, 304);
+    const activeHeader = JSON.parse(Buffer.from(activeResp.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
+    assert.deepEqual(activeHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'a']);
+    clock += 180000;
+    const refreshed = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
+    status(refreshed, 304);
+    const refreshedHeader = JSON.parse(Buffer.from(refreshed.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
+    assert.deepEqual(refreshedHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'a']);
   });
 }
 

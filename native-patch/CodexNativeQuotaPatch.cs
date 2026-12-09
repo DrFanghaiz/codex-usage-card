@@ -971,8 +971,14 @@ try {
             catch (Exception e) when (e is ArgumentException || e is IOException || e is InvalidDataException || e is FormatException || e is InvalidOperationException)
             { throw new SyncError("SYNC_INVITE_INVALID"); }
         }
-        private static Map Request(string url, string method, string token, Map body = null, string etag = null)
+        private static Map Request(string url, string method, string token, Map body = null, string etag = null, string activity = null)
         {
+            string unused;
+            return Request(url, method, token, body, etag, activity, out unused);
+        }
+        private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader)
+        {
+            presenceHeader = null;
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.AllowAutoRedirect = false;
             req.Method = method;
@@ -980,6 +986,7 @@ try {
             req.Timeout = req.ReadWriteTimeout = IoDeadlineMilliseconds;
             req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
             if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
+            if (activity == "active" || activity == "idle") req.Headers["X-Codex-Activity"] = activity;
             using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
             using (deadline.Token.Register(req.Abort))
             {
@@ -994,6 +1001,7 @@ try {
                     using (var response = (HttpWebResponse)req.GetResponse())
                     using (var stream = response.GetResponseStream())
                     {
+                        presenceHeader = response.Headers["X-Codex-Presence"];
                         if ((int)response.StatusCode == 304 && etag != null) return null;
                         if ((int)response.StatusCode != (method == "POST" ? 201 : 200)) throw new InvalidDataException();
                         var serializer = new JavaScriptSerializer { MaxJsonLength = 17 * 1024 * 1024 };
@@ -1009,7 +1017,11 @@ try {
                     {
                         if (deadline.IsCancellationRequested || e.Status == WebExceptionStatus.Timeout) throw new SyncError("REQUEST_TIMEOUT");
                         var code = response == null ? 0 : (int)response.StatusCode;
-                        if (code == 304 && etag != null) return null;
+                        if (code == 304 && etag != null)
+                        {
+                            presenceHeader = response.Headers["X-Codex-Presence"];
+                            return null;
+                        }
                         throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
                     }
                 }
@@ -1121,15 +1133,118 @@ try {
             lock (StoreGate) Schedulers.TryGetValue(account, out arm);
             if (arm != null) arm();
         }
-        private static Map Status(string action, Map cfg, Map cache)
+        private static string NormalizeActivity(object value)
+        {
+            var text = value as string;
+            if (text == "active" || text == "a") return "active";
+            if (text == "idle" || text == "i") return "idle";
+            return null;
+        }
+        private static void StorePresence(Map cache, Map entries, object serverTimeMs, DateTimeOffset receivedAt)
+        {
+            if (entries == null) return;
+            cache["presence"] = entries;
+            if (serverTimeMs != null)
+            {
+                try
+                {
+                    var server = Epoch.AddMilliseconds(Count(serverTimeMs));
+                    var skew = (server - receivedAt).TotalSeconds;
+                    cache["presenceSkewSeconds"] = Math.Abs(skew) < 30 ? 0d : Math.Max(-86400d, Math.Min(86400d, skew));
+                }
+                catch { }
+            }
+        }
+        private static void ApplyPresenceFromBody(Map cache, Map pulled, DateTimeOffset receivedAt)
+        {
+            var rows = Field(pulled, "presence") as object[];
+            if (rows == null || rows.Length > 32) return;
+            var entries = new Map();
+            foreach (var item in rows)
+            {
+                var row = item as Map;
+                var id = Str(row, "memberId");
+                if (!SafeId(id)) continue;
+                string seen = null;
+                try { seen = Stamp(Field(row, "lastSeenAt")); } catch { }
+                entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(Field(row, "activity")) } };
+            }
+            StorePresence(cache, entries, Field(pulled, "serverTime"), receivedAt);
+        }
+        private static void ApplyPresenceFromHeader(Map cache, string header, DateTimeOffset receivedAt)
+        {
+            if (String.IsNullOrEmpty(header) || header.Length > 8192) return;
+            try
+            {
+                var doc = Json.DeserializeObject(Utf8.GetString(Un64(header.Trim()))) as Map;
+                var rows = Field(doc, "presence") as object[];
+                if (rows == null || rows.Length > 32) return;
+                var entries = new Map();
+                foreach (var item in rows)
+                {
+                    var row = item as object[];
+                    if (row == null || row.Length < 3) continue;
+                    var id = row[0] as string;
+                    if (!SafeId(id)) continue;
+                    string seen = null;
+                    try { seen = Stamp(row[1]); } catch { }
+                    entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(row[2]) } };
+                }
+                StorePresence(cache, entries, Field(doc, "serverTime"), receivedAt);
+            }
+            catch { /* Ignore malformed optional presence headers from third-party proxies or legacy relays. */ }
+        }
+        private static void AttachPresence(Map item, Map cache, bool isLocal, bool localActive, DateTimeOffset now)
+        {
+            var id = Str(item, "memberId");
+            if (isLocal)
+            {
+                item["presence"] = localActive ? "active" : "online";
+                item["lastSeenAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+                return;
+            }
+            var map = Field(cache, "presence") as Map;
+            if (map == null) return;
+            var entry = id == null ? null : Field(map, id) as Map;
+            var seen = Str(entry, "lastSeenAt");
+            item["lastSeenAt"] = seen;
+            DateTimeOffset at;
+            if (seen == null || !DateTimeOffset.TryParseExact(seen, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
+            {
+                item["presence"] = "offline";
+                return;
+            }
+            double skew = 0;
+            if (cache != null) NumberValue(cache, "presenceSkewSeconds", out skew);
+            var ageSeconds = (now.AddSeconds(skew) - at).TotalSeconds;
+            if (ageSeconds <= 720)
+                item["presence"] = Str(entry, "activity") == "active" && ageSeconds <= 360 ? "active" : "online";
+            else
+                item["presence"] = "offline";
+        }
+        private static Map Status(string action, Map cfg, Map cache, string logs = null)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
             if (cfg != null)
             {
+                var now = DateTimeOffset.UtcNow;
+                var localActive = LocalUsage.IsRecentlyActive(logs, now);
                 var local = Str(cfg, "memberId");
-                foreach (Map m in ArrayField(cache, "roster")) members[Str(m, "memberId")] = m;
-                foreach (var p in Peers(cache)) members[Str(p, "memberId")] = Member(Str(p, "memberId"), Str(p, "nickname"), false, p["relayUpdatedAt"]);
-                members[local] = Member(local, Str(cfg, "nickname"), true, Field(cache, "lastUploadAt"));
+                foreach (Map m in ArrayField(cache, "roster"))
+                {
+                    var copy = new Map(m);
+                    AttachPresence(copy, cache, Str(copy, "memberId") == local, localActive, now);
+                    members[Str(copy, "memberId")] = copy;
+                }
+                foreach (var p in Peers(cache))
+                {
+                    var peerItem = Member(Str(p, "memberId"), Str(p, "nickname"), false, p["relayUpdatedAt"]);
+                    AttachPresence(peerItem, cache, false, localActive, now);
+                    members[Str(p, "memberId")] = peerItem;
+                }
+                var selfItem = Member(local, Str(cfg, "nickname"), true, Field(cache, "lastUploadAt"));
+                AttachPresence(selfItem, cache, true, localActive, now);
+                members[local] = selfItem;
             }
             return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
@@ -1158,7 +1273,7 @@ try {
                 if (action == "status")
                 {
                     cfg = Config(root, account);
-                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg));
+                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg), logs);
                 }
                 lock (Operation(path))
                 {
@@ -1239,12 +1354,21 @@ try {
                                 var list = Request(url, "GET", token);
                                 if (Str(list, "groupId") != Str(cfg, "groupId") || !(Field(list,"members") is object[])) throw new InvalidDataException();
                                 var members = new List<Map>();
+                                var presence = new Map();
+                                var hasPresenceField = false;
                                 foreach (Map m in ArrayField(list, "members"))
                                 {
                                     var id = Str(m, "memberId");
                                     if (!SafeId(id)) throw new InvalidDataException();
                                     members.Add(Member(id, Label(Str(m, "label")), id == Str(cfg, "memberId"), Stamp(m["lastSyncedAt"]), Stamp(m["revokedAt"])));
+                                    if (m.ContainsKey("lastSeenAt"))
+                                    {
+                                        hasPresenceField = true;
+                                        if (m["revokedAt"] == null)
+                                            presence[id] = new Map { { "lastSeenAt", Stamp(Field(m, "lastSeenAt")) }, { "activity", NormalizeActivity(Field(m, "activity")) } };
+                                    }
                                 }
+                                if (hasPresenceField) cache["presence"] = presence;
                                 cache["roster"] = members.ToArray();
                                 var valid = new HashSet<string>(members.Where(m => m["revokedAt"] == null).Select(m => Str(m, "memberId")));
                                 cache["peers"] = Peers(cache).Where(p => valid.Contains(Str(p, "memberId"))).ToArray();
@@ -1258,19 +1382,21 @@ try {
                                     throw new InvalidDataException();
                                 cache["peers"] = Peers(cache).Where(p => Str(p, "memberId") != id).ToArray();
                                 cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => Str(m, "memberId") != id).ToArray();
+                                var presenceMap = Field(cache, "presence") as Map;
+                                if (presenceMap != null) presenceMap.Remove(id);
                             }
                             else throw new SyncError("SYNC_INVITE_INVALID");
                             SaveCache(path, cache);
                         }
                     }
-                    var result = Status(action, cfg, cache);
+                    var result = Status(action, cfg, cache, logs);
                     if (invitation != null) { result["inviteCode"] = invitation; result["invitedMemberId"] = invitedMemberId; }
                     return result;
                 }
             }
             catch (Exception error)
             {
-                var result = Status(action, cfg, cache);
+                var result = Status(action, cfg, cache, logs);
                 result["ok"] = false; result["errorCode"] = ErrorCode(error);
                 return result;
             }
@@ -1295,9 +1421,11 @@ try {
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
                 var key = Un64(Secret(cfg, "groupKey"));
+                var localActivity = LocalUsage.IsRecentlyActive(logs, now) ? "active" : "idle";
                 if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown))
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now);
+                    if (LocalUsage.IsRecentlyActive(logs, now)) localActivity = "active";
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = 1;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
@@ -1312,14 +1440,16 @@ try {
                         var blob = Encrypt(Json.Serialize(snapshot), key, group, member);
                         CheckLogin(active);
                         cache["lastUploadAttemptAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-                        var sent = Request(url + "/snapshot", "PUT", token, new Map { { "contentHash", hash }, { "blob", blob } });
+                        var sent = Request(url + "/snapshot", "PUT", token, new Map { { "contentHash", hash }, { "blob", blob } }, null, localActivity);
                         if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
                         cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
                     }
                 }
                 CheckLogin(active);
-                var pulled = Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"));
+                string presenceHeader;
+                var pulled = Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"), localActivity, out presenceHeader);
+                var receivedAt = DateTimeOffset.UtcNow;
                 if (pulled != null)
                 {
                     var peers = new List<Map>();
@@ -1340,15 +1470,20 @@ try {
                     var removed = new HashSet<string>(Peers(cache).Select(p => Str(p, "memberId")).Where(id => !ids.Contains(id)));
                     cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
                     cache["peers"] = peers.ToArray(); cache["etag"] = etag;
+                    ApplyPresenceFromBody(cache, pulled, receivedAt);
                 }
-                cache["lastSyncAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                else
+                {
+                    ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
+                }
+                cache["lastSyncAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
                 cache["lastError"] = null;
             }
             catch (Exception e)
             {
                 cache["lastError"] = ErrorCode(e);
                 if (Str(cache, "lastError") == "SYNC_AUTH_FAILED")
-                { cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag"); }
+                { cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag"); cache.Remove("presence"); }
                 throw;
             }
             finally { SaveCache(path, cache); }
@@ -1485,7 +1620,7 @@ try {
                 var path = CachePath(root, account);
                 var cache = Cache(path, cfg);
                 TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
-                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end);
+                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs);
                 var local = (Map)interval["account"];
                 if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history"))
                 {
@@ -1531,14 +1666,16 @@ try {
             return end <= now && (!DateTimeOffset.TryParseExact(stamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at < end.AddMinutes(-10));
         }
-        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end)
+        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null)
         {
+            var now = DateTimeOffset.UtcNow;
+            var localActive = LocalUsage.IsRecentlyActive(logs, now);
             var self = Member(Str(cfg,"memberId"), Str(cfg,"nickname"), true, Field(cache,"lastUploadAt"));
+            AttachPresence(self, cache, true, localActive, now);
             self["stale"] = false;
             foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
             var members = new List<Map> { self };
             var from = (start - Epoch).TotalSeconds; var through = (end - Epoch).TotalSeconds;
-            var now = DateTimeOffset.UtcNow;
             foreach (var peer in Peers(cache))
             {
                 var id = Str(peer,"memberId");
@@ -1562,6 +1699,7 @@ try {
                 item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
                 item["updatedAt"] = peer["relayUpdatedAt"];
                 item["stale"] = IsStale(Str(peer,"relayUpdatedAt"), end, now);
+                AttachPresence(item, cache, false, localActive, now);
                 members.Add(item);
             }
             var known = new HashSet<string>(members.Select(m => Str(m, "memberId")));
@@ -1571,6 +1709,7 @@ try {
                 var waiting = new Map(m);
                 waiting["stale"] = IsStale(Str(m,"updatedAt"), end, now);
                 waiting["partial"] = true; waiting["eventCount"] = 0; waiting["models"] = new Map[0];
+                AttachPresence(waiting, cache, false, localActive, now);
                 members.Add(waiting);
             }
             var combined = new Totals();
@@ -2359,6 +2498,41 @@ try {
             try { PrepareBuckets(now); }
             catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
+        }
+        public static bool IsRecentlyActive(string root, DateTimeOffset now, int windowSeconds = 180)
+        {
+            if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
+            var cutoffUtc = now.ToUniversalTime().AddSeconds(-windowSeconds);
+            var upperUtc = now.ToUniversalTime().AddMinutes(5);
+            lock (Gate)
+            {
+                try
+                {
+                    var full = Path.GetFullPath(root);
+                    if (String.Equals(Root, full, StringComparison.OrdinalIgnoreCase) && Timeline != null && Timeline.Length > 0 &&
+                        LowerBound(cutoffUtc.UtcTicks) < LowerBound(upperUtc.UtcTicks + 1))
+                        return true;
+                }
+                catch { }
+            }
+            try
+            {
+                var sessions = Path.Combine(root, "sessions");
+                if (!Directory.Exists(sessions)) return false;
+                foreach (var day in new[] { now.UtcDateTime.Date, now.UtcDateTime.Date.AddDays(-1) })
+                {
+                    var folder = Path.Combine(sessions, day.ToString("yyyy", CultureInfo.InvariantCulture),
+                        day.ToString("MM", CultureInfo.InvariantCulture), day.ToString("dd", CultureInfo.InvariantCulture));
+                    if (!Directory.Exists(folder)) continue;
+                    foreach (var file in Directory.EnumerateFiles(folder, "*.jsonl"))
+                    {
+                        var written = File.GetLastWriteTimeUtc(file);
+                        if (written >= cutoffUtc.UtcDateTime && written <= upperUtc.UtcDateTime) return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
         }
         public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now)
         {

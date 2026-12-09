@@ -342,6 +342,18 @@ $code += @'
         System.Threading.Thread.Sleep(1050);Act("A","sync_now");
         var next=Cache("A");
         Check((string)next["lastUploadHash"]==hash && (string)next["lastUploadAt"]==uploaded && (string)next["etag"]==(string)cache["etag"] && ((object[])next["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
+        Check(next.ContainsKey("presence"),"304 response updates piggybacked presence map");
+        var groupWithPresence=(Map)Interval("A",from,to)["group"];
+        var presenceMembers=((IEnumerable<Map>)groupWithPresence["members"]).ToArray();
+        Check((string)presenceMembers[0]["presence"]=="online" || (string)presenceMembers[0]["presence"]=="active","Local device reports online/active presence");
+        Check((string)presenceMembers[1]["presence"]=="online" || (string)presenceMembers[1]["presence"]=="active","Recently synced peer reports online/active presence");
+        var legacyCache=new Map(next);legacyCache.Remove("presence");
+        var legacyGroup=UsageSync.BuildGroupPayload(config,legacyCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
+        Check(!((IEnumerable<Map>)legacyGroup["members"]).Skip(1).First().ContainsKey("presence"),"Legacy relay cache omits peer presence instead of fake offline");
+        var offlineCache=new Map(next);
+        offlineCache["presence"]=new Map{{(string)member["memberId"],new Map{{"lastSeenAt",DateTimeOffset.UtcNow.AddMinutes(-20).ToString("o")},{"activity","idle"}}}};
+        var offlineGroup=UsageSync.BuildGroupPayload(config,offlineCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
+        Check((string)((IEnumerable<Map>)offlineGroup["members"]).Skip(1).First()["presence"]=="offline","Stale peer past 12-minute cutoff reports offline");
         BackgroundChecks(config,cache,from,to);
         var corrections=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,50,reset},new object[]{(long)(to-Epoch).TotalSeconds,15,reset}};
         Check((string)RecentUsage.Read(Path.Combine(baseRoot,"A"),keyA,from,to,corrections)["status"]=="counter_decreased","Peer merge preserves counter corrections");

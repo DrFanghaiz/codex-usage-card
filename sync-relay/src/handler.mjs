@@ -25,6 +25,27 @@ function randomId(bytes) {
   return btoa(String.fromCharCode(...values)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function encodeBase64Url(text) {
+  const bytes = encoder.encode(text);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function parseActivityHeader(request) {
+  const raw = request.headers.get('X-Codex-Activity')?.trim().toLowerCase();
+  return raw === 'active' || raw === 'idle' ? raw : null;
+}
+
+function encodePresenceHeader(serverTime, presence) {
+  const compact = presence.map(p => [
+    p.memberId,
+    p.lastSeenAt ?? null,
+    p.activity === 'active' ? 'a' : p.activity === 'idle' ? 'i' : '',
+  ]);
+  return encodeBase64Url(JSON.stringify({ serverTime, presence: compact }));
+}
+
 function labelFor(input, fallback) {
   if (input === undefined) return fallback;
   if (typeof input !== 'string') throw fail(400, 'INVALID_LABEL');
@@ -120,6 +141,7 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       if (!member) return fail(401, 'UNAUTHORIZED');
       if (member.groupId !== groupId || member.revokedAt !== null) return fail(403, 'FORBIDDEN');
       const { memberId } = member;
+      const activity = parseActivityHeader(request);
       if (upload) {
         const { contentHash, blob } = await readObject(request, maxBlobBytes + 4096);
         if (typeof contentHash !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(contentHash)) {
@@ -128,21 +150,25 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
         if (typeof blob !== 'string' || !blob) return fail(400, 'INVALID_BLOB');
         if (encoder.encode(blob).byteLength > maxBlobBytes) return fail(413, 'PAYLOAD_TOO_LARGE');
         const updatedAt = now();
-        if (!await store.putSnapshot(groupId, memberId, { updatedAt, contentHash, blob })) {
+        if (!await store.putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity: activity ?? 'active' })) {
           return fail(403, 'FORBIDDEN');
         }
         return json(200, { ok: true, groupId, memberId, updatedAt, contentHash });
       }
 
-      const snapshots = await store.listSnapshots(groupId, memberId);
-      if (snapshots === null) return fail(403, 'FORBIDDEN');
+      const serverTime = now();
+      const listed = await store.listSnapshots(groupId, memberId, { now: serverTime, activity });
+      if (listed === null) return fail(403, 'FORBIDDEN');
+      const snapshots = Array.isArray(listed) ? listed : listed.snapshots;
+      const presence = Array.isArray(listed) ? [] : (listed.presence ?? []);
       const lines = snapshots.map(row => `${row.memberId}:${row.updatedAt}:${row.contentHash}`).join('\n');
       const etag = '"' + (await hash(lines)).slice(0, 32) + '"';
+      const presenceHeader = encodePresenceHeader(serverTime, presence);
       const validators = request.headers.get('If-None-Match')?.split(',').map(value => value.trim());
       if (validators?.some(value => value === '*' || value.replace(/^W\//, '') === etag)) {
-        return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'no-store' } });
+        return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'no-store', 'X-Codex-Presence': presenceHeader } });
       }
-      return json(200, { ok: true, groupId, serverTime: now(), etag, snapshots }, { ETag: etag });
+      return json(200, { ok: true, groupId, serverTime, etag, snapshots, presence }, { ETag: etag, 'X-Codex-Presence': presenceHeader });
     } catch (error) {
       if (error instanceof Response) return error;
       return fail(500, 'INTERNAL_ERROR');

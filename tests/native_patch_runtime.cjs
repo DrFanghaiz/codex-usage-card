@@ -1316,7 +1316,15 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
   try {
     await page.evaluate(() => Object.defineProperty(navigator,'clipboard',{value:{writeText:async () => { throw new Error('denied'); }}}));
     await openSync(page);
-    await syncReply(page,{action:'status'},syncOn);
+    await syncReply(page,{action:'status'},{...syncOn,members:[
+      {...syncSelf,presence:'active'},
+      {memberId:'peer-online',nickname:'Peer Online',isLocal:false,updatedAt:new Date().toISOString(),presence:'online'},
+      {memberId:'peer-offline',nickname:'Peer Offline',isLocal:false,updatedAt:new Date(Date.now()-3600000).toISOString(),presence:'offline'}
+    ]});
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=active]').count(),1);
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=online]').count(),1);
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=offline]').count(),1);
+    assert.ok(await page.locator('.cq-sync').evaluate(el => el.scrollWidth <= el.clientWidth));
     const section = page.locator('.cq-sync'), more = section.locator('.cq-sync-more');
     await more.locator('summary').click();
     assert.equal(await more.locator(':scope > .cq-local-detail-body').isVisible(), true);

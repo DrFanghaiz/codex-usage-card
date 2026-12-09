@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS members (
     token_hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     revoked_at INTEGER,
+    last_seen_at INTEGER,
+    last_activity TEXT,
     PRIMARY KEY (group_id, member_id)
 );
 

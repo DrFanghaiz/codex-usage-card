@@ -1,8 +1,10 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
+const PRESENCE_WRITE_INTERVAL_MS = 180000;
+
 function storedMember({ groupId, memberId, label, createdAt, tokenHash }) {
-  return { groupId, memberId, label, createdAt, token_hash: tokenHash, revokedAt: null };
+  return { groupId, memberId, label, createdAt, token_hash: tokenHash, revokedAt: null, lastSeenAt: null, activity: null };
 }
 
 export function createMemoryStore({ dataFile } = {}) {
@@ -58,9 +60,10 @@ export function createMemoryStore({ dataFile } = {}) {
       return { groupId, memberId, revokedAt };
     },
     listMembers(groupId) {
-      return state.members.filter(m => m.groupId === groupId).map(({ memberId, label, createdAt, revokedAt }) => ({
+      return state.members.filter(m => m.groupId === groupId).map(({ memberId, label, createdAt, revokedAt, lastSeenAt = null, activity = null }) => ({
         memberId, label, createdAt, revokedAt,
         lastSyncedAt: state.snapshots.find(s => s.groupId === groupId && s.memberId === memberId)?.updatedAt ?? null,
+        lastSeenAt, activity,
       }));
     },
     revokeMember(groupId, memberId, now) {
@@ -73,17 +76,36 @@ export function createMemoryStore({ dataFile } = {}) {
       });
       return now;
     },
-    putSnapshot(groupId, memberId, snapshot) {
+    putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity = null }) {
       if (!active(groupId, memberId)) return false;
       const others = state.snapshots.filter(s => s.groupId !== groupId || s.memberId !== memberId);
-      commit({ snapshots: [...others, { groupId, memberId, ...snapshot }] });
+      const members = state.members.map(m =>
+        m.groupId === groupId && m.memberId === memberId && m.revokedAt === null
+          ? { ...m, lastSeenAt: updatedAt, activity: activity ?? m.activity ?? null }
+          : m);
+      commit({ members, snapshots: [...others, { groupId, memberId, updatedAt, contentHash, blob }] });
       return true;
     },
-    listSnapshots(groupId, memberId) {
+    listSnapshots(groupId, memberId, presenceTouch = null) {
       if (!active(groupId, memberId)) return null;
-      return state.snapshots.filter(s => s.groupId === groupId && active(groupId, s.memberId))
+      if (presenceTouch && Number.isFinite(presenceTouch.now)) {
+        const current = state.members.find(m => m.groupId === groupId && m.memberId === memberId && m.revokedAt === null);
+        const nextActivity = presenceTouch.activity ?? null;
+        const stale = current.lastSeenAt == null || current.lastSeenAt <= presenceTouch.now - PRESENCE_WRITE_INTERVAL_MS;
+        const changed = nextActivity !== null && (current.activity ?? '') !== nextActivity;
+        if (stale || changed) {
+          commit({
+            members: state.members.map(m =>
+              m === current ? { ...m, lastSeenAt: presenceTouch.now, activity: nextActivity ?? m.activity ?? null } : m),
+          });
+        }
+      }
+      const snapshots = state.snapshots.filter(s => s.groupId === groupId && active(groupId, s.memberId))
         .map(({ memberId, updatedAt, contentHash, blob }) => ({ memberId, updatedAt, contentHash, blob }))
         .sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
+      const presence = state.members.filter(m => m.groupId === groupId && m.revokedAt === null)
+        .map(({ memberId, lastSeenAt = null, activity = null }) => ({ memberId, lastSeenAt, activity }));
+      return { snapshots, presence };
     },
   };
 }

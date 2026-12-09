@@ -25,6 +25,14 @@
 
 4. 访问部署输出地址的 `/v1/health`，应返回 `{"ok":true,"version":1}`。管理员使用 `Authorization: Bearer <ADMIN_SECRET>` 调用建组和成员管理接口。[D1 命令](https://developers.cloudflare.com/workers/wrangler/commands/d1/) · [Worker 密钥](https://developers.cloudflare.com/workers/configuration/secrets/)
 
+5. **从旧版中继升级（补充在线/运行中状态列）**：已有 D1 数据库执行一次迁移并重新部署即可，完全向后兼容旧客户端：
+
+   ```sh
+   cd sync-relay
+   npx wrangler d1 execute codex-bar-sync --remote --file=migrations/0002_presence.sql
+   npx wrangler deploy
+   ```
+
 ## 自托管 Node / VPS
 
 需要 Node.js 18 或更高版本。在仓库根目录运行下面的命令。PowerShell 7 会隐藏输入的管理员密钥。

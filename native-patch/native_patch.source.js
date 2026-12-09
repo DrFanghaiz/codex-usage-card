@@ -770,6 +770,19 @@
     return new Intl.RelativeTimeFormat(navigator.language).format(
       -Math.floor(minutes / (minutes < 1440 ? 60 : 1440)), minutes < 1440 ? "hour" : "day");
   };
+  const syncPresence = value => value === "active" || value === "online" || value === "offline" ? value : null;
+  const syncPresenceLabel = state => state === "active" ? words("运行中", "Running")
+    : state === "online" ? words("在线", "Online")
+    : state === "offline" ? words("离线", "Offline") : "";
+  const appendPresenceDot = (parent, state) => {
+    if (!state) return;
+    const dot = document.createElement("i");
+    dot.className = "cq-presence-dot";
+    dot.dataset.presence = state;
+    dot.title = syncPresenceLabel(state);
+    dot.setAttribute("aria-hidden", "true");
+    parent.prepend(dot);
+  };
   const syncError = code => {
     switch (code) {
       case "SYNC_ACCOUNT_REQUIRED": return words("请先登录 ChatGPT 账号", "Sign in to ChatGPT first");
@@ -979,9 +992,13 @@
         for (const member of shown) {
           const item = add(adminCard, "div");
           item.className = "cq-sync-member";
+          const presence = syncPresence(member.presence);
           const name = add(item, "span", member.nickname);
+          appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
-          add(name, "small", syncAge(member.updatedAt));
+          const ageText = syncAge(member.updatedAt);
+          const subtitle = presence ? (releaseDate(member.updatedAt) ? `${syncPresenceLabel(presence)} · ${ageText}` : syncPresenceLabel(presence)) : ageText;
+          add(name, "small", subtitle);
           if (!member.isLocal) confirmButton(item, words("移出", "Remove"),
             words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
         }
@@ -2411,6 +2428,12 @@
       const summary = addText("summary", "", "", fold);
       const label = addText("span", "", words(`成员 (${members.length})`, `Members (${members.length})`), summary);
       if (combined.partial || combined.staleMembers > 0) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
+      const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
+      const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
+      if (members.some(m => syncPresence(m.presence)))
+        summary.title = activeCount
+          ? words(`${activeCount} 台运行中 · ${onlineCount}/${members.length} 在线`, `${activeCount} running · ${onlineCount}/${members.length} online`)
+          : words(`${onlineCount}/${members.length} 在线`, `${onlineCount}/${members.length} online`);
       addText("span", "cq-group-total", words("合计 ", "Total ") + combinedEstimate, summary);
       summary.append(toolIcon("back", "cq-local-detail-arrow"));
       const drawer = addText("div", "cq-group-drawer", "", fold);
@@ -2436,7 +2459,9 @@
           extraEntries.push(entry);
         }
         const header = addText("div", "cq-group-heading", "", entry);
+        const presence = syncPresence(member.presence);
         const name = addText("span", "", member.nickname, header);
+        appendPresenceDot(name, presence);
         if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
         addText("strong", "", member.eventCount === 0 ? words("无记录", "No records") :
           localEstimateText(localQuotaEstimate(member.models)), header);
@@ -2453,9 +2478,11 @@
         const meta = addText("div", "cq-group-meta", "", entry);
         const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
         addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
-        const age = addText("span", "", syncAge(member.updatedAt), meta);
-        if (releaseDate(member.updatedAt)) age.title = member.updatedAt;
-        age.toggleAttribute("data-cq-warning", member.stale === true);
+        const ageText = syncAge(member.updatedAt);
+        const age = addText("span", "", presence === "active" || presence === "online" ? syncPresenceLabel(presence) : ageText, meta);
+        if (presence === "active" || presence === "online") age.dataset.presence = presence;
+        if (releaseDate(member.updatedAt)) age.title = presence ? `${syncPresenceLabel(presence)} · ${ageText}` : member.updatedAt;
+        age.toggleAttribute("data-cq-warning", member.stale === true && presence !== "active" && presence !== "online");
       }
       if (extraEntries.length) {
         const moreBtn = addText("button", "cq-group-more",
@@ -3443,6 +3470,15 @@
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
       #cq-settings .cq-sync-skeleton i + i { width:45%; }
       :is(#cq-local-usage,#cq-settings) .cq-mini-tag { display:inline-block; margin-inline-start:4px; padding:0 4px; border-radius:4px; background:var(--cq-s4); color:var(--cq-muted); font-size:9.5px; font-weight:500; line-height:14px; }
+      :is(#cq-local-usage,#cq-settings) .cq-presence-dot { display:inline-block; flex:none; width:6px; height:6px; margin-inline-end:5px; border-radius:50%; vertical-align:1px; background:var(--cq-s7); }
+      :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { background:#16a34a; }
+      :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=online] { background:color-mix(in srgb,#16a34a 50%,var(--cq-solid)); }
+      #codex-quota-popover[data-cq-dark] .cq-presence-dot[data-presence=active] { background:#4ade80; }
+      #codex-quota-popover[data-cq-dark] .cq-presence-dot[data-presence=online] { background:color-mix(in srgb,#4ade80 52%,var(--cq-solid)); }
+      #cq-local-usage .cq-group-meta [data-presence=active] { color:#15803d; }
+      #codex-quota-popover[data-cq-dark] #cq-local-usage .cq-group-meta [data-presence=active] { color:#4ade80; }
+      @keyframes cq-presence-pulse { 0%,100% { box-shadow:0 0 0 0 rgb(22 163 74 / .36); } 50% { box-shadow:0 0 0 3px rgb(22 163 74 / 0); } }
+      @media (prefers-reduced-motion:no-preference) { :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { animation:cq-presence-pulse 2.2s ease-in-out infinite; } }
       #cq-local-usage .cq-local-result > details.cq-group-usage { margin-top:11px; padding-top:5px; border-top:1px solid var(--cq-s6); overflow-wrap:anywhere; }
       #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }
       #cq-local-usage .cq-group-usage > summary { grid-template-columns:minmax(0,1fr) minmax(0,auto) 12px; align-items:center; min-height:28px; color:var(--cq-ink); font-size:11px; }
@@ -3562,6 +3598,9 @@
         #cq-settings .cq-sync-dot { forced-color-adjust:none; background:GrayText; }
         #cq-settings .cq-sync-dot[data-state=on] { background:CanvasText; }
         #cq-settings .cq-sync-dot[data-state=error] { background:LinkText; }
+        :is(#cq-local-usage,#cq-settings) .cq-presence-dot { forced-color-adjust:none; background:GrayText; }
+        :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { background:Highlight; }
+        :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=online] { background:Canvas; outline:1.5px solid Highlight; outline-offset:-1.5px; }
         #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { background:Highlight; }
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; forced-color-adjust:none; }
         #cq-local-usage .cq-interval-actions [type=submit], #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:Highlight; color:HighlightText; forced-color-adjust:none; }
