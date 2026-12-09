@@ -1936,7 +1936,7 @@
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaUpdateLocalUsage;
   };
-  const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false) => {
+  const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false, refreshReference = false) => {
     if(panel.cqPeriod!=="custom") {
       const end=new Date(), today=localDayIndex(localDate(end));
       const weekday=new Date(today*86400000).getUTCDay();
@@ -1952,7 +1952,8 @@
     if(localReferenceScope!==globalThis.__codexQuotaSessionScope) {localReferencePlan=globalThis.__codexQuotaReferencePlan || "";localReferenceScope=globalThis.__codexQuotaSessionScope;}
     globalThis.__codexQuotaLocalUsageRange = {start, end, ...interval,
       ...(preferences.timeZone ? {timeZone:preferences.timeZone} : {}),
-      referencePlan:localReferencePlan, ...(saveReferencePlan ? {saveReferencePlan:true} : {})};
+      referencePlan:localReferencePlan, ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
+      ...(refreshReference ? {refreshReference:true} : {})};
     const result = panel.querySelector(".cq-local-result");
     animateLocalLayout(panel,()=>{
       change();
@@ -2049,12 +2050,19 @@
       }
       const select=reference.querySelector("select");select.closest("label").hidden=source.planName!=="pro";select.value=localReferencePlan;
       const note=reference.querySelector(".cq-local-reference-status");
+      const retry=reference.querySelector(".cq-reference-retry");
       const referenceFailed=source.status==='stale' || Boolean(source.referenceCheckFailed);
+      const unsupportedPlan=source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase());
       note.textContent=reply.referencePlanSaveError ? words("套餐保存失败，请重新选择", "Could not save tier. Choose it again.")
-        :source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase())
+        :unsupportedPlan
           ? words("该套餐暂无可核验的周额度参考。", "No verified weekly reference for this plan.")
         :!validReference || source.status==="unavailable" ? words("参考数据暂不可用", "References unavailable") : "";
       note.toggleAttribute('data-cq-warning',Boolean(note.textContent));
+      if(retry) {
+        retry.hidden=Boolean(unsupportedPlan) || !(!validReference || source.status==="unavailable" || referenceFailed);
+        retry.disabled=false;
+        retry.textContent=words("重试","Retry");
+      }
       const link=reference.querySelector(".cq-modeldial-link");
       link.toggleAttribute("data-cq-warning",referenceFailed);
       const checked=releaseDate(source.lastSuccessAt) ? new Date(source.lastSuccessAt).toLocaleDateString() : "";
@@ -2721,7 +2729,7 @@
       </form>
       <div class="cq-local-result" role="region" aria-busy="false"></div><p class="cq-local-status" role="status"></p>
       <footer class="cq-local-foot"><span class="cq-local-result-stamp"></span><button type="button" class="cq-local-version"></button></footer>
-      <section class="cq-reference-pane" hidden><div class="cq-reference-links"></div><p class="cq-local-reference-status" role="status"></p><details class="cq-local-reference"><summary></summary><p></p></details></section>`;
+      <section class="cq-reference-pane" hidden><div class="cq-reference-links"></div><div class="cq-reference-status-row"><p class="cq-local-reference-status" role="status"></p><button type="button" class="cq-reference-retry" hidden></button></div><details class="cq-local-reference"><summary></summary><p></p></details></section>`;
     const body=document.createElement("div");body.className="cq-local-body";
     body.append(panel.querySelector("form"),panel.querySelector(".cq-local-result"),panel.querySelector(".cq-local-status"));
     panel.querySelector(".cq-local-periods").after(body);
@@ -2741,6 +2749,14 @@
     panel.querySelector("details p").textContent = words(
       "按每周参考值估算。Token 和 API 等值共同决定估算范围。",
       "Estimates use weekly references. The range combines token and API-equivalent estimates.");
+    const retryRef=panel.querySelector(".cq-reference-retry");
+    retryRef.textContent=words("重试","Retry");
+    retryRef.onclick=()=>{
+      retryRef.disabled=true;
+      retryRef.textContent=words("刷新中…","Refreshing…");
+      if(!localOnly && !globalThis.__codexQuotaOfficialPayload?.planName) requestOfficialData();
+      requestLocalUsage(panel,()=>{},false,true);
+    };
     const reference=panel.querySelector(".cq-local-reference"), explanation=reference.querySelector("p");
     const referenceText=(tag,className,text,parent=reference)=>{const node=document.createElement(tag);node.className=className;node.textContent=text;parent.append(node);return node;};
     const weeklyReference=referenceText("section","cq-local-reference-section cq-local-weekly-reference","");
@@ -3483,6 +3499,13 @@
       #cq-settings .cq-reference-links > * { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--cq-ink); text-decoration:none; }
       #cq-settings .cq-reference-links a > span:last-child { color:var(--cq-muted); font-size:11px; text-align:right; }
       #cq-settings .cq-reference-links a[data-cq-warning] > span:last-child, #cq-settings .cq-local-reference-status[data-cq-warning] { color:var(--cq-warning); }
+      #cq-settings .cq-reference-status-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:6px 2px 0; }
+      #cq-settings .cq-reference-status-row:has(.cq-local-reference-status:empty):has(.cq-reference-retry[hidden]) { display:none; }
+      #cq-settings .cq-reference-status-row .cq-local-reference-status { margin:0; font-size:11px; line-height:16px; }
+      #cq-settings .cq-reference-retry { flex:none; min-height:22px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font-size:10.5px; white-space:nowrap; }
+      #cq-settings .cq-reference-retry:hover:not(:disabled) { background:var(--cq-hover); }
+      #cq-settings .cq-reference-retry:disabled { opacity:.6; }
+      #cq-settings .cq-reference-retry[hidden] { display:none; }
       #cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton),
       #cq-local-usage :is(.cq-group-drawer,.cq-local-day-detail,.cq-account-coverage,.cq-local-usage-details > .cq-local-detail-body), #cq-conversation-total dl { border:0; border-radius:10px; background:var(--cq-track); overflow:hidden; }
       #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links) { margin:0; padding:0; }
@@ -3762,7 +3785,13 @@
       }
       globalThis.__codexQuotaOfficialUsageFingerprint = fingerprint;
       globalThis.__codexQuotaOfficialPayload = data;
-      if (previousTurnPlan !== data.planName) resetTurnUsage();
+      if (previousTurnPlan !== data.planName) {
+        resetTurnUsage();
+        const local = document.getElementById("cq-local-usage");
+        if (data.planName && local?.querySelector(".cq-local-result")?.dataset.loaded === "true" &&
+            !localUsageBaselines.size && local.querySelector(".cq-local-result").getAttribute("aria-busy") !== "true")
+          requestLocalUsage(local);
+      }
       globalThis.__codexQuotaOfficialErrorCode = null;
       globalThis.__codexQuotaOfficialError = null;
       globalThis.__codexQuotaOfficialLastSuccessAt = now;

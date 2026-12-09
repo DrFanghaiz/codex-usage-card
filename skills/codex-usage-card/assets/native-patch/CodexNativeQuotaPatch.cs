@@ -28,7 +28,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.11";
+    internal const string ProductVersion = "3.2.12";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -307,8 +307,9 @@ internal static class CodexNativeQuotaPatch
         var target = socket.Endpoint;
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
-        object saveFlag;
+        object saveFlag, refreshFlag;
         var savePlan = range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
+        var refreshRef = range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
         var saveFailed = false;
         if (savePlan)
         {
@@ -323,6 +324,7 @@ internal static class CodexNativeQuotaPatch
             Dictionary<string, object> payload;
             try
             {
+                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(AppDomain.CurrentDomain.BaseDirectory);
                 payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
                     localOnly: accountKey == null, timeZone: timeZone);
                 var official = LastPlan;
@@ -3838,6 +3840,7 @@ try {
         CachedPayloadExpiresAt = DateTimeOffset.MinValue;
         ConsecutivePayloadFailures = 0;
         NetworkGeneration++;
+        ModelDialReferences.Wake();
         return true;
     }
 
@@ -5257,10 +5260,11 @@ try {
         private static readonly string[] Gpt62Models = { "gpt-6.2-astra", "gpt-6.2-sol" };
         private static readonly object Gate = new object();
         private static volatile Dictionary<string, object> Current = Empty();
+        private static CancellationTokenSource wakeSignal;
 
         private static Dictionary<string, object> Empty()
         {
-            return new Dictionary<string, object> { { "plans", null }, { "apiPlans", null }, { "catalogSourceUrl", null }, { "legacy", null }, { "legacyErrorCode", null }, { "lastAttemptAt", null }, { "lastSuccessAt", null }, { "errorCode", null }, { "failureCount", 0 } };
+            return new Dictionary<string, object> { { "plans", null }, { "apiPlans", null }, { "catalogSourceUrl", null }, { "legacy", null }, { "legacyErrorCode", null }, { "lastAttemptAt", null }, { "lastSuccessAt", null }, { "errorCode", null }, { "failureCount", 0 }, { "parserVersion", null } };
         }
 
         private static DateTimeOffset? Stamp(object raw, DateTimeOffset now)
@@ -5488,13 +5492,15 @@ try {
             return collected;
         }
 
-        private static Dictionary<string, object> Load(string path, DateTimeOffset now)
+        private static Dictionary<string, object> Load(string path, DateTimeOffset now, out bool hadFailureCount)
         {
+            hadFailureCount = false;
             if (!File.Exists(path) || new FileInfo(path).Length > MaximumResponse) return Empty();
             Dictionary<string, object> saved;
             try { saved = Json.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>; }
             catch (ArgumentException) { return Empty(); }
             catch (InvalidOperationException) { return Empty(); }
+            if (saved != null) hadFailureCount = saved.ContainsKey("failureCount");
             return ValidateState(saved, now);
         }
 
@@ -5590,6 +5596,8 @@ try {
             }
             if (StringValue(saved, "legacyErrorCode") == "REFERENCE_CHECK_FAILED") state["legacyErrorCode"] = "REFERENCE_CHECK_FAILED";
             if (StringValue(saved, "errorCode") == "REFERENCE_CHECK_FAILED") state["errorCode"] = "REFERENCE_CHECK_FAILED";
+            var parserVersion = StringValue(saved, "parserVersion");
+            if (!String.IsNullOrEmpty(parserVersion) && parserVersion.Length <= 32) state["parserVersion"] = parserVersion;
             object failures;
             state["failureCount"] = saved.TryGetValue("failureCount", out failures) && failures is int && (int)failures >= 0 && (int)failures <= 3
                 ? (int)failures : state["errorCode"] != null || state["legacyErrorCode"] != null ? 1 : 0;
@@ -5645,7 +5653,7 @@ try {
             }
         }
 
-        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null, Func<string> fetchSnapshot = null)
+        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null, Func<string> fetchSnapshot = null, bool force = false)
         {
             lock (Gate)
             {
@@ -5653,14 +5661,21 @@ try {
                 var state = Empty();
                 try
                 {
-                    state = Load(path, now);
+                    bool hadFailureCount;
+                    state = Load(path, now, out hadFailureCount);
                     var attempt = Stamp(state["lastAttemptAt"], now);
-                    if (!attempt.HasValue || now >= attempt.Value.AddHours(CheckIntervalsHours[(int)state["failureCount"]]))
+                    var savedParser = StringValue(state, "parserVersion");
+                    var upgradedFailure = (state["errorCode"] != null || state["legacyErrorCode"] != null) &&
+                        (!String.IsNullOrEmpty(savedParser) ? savedParser != ProductVersion : hadFailureCount);
+                    var due = !attempt.HasValue || upgradedFailure ||
+                        (force ? now >= attempt.Value.AddSeconds(10) : now >= attempt.Value.AddHours(CheckIntervalsHours[(int)state["failureCount"]]));
+                    if (due)
                     {
                         state["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
                         state["errorCode"] = "REFERENCE_CHECK_FAILED";
                         state["legacyErrorCode"] = "REFERENCE_CHECK_FAILED";
-                        state["failureCount"] = Math.Min(3, (int)state["failureCount"] + 1);
+                        state["parserVersion"] = ProductVersion;
+                        state["failureCount"] = Math.Min(3, (upgradedFailure ? 0 : (int)state["failureCount"]) + 1);
                         Save(path, state);
                         if (fetchSnapshot != null)
                         {
@@ -5695,6 +5710,18 @@ try {
                 Current = state;
                 return new Dictionary<string, object>(state);
             }
+        }
+
+        public static void RefreshNow(string root)
+        {
+            Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl), force: true);
+        }
+
+        public static void Wake()
+        {
+            CancellationTokenSource signal;
+            lock (Gate) signal = wakeSignal;
+            if (signal != null) { try { signal.Cancel(); } catch (ObjectDisposedException) { } }
         }
 
         public static Dictionary<string, object> Snapshot(string planName, string selectedProTier)
@@ -5785,17 +5812,26 @@ try {
 
         public static async Task RunAsync(string root)
         {
+            var forceNext = false;
             while (true)
             {
                 try
                 {
-                    var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl));
+                    var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl), force: forceNext);
+                    forceNext = false;
                     var next = DateTimeOffset.Parse((string)state["nextCheckAt"], CultureInfo.InvariantCulture);
                     var delay = next - DateTimeOffset.UtcNow;
-                    await Task.Delay(delay > TimeSpan.Zero ? delay : TimeSpan.FromSeconds(1));
+                    using (var signal = new CancellationTokenSource())
+                    {
+                        lock (Gate) wakeSignal = signal;
+                        try { await Task.Delay(delay > TimeSpan.Zero ? delay : TimeSpan.FromSeconds(1), signal.Token); }
+                        catch (TaskCanceledException) { forceNext = Current["errorCode"] != null || Current["legacyErrorCode"] != null; }
+                        finally { lock (Gate) if (ReferenceEquals(wakeSignal, signal)) wakeSignal = null; }
+                    }
                 }
                 catch (Exception error)
                 {
+                    forceNext = false;
                     LogStartup("reference-refresh-failed", 0, error);
                     await Task.Delay(TimeSpan.FromMinutes(1));
                 }

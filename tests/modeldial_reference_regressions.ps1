@@ -347,6 +347,23 @@ public static class ModelDialRegression
         } catch(InvalidDataException) { conflictCaught=true; }
         Assert(conflictCaught,"Conflicting active current rows for the same tier and model are rejected");
         Console.WriteLine("PASS dated current catalog rows, historical/archived filtering and conflict rejection");
+        // Upgraded Helper bypasses previous version's failure backoff immediately, and manual force respects 10s guard.
+        var upgradeRoot=Path.Combine(root,"upgrade-backoff");Directory.CreateDirectory(upgradeRoot);
+        File.WriteAllText(Path.Combine(upgradeRoot,"modeldial-state.json"),Json.Serialize(new Dictionary<string,object>{
+            {"lastAttemptAt",now.ToString("o")},{"errorCode","REFERENCE_CHECK_FAILED"},{"legacyErrorCode","REFERENCE_CHECK_FAILED"},{"failureCount",3}
+        }));
+        int upgradeCalls=0;
+        var upgraded=ModelDialReferences.Check(upgradeRoot,now.AddMinutes(2),()=>{upgradeCalls++;return rebuiltHtml;},url=>datedAsset);
+        Assert(upgradeCalls==1 && upgraded["errorCode"]==null && (int)upgraded["failureCount"]==0 && (string)upgraded["parserVersion"]==ProductVersion,
+            "Upgraded Helper retries legacy failureCount backoff immediately");
+        var forceRoot=Path.Combine(root,"force-retry");Directory.CreateDirectory(forceRoot);
+        int forceCalls=0;
+        ModelDialReferences.Check(forceRoot,now,()=>{forceCalls++;throw new WebException("offline");});
+        ModelDialReferences.Check(forceRoot,now.AddSeconds(5),()=>{forceCalls++;return rebuiltHtml;},url=>datedAsset,null,true);
+        Assert(forceCalls==1,"Manual reference refresh honors 10-second anti-spam guard");
+        var forced=ModelDialReferences.Check(forceRoot,now.AddSeconds(11),()=>{forceCalls++;return rebuiltHtml;},url=>datedAsset,null,true);
+        Assert(forceCalls==2 && forced["errorCode"]==null && (int)forced["failureCount"]==0,"Manual reference refresh bypasses 1h failure backoff after 10 seconds");
+        Console.WriteLine("PASS upgrade failure-backoff reset and manual forced refresh with 10-second guard");
     }
 __METHODS__
 }
