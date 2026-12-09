@@ -5335,7 +5335,7 @@ try {
             var plans = CatalogTiers.ToDictionary(tier => tier, tier => (object)new Dictionary<string, object>());
             var apiPlans = CatalogTiers.ToDictionary(tier => tier, tier => (object)new Dictionary<string, object>());
             var rows = new Dictionary<string, string>();
-            foreach (Match match in Regex.Matches(script, @"\{\s*""id""\s*:\s*""(?<id>openai-(?<tier>plus|pro-100|pro-200|pro-500)-(?<model>gpt-[0-9]+(?:\.[0-9]+)?-(?:astra|sol)))"""))
+            foreach (Match match in Regex.Matches(script, @"\{\s*""id""\s*:\s*""(?<id>openai-(?<tier>plus|pro-100|pro-200|pro-500)-(?<model>gpt-[0-9]+(?:\.[0-9]+)?-(?:astra|sol))(?:-[0-9]{8})?)"""))
             {
                 var id = match.Groups["id"].Value;
                 var literal = RowLiteral(script, match.Index);
@@ -5347,18 +5347,23 @@ try {
                 }
                 rows.Add(id, literal);
                 var row = Json.DeserializeObject(literal) as Dictionary<string, object>;
+                if (row == null) throw new InvalidDataException("Invalid ModelDial catalog identity");
+                var status = StringValue(row, "record_status");
+                if (status == "historical" || Object.Equals(row.ContainsKey("archive") ? row["archive"] : null, true)) continue;
                 var key = match.Groups["tier"].Value;
                 var tier = key == "plus" ? "plus" : key.Substring(4);
                 double price, tokens, usd;
-                if (row == null || StringValue(row, "provider") != "openai" || StringValue(row, "currency") != "USD" ||
-                    StringValue(row, "plan") != (tier == "plus" ? "Plus" : "Pro " + tier) || StringValue(row, "record_status") != "current" ||
+                if (StringValue(row, "provider") != "openai" || StringValue(row, "currency") != "USD" ||
+                    StringValue(row, "plan") != (tier == "plus" ? "Plus" : "Pro " + tier) || status != "current" ||
                     !Object.Equals(row.ContainsKey("archive") ? row["archive"] : null, false) || !Object.Equals(row.ContainsKey("conflict") ? row["conflict"] : null, false) ||
                     !NumberValue(row, "monthly_price", out price) || price != (tier == "plus" ? 20 : Int32.Parse(tier, CultureInfo.InvariantCulture)))
                     throw new InvalidDataException("Invalid ModelDial catalog identity");
                 if (!NumberValue(row, "weekly_tokens", out tokens) || tokens <= 0 || tokens > 10000000000000)
                     throw new InvalidDataException("Invalid ModelDial weekly tokens");
                 var model = match.Groups["model"].Value;
-                ((Dictionary<string, object>)plans[tier])[model] = tokens;
+                var tierModels = (Dictionary<string, object>)plans[tier];
+                if (tierModels.ContainsKey(model)) throw new InvalidDataException("Conflicting current ModelDial catalog row");
+                tierModels[model] = tokens;
                 if (NumberValue(row, "weekly_api_equivalent_usd", out usd) && usd > 0 && usd <= 10000000)
                     ((Dictionary<string, object>)apiPlans[tier])[model] = usd;
             }

@@ -313,6 +313,40 @@ public static class ModelDialRegression
         var retained=ModelDialReferences.Check(feedRoot,fallbackAt.AddDays(1),()=>{throw new WebException("offline");},null,()=>published);
         Assert((string)retained["lastSuccessAt"]==fallbackAt.ToString("o")&&retained["errorCode"]!=null,"Old feed and failed upstream retain the last verified result");
         Console.WriteLine("PASS versioned weekly feed priority, date preservation, compatibility fallback and stale cache");
+        // Dated current catalog rows coexist with historical undate-suffixed rows and archived snapshots.
+        var datedRows=new List<object>();
+        foreach(var tier in new[]{"plus","100","200","500"})
+        foreach(var model in new[]{"gpt-6.2-astra","gpt-6.2-sol"}) {
+            var prefix="openai-"+(tier=="plus"?tier:"pro-"+tier)+"-"+model;
+            var planLabel=tier=="plus"?"Plus":"Pro "+tier;
+            var price=tier=="plus"?20:int.Parse(tier);
+            datedRows.Add(new Dictionary<string,object>{
+              {"id",prefix},{"provider","openai"},{"plan",planLabel+" · Nov 20 pre-fix"},
+              {"monthly_price",price},{"currency","USD"},{"record_status","historical"},{"archive",false},{"conflict",false},
+              {"weekly_tokens",999999999d},{"weekly_api_equivalent_usd",999d}});
+            datedRows.Add(new Dictionary<string,object>{
+              {"id",prefix+"-20261005"},{"provider","openai"},{"plan",planLabel+" · Oct 2026"},
+              {"monthly_price",price},{"currency","USD"},{"record_status","current"},{"archive",true},{"conflict",false},
+              {"weekly_tokens",888888888d},{"weekly_api_equivalent_usd",888d}});
+            datedRows.Add(new Dictionary<string,object>{
+              {"id",prefix+"-20261208"},{"provider","openai"},{"plan",planLabel},
+              {"monthly_price",price},{"currency","USD"},{"record_status","current"},{"archive",false},{"conflict",false},
+              {"weekly_tokens",tier=="plus"?59825960.84d:1211998661.24d},{"weekly_api_equivalent_usd",tier=="plus"?47.14d:955.05d}});
+        }
+        var datedAsset=Json.Serialize(datedRows)+LegacyFixture();
+        var datedCollected=ModelDialReferences.CollectWeekly(rebuiltHtml,url=>datedAsset,now);
+        var datedPlans=(Dictionary<string,object>)datedCollected["plans"];
+        var datedApi=(Dictionary<string,object>)datedCollected["apiPlans"];
+        Assert(Math.Abs((double)((Dictionary<string,object>)datedPlans["plus"])["gpt-6.2-astra"]-59825960.84d)<1e-6 &&
+            Math.Abs((double)((Dictionary<string,object>)datedApi["plus"])["gpt-6.2-astra"]-47.14d)<1e-6,"Dated current rows selected over historical and archived rows");
+        var conflictingDated=datedAsset.Replace("\"record_status\":\"historical\"","\"record_status\":\"current\"").Replace(" · Nov 20 pre-fix","");
+        var conflictCaught=false;
+        try {
+            var bad=ModelDialReferences.CollectWeekly(rebuiltHtml,url=>conflictingDated,now);
+            conflictCaught=!bad.ContainsKey("plans");
+        } catch(InvalidDataException) { conflictCaught=true; }
+        Assert(conflictCaught,"Conflicting active current rows for the same tier and model are rejected");
+        Console.WriteLine("PASS dated current catalog rows, historical/archived filtering and conflict rejection");
     }
 __METHODS__
 }
