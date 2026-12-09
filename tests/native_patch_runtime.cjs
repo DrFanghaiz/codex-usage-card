@@ -1579,9 +1579,15 @@ test('version reminders stay in settings, reject unsafe metadata and acknowledge
     const id=await releaseProbe(page);await open(page);const data=releasePayload();
     await replyRelease(page,{...data,releaseUrl:'https://example.invalid/update'},id);
     assert.equal(await page.locator('.cq-settings-button[data-cq-update]').count(),0);
+    assert.equal(await page.locator('#codex-quota-trigger[data-cq-update]').count(),0);
+    assert.equal(await page.locator('#codex-quota-trigger .cq-trigger-update').isVisible(),false);
     const bounds=await page.locator('.cq-settings-button').boundingBox();
+    const triggerBounds=await page.locator('#codex-quota-trigger').boundingBox();
     await replyRelease(page,data,id);assert.deepEqual(await page.locator('.cq-settings-button').boundingBox(),bounds);
+    assert.deepEqual(await page.locator('#codex-quota-trigger').boundingBox(),triggerBounds);
     assert.equal(await page.locator('.cq-settings-button[data-cq-update]').count(),1);
+    assert.equal(await page.locator('#codex-quota-trigger[data-cq-update]').count(),1);
+    assert.equal(await page.locator('#codex-quota-trigger .cq-trigger-update').isVisible(),true);
     assert.equal(await page.locator('[popover]:popover-open').count(),1);
     await page.evaluate(()=>{Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'});document.dispatchEvent(new Event('visibilitychange'));});
     await page.locator('.cq-settings-button').evaluate(el=>el.click());

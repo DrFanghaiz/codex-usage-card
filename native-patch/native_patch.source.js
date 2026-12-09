@@ -306,6 +306,15 @@
       button.title=words("插件设置","Plugin settings")+(unseen?words(" · 有新版本"," · Update available"):"");
       button.setAttribute("aria-label",button.title);
     }
+    const trigger=document.getElementById("codex-quota-trigger");
+    if(trigger) {
+      const base=words("本机用量","Local usage")+(available?words(` · 可更新 v${releaseState.latestVersion}`,` · Update v${releaseState.latestVersion}`):"");
+      trigger.cqBaseLabel=trigger.cqBaseTitle=base;
+      trigger.toggleAttribute("data-cq-update",available);
+      const badge=trigger.querySelector(".cq-trigger-update");
+      if(badge) badge.hidden=!available;
+      if(!trigger.hasAttribute("data-cq-alert")) { trigger.title=base; trigger.setAttribute("aria-label",base); }
+    }
     const version=document.querySelector("#cq-local-usage .cq-local-version");
     if(version) {
       version.textContent=releaseVersion(installedVersion()) ? `v${installedVersion()}` : words("版本","Version");
@@ -3153,7 +3162,7 @@
       #cq-settings .cq-tools .cq-release-link { flex-basis: 100%; min-width: 0; justify-content: space-between; gap: 8px; }
       #cq-settings .cq-release-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       #cq-settings .cq-release-link span:last-child { flex: none; }
-      @media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } }
+      @media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } #codex-quota-trigger .cq-trigger-update { forced-color-adjust: none; background: Highlight; color: HighlightText; outline-color: Canvas; } }
       #cq-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--default-font-family, sans-serif); margin: 8px 16px 0 8px; user-select: text; }
       #cq-settings pre:empty { display: none; }
       :is(#codex-quota-popover,#cq-conversation-total) {
@@ -3551,6 +3560,9 @@
       #codex-quota-trigger[data-cq-alert-visible]:not([data-cq-collapsed])::after { visibility: hidden; }
       #codex-quota-trigger[data-cq-collapsed][data-cq-alert-visible] { color: var(--cq-alert-ink); }
       #codex-quota-trigger[data-cq-collapsed][data-cq-alert="low"][data-cq-alert-visible]::after { content:"!"; display:grid; place-items:center; box-sizing:border-box; position:absolute; inset:3px 3px auto auto; width:12px; height:12px; margin:0; border:1px solid var(--cq-alert-border); border-radius:50%; background:var(--cq-alert-surface); color:var(--cq-alert-ink); font:700 9px/1 system-ui,sans-serif; text-align:center; pointer-events:none; z-index:2; }
+      #codex-quota-trigger .cq-trigger-update { position:absolute; inset:3px 3px auto auto; display:grid; place-items:center; width:13px; height:13px; border-radius:50%; background:var(--cq-fill); color:var(--cq-solid); outline:1.5px solid var(--cq-solid); pointer-events:none; z-index:2; }
+      #codex-quota-trigger .cq-trigger-update svg { display:block; width:9px; height:9px; }
+      #codex-quota-trigger .cq-trigger-update[hidden], #codex-quota-trigger[data-cq-alert="low"][data-cq-alert-visible] .cq-trigger-update { display:none; }
       #codex-quota-trigger :is(.cq-inline-alert,.cq-inline-surface)[hidden] { display: none; }
       #cq-inline-announcement { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
       @media (forced-colors: active) { #codex-quota-trigger[data-cq-alert] { --cq-alert-ink: CanvasText; --cq-alert-label: CanvasText; --cq-alert-surface: Canvas; --cq-alert-border: Highlight; } }
@@ -4088,7 +4100,14 @@
     alertSurface.className = "cq-inline-surface";
     alertSurface.hidden = true;
     alertSurface.setAttribute("aria-hidden", "true");
-    trigger.append(alertSurface, alertLayer);
+    const updateBadge = document.createElement("span");
+    updateBadge.className = "cq-trigger-update";
+    updateBadge.hidden = true;
+    updateBadge.setAttribute("aria-hidden", "true");
+    updateBadge.append(createElement([
+      ["path", {d: "M6 9V3M3.5 5.5L6 3l2.5 2.5"}],
+    ], {viewBox: "0 0 12 12", width: "9", height: "9", "stroke-width": "1.6", "aria-hidden": "true", focusable: "false"}));
+    trigger.append(alertSurface, alertLayer, updateBadge);
     const announcement = document.createElement("span");
     announcement.id = "cq-inline-announcement";
     announcement.setAttribute("role", "status");
@@ -4207,6 +4226,7 @@
     });
     document.body.append(trigger,popup);
     quotaShell = {trigger,popup,collapse};
+    syncReleaseUI();
     return trigger;
   };
   const mountShell = () => {
