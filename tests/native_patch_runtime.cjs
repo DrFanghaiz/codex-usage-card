@@ -1446,10 +1446,120 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
 
 const releasePayload=(overrides={})=>({currentVersion:'2.7.0',latestVersion:'2.8.0',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.8.0',lastSuccessAt:new Date().toISOString(),lastAttemptAt:new Date().toISOString(),nextCheckAt:new Date(Date.now()+86400000).toISOString(),errorCode:null,...overrides});
 async function releaseProbe(page){
-  await page.evaluate(()=>{const info=console.info;globalThis.__releaseRequests=[];console.info=(...args)=>{if(args[0]==='__codexQuotaReleaseRequest__')__releaseRequests.push(args[1]);info.apply(console,args);};});
+  await page.evaluate(()=>{
+    const info=console.info;
+    globalThis.__releaseRequests=[];globalThis.__releaseArgs=[];globalThis.__selfUpdateArgs=[];
+    console.info=(...args)=>{
+      if(args[0]==='__codexQuotaReleaseRequest__'){__releaseRequests.push(args[1]);__releaseArgs.push(args.slice(1));}
+      if(args[0]==='__codexQuotaSelfUpdateRequest__')__selfUpdateArgs.push(args.slice(1));
+      info.apply(console,args);
+    };
+  });
   await page.evaluate(source);await settle(page);return page.evaluate(()=>__releaseRequests.at(-1));
 }
 async function replyRelease(page,data,id){await page.evaluate(({data,id})=>__codexQuotaUpdateRelease(data,id),{data,id});await settle(page);}
+
+async function openMaintenance(page){
+  if(!await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')))await open(page);
+  await page.locator('.cq-local-version').click();
+  await settle(page);
+}
+
+test('maintenance forces a check, handles update stages and retries, then shows the new Helper result once',async()=>{
+  const page=await pageFor();
+  const data=releasePayload();
+  const update=page.locator('.cq-self-update'), check=page.locator('.cq-check-release'), status=page.locator('.cq-self-update-status');
+  try {
+    const releaseId=await releaseProbe(page);
+    assert.deepEqual(await page.evaluate(()=>__releaseArgs.at(-1)),[releaseId]);
+    await replyRelease(page,{...data,latestVersion:data.currentVersion,releaseUrl:data.releaseUrl.replace('2.8.0','2.7.0')},releaseId);
+    await openMaintenance(page);
+    assert.equal(await update.isVisible(),false);
+    await check.click();
+    const forced=await page.evaluate(()=>__releaseArgs.at(-1));
+    assert.deepEqual(forced,[await page.evaluate(()=>__releaseRequests.at(-1)),'force']);
+    await replyRelease(page,data,forced[0]);
+    assert.equal(await update.innerText(),'立即更新');
+    assert.equal(await page.locator('.cq-release-link').getAttribute('href'),data.releaseUrl);
+    await update.click();
+    const [id,target]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
+    assert.equal(target,'2.8.0');
+    const respond=(reply,request=id)=>page.evaluate(({reply,request})=>__codexQuotaUpdateSelfUpdate(reply,request),{reply:{targetVersion:target,...reply},request});
+    await respond({stage:'verifying'},'unrelated-request');
+    assert.equal(await update.innerText(),'正在确认…');
+    assert.equal(await check.isDisabled(),true);
+    assert.equal(await update.isDisabled(),true);
+    for (const [stage,label] of [['downloading','正在下载…'],['verifying','正在校验…'],['installing','正在安装…']]) {
+      await respond({stage});
+      assert.equal(await update.innerText(),label);
+    }
+    assert.equal(await status.innerText(),'校验通过，正在切换助手…');
+    await respond({status:'failed',errorCode:'SELF_UPDATE_HASH_MISMATCH',completedAt:new Date().toISOString()});
+    assert.equal(await status.innerText(),'安装包校验失败。');
+    assert.equal(await update.innerText(),'重试更新');
+    assert.equal(await check.isEnabled(),true);
+    await update.click();
+    const [retry]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
+    assert.notEqual(retry,id);
+    await respond({stage:'installing'},retry);
+    await page.evaluate(({data,target})=>{
+      __codexQuotaInstalledVersion=target;
+      __codexQuotaReleasePayload={...data,currentVersion:target};
+      __codexQuotaSelfUpdateStatus={status:'installing',targetVersion:target};
+    },{data,target});
+    await page.evaluate(source);await settle(page);
+    await openMaintenance(page);
+    assert.equal(await update.innerText(),'正在安装…');
+    assert.equal(await check.isDisabled(),true);
+    await page.waitForFunction(()=>__releaseRequests.length===3);
+    const success={status:'succeeded',targetVersion:target,completedAt:new Date().toISOString()};
+    await replyRelease(page,{...data,currentVersion:target,selfUpdate:success},await page.evaluate(()=>__releaseRequests.at(-1)));
+    assert.equal(await status.innerText(),'已更新至 v2.8.0');
+    assert.equal(await update.isVisible(),false);
+    assert.equal(await check.isEnabled(),true);
+    assert.equal(await page.locator('.cq-settings-button[data-cq-update]').count(),0);
+    await page.evaluate(success=>{__codexQuotaSelfUpdateStatus=success;},success);
+    await page.evaluate(source);await settle(page);
+    await openMaintenance(page);
+    assert.equal(await status.isVisible(),false);
+  }finally{await close(page);}
+});
+
+test('inline update controls fit 228px and 260px in both locales and all contrast modes',async()=>{
+  for (const locale of ['zh-CN','en-US']) for (const width of [228,260]) for (const mode of ['light','dark','forced']) {
+    const page=await pageFor(officialPayload(),{width:width+24,height:720},{
+      locale,colorScheme:mode==='dark'?'dark':'light',forcedColors:mode==='forced'?'active':'none'
+    });
+    try {
+      if(mode==='dark')await page.evaluate(()=>document.documentElement.style.colorScheme='dark');
+      const data=releasePayload({latestVersion:'3.12.34',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v3.12.34'});
+      const id=await releaseProbe(page);
+      await replyRelease(page,data,id);
+      await openMaintenance(page);
+      assert.equal((await geometry(page)).popup.width,width);
+      const update=page.locator('.cq-self-update');
+      assert.equal(await update.innerText(),locale==='zh-CN'?'立即更新':'Update now');
+      const idleHeight=(await update.boundingBox()).height;
+      await update.click();
+      await page.evaluate(targetVersion=>__codexQuotaUpdateSelfUpdate({targetVersion,stage:'downloading'},__selfUpdateArgs.at(-1)[0]),data.latestVersion);
+      assert.equal(await update.innerText(),locale==='zh-CN'?'正在下载…':'Downloading…');
+      const layout=await update.evaluate(el=>{
+        const box=node=>node.getBoundingClientRect(), style=getComputedStyle(el);
+        const row=el.parentElement, link=row.querySelector('.cq-release-link');
+        return {
+          display:style.display,whiteSpace:style.whiteSpace,fit:box(el).right<=box(row).right&&box(link).right<=box(el).left,
+          overflow:[el,link,row,row.parentElement,row.closest('.cq-settings-body')].some(node=>node.scrollWidth>node.clientWidth),
+          svg:getComputedStyle(el.firstElementChild).display,anim:getComputedStyle(el.firstElementChild).animationName,height:box(el).height
+        };
+      });
+      assert.deepEqual(layout,{display:'flex',whiteSpace:'nowrap',fit:true,overflow:false,svg:'block',anim:'none',height:idleHeight},`${locale} ${width}px ${mode}`);
+      if(locale==='en-US' && width===228 && mode==='light'){
+        await page.emulateMedia({reducedMotion:'no-preference'});
+        assert.equal(await update.locator('svg').evaluate(el=>getComputedStyle(el).animationName),'cq-sync-spin');
+      }
+    }finally{await close(page);}
+  }
+});
 
 test('version reminders stay in settings, reject unsafe metadata and acknowledge only a visible row',async()=>{
   const page=await pageFor();

@@ -496,6 +496,8 @@ function Restore-CodexOfficialShortcuts {
   }
   Set-Content -LiteralPath (Join-Path $runtime 'CodexNativeQuotaPatch.next.exe') -Value 'inert helper'
   Set-Content -LiteralPath (Join-Path $runtime 'startup.log') -Value 'inert log'
+  $updateStatus = Join-Path $runtime 'self-update-status.json'
+  Set-Content -LiteralPath $updateStatus -Value '{"status":"succeeded"}'
   $historyResult = & $uninstall -InstallRoot $global:installerTest_destination -HistoryBefore '2023-01-02'
   Assert ($historyResult.RemovedDailyFiles -eq 2 -and $global:installerTest_stopped -eq 0 -and $global:installerTest_unregistered -eq 0) 'History cleanup must only remove old UTC partitions without stopping the task'
   Assert ([IO.File]::Exists((Join-Path $epoch '2023-01-02.jsonl'))) 'History cleanup removed a boundary day'
@@ -511,6 +513,7 @@ function Restore-CodexOfficialShortcuts {
   Assert (([IO.Directory]::GetDirectories($backupRoot)).Count -eq 6 -and [IO.Directory]::Exists((Join-Path $backupRoot (0).ToString('x32')))) 'Rotation must protect incomplete backups and retain the five newest completed backups'
   & $uninstall -InstallRoot $global:installerTest_destination -ShortcutPath (Join-Path $testRoot 'absent-cleaner.lnk') -RemoveSkill -Purge | Out-Null
   Assert (-not [IO.Directory]::Exists($account) -and -not [IO.File]::Exists((Join-Path $runtime 'startup.log'))) 'Purge retained owned usage data'
+  Assert (-not [IO.File]::Exists($updateStatus)) 'Purge retained self-update status'
   Assert (-not [IO.File]::Exists((Join-Path $skill 'SKILL.md')) -and [IO.File]::Exists((Join-Path $skill 'notes.txt'))) 'Removing the Skill must preserve unrelated files'
   # Exercise production process-stop blocks without opening or terminating any OS process.
   & {

@@ -244,6 +244,54 @@
   let releaseTimer=null, releaseDeadline=null, releaseRequest=null, releaseSequence=0;
   let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
+  const selfUpdateStages = {
+    checking: words("正在确认…", "Checking…"),
+    downloading: words("正在下载…", "Downloading…"),
+    verifying: words("正在校验…", "Verifying…"),
+    installing: words("正在安装…", "Installing…")
+  };
+  const selfUpdateErrors = {
+    SELF_UPDATE_DEV_CHECKOUT: words("开发副本不能自动更新。", "Updates are disabled in a development checkout."),
+    SELF_UPDATE_INVALID_VERSION: words("请选择更新的版本。", "Choose a newer version."),
+    SELF_UPDATE_UNCONFIRMED_RELEASE: words("版本未确认，请重新检查。", "Release unconfirmed. Check for updates again."),
+    SELF_UPDATE_INVALID_INSTALLER: words("安装程序校验失败。", "Installer validation failed."),
+    SELF_UPDATE_UNTRUSTED_HOST: words("下载地址不受信任。", "Untrusted download address."),
+    SELF_UPDATE_HASH_MISMATCH: words("安装包校验失败。", "Archive checksum mismatch."),
+    SELF_UPDATE_DOWNLOAD_FAILED: words("下载失败，请重试。", "Download failed. Try again."),
+    SELF_UPDATE_INSTALL_FAILED: words("安装失败，请重试。", "Installation failed. Try again."),
+    SELF_UPDATE_IN_PROGRESS: words("另一个窗口正在更新。", "An update is already running."),
+    SELF_UPDATE_TIMEOUT: words("更新响应超时，请重试。", "Update timed out. Try again.")
+  };
+  let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
+  const installedVersion = () => releaseState?.currentVersion || globalThis.__codexQuotaInstalledVersion;
+  const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion : hasNewRelease() ? releaseState.latestVersion :
+    selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion : null;
+  const watchSelfUpdate = () => {
+    clearTimeout(selfUpdateDeadline);
+    selfUpdateDeadline=setTimeout(()=>{
+      selfUpdateId=null;
+      selfUpdate={targetVersion:selfUpdate.targetVersion,status:"failed",errorCode:"SELF_UPDATE_TIMEOUT",completedAt:new Date().toISOString()};
+      syncReleaseUI();scheduleReleaseCheck();
+    }, {checking:45000,downloading:135000,verifying:45000,installing:300000}[selfUpdate.stage]);
+  };
+  const restoreSelfUpdate = data => {
+    if(selfUpdateId || !releaseVersion(data?.targetVersion))return;
+    if(data.status==="installing") {
+      if(selfUpdate?.stage!=="installing") {
+        selfUpdate={...data,stage:"installing"};
+        watchSelfUpdate();
+      }
+      return;
+    }
+    if(!releaseDate(data.completedAt) || !["succeeded","failed"].includes(data.status))return;
+    const age=Date.now()-Date.parse(data.completedAt);
+    if(age < -60000 || age > (data.status==="succeeded" ? 600000 : 86400000) ||
+      (selfUpdate?.completedAt && Date.parse(selfUpdate.completedAt)>=Date.parse(data.completedAt)))return;
+    if(data.status==="succeeded" && (data.targetVersion!==installedVersion() ||
+      globalThis.__codexQuotaSelfUpdateSeen===data.completedAt))return;
+    clearTimeout(selfUpdateDeadline);
+    selfUpdate={...data,stage:null};
+  };
   const syncReleaseUI = () => {
     const available=hasNewRelease(), panel=document.getElementById("cq-settings"),link=panel?.querySelector(".cq-release-link");
     if(available && link && document.visibilityState==="visible" && !panel.hidden && !panel.inert && panel.getAttribute("aria-hidden")!=="true" && panel.closest(":popover-open") && Number(getComputedStyle(panel).opacity)>.99 && visible(link)) {
@@ -260,13 +308,13 @@
     }
     const version=document.querySelector("#cq-local-usage .cq-local-version");
     if(version) {
-      version.textContent=releaseState ? `v${releaseState.currentVersion}` : words("版本","Version");
+      version.textContent=releaseVersion(installedVersion()) ? `v${installedVersion()}` : words("版本","Version");
       version.title=words("版本与维护","Version and maintenance");
     }
     if(link) {
       link.href=available?releaseBase+"tag/v"+releaseState.latestVersion:releaseBase+"latest";
       link.firstElementChild.textContent=available?words(`发现 v${releaseState.latestVersion}`,`New v${releaseState.latestVersion}`)
-        :releaseState?words(`当前 v${releaseState.currentVersion}`,`Current v${releaseState.currentVersion}`):words("版本更新","Updates");
+        :releaseVersion(installedVersion())?words(`当前 v${installedVersion()}`,`Current v${installedVersion()}`):words("版本更新","Updates");
       link.lastElementChild.textContent=available?words("查看新版","View release"):words("版本说明","Release notes");
       link.title=releaseCheckFailed?words("暂未确认最新版本；保留上次成功结果。","Latest version not confirmed; previous result retained.")
         :releaseState?.lastSuccessAt && Date.now()<Date.parse(releaseState.nextCheckAt)?available?words("查看更新说明与安装方式","View release notes and installation instructions")
@@ -276,18 +324,38 @@
     }
     const check = panel?.querySelector(".cq-check-release");
     if (check) {
-      check.disabled = Boolean(releaseRequest);
+      check.disabled = Boolean(releaseRequest || selfUpdate?.stage);
       check.textContent = releaseRequest ? words("正在检查…","Checking…") : words("检查更新","Check for updates");
       check.title = releaseState && releaseDue>Date.now() ? words(`下次检查 ${new Date(releaseDue).toLocaleString()}`, `Next check ${new Date(releaseDue).toLocaleString()}`) : "";
+    }
+    const update=panel?.querySelector(".cq-self-update"), status=panel?.querySelector(".cq-self-update-status");
+    if(update) {
+      const stage=selfUpdate?.stage;
+      update.hidden=!selfUpdateTarget();
+      update.disabled=Boolean(stage || releaseRequest);
+      if(stage) update.dataset.stage=stage; else delete update.dataset.stage;
+      update.lastElementChild.textContent=stage ? selfUpdateStages[stage] : selfUpdate?.status==="failed" ?
+        words("重试更新","Retry update") : words("立即更新","Update now");
+      const message=stage==="installing" ? words("校验通过，正在切换助手…","Verified. Switching Helper…") :
+        selfUpdate?.status==="succeeded" ? words(`已更新至 v${selfUpdate.targetVersion}`,`Updated to v${selfUpdate.targetVersion}`) :
+        selfUpdate?.status==="failed" ? selfUpdateErrors[selfUpdate.errorCode] || selfUpdateErrors.SELF_UPDATE_INSTALL_FAILED : "";
+      if(status.textContent!==message) status.textContent=message;
+      if(selfUpdate?.status==="succeeded" && !selfUpdateNotice && document.visibilityState==="visible" &&
+        !panel.inert && panel.closest(":popover-open") && visible(status)) {
+        globalThis.__codexQuotaSelfUpdateSeen=selfUpdate.completedAt;
+        const shown=selfUpdate;
+        selfUpdateNotice=setTimeout(()=>{selfUpdateNotice=null;if(selfUpdate===shown){selfUpdate=null;syncReleaseUI();}},6000);
+      }
     }
   };
   const scheduleReleaseCheck = () => {
     clearTimeout(releaseTimer);releaseTimer=null;
-    if(disposed || document.visibilityState!=="visible" || releaseRequest)return;
-    releaseTimer=setTimeout(requestReleaseCheck,Math.min(86400000,Math.max(0,releaseDue-Date.now())));
+    if(disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId)return;
+    releaseTimer=setTimeout(()=>requestReleaseCheck(),selfUpdate?.stage==="installing" ? 2000 :
+      Math.min(86400000,Math.max(0,releaseDue-Date.now())));
   };
-  const requestReleaseCheck = () => {
-    if(disposed || document.visibilityState!=="visible" || releaseRequest)return;
+  const requestReleaseCheck = (force=false) => {
+    if(disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId || force && selfUpdate?.stage)return;
     releaseRequest=`release-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
     syncReleaseUI();
     const id=releaseRequest;
@@ -297,7 +365,8 @@
       if(releaseState) {releaseState={...releaseState,errorCode:"UPDATE_CHECK_FAILED",nextCheckAt:new Date(releaseDue).toISOString()};globalThis.__codexQuotaReleasePayload=releaseState;}
       syncReleaseUI();scheduleReleaseCheck();
     },20000);
-    console.info("__codexQuotaReleaseRequest__",id);
+    if(force) console.info("__codexQuotaReleaseRequest__",id,"force");
+    else console.info("__codexQuotaReleaseRequest__",id);
   };
   globalThis.__codexQuotaUpdateRelease = (data,id) => {
     if(disposed || id!==releaseRequest || !validRelease(data))return;
@@ -306,8 +375,29 @@
       data={...data,latestVersion:releaseState.latestVersion,releaseUrl:releaseState.releaseUrl,lastSuccessAt:releaseState.lastSuccessAt};
     releaseState={...data};globalThis.__codexQuotaReleasePayload=releaseState;
     releaseCheckFailed=Boolean(data.errorCode);releaseDue=Math.max(Date.now()+60000,Date.parse(data.nextCheckAt));
+    restoreSelfUpdate(data.selfUpdate);
     syncReleaseUI();scheduleReleaseCheck();
   };
+  const requestSelfUpdate = event => {
+    const targetVersion=selfUpdateTarget();
+    if(!event.isTrusted || disposed || !targetVersion || selfUpdate?.stage || releaseRequest)return;
+    clearTimeout(releaseTimer);clearTimeout(selfUpdateNotice);selfUpdateNotice=null;
+    selfUpdateId=`update-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
+    selfUpdate={stage:"checking",targetVersion};
+    watchSelfUpdate();syncReleaseUI();
+    console.info("__codexQuotaSelfUpdateRequest__",selfUpdateId,targetVersion);
+  };
+  globalThis.__codexQuotaUpdateSelfUpdate = (data,id) => {
+    if(disposed || !selfUpdateId || id!==selfUpdateId || data?.targetVersion!==selfUpdate?.targetVersion)return;
+    if(Object.hasOwn(selfUpdateStages,data.stage)) {
+      if(data.stage!==selfUpdate.stage) {selfUpdate={...data};watchSelfUpdate();}
+    } else if(data.status==="failed" || data.status==="succeeded") {
+      clearTimeout(selfUpdateDeadline);selfUpdateId=null;
+      selfUpdate={...data,stage:null};
+    } else return;
+    syncReleaseUI();scheduleReleaseCheck();
+  };
+  restoreSelfUpdate(globalThis.__codexQuotaSelfUpdateStatus);
   const releaseVisibility = () => {
     if(document.visibilityState!=="visible"){clearTimeout(releaseTimer);releaseTimer=null;return;}
     syncReleaseUI();scheduleReleaseCheck();
@@ -317,8 +407,10 @@
   window.addEventListener("storage",releaseStorage);
   globalThis.__codexQuotaReleaseCleanup = () => {
     clearTimeout(releaseTimer);clearTimeout(releaseDeadline);releaseRequest=null;
+    clearTimeout(selfUpdateDeadline);clearTimeout(selfUpdateNotice);selfUpdateId=null;
     document.removeEventListener("visibilitychange",releaseVisibility);window.removeEventListener("storage",releaseStorage);
     delete globalThis.__codexQuotaUpdateRelease;
+    delete globalThis.__codexQuotaUpdateSelfUpdate;
   };
   const requestErrorReasons = {
     AUTH_REQUIRED: words("请重新登录", "Sign in again"),
@@ -959,7 +1051,10 @@
     panel.innerHTML = `<form method="dialog"><header><h2 id="cq-settings-title"></h2><button value="close" formnovalidate></button></header>
       <section class="cq-general-pane"><h3></h3><div class="cq-display-options" role="group"></div><h3></h3><div class="cq-time-options"></div></section>
       <section class="cq-alert-pane"><div class="cq-alert-options" role="group"></div></section>
-      <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a></div>
+      <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button>
+        <div class="cq-release"><div class="cq-release-row"><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a>
+          <button type="button" class="cq-self-update" hidden><span></span></button></div><p class="cq-self-update-status" role="status"></p></div>
+      </div>
       <p class="cq-settings-feedback" role="status"></p>
       <pre id="cq-diagnosis" role="status"></pre></form>`;
     panel.querySelector("h2").textContent = words("设置", "Settings");
@@ -1156,8 +1251,10 @@
     const checkRelease = document.createElement("button");
     checkRelease.type = "button";
     checkRelease.className = "cq-check-release";
-    checkRelease.onclick = requestReleaseCheck;
-    tools.querySelector(".cq-release-link").before(checkRelease);
+    checkRelease.onclick = () => requestReleaseCheck(true);
+    tools.querySelector(".cq-release").before(checkRelease);
+    tools.querySelector(".cq-self-update").onclick = requestSelfUpdate;
+    tools.querySelector(".cq-self-update").prepend(toolIcon("refresh", "cq-self-update-spinner"));
     const network = document.createElement("section");
     network.className = "cq-network";
     network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><p role="status"></p><button type="button"></button></div></div>';
@@ -3371,6 +3468,20 @@
       #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { box-sizing:border-box; min-height:34px; width:100%; padding:0 10px; font-size:11px; line-height:16px; }
       #cq-settings .cq-tools :is(button,a) { text-align:start; color:var(--cq-ink); }
       #cq-settings .cq-tools a > span:last-child, #cq-settings .cq-tools button:disabled { color:var(--cq-muted); }
+      #cq-settings .cq-tools .cq-release-row { display:flex; align-items:center; }
+      #cq-settings .cq-tools .cq-release-link { flex:1 1 auto; gap:4px; }
+      #cq-settings .cq-release-row:has(.cq-self-update:not([hidden])) .cq-release-link { padding-inline-end:6px; }
+      #cq-settings .cq-tools .cq-self-update { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; white-space:nowrap; width:auto; min-height:24px; padding:0 7px; margin-inline-end:8px; background:var(--cq-fill); color:var(--cq-solid); }
+      #cq-settings .cq-tools .cq-self-update[hidden], #cq-settings .cq-self-update:not([data-stage]) svg { display:none; }
+      #cq-settings .cq-tools .cq-self-update:disabled { color:var(--cq-solid); opacity:.8; }
+      #cq-settings .cq-self-update svg { width:11px; height:11px; flex:none; }
+      #cq-settings .cq-self-update-status { margin:0; padding:0 10px 8px; color:var(--cq-muted); overflow-wrap:anywhere; }
+      #cq-settings .cq-self-update-status:empty { display:none; }
+      @media (prefers-reduced-motion:no-preference) { #cq-settings .cq-self-update[data-stage] svg { animation:cq-sync-spin 850ms linear infinite; } }
+      @media (forced-colors:active) {
+        #cq-settings .cq-tools .cq-self-update { forced-color-adjust:none; background:Highlight; color:HighlightText; }
+        #cq-settings .cq-tools .cq-self-update:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; outline-offset:-1px; }
+      }
       #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
       #cq-settings :is(.cq-budget,.cq-reference-pane > .cq-local-reference,.cq-sync-more) { margin:10px 0 0; }
       #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { display:flex; align-items:center; gap:6px; list-style:none; cursor:pointer; }

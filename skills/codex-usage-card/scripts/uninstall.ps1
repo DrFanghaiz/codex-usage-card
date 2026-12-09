@@ -143,7 +143,7 @@ if ($shortcutMatches) { Remove-Item -LiteralPath $ShortcutPath -Force }
 
 if ($Purge) {
   foreach ($name in @('account-usage-history','account-reference-plans')) { Remove-CodexDataTree (Join-Path $installDirectory $name) }
-  foreach ($name in @('network-settings.json','api-proxy.dat','startup.log','modeldial-state.json','release-state.json')) {
+  foreach ($name in @('network-settings.json','api-proxy.dat','startup.log','modeldial-state.json','release-state.json','self-update-status.json')) {
     $path = Join-Path $installDirectory $name
     if (Test-CodexShortcutReparsePath $path) { throw 'A retained data file is linked.' }
     if ([IO.File]::Exists($path)) { Remove-Item -LiteralPath $path -Force }

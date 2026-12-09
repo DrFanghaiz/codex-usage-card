@@ -10,7 +10,7 @@ function Section([string]$begin, [string]$end) {
     $source.Substring($first, $last - $first)
 }
 $code = (Section 'using System;' '[assembly:') + "internal static class UsageSyncRegressions {" +
-    (Section '    private static bool ReadSyncQuery(' '    private static async Task MainAsync()') +
+    (Section '    private static bool IsRequestFromMainPage(' '    private static async Task MainAsync()') +
     (Section '    private sealed class ConsoleRequest' '    private static Dictionary<string, object> HttpErrorPayload(') +
     (Section '    private static bool IsCodexPageUrl(' '    private static bool IsLocalCdpWebSocket(') +
     (Section '    private static class RecentUsage' '    private static Dictionary<string, object> ReadQuotaResponse') +
