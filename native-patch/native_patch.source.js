@@ -3470,14 +3470,15 @@
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
       #cq-settings .cq-sync-skeleton i + i { width:45%; }
       :is(#cq-local-usage,#cq-settings) .cq-mini-tag { display:inline-block; margin-inline-start:4px; padding:0 4px; border-radius:4px; background:var(--cq-s4); color:var(--cq-muted); font-size:9.5px; font-weight:500; line-height:14px; }
-      :is(#cq-local-usage,#cq-settings) .cq-presence-dot { display:inline-block; flex:none; width:6px; height:6px; margin-inline-end:5px; border-radius:50%; vertical-align:1px; background:var(--cq-s7); }
+      :is(#cq-local-usage,#cq-settings) .cq-presence-dot { display:inline-block; flex:none; width:6px; height:6px; margin-inline-end:5px; border-radius:50%; vertical-align:1px; background:var(--cq-s7); --cq-presence-glow:rgb(22 163 74 / .36); }
       :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { background:#16a34a; }
       :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=online] { background:color-mix(in srgb,#16a34a 50%,var(--cq-solid)); }
+      #codex-quota-popover[data-cq-dark] .cq-presence-dot { --cq-presence-glow:rgb(74 222 128 / .42); }
       #codex-quota-popover[data-cq-dark] .cq-presence-dot[data-presence=active] { background:#4ade80; }
       #codex-quota-popover[data-cq-dark] .cq-presence-dot[data-presence=online] { background:color-mix(in srgb,#4ade80 52%,var(--cq-solid)); }
       #cq-local-usage .cq-group-meta [data-presence=active] { color:#15803d; }
       #codex-quota-popover[data-cq-dark] #cq-local-usage .cq-group-meta [data-presence=active] { color:#4ade80; }
-      @keyframes cq-presence-pulse { 0%,100% { box-shadow:0 0 0 0 rgb(22 163 74 / .36); } 50% { box-shadow:0 0 0 3px rgb(22 163 74 / 0); } }
+      @keyframes cq-presence-pulse { 0%,100% { box-shadow:0 0 0 0 var(--cq-presence-glow); } 50% { box-shadow:0 0 0 3px transparent; } }
       @media (prefers-reduced-motion:no-preference) { :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { animation:cq-presence-pulse 2.2s ease-in-out infinite; } }
       #cq-local-usage .cq-local-result > details.cq-group-usage { margin-top:11px; padding-top:5px; border-top:1px solid var(--cq-s6); overflow-wrap:anywhere; }
       #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }

@@ -354,6 +354,14 @@ $code += @'
         offlineCache["presence"]=new Map{{(string)member["memberId"],new Map{{"lastSeenAt",DateTimeOffset.UtcNow.AddMinutes(-20).ToString("o")},{"activity","idle"}}}};
         var offlineGroup=UsageSync.BuildGroupPayload(config,offlineCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
         Check((string)((IEnumerable<Map>)offlineGroup["members"]).Skip(1).First()["presence"]=="offline","Stale peer past 12-minute cutoff reports offline");
+        var futureCache=new Map(next);
+        futureCache["presence"]=new Map{{(string)member["memberId"],new Map{{"lastSeenAt",DateTimeOffset.UtcNow.AddHours(2).ToString("o")},{"activity","active"}}}};
+        var futureGroup=UsageSync.BuildGroupPayload(config,futureCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
+        Check((string)((IEnumerable<Map>)futureGroup["members"]).Skip(1).First()["presence"]=="offline","Far-future tampered lastSeenAt cannot masquerade as online/active");
+        var activeEdgeCache=new Map(next);
+        activeEdgeCache["presence"]=new Map{{(string)member["memberId"],new Map{{"lastSeenAt",DateTimeOffset.UtcNow.AddSeconds(-400).ToString("o")},{"activity","active"}}}};
+        var activeEdgeGroup=UsageSync.BuildGroupPayload(config,activeEdgeCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
+        Check((string)((IEnumerable<Map>)activeEdgeGroup["members"]).Skip(1).First()["presence"]=="active","5-minute cadence peer at 400s remains active within 420s cutoff");
         BackgroundChecks(config,cache,from,to);
         var corrections=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,50,reset},new object[]{(long)(to-Epoch).TotalSeconds,15,reset}};
         Check((string)RecentUsage.Read(Path.Combine(baseRoot,"A"),keyA,from,to,corrections)["status"]=="counter_decreased","Peer merge preserves counter corrections");
@@ -378,6 +386,7 @@ $code += @'
         Check(((IEnumerable<Map>)remaining["members"]).Count()==1 && Convert.ToInt64(((Map)remaining["combined"])["eventCount"])==2,"Revoked member removed from group totals");
         var revokedRow=((Map[])Act("A","list_members")["members"]).Single(m=>(string)m["memberId"]==(string)member["memberId"]);
         Check(DateTimeOffset.ParseExact((string)revokedRow["revokedAt"],"o",CultureInfo.InvariantCulture).Offset==TimeSpan.Zero,"Revocation timestamp");
+        Check(!revokedRow.ContainsKey("presence"),"Revoked member omits presence status");
         for(int i=0;i<31;i++) Act("A","create_invite",new Map{{"label","limit"}});
         Act("A","create_invite",new Map{{"label","overflow"}},error:"SYNC_MEMBER_LIMIT");
         Check(CurrentNetworkDiagnosis.Count==1 && object.Equals(CurrentNetworkDiagnosis["fixture"],true),"Official network diagnosis untouched");

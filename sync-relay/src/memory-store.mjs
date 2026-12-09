@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const PRESENCE_WRITE_INTERVAL_MS = 180000;
+const PRESENCE_WRITE_INTERVAL_MS = 120000;
 
 function storedMember({ groupId, memberId, label, createdAt, tokenHash }) {
   return { groupId, memberId, label, createdAt, token_hash: tokenHash, revokedAt: null, lastSeenAt: null, activity: null };

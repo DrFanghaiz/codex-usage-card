@@ -1217,8 +1217,8 @@ try {
             double skew = 0;
             if (cache != null) NumberValue(cache, "presenceSkewSeconds", out skew);
             var ageSeconds = (now.AddSeconds(skew) - at).TotalSeconds;
-            if (ageSeconds <= 720)
-                item["presence"] = Str(entry, "activity") == "active" && ageSeconds <= 360 ? "active" : "online";
+            if (ageSeconds >= -300 && ageSeconds <= 720)
+                item["presence"] = Str(entry, "activity") == "active" && ageSeconds <= 420 ? "active" : "online";
             else
                 item["presence"] = "offline";
         }
@@ -1233,7 +1233,7 @@ try {
                 foreach (Map m in ArrayField(cache, "roster"))
                 {
                     var copy = new Map(m);
-                    AttachPresence(copy, cache, Str(copy, "memberId") == local, localActive, now);
+                    if (Field(copy, "revokedAt") == null) AttachPresence(copy, cache, Str(copy, "memberId") == local, localActive, now);
                     members[Str(copy, "memberId")] = copy;
                 }
                 foreach (var p in Peers(cache))
@@ -2519,6 +2519,11 @@ try {
             {
                 var sessions = Path.Combine(root, "sessions");
                 if (!Directory.Exists(sessions)) return false;
+                foreach (var file in Directory.EnumerateFiles(sessions, "*.jsonl"))
+                {
+                    var written = File.GetLastWriteTimeUtc(file);
+                    if (written >= cutoffUtc.UtcDateTime && written <= upperUtc.UtcDateTime) return true;
+                }
                 foreach (var day in new[] { now.UtcDateTime.Date, now.UtcDateTime.Date.AddDays(-1) })
                 {
                     var folder = Path.Combine(sessions, day.ToString("yyyy", CultureInfo.InvariantCulture),

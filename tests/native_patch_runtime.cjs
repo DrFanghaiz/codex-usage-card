@@ -1365,6 +1365,7 @@ test('more than four members collapse by default in both usage drawer and admin 
       eventCount: 1,
       updatedAt: now,
       stale: false,
+      presence: i === 7 ? 'active' : (i === 0 ? 'online' : (i === 1 ? 'offline' : 'online')),
       models: models((10 - i) * 100000),
     }));
     const data = localUsagePayload(range);
@@ -1375,6 +1376,12 @@ test('more than four members collapse by default in both usage drawer and admin 
     const visibleDrawerMembers = fold.locator('.cq-group-member:not([hidden])');
     assert.equal(await visibleDrawerMembers.count(), 4);
     assert.equal(await visibleDrawerMembers.locator('.cq-mini-tag').innerText(), '本机');
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=active]').count(), 1);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=online]').count(), 2);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=offline]').count(), 1);
+    assert.match(await fold.innerText(), /运行中/);
+    assert.match(await fold.innerText(), /在线/);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=offline]').getAttribute('title'), '离线');
     const drawerMore = fold.locator('.cq-group-more');
     assert.equal(await drawerMore.innerText(), '展开其余 6 人');
     await drawerMore.click();

@@ -22,7 +22,7 @@ function tempDir(t) {
 }
 
 // The mock translates the D1 API only. SQLite evaluates the production SQL, including transactions.
-function mockD1(dir) {
+function mockD1(dir, schemaSql = readFileSync(new URL('../sync-relay/schema.sql', import.meta.url), 'utf8')) {
   const program = `
 import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
@@ -44,10 +44,10 @@ print(json.dumps(results))
     const result = spawnSync(process.platform === 'win32' ? 'python' : 'python3',
       ['-c', program, join(dir, 'd1.sqlite')], { input: JSON.stringify(job), encoding: 'utf8' });
     if (result.error) throw result.error;
-    assert.equal(result.status, 0, result.stderr);
+    if (result.status !== 0) throw new Error(result.stderr || 'sqlite error');
     return JSON.parse(result.stdout);
   }
-  execute({ schema: readFileSync(new URL('../sync-relay/schema.sql', import.meta.url), 'utf8') });
+  execute({ schema: schemaSql });
   return {
     prepare(sql) {
       return {
@@ -228,7 +228,7 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(member.lastSyncedAt, null);
   });
 
-  test(backend + ' throttles unchanged presence writes to 3 minutes while writing activity changes immediately', async t => {
+  test(backend + ' throttles unchanged presence writes to 2 minutes while writing activity changes immediately', async t => {
     let clock = 1700000000000;
     const { call, savedMembers } = setup(t, { now: () => clock });
     const a = await newGroup(call);
@@ -243,19 +243,59 @@ for (const backend of ['memory', 'D1']) {
     status(second, 304);
     const rowAfterThrottle = savedMembers().find(m => (m.memberId ?? m.member_id) === a.memberId);
     assert.equal(rowAfterThrottle.lastSeenAt ?? rowAfterThrottle.last_seen_at, seen1,
-      'Unchanged idle heartbeat within 3 minutes does not rewrite D1/store');
+      'Unchanged idle heartbeat within 2 minutes does not rewrite D1/store');
     clock += 1000;
     const activeResp = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
     status(activeResp, 304);
     const activeHeader = JSON.parse(Buffer.from(activeResp.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
     assert.deepEqual(activeHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'a']);
-    clock += 180000;
+    clock += 120000;
     const refreshed = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
     status(refreshed, 304);
     const refreshedHeader = JSON.parse(Buffer.from(refreshed.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
     assert.deepEqual(refreshedHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'a']);
   });
 }
+
+test('D1 store auto-migrates legacy v1 members table missing presence columns without 500s', async t => {
+  const legacySchema = `
+    CREATE TABLE IF NOT EXISTS groups (
+      group_id TEXT PRIMARY KEY,
+      account_hash TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS members (
+      group_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      label TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at INTEGER NOT NULL,
+      revoked_at INTEGER,
+      PRIMARY KEY (group_id, member_id)
+    );
+    CREATE TABLE IF NOT EXISTS snapshots (
+      group_id TEXT NOT NULL,
+      member_id TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      content_hash TEXT NOT NULL,
+      blob TEXT NOT NULL,
+      PRIMARY KEY (group_id, member_id)
+    );
+  `;
+  let clock = 1700000000000;
+  const db = mockD1(tempDir(t), legacySchema);
+  const call = client(createRelayHandler({ store: createD1Store(db), adminSecret: admin, now: () => ++clock }));
+  const owner = await newGroup(call);
+  const base = '/v1/groups/' + owner.groupId;
+  const uploaded = status(await call('PUT', base + '/snapshot', owner.memberToken,
+    { contentHash: 'legacy_hash_1234', blob: 'opaque-legacy' }, { 'X-Codex-Activity': 'active' }), 200);
+  const fetched = status(await call('GET', base + '/snapshots', owner.memberToken, undefined, { 'X-Codex-Activity': 'active' }), 200);
+  assert.equal(fetched.presence.find(p => p.memberId === owner.memberId).activity, 'active');
+  assert.equal(fetched.presence.find(p => p.memberId === owner.memberId).lastSeenAt, uploaded.updatedAt);
+  const members = status(await call('GET', base + '/members', admin), 200).members;
+  assert.equal(members[0].activity, 'active');
+  assert.equal(members[0].lastSeenAt, uploaded.updatedAt);
+});
 
 test('snapshot validation counts UTF-8 bytes and caps the entire request including extra fields', async () => {
   const handle = createRelayHandler({ store: createMemoryStore(), adminSecret: admin, maxBlobBytes: 8 });
