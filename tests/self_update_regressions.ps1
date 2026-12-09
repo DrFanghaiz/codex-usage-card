@@ -12,6 +12,8 @@ $release = (Section '    private static class ReleaseUpdates' '    private stati
 $engine = (Section '    private static class SelfUpdates' '    private static bool IsRequestFromMainPage(').Replace('CodexUsageCard.SelfUpdateInstaller', ('CodexUsageCard.SelfUpdateFixture-' + [guid]::NewGuid()))
 $console = Section '    private sealed class ConsoleRequest' '    private static Dictionary<string, object> HttpErrorPayload('
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
+$parts = $version.Split('.') | ForEach-Object { [int]$_ }
+$nextVersion = '{0}.{1}.{2}' -f $parts[0], $parts[1], ($parts[2] + 1)
 $code = @'
 using System;
 using System.Collections.Generic;
@@ -35,7 +37,7 @@ public static class SelfUpdateRegressions
 {
     private const string ProductVersion = "__VERSION__";
     private const int IoDeadlineMilliseconds = 3000;
-    private const string NewVersion = "3.2.10";
+    private const string NewVersion = "__NEXT_VERSION__";
     private const string InstallerPath = "/DrFanghaiz/codex-usage-card/v" + NewVersion + "/install.ps1";
     private const string ArchivePath = "/DrFanghaiz/codex-usage-card/releases/download/v" + NewVersion + "/codex-usage-card.skill.zip";
     private const string ReleasePath = "/releases/latest";
@@ -246,7 +248,7 @@ public static class SelfUpdateRegressions
     private static void Transfer(string root, byte[] archive, string digest, string scenario, string expectedError, params string[] expectedPaths)
     {
         string runtime = Runtime(root, scenario);
-        var script = InstallerArguments + "$releaseTag = '" + (scenario == "wrong-tag" ? "v3.2.11" : "v" + NewVersion) + "'\r\n";
+        var script = InstallerArguments + "$releaseTag = '" + (scenario == "wrong-tag" ? "v9.9.9" : "v" + NewVersion) + "'\r\n";
         if (scenario != "missing-pin") script += "$expectedSha256 = \"" + digest.ToLowerInvariant() + "\"\r\n";
         script += @"if (-not [IO.File]::Exists($ArchivePath) -or [IO.Path]::GetExtension($ArchivePath) -ne '.zip') { throw 'Archive missing' }
 [IO.File]::WriteAllText((Join-Path $InstallRoot 'installed'), [string]$SkipTaskRegistration.IsPresent)
@@ -330,7 +332,7 @@ public static class SelfUpdateRegressions
 __METHODS__
 }
 '@
-$code = $code.Replace('__VERSION__', $version).Replace('__METHODS__', ($release + $engine + $console))
+$code = $code.Replace('__VERSION__', $version).Replace('__NEXT_VERSION__', $nextVersion).Replace('__METHODS__', ($release + $engine + $console))
 $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer/vswhere.exe'
 $csc = & $vswhere -latest -products '*' -find 'MSBuild/Current/Bin/Roslyn/csc.exe' | Select-Object -First 1
 if (-not $csc) { throw 'Visual Studio Roslyn compiler unavailable' }
