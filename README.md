@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.12 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.13 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.12。
+以下安装命令对应 v3.2.13。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.12 在官方额度图标上方提供本机用量分析入�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.12/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.13/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,15 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.12'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.13'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.13 设备在线状态
+
+- 合用成员列表会显示设备的近期活动与同步状态。状态随现有同步更新。
+- 安装包校验值与升级说明见 [v3.2.13 发布记录](docs/releases/v3.2.13.md)。
 
 ## v3.2.12 升级后立即重拉参考基准与手动重试
 
