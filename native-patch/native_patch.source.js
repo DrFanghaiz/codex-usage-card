@@ -1653,6 +1653,7 @@
       const summary = event.target.closest("summary");
       if (!summary || !panel.contains(summary)) return;
       event.preventDefault();
+      if (summary.parentElement.hasAttribute("data-empty")) return;
       animateLocalLayout(panel,()=>{summary.parentElement.open=!summary.parentElement.open;});
     });
     panel.addEventListener("toggle", () => {if (!paneMotion && !localLayout) positionPopover();},true);
@@ -1772,11 +1773,15 @@
     if(data.start===data.end && !weekly)return;
     const chart = addText("section", "cq-local-daily", "", group);
     chart.setAttribute("aria-label", words("每日 token 用量", "Daily token usage"));
-    const heading = addText("div", "cq-local-chart-heading", "", chart);
     const dayDate=document.createElement("span");dayDate.className="cq-local-day-date";
     if (!data.daily) {addText("p", "cq-local-day-note", words("每日明细暂不可用，请更新 Helper。", "Daily details unavailable; update the helper."),chart);return;}
-    const detail = addText("div", "cq-local-day-detail", "", heading);
+    const models = addText("details","cq-local-day-models","",chart);
+    const modelSummary = addText("summary","","",models);
+    const detail = addText("div", "cq-local-day-detail", "", modelSummary);
     detail.setAttribute("role","status");detail.setAttribute("aria-atomic","true");
+    const modelBody=addText("div","cq-local-detail-body","",models);
+    modelSummary.addEventListener("click", event => { if (models.hasAttribute("data-empty")) event.preventDefault(); });
+    const heading = addText("div", "cq-local-chart-heading", "", chart);
     const peak = addText("span", "cq-local-chart-scale", "", heading);
     const navigation = addText("span", "cq-local-chart-nav", "", heading);
     const previous = addText("button", "", "", navigation);
@@ -1786,10 +1791,6 @@
     previous.setAttribute("aria-label", words("查看更早日期", "Earlier dates"));next.setAttribute("aria-label",words("查看更晚日期", "Later dates"));
     const plot = addText("div", "cq-local-chart-plot", "", chart);
     plot.setAttribute("role","group");plot.setAttribute("aria-label",words("按日期选择用量", "Select a usage date"));
-    const models = addText("details","cq-local-day-models","",chart);
-    const modelSummary = addText("summary","",words("当日模型","Daily models"),models);
-    modelSummary.append(toolIcon("chevron","cq-local-detail-arrow"));
-    const modelBody=addText("div","cq-local-detail-body","",models);
     const first = localDayIndex(data.start), last = localDayIndex(data.end),today=localDayIndex(localDate(new Date()));
     const pageSize=7;
     const pageCount=Math.ceil((last-first+1)/pageSize);
@@ -1824,9 +1825,12 @@
         apiLabel.textContent = words("部分 API 等值", "Partial API eq.");
         costValue.title += words("；仅覆盖已有价格与计数", "; recorded counts with known prices only");
       }
-      models.hidden=!day?.models.length;
+      const emptyModels = !day?.models.length;
+      models.toggleAttribute("data-empty", emptyModels);
+      if (emptyModels) models.open = false;
+      modelSummary.title = emptyModels ? "" : words("点击查看当日模型", "Click to view daily models");
       modelBody.replaceChildren();
-      if (!models.hidden) renderLocalModelRows(day.models,modelBody,addText);
+      if (!emptyModels) renderLocalModelRows(day.models,modelBody,addText);
       if (changed) {
         const css = getComputedStyle(detail), transform = css.transform, opacity = css.opacity;
         move(detail,{opacity:[Number(opacity)<1?Number(opacity):.6,1],transform:[transform!=="none"?transform:"translateY(3px)","translateY(0px)"]},
@@ -3673,16 +3677,32 @@
       #cq-local-usage .cq-local-placeholder { padding:18px 16px 15px; }
 
       /* Daily totals. Each rail uses the same scale within the visible page. */
-      #cq-local-usage .cq-local-daily { margin:0; padding:0 16px 14px; }
-      #cq-local-usage .cq-local-chart-heading { align-items:baseline; justify-content:space-between; flex-wrap:nowrap; gap:8px; margin:0 0 10px; }
+      #cq-local-usage .cq-local-daily { position:relative; margin:0; padding:0 16px 14px; }
+      #cq-local-usage .cq-local-chart-heading {
+        position:absolute; top:0; right:16px; display:inline-flex; align-items:center; gap:4px;
+        margin:0; min-height:15px; pointer-events:auto;
+      }
+      #cq-local-usage .cq-local-day-models { margin:0 0 10px; border:0; }
+      #cq-local-usage .cq-local-day-models > summary {
+        display:block; min-height:15px; padding:0 74px 0 0; border-radius:4px;
+        font-size:10.5px; line-height:15px; color:var(--p-ink-2);
+      }
+      #cq-local-usage .cq-local-daily:has(.cq-local-chart-nav:not([hidden])) .cq-local-day-models > summary { padding-inline-end:106px; }
+      #cq-local-usage .cq-local-day-models[data-empty] > summary { cursor:default; }
+      #cq-local-usage .cq-local-day-models[data-empty] > summary:hover { background:transparent; }
+      #cq-local-usage .cq-local-day-models:not([data-empty]) > summary:hover { background:transparent; color:var(--p-ink); }
+      #cq-local-usage .cq-local-day-models > .cq-local-detail-body {
+        display:grid; gap:8px; margin-top:8px; padding:8px 10px; border-radius:10px; background:var(--p-surface);
+      }
+      #cq-local-usage .cq-local-day-models:not([open]) > .cq-local-detail-body { display:none; }
       #cq-local-usage .cq-local-day-detail {
         display:flex; flex-wrap:wrap; align-items:baseline; gap:0 4px; margin:0; padding:0;
         min-width:0; min-height:0; font-size:10.5px; line-height:15px; background:none; overflow:visible;
       }
       #cq-local-usage .cq-local-day-values::before { content:"·"; }
-      #cq-local-usage .cq-local-chart-scale { color:var(--p-ink-3); }
+      #cq-local-usage .cq-local-chart-scale { color:var(--p-ink-3); font-size:10px; line-height:15px; }
       #cq-local-usage .cq-local-chart-nav { flex:none; gap:0; }
-      #cq-local-usage .cq-local-chart-nav button { min-height:18px; height:18px; width:17px; padding:3px; }
+      #cq-local-usage .cq-local-chart-nav button { min-height:16px; height:16px; width:16px; padding:2px; }
       #cq-local-usage .cq-local-chart-plot { gap:4px; align-items:end; height:74px; }
       #cq-local-usage .cq-local-day { align-items:center; min-height:74px; height:74px; gap:5px; padding:0; }
       #cq-local-usage .cq-local-day-rail { height:52px; border-bottom:1px solid var(--p-line); padding-bottom:3px; }
@@ -3696,8 +3716,6 @@
         height:14px; font-size:9.5px; line-height:14px; color:var(--p-ink-3); transition:color 160ms ease;
       }
       #cq-local-usage .cq-local-day[aria-pressed=true] .cq-local-day-label { color:var(--p-ink); }
-      #cq-local-usage .cq-local-day-models:not([open]) { margin-bottom:-14px; }
-      #cq-local-usage .cq-local-day-models > summary { min-height:14px; padding:0; font-size:10px; line-height:14px; color:var(--p-ink-2); }
 
       /* Inset usage and membership rows. */
       #cq-local-usage .rows { padding:0 12px 12px; }
@@ -3833,8 +3851,16 @@
         }
         #cq-settings select:open::picker-icon { rotate:135deg; }
       }
+      #cq-settings .cq-sync .cq-setting-row:has([name=sync-nickname]) { color:var(--p-ink); }
+      #cq-settings .cq-sync input[name=sync-nickname] { color:var(--p-ink-2); text-align:end; }
+      #cq-settings .cq-sync input[name=sync-nickname]:focus { color:var(--p-ink); }
       #cq-settings .cq-connection-card .cq-tools::before { content:""; position:absolute; top:0; left:12px; right:0; height:1px; background:var(--p-line); }
-      #cq-local-usage .cq-interval-controls { margin:12px 14px; padding:8px; border:1px solid var(--p-line); border-radius:13px; background:var(--p-surface); }
+      #cq-local-usage .cq-interval-controls { margin:10px 14px 12px; padding:0; border:0; border-radius:0; background:transparent; }
+      #cq-local-usage .cq-interval-endpoints { border-radius:12px; background:var(--p-surface); }
+      #cq-local-usage .cq-interval-controls input[type=text]:focus-visible {
+        outline:0; border-radius:6px; background:var(--p-bg);
+        box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--p-ink) 30%,transparent);
+      }
       #cq-local-usage .cq-interval-presets { margin-inline:0; }
       #cq-local-usage .cq-local-calendar { border-radius:12px; background:var(--p-bg); border-color:var(--p-line); }
       @media (prefers-reduced-motion:reduce) {
@@ -3864,6 +3890,7 @@
         #cq-settings .cq-switch input:checked + .cq-switch-track { background:Highlight; }
         #cq-settings .cq-switch input:checked + .cq-switch-track::after { background:HighlightText; }
         #codex-quota-popover .cq-settings-button[data-cq-update]::after { background:Highlight; outline:1px solid Canvas; }
+        #cq-local-usage .cq-interval-controls input[type=text]:focus-visible { outline:2px solid Highlight; outline-offset:-2px; box-shadow:none; }
       }
     `;
     if (style.textContent !== css) style.textContent = css;
