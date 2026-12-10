@@ -2059,6 +2059,24 @@ test('popup uses a 260px minimum across host zoom and follows wider avatar menus
  }finally{await close(page);}}
 });
 
+test('a new Pro account can choose a reference tier before it has usage', async () => {
+ const page = await pageFor({...officialPayload(), planName:'pro'});
+ try {
+  await showLocalUsage(page);
+  let {range, id} = await localUsageRequest(page);
+  const reference = {status:'needs_plan', planName:'pro', selectedPlan:null, models:null};
+  await updateLocalUsage(page, {...localUsagePayload(range, {models:[], eventCount:0}), reference}, id);
+  const choose = page.getByRole('button', {name:'选择 Pro 参考档位'});
+  await choose.click();
+  const plan = page.getByRole('combobox', {name:'Pro 参考套餐'});
+  assert.equal(await plan.inputValue(), '');
+  await plan.selectOption('pro100');
+  ({range} = await localUsageRequest(page));
+  assert.equal(range.referencePlan, 'pro100');
+  assert.equal(range.saveReferencePlan, true);
+ } finally { await close(page); }
+});
+
 test('account tier survives helper reinjection and stays isolated between accounts',async()=>{
  const page=await pageFor();try{
   await page.evaluate(()=>{__codexQuotaSessionScope='account-a-first';__codexQuotaReferencePlan='pro200'});

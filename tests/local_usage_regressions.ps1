@@ -15,6 +15,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Web.Script.Serialization;
 public static class LocalUsageRegressions
@@ -108,6 +109,38 @@ public static class LocalUsageRegressions
         try { Read(root,start,end); throw new Exception("Invalid date range accepted"); }
         catch(ArgumentException) { }
     }
+    private static void AccountScope(string root)
+    {
+        var sessions = Dir(root, "sessions");
+        var a = AccountFingerprint("synthetic-account-a");
+        var b = AccountFingerprint("synthetic-account-b");
+        var now = DateTimeOffset.UtcNow;
+        Func<string, bool, string> meta = (id, scoped) => Json.Serialize(new { type="session_meta", payload=new {
+            model_provider="openai", id=id.EndsWith("-a") ? "fixture-thread-a" : "fixture-thread-b", creator_account_id=id, account_scoped=scoped } }) + "\n";
+        var first = E(1, 0, C(100, 80, 10), C(100, 80, 10), "pro");
+        var second = E(1, 1, C(40, 0, 10), C(40, 0, 10), "pro");
+        File.WriteAllText(Path.Combine(sessions, "a.jsonl"), meta("synthetic-account-a", true) + Model("gpt-6.1-sol") + first);
+        File.WriteAllText(Path.Combine(sessions, "b.jsonl"), meta("synthetic-account-b", true) + Model("gpt-6.1-sol") + TurnEvent("task_started","account-b-turn","account-b-turn") + second + TurnEvent("task_complete","account-b-turn","account-b-turn"));
+        File.WriteAllText(Path.Combine(sessions, "historical.jsonl"), meta("synthetic-account-a", false) + second);
+        Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110 &&
+            Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:b)) == 50 &&
+            Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
+            "Account A/B/A uses only owned logs even after warm-cache reuse");
+        var result = LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a);
+        Check(IssueCount(result, "ACCOUNT_UNCONFIRMED") == 1 && (bool)result["partial"],
+            "Creator tags on unscoped history cannot establish ownership");
+        Check(Total(Turn(TurnRead(root, "account-b-turn"))) == 50 &&
+            Total(ConversationRead(root, "account-b-turn")) == 50,
+            "Turn and conversation estimates can read the previous account after a scoped query");
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        typeof(LocalUsage).GetMethod("SaveIndex", flags).Invoke(null, null);
+        Check(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin"))).Contains("synthetic-account-a"),
+            "The ownership index stores only a fingerprint of the account ID");
+        typeof(LocalUsage).GetField("Root", flags).SetValue(null, null);
+        Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
+            "Scoped attribution survives reload from the index");
+    }
+
     private static string TestIndexDirectory;
     public static void Run(string root)
     {
@@ -147,6 +180,7 @@ public static class LocalUsageRegressions
         bytes[bytes.Length-1]^=1; File.WriteAllBytes(indexPath,bytes);
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,"Corrupt index falls back to source logs");
+        AccountScope(Dir(root,"account-fixture"));
         var archive=Dir(root,"archived_sessions");
         File.WriteAllText(Path.Combine(archive,"copy.jsonl"),text,new UTF8Encoding(false));
         Check(Total(Read(root))==180,"Archived copies are deduplicated");

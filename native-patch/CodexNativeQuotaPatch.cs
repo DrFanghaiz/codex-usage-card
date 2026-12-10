@@ -326,7 +326,7 @@ internal static class CodexNativeQuotaPatch
             {
                 if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(AppDomain.CurrentDomain.BaseDirectory);
                 payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
-                    localOnly: accountKey == null, timeZone: timeZone);
+                    localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey);
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
                 if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
@@ -907,9 +907,16 @@ try {
             if (count < 0 || count > MaxCount) throw new InvalidDataException("Invalid count");
             return count;
         }
+        private const int AccountScopedSnapshotVersion = 2;
+        private static bool AccountScopedSnapshot(Map snapshot)
+        {
+            var version = Field(snapshot, "v");
+            return version is int && (int)version == AccountScopedSnapshotVersion ||
+                version is long && (long)version == AccountScopedSnapshotVersion;
+        }
         private static void ValidateSnapshot(Map s, string account, string member)
         {
-            if (Str(s, "format") != "codex-bar-sync" || Count(Field(s, "v")) != 1 || Str(s, "accountHash") != account ||
+            if (Str(s, "format") != "codex-bar-sync" || !(Count(Field(s, "v")) == 1 || AccountScopedSnapshot(s)) || Str(s, "accountHash") != account ||
                 Str(s, "memberId") != member || Count(Field(s, "bucketSeconds")) != 300 || Count(Field(s, "retentionDays")) != 90 ||
                 Count(Field(s, "updatedAt")) > 253402300799L) throw new InvalidDataException();
             Label(Str(s, "nickname"));
@@ -1222,13 +1229,13 @@ try {
             else
                 item["presence"] = "offline";
         }
-        private static Map Status(string action, Map cfg, Map cache, string logs = null)
+        private static Map Status(string action, Map cfg, Map cache, string logs = null, string accountKey = null)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
             if (cfg != null)
             {
                 var now = DateTimeOffset.UtcNow;
-                var localActive = LocalUsage.IsRecentlyActive(logs, now);
+                var localActive = LocalUsage.IsRecentlyActive(logs, now, accountKey);
                 var local = Str(cfg, "memberId");
                 foreach (Map m in ArrayField(cache, "roster"))
                 {
@@ -1273,7 +1280,7 @@ try {
                 if (action == "status")
                 {
                     cfg = Config(root, account);
-                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg), logs);
+                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg), logs, key);
                 }
                 lock (Operation(path))
                 {
@@ -1389,14 +1396,14 @@ try {
                             SaveCache(path, cache);
                         }
                     }
-                    var result = Status(action, cfg, cache, logs);
+                    var result = Status(action, cfg, cache, logs, key);
                     if (invitation != null) { result["inviteCode"] = invitation; result["invitedMemberId"] = invitedMemberId; }
                     return result;
                 }
             }
             catch (Exception error)
             {
-                var result = Status(action, cfg, cache, logs);
+                var result = Status(action, cfg, cache, logs, key);
                 result["ok"] = false; result["errorCode"] = ErrorCode(error);
                 return result;
             }
@@ -1421,12 +1428,12 @@ try {
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
                 var key = Un64(Secret(cfg, "groupKey"));
-                var localActivity = LocalUsage.IsRecentlyActive(logs, now) ? "active" : "idle";
+                var localActivity = LocalUsage.IsRecentlyActive(logs, now, accountKey) ? "active" : "idle";
                 if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown))
                 {
-                    var snapshot = LocalUsage.ReadSyncBuckets(logs, now);
-                    if (LocalUsage.IsRecentlyActive(logs, now)) localActivity = "active";
-                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = 1;
+                    var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
+                    if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
+                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = AccountScopedSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
                     if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
@@ -1620,7 +1627,7 @@ try {
                 var path = CachePath(root, account);
                 var cache = Cache(path, cfg);
                 TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
-                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs);
+                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 var local = (Map)interval["account"];
                 if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history"))
                 {
@@ -1666,10 +1673,10 @@ try {
             return end <= now && (!DateTimeOffset.TryParseExact(stamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at < end.AddMinutes(-10));
         }
-        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null)
+        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null, string accountKey = null)
         {
             var now = DateTimeOffset.UtcNow;
-            var localActive = LocalUsage.IsRecentlyActive(logs, now);
+            var localActive = LocalUsage.IsRecentlyActive(logs, now, accountKey);
             var self = Member(Str(cfg,"memberId"), Str(cfg,"nickname"), true, Field(cache,"lastUploadAt"));
             AttachPresence(self, cache, true, localActive, now);
             self["stale"] = false;
@@ -1680,15 +1687,17 @@ try {
             {
                 var id = Str(peer,"memberId");
                 var stats = new Totals();
+                var scoped = AccountScopedSnapshot(peer);
                 var names = ArrayField(peer,"models");
-                foreach (object[] row in ArrayField(peer,"buckets"))
+                // Legacy peers may have uploaded mixed-account totals. Their member identity and official samples remain usable.
+                if (scoped) foreach (object[] row in ArrayField(peer,"buckets"))
                 {
                     var at = Count(row[0]);
                     if (at + 300 <= from || at >= through) continue;
                     stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]));
                     stats.AddEvents(Count(row[7]), false);
                 }
-                var partial = from < Count(peer["updatedAt"]) - 90 * 86400L;
+                var partial = !scoped || from < Count(peer["updatedAt"]) - 90 * 86400L;
                 foreach (string day in ArrayField(peer,"partialDays"))
                 {
                     var midnight = DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
@@ -1809,7 +1818,7 @@ try {
             public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
-            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn;
+            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey;
             public int HistoryStart;
             public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail;
             public DateTimeOffset? MetadataAt;
@@ -1907,6 +1916,7 @@ try {
         private static JavaScriptSerializer Parser { get { return parser ?? (parser = new JavaScriptSerializer { MaxJsonLength = 16777216 }); } }
         private static readonly System.Threading.Tasks.ParallelOptions ScanOptions = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
         private static long ScanVersion, MergedVersion = -1;
+        private static string MergedAccountKey;
         private static Dictionary<string, Entry> Selected;
         private static Dictionary<string, string> History;
         private static HashSet<string> Inherited;
@@ -2035,7 +2045,7 @@ try {
                 if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
                 else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
                 Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
-                Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
+                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
                 Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.MetadataAt); Field(ref log.Previous);
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
                 Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
@@ -2070,7 +2080,7 @@ try {
                 using (var stream = new MemoryStream(bytes, false))
                 using (var r = new BinaryReader(stream))
                 {
-                    if (r.ReadInt32() != 0x31555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if (r.ReadInt32() != 0x32555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     var frames = new List<ArraySegment<byte>>();
                     while (stream.Position < stream.Length)
                     {
@@ -2123,7 +2133,7 @@ try {
                     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     using (var w = new BinaryWriter(stream))
                     {
-                        w.Write(0x31555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        w.Write(0x32555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
                         using (var frame = new MemoryStream())
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)
@@ -2174,7 +2184,7 @@ try {
         }
         public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
             string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null,
-            bool syncBuckets = false)
+            bool syncBuckets = false, string accountKey = null)
         {
             TimeZoneInfo.ClearCachedData();
             var zone = syncBuckets && LocalZone != null ? LocalZone : TimeZoneInfo.Local;
@@ -2250,7 +2260,8 @@ try {
                     { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
                 }
                 if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
-                if (MergedVersion != ScanVersion) Merge(present, syncBuckets ? now.AddMinutes(-5) : now);
+                if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
+                    Merge(present, syncBuckets ? now.AddMinutes(-5) : now, accountKey);
                 var selected = Selected;
                 var history = History;
                 var inherited = Inherited;
@@ -2265,7 +2276,7 @@ try {
                 var endTicks = selectedEnd.UtcTicks;
                 if (hasInterval) foreach (var log in Logs.Values)
                 {
-                    if (log.WeeklySamples != null)
+                    if ((accountKey == null || log.AccountKey == accountKey) && log.WeeklySamples != null)
                     {
                         foreach (var sample in log.WeeklySamples)
                         {
@@ -2442,7 +2453,7 @@ try {
             ScanDirectories = visited.ToArray();
             files.AddRange(archived);
         }
-        private static void Merge(HashSet<string> present, DateTimeOffset now)
+        private static void Merge(HashSet<string> present, DateTimeOffset now, string accountKey)
         {
             var queryIssues = new List<Issue>();
             var selected = new Dictionary<string, Entry>();
@@ -2453,8 +2464,15 @@ try {
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                queryIssues.AddRange(log.Issues);
                 allSnapshots.AddRange(log.Snapshots);
+                if (accountKey != null && log.AccountKey != accountKey)
+                {
+                    if (log.AccountKey == null)
+                        foreach (var entry in log.Entries)
+                            queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
+                    continue;
+                }
+                queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
                 entries.AddRange(log.Entries);
             }
@@ -2483,7 +2501,7 @@ try {
             foreach (var entry in entries)
             {
                 var key = OriginalEventKey(history, entry.Key);
-                if (inherited.Contains(entry.Key) || inherited.Contains(key)) continue;
+                if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
                 Entry existing;
                 if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
                 else selected[key] = !existing.HasBaseline && entry.HasBaseline
@@ -2498,48 +2516,24 @@ try {
             try { PrepareBuckets(now); }
             catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
+            MergedAccountKey = accountKey;
         }
-        public static bool IsRecentlyActive(string root, DateTimeOffset now, int windowSeconds = 180)
+        public static bool IsRecentlyActive(string root, DateTimeOffset now, string accountKey)
         {
             if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
-            var cutoffUtc = now.ToUniversalTime().AddSeconds(-windowSeconds);
+            var cutoffUtc = now.ToUniversalTime().AddMinutes(-3);
             var upperUtc = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
             {
-                try
-                {
-                    var full = Path.GetFullPath(root);
-                    if (String.Equals(Root, full, StringComparison.OrdinalIgnoreCase) && Timeline != null && Timeline.Length > 0 &&
-                        LowerBound(cutoffUtc.UtcTicks) < LowerBound(upperUtc.UtcTicks + 1))
-                        return true;
-                }
-                catch { }
+                if (accountKey != null)
+                    return String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) && Logs.Values.Any(log =>
+                        log.AccountKey == accountKey && log.Entries.Count != 0 &&
+                        log.Entries[log.Entries.Count - 1].At >= cutoffUtc && log.Entries[log.Entries.Count - 1].At <= upperUtc);
             }
-            try
-            {
-                var sessions = Path.Combine(root, "sessions");
-                if (!Directory.Exists(sessions)) return false;
-                foreach (var file in Directory.EnumerateFiles(sessions, "*.jsonl"))
-                {
-                    var written = File.GetLastWriteTimeUtc(file);
-                    if (written >= cutoffUtc.UtcDateTime && written <= upperUtc.UtcDateTime) return true;
-                }
-                foreach (var day in new[] { now.UtcDateTime.Date, now.UtcDateTime.Date.AddDays(-1) })
-                {
-                    var folder = Path.Combine(sessions, day.ToString("yyyy", CultureInfo.InvariantCulture),
-                        day.ToString("MM", CultureInfo.InvariantCulture), day.ToString("dd", CultureInfo.InvariantCulture));
-                    if (!Directory.Exists(folder)) continue;
-                    foreach (var file in Directory.EnumerateFiles(folder, "*.jsonl"))
-                    {
-                        var written = File.GetLastWriteTimeUtc(file);
-                        if (written >= cutoffUtc.UtcDateTime && written <= upperUtc.UtcDateTime) return true;
-                    }
-                }
-            }
-            catch { }
             return false;
         }
-        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now)
+
+        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now, string accountKey = null)
         {
             var through = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
@@ -2548,7 +2542,8 @@ try {
                     { "models", new List<string>() }, { "buckets", new List<long[]>() }, { "partialDays", new string[0] } };
                 var zone = LocalZone ?? TimeZoneInfo.Local;
                 return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly, syncBuckets: true);
+                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: accountKey == null && String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly,
+                    syncBuckets: true, accountKey: accountKey);
             }
         }
 
@@ -2781,6 +2776,7 @@ try {
                 log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
                 log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                 log.WeeklySamples = null;
+                log.AccountKey = null;
                 log.CompleteTokenTail = false;
             }
             log.Tail = null;
@@ -3077,6 +3073,11 @@ try {
                 var type = StringValue(root, "type");
                 if (type == "session_meta")
                 {
+                    if (log.Line == 1 && data.TryGetValue("account_scoped", out raw) && object.Equals(raw, true))
+                    {
+                        var creator = StringValue(data, "creator_account_id");
+                        if (!String.IsNullOrWhiteSpace(creator)) log.AccountKey = AccountFingerprint(creator);
+                    }
                     log.Provider = StringValue(data, "model_provider");
                     if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
                     DateTimeOffset created;
@@ -3534,7 +3535,7 @@ try {
             var account = LoadOfficialConfiguration();
             if (account == null && !allowLocal) return false;
             // The credential fingerprint stays in the helper; pages receive only a random scope.
-            var fingerprint = account == null ? null : AccountFingerprint(account);
+            var fingerprint = account == null ? null : AccountFingerprint(account.AccountId);
             lock (LoginGate)
             {
                 var login = CurrentLogin;
@@ -3551,13 +3552,6 @@ try {
         {
             return false;
         }
-    }
-
-    private static string AccountFingerprint(OfficialConfiguration account)
-    {
-        using (var hash = SHA256.Create())
-            return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(
-                Json.Serialize(new[] { "account", account.AccountId }))));
     }
 
     private static FileSystemWatcher WatchLoginConfiguration(Action close, bool allowLocal = false)
@@ -3969,7 +3963,7 @@ try {
                 {
                     var account = LoadOfficialConfiguration();
                     // File watcher delivery may lag the credential write; never fetch a new account for an old scope.
-                    if (account != null && AccountFingerprint(account) != login.AccountKey)
+                    if (account != null && AccountFingerprint(account.AccountId) != login.AccountKey)
                         throw new InvalidOperationException();
                     payload = account == null
                         ? new Dictionary<string, object> { { "errorCode", "AUTH_REQUIRED" } }
@@ -4125,7 +4119,7 @@ try {
         if (primary != null) windows.Add(primary);
         if (secondary != null) windows.Add(secondary);
         var payload = new Dictionary<string, object> { { "planName", planName }, { "windows", windows } };
-        if (CurrentLogin == login) RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true);
+        if (CurrentLogin == login) RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true);
         return payload;
     }
 
@@ -6021,6 +6015,13 @@ try {
     private static string StringValue(Dictionary<string, object> values, string key)
     {
         return values.ContainsKey(key) && values[key] != null ? Convert.ToString(values[key]) : "";
+    }
+
+    private static string AccountFingerprint(string accountId)
+    {
+        using (var hash = SHA256.Create())
+            return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(
+                Json.Serialize(new[] { "account", accountId }))));
     }
 
     private static CdpTarget TargetFromEvent(string message, string sourceUrl)

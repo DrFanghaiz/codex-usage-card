@@ -1404,6 +1404,7 @@
   const localProxyPredecessors = new Map([["gpt-6.2-astra","gpt-6-astra"],["gpt-6.2-sol","gpt-6.1-sol"]]);
   const localIssueLabels = {
     SOURCE_UNCONFIRMED: words("来源未确认", "Unconfirmed source"),
+    ACCOUNT_UNCONFIRMED: words("账号归属未确认", "Account ownership unconfirmed"),
     BASELINE_MISSING: words("历史起点缺失", "Missing history baseline"),
     INVALID_TOKEN_EVENT: words("计数记录损坏", "Invalid token record"),
     INVALID_TIMESTAMP: words("记录日期无效", "Invalid timestamp"),
@@ -2168,13 +2169,17 @@
       partialShown=!row.local.eventCount && row.local.partial;
     }
     intervalValue.toggleAttribute("data-range",Boolean(estimate.range && estimate.range[0]!==estimate.range[1]));
+    const needsProTier = !localReferencePlan && (data.reference?.status === "needs_plan" ||
+      globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
+    if (needsProTier) {
+      const choose = addText("button", "cq-choose-reference", words("选择 Pro 参考档位", "Choose Pro reference tier"), local);
+      choose.type = "button";
+      choose.append(toolIcon("back", "cq-local-detail-arrow"));
+      choose.onclick = () => openSettings(choose, ".cq-local-reference-plan");
+    }
     if(!estimate.range) {
-      if(row.local.eventCount && data.reference?.status==="needs_plan") {
-        const choose=addText("button","cq-choose-reference",words("选择 Pro 参考套餐","Choose Pro reference tier"),local);choose.type="button";
-        choose.append(toolIcon("back","cq-local-detail-arrow"));
-        choose.onclick=()=>openSettings(choose,".cq-local-reference-plan");
-      } else if(row.local.eventCount) addText("small","",words("无可比基准","No comparable reference"),local);
-      else if(!row.local.partial) addText("small","",words("该时段未记录本机用量","No local usage recorded in this range"),local);
+      if (!needsProTier && row.local.eventCount) addText("small","",words("无可比基准","No comparable reference"),local);
+      else if (!needsProTier && !row.local.partial) addText("small","",words("该时段未记录本机用量","No local usage recorded in this range"),local);
     } else if(estimate.exemptOnly)addText("small","",words("自动审核不占周额度","Automatic review uses no weekly quota"),local);
     else if(row.local.partial || estimate.partial) {
       const count=row.local.models.length;
@@ -2818,7 +2823,9 @@
     caveatSummary.append(toolIcon("back","cq-local-detail-arrow"));caveats.append(explanation);
     for(const text of [
       words("API 等值按公开价格估算。", "API equivalents use public prices."),
-      words("本机日志可能含旧账号或导入记录。", "Local logs may include old accounts or imported records.")
+      localOnly
+        ? words("本机日志可能含旧账号或导入记录。", "Local logs may include old accounts or imported records.")
+        : words("本机统计仅纳入归属可确认的当前账号记录。", "Local totals include only records attributed to the signed-in account.")
     ]) referenceText("p","",text,caveats);
     const form=panel.querySelector(".cq-interval-controls");
     const periods=[...panel.querySelectorAll("[data-period]")];

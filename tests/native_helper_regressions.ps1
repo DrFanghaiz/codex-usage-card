@@ -25,6 +25,9 @@ $end = $source.IndexOf('    private static bool TryLoadLoginConfiguration(', $st
 $loginWait = $source.Substring($start, $end - $start).Replace(
     'ConfigurationRoot()', 'TestRoot'
 )
+$accountFingerprintStart = $source.IndexOf('    private static string AccountFingerprint(')
+$accountFingerprintEnd = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $accountFingerprintStart)
+$loginSelector += $source.Substring($accountFingerprintStart, $accountFingerprintEnd - $accountFingerprintStart)
 $start = $source.IndexOf('    private static FileSystemWatcher WatchLoginConfiguration(')
 $end = $source.IndexOf('    private static void KeepSessionOpen(', $start)
 $watcher = $source.Substring($start, $end - $start).Replace(
@@ -50,7 +53,7 @@ $end = $source.IndexOf('    private static Dictionary<string, object> SharedPayl
 $publishMethods = $source.Substring($start, $end - $start)
 $start = $source.IndexOf('    private static Dictionary<string, object> FetchOfficialPayload(')
 $end = $source.IndexOf('    private static IWebProxy QuotaProxy()', $start)
-$httpMethods = $source.Substring($start, $end - $start).Replace('FetchOfficialPayload(', 'FetchOfficialPayloadReal(').Replace('AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official)', 'TestRoot, AccountFingerprint(official)')
+$httpMethods = $source.Substring($start, $end - $start).Replace('FetchOfficialPayload(', 'FetchOfficialPayloadReal(').Replace('AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId)', 'TestRoot, AccountFingerprint(official.AccountId)')
 $start = $source.IndexOf('    private static bool NumberValue(')
 $end = $source.IndexOf('    private static void LaunchCodex()', $start)
 $httpMethods += $source.Substring($start, $end - $start)
@@ -276,6 +279,7 @@ __HTTP_METHODS__
         ReleasePages.Wait();
     }
     private sealed class CdpTarget { public string Type, Title, Url, WebSocketDebuggerUrl; }
+    private static class ModelDialReferences { public static void Wake() { } }
     private static string StringValue(Dictionary<string, object> value, string key)
     {
         return value.ContainsKey(key) && value[key] != null ? Convert.ToString(value[key]) : "";
@@ -671,7 +675,7 @@ __HTTP_METHODS__
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "app://-/detached-window.html?initialRoute=task"), "ws://127.0.0.1:123/devtools/page/first") == null, "Detached target ignored");
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "https://example.com"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unrelated target ignored");
         Check(TargetFromEvent(targetEvent.Replace("ABC123", "../unsafe"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unsafe target ID ignored");
-        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration());
+        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration().AccountId);
         var fetches = new List<Task>();
         for (int i = 0; i < 8; i++) fetches.Add(Task.Run(() => Check((int)SharedPayload(SessionScope, SessionGeneration)["value"] == 42, "Shared fetch result")));
         Task.WaitAll(fetches.ToArray());
@@ -829,7 +833,7 @@ __HTTP_METHODS__
         var configuration = Path.Combine(TestNetworkRoot, NetworkSettingsName);
         File.WriteAllText(configuration, "{\"version\":1,\"mode\":\"system\",\"source\":\"default\"}");
         SessionScope = "failure-backoff"; CurrentAccountId = "account-a";
-        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration());
+        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration().AccountId);
         FetchError = "DNS_FAILED"; FetchLimited = false; FetchStatus = 0; CachedPayload = null;
         var before = FetchCount;
         var shared = new List<Task>();
@@ -885,7 +889,7 @@ __HTTP_METHODS__
         CheckRetry(SharedPayload(SessionScope, SessionGeneration), 60, "Same-account credential generation repair");
         Check(FetchCount == before + 1, "Credential repair releases ordinary failure cache");
         SessionScope = "failure-other-account"; CurrentAccountId = "account-b";
-        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration()); before = FetchCount;
+        LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration().AccountId); before = FetchCount;
         CheckRetry(SharedPayload(SessionScope, SessionGeneration), 60, "Another account");
         Check(FetchCount == before + 1, "Another account cannot inherit a failed request or backoff");
         Console.WriteLine("PASS ordinary failure recovery after credential generation and account isolation");

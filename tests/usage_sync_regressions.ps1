@@ -133,7 +133,7 @@ $code += @'
     }
     static void Logs(string device,string model,int units,DateTimeOffset bucket) {
         var root=Path.Combine(baseRoot,device,"logs");
-        var meta=Json.Serialize(new {type="session_meta",payload=new {id="PRIVATE-THREAD",session_id="PRIVATE-SESSION",model_provider="openai",cwd="C:/PRIVATE-PATH",hostname="PRIVATE-HOST"}});
+        var meta=Json.Serialize(new {type="session_meta",payload=new {id="PRIVATE-THREAD",session_id="PRIVATE-SESSION",model_provider="openai",account_scoped=true,creator_account_id="fixture-account-a",cwd="C:/PRIVATE-PATH",hostname="PRIVATE-HOST"}});
         var context=Json.Serialize(new {type="turn_context",payload=new {root_turn_id="PRIVATE-TURN",model=model}});
         var lines=new[]{meta,context,"{\"type\":\"response_item\",\"payload\":{\"text\":\"PRIVATE-CHAT\",\"prompt\":\"PRIVATE-PROMPT\"}}",Event(bucket.AddSeconds(11),units,1),Event(bucket.AddSeconds(51),units,2)};
         foreach(var folder in new[]{"sessions","archived_sessions"}) {
@@ -155,6 +155,11 @@ $code += @'
             ((List<long[]>)LocalUsage.ReadSyncBuckets(root,boundary.AddTicks(1))["buckets"]).Single()[7]==1,
             "A cached five-minute bucket drops only the expired event at the exact retention boundary");
         Check(!Json.Serialize(stats).Contains("PRIVATE")&&!Json.Serialize(stats).Contains(baseRoot),"No chat, ids, path, or hostname");
+        File.WriteAllLines(Path.Combine(root,"sessions","different-account.jsonl"),new[]{
+            meta.Replace("fixture-account-a","fixture-account-b").Replace("PRIVATE-THREAD","OTHER-THREAD"),
+            context,Event(bucket.AddSeconds(31),999,1)},new UTF8Encoding(false));
+        var scopedRows=(List<long[]>)LocalUsage.ReadSyncBuckets(root,DateTimeOffset.UtcNow,keyA)["buckets"];
+        Check(scopedRows.Count==1 && scopedRows[0][2]==2*units,"Only current account buckets are encrypted and uploaded");
     }
     static Map Stored(string device,string name) { return (Map)Json.DeserializeObject(File.ReadAllText(Path.Combine(baseRoot,device,name))); }
     static Map Cache(string device) { return Stored(device,Path.Combine("sync-cache",account+".json")); }
@@ -164,7 +169,7 @@ $code += @'
     }
     static Map Interval(string device,DateTimeOffset from,DateTimeOffset to) {
         var root=Path.Combine(baseRoot,device); var logs=Path.Combine(root,"logs");
-        var usage=LocalUsage.Read(logs,from.UtcDateTime.ToString("yyyy-MM-dd"),to.UtcDateTime.ToString("yyyy-MM-dd"),DateTimeOffset.UtcNow,from.ToString("o"),to.ToString("o"),timeZone:"UTC");
+        var usage=LocalUsage.Read(logs,from.UtcDateTime.ToString("yyyy-MM-dd"),to.UtcDateTime.ToString("yyyy-MM-dd"),DateTimeOffset.UtcNow,from.ToString("o"),to.ToString("o"),timeZone:"UTC",accountKey:keyA);
         var interval=(Map)usage["interval"]; interval["account"]=RecentUsage.Read(root,keyA,from,to);
         UsageSync.AttachInterval(root,logs,keyA,interval,from,to,()=>false);
         return interval;
@@ -215,6 +220,13 @@ $code += @'
         peer["relayUpdatedAt"]=null;
         Check(Convert.ToInt32(((Map)UsageSync.BuildGroupPayload(cfg,cache,local,from,to)["combined"])["staleMembers"])==1,"Missing peer timestamp is stale");
         peer["relayUpdatedAt"]=originalTime;
+        var scopedVersion=peer["v"];
+        peer["v"]=1;
+        var legacy=UsageSync.BuildGroupPayload(cfg,cache,local,from,to);
+        Check(((IEnumerable<Map>)legacy["members"]).Count()==2 &&
+            Convert.ToInt64(((Map)legacy["combined"])["eventCount"])==0 &&
+            (bool)((Map)legacy["combined"])["partial"],"Legacy peer is visible but contributes no unscoped usage");
+        peer["v"]=scopedVersion;
         Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Cached group immediately restored");
         Func<Map> status=()=>UsageSync.Handle(root,"",keyA,new Map{{"action","status"}},()=>true);
         Check(SpinWait.SpinUntil(()=>(string)status()["lastSyncAt"]!=old,5000) && status()["lastError"]==null,"Due pull with upload still in cooldown skips log scan");
@@ -270,7 +282,7 @@ $code += @'
         baseRoot=args[0];url=args[1];admin=args[2];
         WebRequest.DefaultWebProxy=new WebProxy();
         CurrentNetworkDiagnosis=new Map{{"fixture",true}};
-        using(var h=SHA256.Create()) { keyA=Convert.ToBase64String(h.ComputeHash(new byte[]{1}));keyOther=Convert.ToBase64String(h.ComputeHash(new byte[]{2})); }
+        keyA=AccountFingerprint("fixture-account-a");keyOther=AccountFingerprint("fixture-account-b");
         account=B64(Convert.FromBase64String(keyA));
         Ipc();
         Crypto(account); Console.WriteLine("PASS authenticated encryption, independent wire format, input bounds");
