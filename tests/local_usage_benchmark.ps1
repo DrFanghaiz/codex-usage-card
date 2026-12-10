@@ -7,7 +7,7 @@ $first = $source.IndexOf('    private static class LocalUsage')
 $last = $source.IndexOf('    private static async Task MainAsync()', $first)
 $strings = $source.IndexOf('    private static string StringValue(')
 $endStrings = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $strings)
-$code = $source.Substring(0, $source.IndexOf('[assembly:')) + 'public static class Bench {' +
+$code = $source.Substring(0, $source.IndexOf('[assembly:')) + 'public static class Bench { private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };' +
     $source.Substring($first, $last-$first) + $source.Substring($strings,$endStrings-$strings) + @"
     public static void Main(string[] args) {
         var root = args[0];
