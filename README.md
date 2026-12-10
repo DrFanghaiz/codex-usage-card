@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.13 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.14 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.13。
+以下安装命令对应 v3.2.14。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.13 在官方额度图标上方提供本机用量分析入�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.13/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.14/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,17 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.13'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.14'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.14 账号隔离统计、Pro 首次选档与极简界面改版
+
+- **当前账号用量隔离**：控件统计与多端合用同步仅纳入归属可确认的当前账号日志，切号不串数；会话内单轮与累计估算保留原有展示。多端合用组内其余设备升级并同步一次后即计入新版账号隔离合计。
+- **Pro 账号首次选档提示**：新安装且未选择 Pro 参考档位时，主面板直接显示「选择 Pro 参考档位以开启估算」轻提示，点击直达「设置 → 通用」完成选档。
+- **极简界面与动效重构**：280px 舒展弹窗，浅色纯白与深色黑曜石双主题高光材质；首屏聚焦核心估算、Token/API 副行与按需显示的「实测」胶囊，移除底部常驻栏与重复三色条；本周视图升级为单色柱状图（点击日期读数可展开当日模型）；设置页收敛为更宽裕的 4 栏分组卡片（通用 / 提醒 / 同步 / 更多）。
+- 安装包校验值与升级说明见 [v3.2.14 发布记录](docs/releases/v3.2.14.md)。
 
 ## v3.2.13 设备在线状态
 
