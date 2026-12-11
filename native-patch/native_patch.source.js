@@ -38,7 +38,10 @@
     cancelAnimationFrame(summaryFocusFrame);
     const message = document.getElementById("cq-refresh-message");
     if (message && (!button || message.cqOwner === button)) {
-      if (message.hasAttribute("data-cq-summary")) message.cqOwner.removeAttribute("aria-describedby");
+      if (message.hasAttribute("data-cq-summary")) {
+        message.cqOwner.removeAttribute("aria-describedby");
+        window.removeEventListener("keydown", dismissSummaryOnEscape);
+      }
       message.remove();
     }
   };
@@ -66,6 +69,7 @@
       if (message.firstChild.textContent !== text) message.firstChild.textContent = text;
       if (message.lastChild.textContent !== detail) message.lastChild.textContent = detail;
       button.setAttribute("aria-describedby", message.id);
+      window.addEventListener("keydown", dismissSummaryOnEscape);
     }
     applyHostTheme(message, getHostTheme());
     if (!message.matches(":popover-open")) message.showPopover();
@@ -195,7 +199,7 @@
     window.removeEventListener("blur", onMotionPreference);
     window.removeEventListener("focus", warmSparkbar);
     document.removeEventListener("visibilitychange", warmSparkbar);
-    document.removeEventListener("keydown", dismissSummaryOnEscape);
+    window.removeEventListener("keydown", dismissSummaryOnEscape);
     window.removeEventListener("resize", hideRefreshMessageOnMove);
     window.removeEventListener("scroll", hideRefreshMessageOnMove, true);
     const panel = document.getElementById("cq-settings");
@@ -5533,7 +5537,6 @@
   };
   window.addEventListener("focus", warmSparkbar);
   document.addEventListener("visibilitychange", warmSparkbar);
-  document.addEventListener("keydown", dismissSummaryOnEscape);
   scheduleReleaseCheck();
   if (install()) {
     if (restoreOpen && visible(document.getElementById("codex-quota-trigger"))) document.getElementById("codex-quota-trigger").click();

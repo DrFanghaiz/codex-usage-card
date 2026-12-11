@@ -202,7 +202,7 @@ assert.equal(eval(expression), false);
     def test_sidebar_v3_uses_host_anchors_and_native_popover(self):
         # Geometry, interactions, data semantics and scheduler behavior run in
         # native_patch_runtime.cjs; avoid freezing the obsolete card markup here.
-        for contract in ('.sidebar-navigation', 'data-app-navigation-rail',
+        for contract in ('data-sidebar-navigation-root', 'data-app-navigation-rail',
                          'codex-quota-trigger', 'codex-quota-popover',
                          'getBoundingClientRect()', 'ResizeObserver', 'popup.popover = "auto"'):
             self.assertIn(contract, NATIVE_QUOTA_SCRIPT)
@@ -210,7 +210,7 @@ assert.equal(eval(expression), false);
             self.assertNotIn(obsolete, NATIVE_QUOTA_SCRIPT)
 
     def test_statistics_bundle_keeps_host_tokens_and_drops_the_retired_official_renderer(self):
-        for contract in ('--cq-track:', 'border: .8px solid var(--cq-border)', '--color-surface-elevated-secondary',
+        for contract in ('--cq-track:', 'border:1px solid var(--p-rim)', '--color-surface-elevated-secondary',
                          '--color-text', 'prefers-reduced-motion: reduce',
                          '上次成功', '暂不可用'):
             self.assertIn(contract, NATIVE_QUOTA_SCRIPT)
