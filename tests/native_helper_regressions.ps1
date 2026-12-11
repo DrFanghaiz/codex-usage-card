@@ -597,6 +597,14 @@ __HTTP_METHODS__
         var localRequest = ReadConsoleRequest(localRoot);
         Check(localRequest != null && localRequest.Id == "nonce-7" && StringValue(localRequest.Query, "referencePlan") == "pro200",
             "Local usage arguments travel beside their original request ID");
+        var sparkbarEvent = localEvent.Replace("__codexQuotaLocalUsageRequest__", "__codexQuotaSparkbarRequest__").Replace("nonce-7", "sparkbar-8");
+        Check(!TryConsoleRequest(sparkbarEvent, "__codexQuotaSparkbarRequest__", out requestId), "Sparkbar reads require an inline query");
+        var sparkbarRoot = Json.DeserializeObject(sparkbarEvent.Replace("}]", "},{\"type\":\"string\",\"value\":\"{\\\"start\\\":\\\"2026-10-31\\\",\\\"end\\\":\\\"2026-11-04\\\",\\\"timeZone\\\":\\\"UTC\\\"}\"}]")) as Dictionary<string, object>;
+        var sparkbar = ReadConsoleRequest(sparkbarRoot);
+        Check(sparkbar != null && sparkbar.Name == "__codexQuotaSparkbarRequest__" && sparkbar.Id == "sparkbar-8" &&
+            StringValue(sparkbar.Query, "start") == "2026-10-31" && StringValue(sparkbar.Query, "end") == "2026-11-04" &&
+            StringValue(sparkbar.Query, "timeZone") == "UTC" && !sparkbar.Query.ContainsKey("intervalStart"),
+            "Sparkbar requests keep calendar bounds and timezone with their own ID");
         Check(TryConsoleRequest(quotaEvent, "__codexQuotaOfficialRequest__", out requestId) && requestId == null, "Legacy marker remains supported");
         var releaseEvent = correlated.Replace("__codexQuotaOfficialRequest__", "__codexQuotaReleaseRequest__");
         Check(TryConsoleRequest(releaseEvent, "__codexQuotaReleaseRequest__", out requestId) && requestId == "nonce-7", "Release event retains its request ID");

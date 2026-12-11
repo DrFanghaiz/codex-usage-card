@@ -28,7 +28,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.14";
+    internal const string ProductVersion = "3.2.15";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -295,12 +295,19 @@ internal static class CodexNativeQuotaPatch
         }
     }
 
-    private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range)
+    private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range, bool sparkbar = false)
     {
         var start = range == null ? null : StringValue(range, "start");
         var end = range == null ? null : StringValue(range, "end");
-        var intervalStart = range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
-        var intervalEnd = range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
+        if (sparkbar)
+        {
+            DateTime first, last;
+            if (!DateTime.TryParseExact(start, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out first) ||
+                !DateTime.TryParseExact(end, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) ||
+                (last - first).Days != 4) return;
+        }
+        var intervalStart = !sparkbar && range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
+        var intervalEnd = !sparkbar && range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
         var timeZone = range != null && range.ContainsKey("timeZone") ? StringValue(range, "timeZone") : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
         var proTier = ReferencePlans.Tier(referencePlan);
@@ -308,8 +315,8 @@ internal static class CodexNativeQuotaPatch
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
         object saveFlag, refreshFlag;
-        var savePlan = range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
-        var refreshRef = range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
+        var savePlan = !sparkbar && range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
+        var refreshRef = !sparkbar && range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
         var saveFailed = false;
         if (savePlan)
         {
@@ -330,7 +337,7 @@ internal static class CodexNativeQuotaPatch
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
                 if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
-                if (accountKey != null && payload.ContainsKey("interval"))
+                if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
                 {
                     var interval = (Dictionary<string, object>)payload["interval"];
                     var root = AppDomain.CurrentDomain.BaseDirectory;
@@ -3637,6 +3644,8 @@ try {
                     QueuePageReply(socket, reply => PublishOfficialPayload(reply, request.Id)); break;
                 case "__codexQuotaLocalUsageRequest__":
                     PublishLocalUsage(socket, request.Id, request.Query); break;
+                case "__codexQuotaSparkbarRequest__":
+                    PublishLocalUsage(socket, request.Id, request.Query, sparkbar: true); break;
                 case "__codexQuotaTurnUsageRequest__":
                     PublishTurnUsage(socket, request.Id, request.Query); break;
                 case "__codexQuotaReleaseRequest__":
@@ -3687,7 +3696,8 @@ try {
         var argument = args != null && args.Length >= 1 && args.Length <= 3 ? args[0] as Dictionary<string, object> : null;
         if (argument == null || StringValue(argument, "type") != "string") return null;
         var name = StringValue(argument, "value");
-        var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
+        var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
+            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
         var legacy = name == "__codexQuotaOfficialRequest__" || name == "__codexQuotaDoctorRequest__";
         var release = name == "__codexQuotaReleaseRequest__";
         var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
@@ -4930,8 +4940,18 @@ try {
     {
         var current = FindMatchingCodexRoot(expected);
         if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
-        // Resolve a viable replacement before touching this newly observed client.
-        var appId = FindInstalledCodexAppId();
+        // MSIX registration can time out during an update. Retry once before touching the client.
+        string appId;
+        try { appId = FindInstalledCodexAppId(); }
+        catch (TimeoutException)
+        {
+            current = FindMatchingCodexRoot(expected);
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+            LogStartup("package-query-retry", current.ProcessId);
+            appId = FindInstalledCodexAppId();
+            current = FindMatchingCodexRoot(expected);
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+        }
         var port = FindAvailableLoopbackPort();
         using (var process = Process.GetProcessById(current.ProcessId))
         {

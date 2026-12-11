@@ -28,7 +28,7 @@ async function setup(page,data=officialPayload()) {
     if(data)__codexQuotaOfficialPayload=data;
     globalThis.layoutScans=0;
     const all=document.querySelectorAll.bind(document);
-    document.querySelectorAll=selector=>{if(selector==='nav[data-app-navigation-rail="true"]')layoutScans++;return all(selector)};
+    document.querySelectorAll=selector=>{if(['nav[data-app-navigation-rail="true"]','[data-sidebar-navigation-root="true"]'].includes(selector))layoutScans++;return all(selector)};
   },data);
   await page.evaluate(source);await settle(page);
 }
@@ -45,6 +45,16 @@ async function sharedPages(count=1,options={}) {
   return {context,pages};
 }
 async function settle(page){await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));await page.waitForTimeout(70);}
+async function cssColors(page,colors) {
+  return page.evaluate(colors=>{
+    const sample=document.createElement('span');
+    sample.style.forcedColorAdjust='none';
+    document.body.append(sample);
+    const values=colors.map(color=>{sample.style.color=color;return getComputedStyle(sample).color;});
+    sample.remove();
+    return values;
+  },colors);
+}
 async function open(page){await page.locator('#codex-quota-trigger').click();await settle(page);}
 async function collapse(page){await page.locator('.cq-local-close').click();await settle(page);}
 async function update(page,data){await page.evaluate(data=>__codexQuotaUpdateOfficial(data,globalThis.__codexQuotaOfficialRequestId),data);}
@@ -116,9 +126,9 @@ test('conversation totals are on demand, anchored to the title and discard stale
     if(args[0]==='__codexQuotaOfficialRequest__')officialRequests++;
     info.apply(console,args);
    };
-   document.querySelector('#chat').innerHTML=`<header data-app-shell-header-toolbar="true" class="flex items-center">
-    <span class="text-conversation-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">当前对话</span>
-   </header><div data-content-search-turn-key="other-panel"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>
+   document.querySelector('#chat').innerHTML=`<div data-app-shell-header-toolbar="true" class="flex items-center">
+    <button type="button" class="text-conversation-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">当前对话</button>
+   </div><div data-content-search-turn-key="other-panel"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>
    <div data-thread-find-target style="position:absolute;top:1200px"><div data-content-search-turn-key="root-two" style="display:contents">历史轮次</div></div>`;
   });
   await page.waitForFunction(()=>conversationRequests.length===1);
@@ -600,7 +610,7 @@ test('composition and model folds preserve precise quantities and semantic share
     ['2,000,200 token','25,001,000 token','920,300 token']);
   assert.equal(await legend.evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size),1);
   assert.deepEqual(await page.locator('.cq-local-composition-track i').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).backgroundColor)),
-    ['rgb(199, 199, 204)','rgb(39, 39, 42)','rgb(142, 142, 147)']);
+    await cssColors(page,[22,86,48].map(percent=>'color-mix(in srgb, #202522 '+percent+'%, #f5f3eb)')));
   assert.equal(await page.locator('.cq-local-composition-track:visible').count(),1);
   assert.match(await page.locator('.cq-local-composition-track').getAttribute('aria-description'),/缓存命中 .*25,001,000/);
   assert.equal(await page.locator('.cq-local-model').count(),3);assert.equal(await page.locator('.cq-local-model-share').count(),0);assert.equal(await page.locator('.cq-local-model-track[role=meter]').count(),3);
@@ -794,7 +804,7 @@ test('model breakdown keeps exact accessible shares, aligned numbers and host-co
   rows.forEach((row,i)=>assert.ok(Math.abs(row.fill.width/row.track.width*100-[80,15,5][i])<.5));assert.equal(await page.locator('#cq-local-usage').evaluate(el=>el.scrollWidth-el.clientWidth),0);
   assert.equal(await page.locator('.cq-local-model-track i').evaluateAll(nodes=>new Set(nodes.map(n=>getComputedStyle(n).backgroundColor)).size),1);
   const palette=await page.locator('#cq-local-usage').evaluate(el=>{const local=getComputedStyle(el),popup=getComputedStyle(el.closest('#codex-quota-popover'));return {ink:local.color,localSurface:local.getPropertyValue('--cq-solid').trim().toLowerCase(),popupSurface:popup.getPropertyValue('--cq-solid').trim().toLowerCase(),popupInk:popup.getPropertyValue('--cq-ink').trim().toLowerCase()};});
-  assert.deepEqual(palette,dark?{ink:'rgb(245, 245, 247)',localSurface:'#131315',popupSurface:'#131315',popupInk:'#f5f5f7'}:{ink:'rgb(17, 17, 19)',localSurface:'#ffffff',popupSurface:'#ffffff',popupInk:'#111113'});
+  assert.deepEqual(palette,dark?{ink:'rgb(241, 241, 235)',localSurface:'#262724',popupSurface:'#262724',popupInk:'#f1f1eb'}:{ink:'rgb(32, 37, 34)',localSurface:'#f5f3eb',popupSurface:'#f5f3eb',popupInk:'#202522'});
 
   await updateLocalUsage(page,localUsagePayload(range,{models:[{...models[0],inputTokens:0,cachedInputTokens:0,outputTokens:0,totalTokens:0}]}),id);assert.equal(await page.locator('.cq-local-model-track').getAttribute('role'),'img');assert.equal(await page.locator('.cq-local-model-track').getAttribute('aria-valuenow'),null);assert.equal(await page.locator('.cq-local-model-track i').getAttribute('hidden'),'');
  }finally{await close(page);}}
@@ -2134,7 +2144,7 @@ test('previous-message summaries use the same single-turn quota lookup',async()=
   await page.evaluate(()=>{
    const info=console.info;globalThis.turnRequests=[];
    console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')turnRequests.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});info.apply(console,args)};
-   document.querySelector('#chat').innerHTML=`<div data-content-search-turn-key="turn-zh"><div class="text-size-chat text-secondary"><button>上 1,089 条消息</button></div></div><div data-content-search-turn-key="turn-en"><div class="text-size-chat text-secondary"><button>1 previous message</button></div></div><div data-content-search-turn-key="turn-en-many"><div class="text-size-chat text-secondary"><button>23 previous messages</button></div></div><div data-content-search-turn-key="turn-worked"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div><div data-content-search-turn-key="unrelated"><div class="text-size-chat text-secondary"><button>上 89 条消息记录</button></div></div>`;
+   document.querySelector('#chat').innerHTML=`<div data-content-search-turn-key="turn-zh"><div class="text-size-chat text-secondary"><span><button data-turn-disclosure-button>上 1,089 条消息</button></span></div></div><div data-content-search-turn-key="turn-en"><div class="text-size-chat text-secondary"><button>1 previous message</button></div></div><div data-content-search-turn-key="turn-en-many"><div class="text-size-chat text-secondary"><button>23 previous messages</button></div></div><div data-content-search-turn-key="turn-worked"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div><div data-content-search-turn-key="unrelated"><div class="text-size-chat text-secondary"><button>上 89 条消息记录</button></div></div>`;
   });
   await page.waitForFunction(()=>turnRequests.length===1);const req=await page.evaluate(()=>turnRequests[0]);
   assert.deepEqual(req.query.turnIds,['turn-zh','turn-en','turn-en-many','turn-worked']);
@@ -2416,5 +2426,866 @@ test('preview panes follow their content and keep the full date editor reachable
   assert.ok(await scroller.evaluate(el=>el.scrollHeight>el.clientHeight&&getComputedStyle(el).scrollbarWidth==='thin'));
   await page.locator('.cq-local-calendar [data-close]').click();await page.locator('.cq-interval-actions [type=submit]').click();
   assert.notEqual((await localUsageRequest(page)).id,id);
+ }finally{await close(page);}
+});
+
+const unifiedSidebarShell = ({includeOfficial = true, dark = false} = {}) => `<!doctype html><html lang="zh"${dark ? ' class="dark"' : ''}><head><style>
+*{box-sizing:border-box}svg{display:block}body{margin:0;font:13px 'Segoe UI',sans-serif;height:100vh;background:${dark ? '#111113' : '#f7f7f5'}}
+:root{--spacing:.25rem;--radius-2xl:20px;color-scheme:${dark ? 'dark' : 'light'};--color-surface-elevated-secondary:${dark ? '#1c1c1f' : '#ffffff'};--color-text:${dark ? '#f5f5f7' : '#1d1d1f'};--color-text-secondary:${dark ? '#98989d' : '#6e6e73'};--color-text-tertiary:${dark ? '#6e6e73' : '#86868b'};--color-border:${dark ? '#2c2c2e' : '#e5e5ea'};--color-background-primary-ghost-hover:${dark ? 'rgba(255,255,255,.08)' : 'rgba(0,0,0,.05)'}}
+[data-app-shell-frame]{display:flex;height:100%;width:100%;overflow:hidden}
+#app-shell-sidebar{width:260px;flex:none;contain:layout paint;display:flex}
+[data-app-shell-frame][data-app-shell-sidebar-open="false"] #app-shell-sidebar{width:0}
+[data-sidebar-navigation-root]{position:relative;display:flex;flex:1;min-width:260px;min-height:0;flex-direction:column;overflow:hidden;background:${dark ? '#18181b' : '#f4f4f2'}}
+.contents{display:contents}
+nav[role="navigation"]{display:flex;flex:1;min-height:0;flex-direction:column;padding:8px;overflow:auto}
+nav[role="navigation"] .sidebar-item button{height:32px;width:100%;display:flex;align-items:center;gap:8px;border:0;background:transparent}
+.footer-wrap{position:relative;z-index:20;flex-shrink:0}
+.footer-box{position:relative;flex-shrink:0;width:100%}
+.footer-row{display:flex;align-items:center;height:46px;gap:8px;padding-inline:8px}
+.footer-leading{min-width:0;flex:1}
+.footer-leading .sidebar-item{display:flex;min-width:0;flex:1;align-items:center}
+#profile{display:flex;align-items:center;gap:8px;width:100%;height:36px;padding:0 8px;border:0;border-radius:10px;background:transparent;color:var(--color-text);text-align:left}
+.rounded-full{display:block;width:22px;height:22px;border-radius:50%;background:#afbeb0;flex:none}
+.footer-trailing{display:flex;align-items:center;gap:4px;padding-inline-end:8px}
+.footer-trailing:empty{display:none}
+#official-ring{--button-text-color:var(--color-text-secondary-ghost);--button-text-color-hover:var(--color-text-secondary-ghost-hover);--button-background-color:var(--color-background-secondary-ghost-hover);display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:9999px;background:transparent;color:var(--button-text-color)}
+#official-ring:hover{background:var(--button-background-color);color:var(--button-text-color-hover)}
+:root{--color-text-secondary-ghost:light-dark(#62626a,#aaaab0);--color-text-secondary-ghost-hover:light-dark(#212127,#dedee3);--color-background-secondary-ghost-hover:light-dark(rgba(0,0,0,.05),rgba(255,255,255,.08))}
+main{flex:1;min-width:0}
+#profile-menu{position:fixed;inset:auto;width:240px;left:12px;bottom:60px;margin:0;padding:12px}
+[hidden]{display:none!important}
+</style></head><body><div data-app-shell-frame="true" data-app-shell-sidebar-open="true"><div id="app-shell-sidebar"><div data-sidebar-navigation-root="true" class="sidebar-navigation"><div class="contents"><nav role="navigation" aria-label="Home"><div class="sidebar-item"><button type="button" id="nav-item"><span class="rounded-full"></span><span>新聊天</span></button></div><div id="project-list"><div class="list-item">项目 A</div></div></nav><div class="footer-wrap relative z-20 shrink-0"><div class="footer-box relative shrink-0 w-full"><div class="footer-row flex items-center h-toolbar gap-2 px-row-x"><div class="footer-leading min-w-0 flex-1"><div class="sidebar-item"><div style="display:flex;min-width:0;flex:1"><button id="profile" type="button" aria-haspopup="menu" aria-controls="profile-menu" aria-expanded="false"><span id="avatar" class="rounded-full"></span><span>SleepZ</span></button></div></div></div><div class="footer-trailing flex items-center empty:hidden gap-1 pe-row-x">${includeOfficial ? '<button id="official-ring" type="button" aria-label="Usage" aria-haspopup="menu" data-color="secondary" data-variant="ghost" data-pill data-size="xl" data-uniform><svg width="28" height="28" viewBox="0 0 28 28"><path pathLength="100" d="M14 2a12 12 0 1 1 0 24a12 12 0 1 1 0-24" fill="none" stroke="currentColor"></path></svg></button>' : ''}</div></div></div></div></div></div></div><main id="chat"><button id="outside">正文</button></main></div><div id="profile-menu" role="menu" aria-labelledby="profile" popover="auto">头像菜单</div></body></html>`;
+
+test('unified sidebar footer mounts circular trigger beside native usage ring, opens upward, and tracks collapse',async()=>{
+ const page=await browser.newPage({reducedMotion:'no-preference',locale:'zh-CN',viewport:{width:1280,height:760}});
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+ try {
+  await page.setContent(unifiedSidebarShell({includeOfficial:true,dark:false}));
+  await setup(page,officialPayload());
+  const state=await page.evaluate(()=>{
+   const trigger=document.getElementById('codex-quota-trigger'), ring=document.getElementById('official-ring');
+   const tRect=trigger.getBoundingClientRect(), rRect=ring.getBoundingClientRect();
+   return {
+    placement:trigger.dataset.cqPlacement,
+    nextId:trigger.nextElementSibling?.id,
+    sameRow:Math.abs(tRect.top-rRect.top)<1 && tRect.right<=rRect.left+1,
+    width:Math.round(tRect.width), height:Math.round(tRect.height),
+    radius:getComputedStyle(trigger).borderRadius,
+    hidden:trigger.hidden,
+   };
+  });
+  assert.deepEqual(state,{placement:'footer',nextId:'official-ring',sameRow:true,width:36,height:36,radius:'9999px',hidden:false});
+  await page.evaluate(()=>{
+   globalThis.layoutScans=0;
+   const item=document.createElement('div');item.textContent='项目 B';
+   document.getElementById('project-list').append(item);item.className='selected';
+   document.getElementById('chat').insertAdjacentHTML('beforeend','<div class="markdown">streaming</div>');
+   document.querySelector('.markdown').style.color='green';
+   document.querySelector('#official-ring path').style.strokeDashoffset='83';
+  });
+  await settle(page);
+  assert.equal(await page.evaluate(()=>globalThis.layoutScans),0,'nav, chat and native ring animation do not rescan placement');
+  const ghost = selector => page.locator(selector).evaluate(node=>{
+   const style=getComputedStyle(node);
+   return [style.color,style.backgroundColor];
+  });
+  assert.deepEqual(await ghost('#codex-quota-trigger'),await ghost('#official-ring'));
+  await page.locator('#official-ring').hover();const ringHover=await ghost('#official-ring');
+  await page.locator('#codex-quota-trigger').hover();
+  await page.waitForFunction(color=>getComputedStyle(document.getElementById('codex-quota-trigger')).backgroundColor===color,ringHover[1]);
+  assert.deepEqual(await ghost('#codex-quota-trigger'),ringHover);
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  await finishAnimations(page);await assertMotionClean(page);
+  const openBox=await page.evaluate(()=>{
+   const t=document.getElementById('codex-quota-trigger').getBoundingClientRect();
+   const p=document.getElementById('codex-quota-popover').getBoundingClientRect();
+   const r=document.getElementById('official-ring').getBoundingClientRect();
+   return {t,p,r};
+  });
+  assert.ok(openBox.p.bottom<=openBox.t.top-4,'popover opens strictly above the sidebar footer');
+  assert.ok(openBox.p.bottom<=openBox.r.top-4,'popover does not cover the native usage ring');
+  assert.ok(openBox.p.left>=10 && openBox.p.width>=280 && openBox.p.top>=10,JSON.stringify(openBox));
+  await page.locator('.cq-settings-button').click();
+  await finishAnimations(page);await assertMotionClean(page);
+  await page.evaluate(()=>document.querySelector('[data-app-shell-frame]').setAttribute('data-app-shell-sidebar-open','false'));
+  await settle(page);
+  assert.equal(await page.locator('#codex-quota-trigger').evaluate(el=>el.hidden),true,'collapsing sidebar hides footer trigger');
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),false,'collapsing sidebar closes popover');
+  await page.evaluate(()=>document.querySelector('[data-app-shell-frame]').setAttribute('data-app-shell-sidebar-open','true'));
+  await settle(page);
+  const trigger=page.locator('#codex-quota-trigger');
+  assert.equal(await trigger.evaluate(el=>el.hidden),false,'expanding sidebar restores footer trigger');
+  await page.locator('#app-shell-sidebar').evaluate(el=>el.style.width='0');
+  await page.waitForFunction(()=>document.getElementById('codex-quota-trigger').hidden);
+  await page.locator('#app-shell-sidebar').evaluate(el=>el.style.removeProperty('width'));
+  await trigger.waitFor({state:'visible'});
+ } finally {await close(page);}
+});
+
+test('unified sidebar footer mounts square circular trigger in local-only mode without native ring and adopts ring later',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:1280,height:760}});
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+ try {
+  await page.setContent(unifiedSidebarShell({includeOfficial:false,dark:true}));
+  await page.evaluate(()=>{
+   globalThis.__codexQuotaMode='local';
+   document.getElementById('profile').style.height='48px';
+  });
+  await setup(page,null);
+  const localState=await page.evaluate(()=>{
+   const trigger=document.getElementById('codex-quota-trigger'), profile=document.getElementById('profile');
+   const tRect=trigger.getBoundingClientRect(), pRect=profile.getBoundingClientRect();
+   return {
+    placement:trigger.dataset.cqPlacement,
+    dark:trigger.hasAttribute('data-cq-dark'),
+    width:Math.round(tRect.width), height:Math.round(tRect.height),
+    profileWidth:Math.round(pRect.width),
+    toRightOfProfile:tRect.left>=pRect.right-1,
+    radius:getComputedStyle(trigger).borderRadius,
+   };
+  });
+  assert.equal(localState.placement,'footer');
+  assert.equal(localState.dark,true);
+  assert.equal(localState.width,36,'stays square rather than copying full profile button width');
+  assert.equal(localState.height,36);
+  assert.ok(localState.profileWidth>100 && localState.toRightOfProfile,JSON.stringify(localState));
+  assert.equal(localState.radius,'9999px');
+  await page.evaluate(()=>{
+   const ring=document.createElement('button');
+   ring.id='official-ring';ring.type='button';
+   for(const [name,value] of Object.entries({'aria-haspopup':'menu','data-color':'secondary','data-variant':'ghost','data-pill':'','data-size':'xl','data-uniform':''}))ring.setAttribute(name,value);
+   ring.innerHTML='<svg width="28" height="28" viewBox="0 0 28 28"><path d="M14 2h2" stroke="currentColor"></path></svg>';
+   document.querySelector('.footer-trailing').append(ring);
+  });
+  await settle(page);
+  assert.equal(await page.evaluate(()=>document.getElementById('codex-quota-trigger').nextElementSibling?.id),'official-ring','adopts a native pill showing an alternate glyph');
+  assert.equal(await page.locator('#codex-quota-trigger').evaluate(node=>getComputedStyle(node).color),'rgb(170, 170, 176)');
+  await open(page);
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(node=>getComputedStyle(node).colorScheme),'dark');
+ } finally {await close(page);}
+});
+
+test('footer spring and pane layout stay above the native ring across zoom and short windows',async()=>{
+ for(const [zoom,width,height] of [[1,1000,700],[1.25,365,310],[1.5,410,260]]){
+  const page=await browser.newPage({reducedMotion:'no-preference',viewport:{width,height},deviceScaleFactor:1.25});
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+  try {
+   await page.setContent(unifiedSidebarShell());
+   await page.evaluate(zoom=>{
+    Object.assign(document.body.style,{zoom:String(zoom),width:(innerWidth/zoom)+'px',height:(innerHeight/zoom)+'px'});
+    const info=console.info;
+    console.info=(...args)=>{if(args[0]==='__codexQuotaLocalUsageRequest__')globalThis.__codexQuotaLocalUsageTestRequestId=args[1];info.apply(console,args);};
+   },zoom);
+   await setup(page);
+   await page.locator('#codex-quota-trigger').click();
+   await page.waitForFunction(()=>document.querySelector('#codex-quota-popover[data-cq-rail-motion]'));
+   const {range,id}=await localUsageRequest(page);
+   const frames=await page.evaluate(({id,payload})=>{
+    const popup=document.querySelector('#codex-quota-popover');
+    const ring=document.querySelector('#official-ring');
+    const sample=()=>{
+     const r=popup.getBoundingClientRect(),css=getComputedStyle(popup),scale=popup.currentCSSZoom;
+     const clip=/^inset\(([^)]*?)(?: round|\))/.exec(css.clipPath)?.[1].split(' ').map(parseFloat);
+     return {top:r.top+(clip?.[0]||0)*scale,bottom:r.bottom-(clip?.[2]??clip?.[0]??0)*scale,
+      left:r.left,right:r.right,width:r.width,ringTop:ring.getBoundingClientRect().top,
+      x:new DOMMatrixReadOnly(css.transform).m41,y:new DOMMatrixReadOnly(css.transform).m42};
+    };
+    const hold=(animations,time)=>{for(const a of animations){a.pause();a.currentTime=time;}};
+    const opening=popup.getAnimations();hold(opening,0);const start=sample();
+    hold(opening,45);const openMidpoint=sample();
+    __codexQuotaUpdateLocalUsage(payload,id);
+    const layout=popup.getAnimations().filter(a=>a.effect.getKeyframes()[0].clipPath);
+    hold(layout,0);const layoutStart=sample();
+    hold(layout,75);const layoutMidpoint=sample();
+    document.querySelector('.cq-settings-button').click();
+    const pane=popup.getAnimations();
+    hold(pane,0);const paneStart=sample();
+    hold(pane,120);const paneMidpoint=sample();
+    popup.hidePopover();
+    const closing=popup.getAnimations();
+    hold(closing,0);const closeStart=sample();
+    hold(closing,120);const closeMidpoint=sample();
+    return {start,openMidpoint,layoutStart,layoutMidpoint,paneStart,paneMidpoint,closeStart,closeMidpoint,layout:layout.length};
+   },{id,payload:localUsagePayload(range)});
+   assert.ok(frames.start.y>frames.openMidpoint.y && frames.start.x===0);
+   assert.ok(frames.closeMidpoint.y>frames.closeStart.y && frames.closeMidpoint.x===0);
+   assert.equal(frames.layout,1);
+   for(const [before,after] of [[frames.openMidpoint,frames.layoutStart],[frames.layoutMidpoint,frames.paneStart],[frames.paneMidpoint,frames.closeStart]]){
+    for(const edge of ['top','bottom','left','right'])assert.ok(Math.abs(before[edge]-after[edge])<1,JSON.stringify({zoom,edge,before,after}));
+   }
+   for(const box of [frames.start,frames.openMidpoint,frames.layoutStart,frames.layoutMidpoint,frames.paneStart,frames.paneMidpoint,frames.closeStart,frames.closeMidpoint]){
+    assert.ok(box.left>=11&&box.right<=width-11&&box.top>=11&&box.bottom<=box.ringTop-1,JSON.stringify({zoom,box}));
+    assert.ok(Math.abs(box.width-Math.min(280*zoom,width-24))<1,JSON.stringify({zoom,box}));
+   }
+   await finishAnimations(page);await assertMotionClean(page);
+   if(height<400){
+    await open(page);await finishAnimations(page);
+    await page.locator('[data-period=custom]').click();
+    await page.locator('[data-date-field=intervalEnd]').click();
+    await finishAnimations(page);
+    assert.ok(await page.locator('.cq-local-body').evaluate(node=>node.scrollHeight>node.clientHeight));
+    await page.locator('.cq-local-calendar [data-close]').click();
+    await page.locator('.cq-interval-actions [type=submit]').click();
+   }
+  } finally {await close(page);}
+ }
+});
+
+test('footer update and low-quota badges fit the pill and alert tooltip stays above at 150% zoom',async()=>{
+ const page=await browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:410,height:260}});
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+ try {
+  await page.route('https://quota.test/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:unifiedSidebarShell({dark:true})}));
+  await page.goto('https://quota.test/');
+  await page.evaluate(()=>{
+   Object.assign(document.body.style,{zoom:'1.5',width:(innerWidth/1.5)+'px',height:(innerHeight/1.5)+'px'});
+  });
+  await setup(page,null);
+  await showLocalUsage(page);
+  let request=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=alerts]').click();
+  await page.locator('label').filter({has:page.locator('input[name=alerts]')}).click();
+  await page.locator('#cq-settings header button').click();await collapse(page);
+  const releaseId=await releaseProbe(page);await replyRelease(page,releasePayload(),releaseId);
+  await showLocalUsage(page);
+  request=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+  await collapse(page);
+  const trigger=page.locator('#codex-quota-trigger'),badge=trigger.locator('.cq-trigger-update');
+  const pill=await trigger.boundingBox(),mark=await badge.boundingBox();
+  assert.ok(mark);
+  assert.ok(Math.hypot(mark.x+mark.width/2-pill.x-pill.width/2,mark.y+mark.height/2-pill.y-pill.height/2)+mark.width/2+2.25<=pill.width/2);
+  const payload=officialPayload();payload.windows.find(item=>item.label==='Weekly').usedPercent=94;
+  await update(page,payload);await page.locator('#codex-quota-trigger[data-cq-alert-visible]').waitFor();
+  assert.equal(await badge.isVisible(),false);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+  assert.equal(await trigger.locator('.cq-spark-bar').last().evaluate(node=>getComputedStyle(node).fill),
+    await trigger.evaluate(node=>getComputedStyle(node).color));
+  assert.deepEqual(await trigger.evaluate(node=>{
+   const s=getComputedStyle(node,'::after');return [s.content,s.top,s.right];
+  }),['"!"','5px','5px']);
+  await trigger.hover();
+  const hint=page.locator('#cq-refresh-message[role=tooltip]');
+  assert.match(await hint.innerText(),/本周剩余 6%/);
+  assert.equal(await hint.getAttribute('data-cq-summary'),null);
+  const tooltip=await hint.boundingBox();
+  const ring=await page.locator('#official-ring').boundingBox();
+  assert.ok(tooltip.x>=7&&tooltip.x+tooltip.width<=403&&tooltip.y>=7&&tooltip.y+tooltip.height<=ring.y-11,JSON.stringify({tooltip,ring}));
+  await page.mouse.move(406,150);
+  assert.equal(await hint.count(),0);
+  await page.keyboard.press('Tab');await trigger.focus();
+  assert.match(await hint.innerText(),/本周剩余 6%/);
+  await trigger.press('Escape');assert.equal(await hint.count(),0);
+ } finally {await close(page);}
+});
+const sparkbarMarker = '__codexQuotaSparkbarRequest__';
+const sparkbarDate = '2026-11-04T02:30:00Z';
+const sparkbarModel = (tokens, model = 'gpt-6.2-sol') => ({
+  model, inputTokens:tokens, cachedInputTokens:0, outputTokens:0, totalTokens:tokens,
+});
+function sparkbarPayload(range, counts, todayModel) {
+  const start = Date.parse(range.start);
+  const daily = counts.flatMap((tokens, index) => tokens ? [{
+    date:new Date(start + index * 86400000).toISOString().slice(0,10),
+    eventCount:1, partial:false, issues:[], models:[sparkbarModel(tokens, index === counts.length - 1 ? todayModel : undefined)],
+  }] : []);
+  return {...range, daily, models:daily.flatMap(day=>day.models), eventCount:daily.length, partial:false, issues:[], hasLogs:true};
+}
+async function sparkbarPage({footer=false, dark=false, initiallyHidden=false, data=officialPayload(), ...options} = {}) {
+  const page = await browser.newPage({reducedMotion:'reduce',locale:'zh-CN',timezoneId:'UTC',...options});
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+  await page.route('https://quota.test/**',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:footer ? unifiedSidebarShell({dark}) : shell}));
+  await page.goto('https://quota.test/');
+  await page.clock.install({time:new Date(sparkbarDate)});
+  await page.evaluate(initiallyHidden=>{
+    globalThis.usageCalls=[];
+    const info=console.info;
+    console.info=(...args)=>{
+      if (['__codexQuotaSparkbarRequest__','__codexQuotaLocalUsageRequest__','__codexQuotaReleaseRequest__'].includes(args[0])) usageCalls.push(args);
+      info(...args);
+    };
+    if (initiallyHidden) Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'});
+  },initiallyHidden);
+  await setup(page,data);
+  return page;
+}
+async function sparkbarCalls(page) {
+  return (await page.evaluate(()=>usageCalls)).filter(([name])=>name===sparkbarMarker);
+}
+async function sparkbarRects(page) {
+  return page.locator('.cq-spark-bar').evaluateAll(nodes=>nodes.map(node=>({
+    x:Number(node.getAttribute('x')), y:Number(node.getAttribute('y')),
+    width:Number(node.getAttribute('width')), height:Number(node.getAttribute('height')),
+    radius:Number(node.getAttribute('rx')), opacity:Number(node.getAttribute('opacity')),
+    fill:getComputedStyle(node).fill, transition:getComputedStyle(node).transitionDuration,
+  })));
+}
+
+test('sparkbar falls back until valid usage and maps peak, calm, and zero days to the approved geometry',async()=>{
+ const page=await sparkbarPage({footer:true});try{
+  const trigger=page.locator('#codex-quota-trigger'),icon=trigger.locator('.cq-trigger-icon');
+  const fallback='M3.25 16h13.5M5.5 12.5V7.5M10 12.5V3.5M14.5 12.5v-3.5';
+  assert.equal(await icon.locator('path').getAttribute('d'),fallback);
+  assert.deepEqual(await icon.boundingBox().then(({width,height})=>[width,height]),[20,20]);
+  const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+  assert.deepEqual(range,{start:'2026-10-31',end:'2026-11-04',referencePlan:''});
+  await updateLocalUsage(page,{...sparkbarPayload(range,[1,0,0,0,4]),end:'2026-11-05'},id);
+  assert.equal(await icon.locator('path').getAttribute('d'),fallback);
+  await page.clock.setSystemTime(new Date(Date.parse(sparkbarDate)+61000));
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  const [,next]= (await sparkbarCalls(page)).at(-1);
+  await updateLocalUsage(page,sparkbarPayload(range,[0,0,0,0,0]),next);
+  assert.equal(await icon.locator('path').getAttribute('d'),fallback);
+  await trigger.hover();
+  const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  assert.deepEqual(await tip.locator(':scope > div').allTextContents(),['今日暂无本机记录','近 5 日 0']);
+
+  await showLocalUsage(page);let panel=await localUsageRequest(page);
+  const {start,end}=panel.range;
+  assert.equal(start,end);
+  // A week query returns the Helper's full calendar buckets beside the exact interval.
+  await page.locator('[data-period=week]').click();
+  panel=await localUsageRequest(page);
+  const week=sparkbarPayload(panel.range,[10_000,7_700_000,11_000_000]);
+  const data=localUsagePayload(panel.range,week);
+  await updateLocalUsage(page,data,panel.id);
+  let bars=await sparkbarRects(page);
+  assert.deepEqual(bars.map(({x,y,width,height,radius,opacity})=>[x,y,width,height,radius,opacity]),[
+    [2.9,12.55,1.85,1.85,.925,.45],[6,12.55,1.85,1.85,.925,.45],[9.1,11.8,1.85,2.6,.925,1],
+    [12.2,6.7,1.85,7.7,.925,1],[15.3,3.4,1.85,11,.925,1],
+  ]);
+  const baseline=icon.locator('.cq-spark-base');
+  assert.equal(await baseline.getAttribute('d'),'M2.6 16.4h14.8');
+  assert.equal(await baseline.getAttribute('stroke-width'),'1.25');
+  assert.equal(await baseline.getAttribute('stroke-linecap'),'round');
+  const [base,past,today]=await cssColors(page,['color-mix(in srgb, #1d1d1f 20%, transparent)','color-mix(in srgb, #1d1d1f 24%, transparent)','#1d1d1f']);
+  assert.equal(await baseline.evaluate(node=>getComputedStyle(node).stroke),base);
+  assert.equal(bars[0].fill,past);
+  assert.equal(bars[4].fill,today);
+  assert.equal(bars[4].transition,'0s');
+
+  await page.locator('[data-period=hour]').click();
+  panel=await localUsageRequest(page);
+  for (const tokens of [2_200_000,0]) {
+    const fullDay=sparkbarPayload(panel.range,[tokens]);
+    const exact=sparkbarPayload(panel.range,[tokens ? 100 : 0]);
+    await updateLocalUsage(page,{...localUsagePayload(panel.range,exact),...fullDay},panel.id);
+    bars=await sparkbarRects(page);
+    assert.deepEqual(bars.map(bar=>bar.height),[1.85,1.85,2.6,11,tokens ? 3.1 : 1.85]);
+    assert.equal(bars[4].opacity,tokens ? 1 : .65);
+    assert.equal(bars[4].fill,today);
+  }
+ }finally{await close(page);}
+});
+
+test('sparkbar warm reads stay out of panel IPC and reset across login and statistics time zones',async()=>{
+ const page=await sparkbarPage({initiallyHidden:true});try{
+  const trigger=page.locator('#codex-quota-trigger');
+  const focus=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  const visibility=()=>page.evaluate(()=>{
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+    return Date.now();
+  });
+  assert.equal((await sparkbarCalls(page)).length,0);
+  await focus();assert.equal((await sparkbarCalls(page)).length,0);
+  const requestedAt=await visibility();
+  const [[,first,query]]=await sparkbarCalls(page),range=JSON.parse(query);
+  assert.match(first,/^sparkbar-/);
+  assert.deepEqual(await localUsageRequest(page),{range:undefined,id:undefined});
+  await focus();await visibility();assert.equal((await sparkbarCalls(page)).length,1);
+  await showLocalUsage(page);
+  const active=await applyCustom(page,'2026-11-01 00:00:00','2026-11-03 23:59:59');
+  assert.match(active.id,/^local-/);assert.notEqual(active.id,first);
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),first);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  assert.deepEqual(await localUsageRequest(page),active);
+  const busy=page.locator('.cq-local-result');
+  assert.equal(await busy.getAttribute('aria-busy'),'true');
+
+  await page.clock.setSystemTime(new Date(requestedAt+59000));
+  await focus();assert.equal((await sparkbarCalls(page)).length,1);
+  await collapse(page);
+  await page.clock.setSystemTime(new Date(requestedAt+60000));
+  await focus();assert.equal((await sparkbarCalls(page)).length,1,'in-flight panel blocks reads even while closed');
+  await updateLocalUsage(page,localUsagePayload(active.range,sparkbarPayload(active.range,[1,2,3])),active.id);
+  assert.equal(await busy.getAttribute('aria-busy'),'false');
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+  assert.equal((await sparkbarCalls(page)).length,1,'time alone did not issue a read');
+  await focus();assert.equal((await sparkbarCalls(page)).length,2);
+  const [,second]=(await sparkbarCalls(page)).at(-1);
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),second);
+  assert.deepEqual(await localUsageRequest(page),active);
+  assert.equal(await busy.getAttribute('aria-busy'),'false');
+  await showLocalUsage(page);
+  assert.deepEqual(await localUsageRequest(page),active,'reopening retains the exact custom query');
+  await page.clock.setSystemTime(new Date(requestedAt+121000));
+  await focus();assert.equal((await sparkbarCalls(page)).length,2,'open panel blocks reads after cooldown');
+  await collapse(page);
+  await page.clock.fastForward(65000);
+  assert.equal((await sparkbarCalls(page)).length,2,'no polling while the panel is closed');
+  await focus();assert.equal((await sparkbarCalls(page)).length,3);
+  const [,stale]=(await sparkbarCalls(page)).at(-1);
+  await page.evaluate(()=>__codexQuotaResetSession());
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),stale);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  await focus();assert.equal((await sparkbarCalls(page)).length,3,'a reset session cannot request more data for the old scope');
+  await page.evaluate(()=>{__codexQuotaSessionScope='replacement-session';});
+  await focus();
+  const [,replacement]=(await sparkbarCalls(page)).at(-1);
+  assert.notEqual(replacement,stale);
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),replacement);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+
+  await page.evaluate(()=>{
+    const key='codex-usage-card.settings.v2',newValue=JSON.stringify({timeZone:'America/Los_Angeles'});
+    localStorage.setItem(key,newValue);
+    window.dispatchEvent(new StorageEvent('storage',{key,newValue}));
+  });
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  const [,zoned,zonedQuery]=(await sparkbarCalls(page)).at(-1);
+  assert.deepEqual(JSON.parse(zonedQuery),{start:'2026-10-30',end:'2026-11-03',timeZone:'America/Los_Angeles',referencePlan:''});
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),replacement);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(zonedQuery),[0,0,0,0,5]),zoned);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+  await page.evaluate(()=>{__codexQuotaSessionScope='another-session';});
+  await focus();
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0,'scope changes also clear without an explicit reset');
+ }finally{await close(page);}
+});
+
+test('full calendar panel reads renew the sparkbar cooldown across midnight',async()=>{
+ const page=await sparkbarPage();try{
+  const focus=()=>page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await page.clock.setSystemTime(new Date('2026-11-04T23:59:45Z'));
+  await showLocalUsage(page);
+  const panel=await applyCustom(page,'2026-10-31 00:00:00','2026-11-04 23:59:30');
+  await updateLocalUsage(page,localUsagePayload(panel.range,sparkbarPayload(panel.range,[1,2,3,4,5])),panel.id);
+  await collapse(page);
+  await focus();
+  assert.equal((await sparkbarCalls(page)).length,1,'a fresh five-day panel read covers the warm query');
+
+  await page.clock.setSystemTime(new Date('2026-11-05T00:00:01Z'));
+  await focus();
+  const calls=await sparkbarCalls(page);
+  assert.equal(calls.length,2,'the new day bypasses the previous day cooldown');
+  const [,id,inline]=calls.at(-1),range=JSON.parse(inline);
+  assert.deepEqual(range,{start:'2026-11-01',end:'2026-11-05',referencePlan:''});
+  await focus();
+  assert.equal((await sparkbarCalls(page)).length,2,'the midnight request is already pending');
+  assert.equal((await sparkbarRects(page)).at(-1).height,1.85);
+  await updateLocalUsage(page,sparkbarPayload(range,[2,3,4,5,6]),id);
+  assert.equal((await sparkbarRects(page)).at(-1).height,11);
+ }finally{await close(page);}
+});
+
+test('same-account login starts a fresh sparkbar read only after official session recovery',async()=>{
+ const page=await sparkbarPage();try{
+  const trigger=page.locator('#codex-quota-trigger');
+  const [[,oldId,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),oldId);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+  await page.evaluate(()=>__codexQuotaResetSession());
+  await update(page,{errorCode:'UNAVAILABLE'});
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
+  await updateLocalUsage(page,sparkbarPayload(range,[1,2,3,4,5]),oldId);
+  assert.equal(await page.evaluate(()=>__codexQuotaAwaitingFreshSession),true);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),0);
+  assert.equal((await sparkbarCalls(page)).length,1);
+  await update(page,officialPayload());
+  const calls=await sparkbarCalls(page);
+  assert.equal(await page.evaluate(()=>__codexQuotaSessionScope),'synthetic-session');
+  assert.equal(await page.evaluate(()=>__codexQuotaAwaitingFreshSession),false);
+  assert.equal(calls.length,2);
+  const [,id,query]=calls.at(-1);
+  assert.notEqual(id,oldId);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(query),[0,0,0,0,12]),id);
+  assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
+  assert.equal(await trigger.getAttribute('aria-expanded'),'false');
+ }finally{await close(page);}
+});
+
+test('sparkbar summary adds weekly estimates from matching references and refreshes on plan and tier changes',async()=>{
+ const page=await sparkbarPage({footer:true,locale:'en-US',viewport:{width:390,height:260}});try{
+  const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  const lines=()=>tip.locator(':scope > div').allTextContents();
+  const counts=[5_000_000,5_000_000,5_000_000,5_000_000,10_700_000];
+  const plus={planName:'plus',selectedPlan:'plus',status:'ok',models:{'gpt-6.2-sol':3_000_000_000}};
+  const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+  await trigger.hover();
+  await updateLocalUsage(page,{...sparkbarPayload(range,counts),reference:plus},id);
+  assert.deepEqual(await lines(),['Today ≈ 0.36% · 10.7M','≈ $21.40 · Last 5 days 30.7M']);
+  const releaseId=await page.evaluate(()=>usageCalls.find(([name])=>name==='__codexQuotaReleaseRequest__')[1]);
+  await replyRelease(page,releasePayload(),releaseId);
+  assert.deepEqual(await lines(),['Today ≈ 0.36% · 10.7M','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  const box=await tip.boundingBox();
+  assert.ok(box.x>=8 && box.x+box.width<=382);
+
+  await update(page,{...officialPayload(),planName:'pro'});
+  assert.deepEqual(await lines(),['Today 10.7M · ≈ $21.40','Last 5 days 30.7M · Update available']);
+  const calls=await sparkbarCalls(page);
+  assert.equal(calls.length,2,'changing the official plan refreshes during cooldown');
+  const [,proId,proInline]=calls.at(-1);
+  const proRange=JSON.parse(proInline);
+  await updateLocalUsage(page,{...sparkbarPayload(proRange,counts),reference:plus},proId);
+  assert.deepEqual(await lines(),['Today 10.7M · ≈ $21.40','Last 5 days 30.7M · Update available']);
+
+  await page.setViewportSize({width:1024,height:720});
+  await showLocalUsage(page);
+  const panel=await applyCustom(page,'2026-10-31 00:00:00','2026-11-04 02:00:00');
+  const calendar=sparkbarPayload(panel.range,counts);
+  await updateLocalUsage(page,localUsagePayload(panel.range,{...calendar,reference:{planName:'pro',selectedPlan:null,status:'needs_plan'}}),panel.id);
+  await page.locator('.cq-choose-reference').click();
+  await page.locator('.cq-local-reference-plan').selectOption('pro200');
+  const selected=await localUsageRequest(page);
+  assert.equal(selected.range.referencePlan,'pro200');
+  await updateLocalUsage(page,localUsagePayload(selected.range,{...calendar,reference:{...plus,planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',
+    models:{'gpt-6.2-sol':5_350_000_000}}}),selected.id);
+  await page.locator('#cq-settings header button').click();
+  await collapse(page);
+  await page.locator('#chat').hover();
+  await trigger.hover();
+  assert.deepEqual(await lines(),['Today ≈ 0.2% · 10.7M','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  assert.equal((await sparkbarCalls(page)).length,2,'the panel supplied the new reference and calendar data');
+ }finally{await close(page);}
+});
+
+test('footer summary matches the light mockup, tracks prices and updates, and dismisses on pointer, key, scroll, resize, or open',async()=>{
+ const page=await sparkbarPage({footer:true,viewport:{width:390,height:260}});try{
+  const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  const lines=()=>tip.locator(':scope > div').allTextContents();
+  await trigger.hover();
+  assert.deepEqual(await lines(),['本机用量','点开查看本机用量统计']);
+  assert.equal(await trigger.getAttribute('title'),'');
+  assert.equal(await trigger.getAttribute('aria-label'),'本机用量');
+  assert.equal(await trigger.getAttribute('aria-describedby'),'cq-refresh-message');
+  assert.equal(await tip.getAttribute('popover'),'manual');
+  assert.equal(await tip.getAttribute('role'),'tooltip');
+  assert.deepEqual(await tip.evaluate(node=>{const css=getComputedStyle(node);return [css.backgroundColor,css.color,css.fontVariantNumeric,css.boxShadow!=='none'];}),
+    ['rgb(255, 255, 255)','rgb(29, 29, 31)','tabular-nums',true]);
+  const anchor=await trigger.boundingBox(),box=await tip.boundingBox();
+  assert.ok(Math.abs(box.x+box.width/2-anchor.x-anchor.width/2)<1 && box.y+box.height<=anchor.y-7);
+  const [[,id,inline]]=await sparkbarCalls(page);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(inline),[5_000_000,5_000_000,5_000_000,5_000_000,10_700_000]),id);
+  assert.deepEqual(await lines(),['今日 10.7M · ≈ $21.40','近 5 日 30.7M']);
+  const releaseId=await page.evaluate(()=>usageCalls.find(([name])=>name==='__codexQuotaReleaseRequest__')[1]);
+  await replyRelease(page,releasePayload(),releaseId);
+  assert.deepEqual(await lines(),['今日 10.7M · ≈ $21.40','近 5 日 30.7M · 有新版本可用']);
+  assert.match(await trigger.getAttribute('aria-label'),/可更新/);
+  await page.keyboard.press('Escape');
+  assert.equal(await tip.count(),0);
+  assert.equal(await trigger.getAttribute('aria-describedby'),null);
+  for (const dismiss of [
+    ()=>page.mouse.move(380,100),
+    ()=>page.locator('#chat').evaluate(node=>node.dispatchEvent(new Event('scroll'))),
+    ()=>page.setViewportSize({width:370,height:260}),
+    ()=>trigger.click(),
+  ]) {
+    await page.mouse.move(360,100);await trigger.hover();assert.equal(await tip.isVisible(),true);
+    await dismiss();await tip.waitFor({state:'detached',timeout:1000});
+  }
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(node=>node.matches(':popover-open')),true);
+ }finally{await close(page);}
+});
+
+test('rail summary supports English keyboard focus, dark colors, reduced motion and forced-color emphasis',async()=>{
+ const page=await sparkbarPage({locale:'en-US',reducedMotion:'no-preference'});try{
+  const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  await page.addStyleTag({content:':root.dark{color-scheme:dark;--color-surface-elevated-secondary:#1c1c1f;--color-text:#f5f5f7;--color-text-secondary:#98989d}'});
+  await page.evaluate(()=>document.documentElement.classList.add('dark'));await settle(page);
+  const [[,id,inline]]=await sparkbarCalls(page);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(inline),[0,0,0,9_000_000,1_200_000],'unknown-model'),id);
+  await page.keyboard.press('Tab');await trigger.focus();await tip.waitFor();
+  assert.deepEqual(await tip.locator(':scope > div').allTextContents(),['Today 1.2M','Last 5 days 10.2M']);
+  assert.equal(await tip.evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(28, 28, 31)');
+  const anchor=await trigger.boundingBox(),box=await tip.boundingBox();
+  assert.ok(box.x>=anchor.x+anchor.width+7 && box.y>=8 && box.y+box.height<=712);
+  let bars=await sparkbarRects(page);
+  const [past,today]=await cssColors(page,['color-mix(in srgb, #f5f5f7 24%, transparent)','#f5f5f7']);
+  assert.equal(bars[0].fill,past);
+  assert.equal(bars[4].fill,today);
+  assert.match(bars[4].transition,/0\.34s/);
+  await page.locator('#outside').focus();assert.equal(await tip.count(),0);
+  await trigger.evaluate(node=>node.setAttribute('data-cq-instant',''));
+  assert.equal((await sparkbarRects(page))[4].transition,'0s');
+
+  await page.emulateMedia({forcedColors:'active',reducedMotion:'reduce'});
+  const color=await page.evaluate(()=>{
+    const probe=document.createElement('span');
+    probe.style.forcedColorAdjust='none';document.body.append(probe);
+    const values=['GrayText','CanvasText','Highlight'].map(name=>{probe.style.color=name;return getComputedStyle(probe).color;});
+    probe.remove();
+    return values;
+  });
+  bars=await sparkbarRects(page);
+  assert.equal(bars[0].fill,color[0]);assert.equal(bars[4].fill,color[1]);
+  assert.equal(await trigger.locator('.cq-spark-base').evaluate(node=>getComputedStyle(node).stroke),color[0]);
+  await trigger.hover();
+  assert.equal((await sparkbarRects(page))[4].fill,color[2]);
+ }finally{await close(page);}
+});
+
+function contrastRatio(foreground,background) {
+  const luminance=color=>color.match(/\d+/g).map(value=>Number(value)/255)
+    .map(channel=>channel<=.04045?channel/12.92:((channel+.055)/1.055)**2.4)
+    .reduce((sum,channel,i)=>sum+channel*[.2126,.7152,.0722][i],0);
+  const ratio=(luminance(foreground)+.05)/(luminance(background)+.05);
+  return Math.max(ratio,1/ratio);
+}
+
+test('warm custom theme colors and fonts follow the host across the usage widget',async()=>{
+ const page=await sparkbarPage({footer:true});try{
+  await page.addStyleTag({content:`
+    :root[data-appearance-preset=absolutely]{--font-ui-family:"Inter",sans-serif;--font-code-family:"JetBrains Mono",monospace}
+    [data-appearance-preset=absolutely] [data-sidebar-navigation-root]{
+      --font-ui-family:initial;--font-code-family:initial;--app-color-background-elevated-primary-opaque:rgb(251,250,246);
+      --color-surface-elevated-secondary:rgb(251,250,244);--color-surface-card:#faf9f3;--color-text:#2a2723;--color-text-secondary:#655a51;
+      --color-border:#e9e3d8;--color-border-overlay:#ded4c6;--shadow-dropdown-overlay:0 0 0 .5px rgb(42 39 35 / .24),0 6px 18px rgb(42 39 35 / .18);
+      --color-background-segmented-form-track:#efeae1;--color-background-segmented-form-selected:#fffdf8;
+      --color-accent:#4db6ac;--color-text-accent:#2e6d67;--color-background-accent-solid:#4db6ac;--color-text-accent-solid:#000000;
+      --color-background-accent-soft-alpha:rgba(77,182,172,.12)
+    }
+  `});
+  await page.evaluate(()=>{
+    Object.assign(document.documentElement.dataset,{appearancePreset:'absolutely',accentSource:'custom'});
+    const key='codex-usage-card.settings.v2';
+    localStorage.setItem(key,JSON.stringify({transparency:'solid',hour12:true}));
+    dispatchEvent(new StorageEvent('storage',{key}));
+  });
+  const trigger=page.locator('#codex-quota-trigger'),popup=page.locator('#codex-quota-popover');
+  const [[,id,inline]]=await sparkbarCalls(page);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(inline),[1,2,3,4,5]),id);
+  await trigger.hover();
+  const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  assert.deepEqual(await tip.evaluate(node=>{
+    const s=getComputedStyle(node);
+    return [s.backgroundColor,s.color,s.borderTopColor,s.fontFamily,s.boxShadow,getComputedStyle(node.lastChild).color];
+  }),['rgb(251, 250, 246)','rgb(42, 39, 35)','rgb(222, 212, 198)','Inter, sans-serif','rgba(42, 39, 35, 0.24) 0px 0px 0px 0.5px, rgba(42, 39, 35, 0.18) 0px 6px 18px 0px','rgb(101, 90, 81)']);
+  const [base,past]=await cssColors(page,['color-mix(in srgb,#2a2723 20%,transparent)','color-mix(in srgb,#2a2723 24%,transparent)']);
+  assert.equal(await trigger.locator('.cq-spark-base').evaluate(node=>getComputedStyle(node).stroke),base);
+  assert.deepEqual((await sparkbarRects(page)).map(bar=>bar.fill),[past,past,past,past,'rgb(42, 39, 35)']);
+  const releaseId=await page.evaluate(()=>usageCalls.find(([name])=>name==='__codexQuotaReleaseRequest__')[1]);
+  await replyRelease(page,releasePayload(),releaseId);
+  assert.deepEqual(await trigger.locator('.cq-trigger-update').evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),
+    ['rgb(77, 182, 172)','rgb(0, 0, 0)']);
+
+  await showLocalUsage(page);
+  const request=await localUsageRequest(page);
+  const local=localUsagePayload(request.range);
+  local.interval.account={status:'ok',usedPercent:2,sampledStartAt:request.range.intervalStart,sampledEndAt:request.range.intervalEnd};
+  await updateLocalUsage(page,local,request.id);
+  assert.deepEqual(await popup.evaluate(node=>{
+    const s=getComputedStyle(node);
+    return [s.backgroundColor,s.color,s.borderTopColor,s.borderTopWidth,s.backdropFilter,s.boxShadow];
+  }),['rgb(251, 250, 246)','rgb(42, 39, 35)','rgb(222, 212, 198)','1px','none',
+    'rgba(0, 0, 0, 0) 0px 1px 0px 0px inset, rgba(0, 0, 0, 0.04) 0px 1px 2px 0px, rgba(0, 0, 0, 0.09) 0px 10px 26px -8px, rgba(0, 0, 0, 0.08) 0px 24px 48px -18px']);
+  for(const selector of ['#codex-quota-trigger','#codex-quota-popover','#cq-local-usage']){
+    assert.deepEqual(await page.locator(selector).evaluate(node=>[
+      getComputedStyle(node).fontFamily,node.style.getPropertyValue('--font-code-family'),node.style.getPropertyValue('--color-surface-card'),
+    ]),['Inter, sans-serif','"JetBrains Mono",monospace','#faf9f3']);
+  }
+  const [inset,segmentTrack]=await cssColors(page,['color-mix(in srgb,#2a2723 3.4%,transparent)','color-mix(in srgb,#2a2723 5.2%,transparent)']);
+  assert.equal(await page.locator('.inset-group').first().evaluate(node=>getComputedStyle(node).backgroundColor),inset);
+  assert.deepEqual(await page.locator('.cq-account-sampling > summary').evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),
+    ['rgba(77, 182, 172, 0.12)','rgb(46, 109, 103)']);
+  assert.equal(await page.locator('.cq-local-periods').evaluate(node=>getComputedStyle(node).backgroundColor),segmentTrack);
+  assert.equal(await page.locator('.cq-local-period-marker').evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(255, 253, 248)');
+  await page.locator('[data-period=custom]').click();
+  const submit=page.locator('.cq-interval-actions [type=submit]');
+  await submit.hover();
+  assert.deepEqual(await submit.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),['rgb(77, 182, 172)','rgb(0, 0, 0)']);
+  await page.locator('[data-period=custom]').click();
+  await page.locator('.cq-settings-button').click();
+  const settings=page.locator('#cq-settings'), track=settings.locator('[name=hour12] + .cq-switch-track');
+  assert.equal(await settings.evaluate(node=>getComputedStyle(node).fontFamily),'Inter, sans-serif');
+  assert.equal(await settings.locator('pre').evaluate(node=>getComputedStyle(node).fontFamily),'"JetBrains Mono", monospace');
+  const [fill,thumb,thumbShadow]=await track.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node,'::after').backgroundColor,getComputedStyle(node,'::after').boxShadow]);
+  assert.deepEqual([fill,thumb],['rgb(77, 182, 172)','rgb(255, 255, 255)']);
+  assert.notEqual(thumbShadow,'none');
+  assert.equal(await settings.locator('.cq-settings-tabs').evaluate(node=>getComputedStyle(node).backgroundColor),segmentTrack);
+  await page.locator('[data-settings=tools]').click();
+  assert.deepEqual(await page.locator('.cq-self-update').evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),[fill,'rgb(0, 0, 0)']);
+  await page.emulateMedia({forcedColors:'active'});
+  const [highlight, highlightText, border]=await cssColors(page,['Highlight','HighlightText','ButtonBorder']);
+  assert.deepEqual(await trigger.locator('.cq-trigger-update').evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),[highlight,highlightText]);
+  assert.deepEqual(await popup.evaluate(node=>[getComputedStyle(node).borderTopColor,getComputedStyle(node).borderTopWidth,getComputedStyle(node).boxShadow]),[border,'1px','none']);
+ }finally{await close(page);}
+});
+
+test('dark preset, accent source, and font changes repaint open surfaces without scanning continuously',async()=>{
+ const page=await sparkbarPage({footer:true});try{
+  await page.addStyleTag({content:`
+    :root{--font-ui-family:Inter,sans-serif;--font-code-family:monospace;--radius-full:9999px}
+    :root[data-appearance-preset=midnight]{color-scheme:dark;--color-text-secondary:#c9bdaf}
+    [data-appearance-preset=midnight] [data-sidebar-navigation-root]{
+      --app-color-background-elevated-primary-opaque:#24201d;--color-text:#f1e8dc;--color-border-overlay:#4c4039;
+      --color-text-warning-surface:#ffd28a;--color-background-warning-surface:#4b3524
+    }
+    [data-accent-source=custom] [data-sidebar-navigation-root]{
+      --color-accent:#4d347b;--color-text-accent:#cdb8f0;--color-background-accent-solid:#4d347b;--color-text-accent-solid:#ffffff
+    }
+  `});
+  await page.evaluate(()=>{
+    document.querySelector('#chat').innerHTML='<div data-app-shell-header-toolbar="true"><button class="text-conversation-title">Today</button></div><div data-content-search-turn-key="themed-turn"><div class="text-size-chat text-secondary"><button style="color:var(--color-text-secondary)">用时 8m</button></div></div>';
+    const key='codex-usage-card.settings.v2';
+    localStorage.setItem(key,JSON.stringify({transparency:'solid',hour12:true}));
+    dispatchEvent(new StorageEvent('storage',{key}));
+  });
+  const popup=page.locator('#codex-quota-popover'),trigger=page.locator('#codex-quota-trigger');
+  const [[,id,inline]]=await sparkbarCalls(page);
+  await updateLocalUsage(page,sparkbarPayload(JSON.parse(inline),[1,2,3,4,5]),id);
+  await trigger.hover();
+  const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  await tip.waitFor();
+  await page.evaluate(()=>document.documentElement.dataset.appearancePreset='midnight');
+  await page.waitForFunction(()=>getComputedStyle(document.getElementById('cq-refresh-message')).backgroundColor==='rgb(36, 32, 29)');
+  assert.equal(await tip.evaluate(node=>getComputedStyle(node).borderTopColor),'rgb(76, 64, 57)');
+  const conversation=page.locator('#cq-conversation-total');
+  const conversationButton=page.locator('#cq-conversation-trigger');
+  await conversationButton.click();
+  await conversation.waitFor();
+  assert.deepEqual(await conversationButton.evaluate(node=>[getComputedStyle(node).borderRadius,getComputedStyle(node).fontFamily]),
+    ['9999px','Inter, sans-serif']);
+  assert.deepEqual(await conversation.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).color]),
+    ['rgb(36, 32, 29)','rgb(241, 232, 220)']);
+  await page.keyboard.press('Escape');
+  await page.evaluate(()=>delete document.documentElement.dataset.appearancePreset);
+  await open(page);
+  await page.locator('.cq-settings-button').click();
+  const settings=page.locator('#cq-settings'), track=settings.locator('[name=hour12] + .cq-switch-track');
+  assert.equal(await popup.evaluate(node=>getComputedStyle(node).backgroundColor),'rgb(255, 255, 255)');
+  await page.evaluate(()=>{
+    window.themePopup=document.getElementById('codex-quota-popover');
+    window.themeTrigger=document.getElementById('codex-quota-trigger');
+    document.documentElement.dataset.appearancePreset='midnight';
+  });
+  await page.waitForFunction(()=>getComputedStyle(themePopup).backgroundColor==='rgb(36, 32, 29)' && themeTrigger.hasAttribute('data-cq-dark'));
+  assert.equal((await sparkbarRects(page))[4].fill,'rgb(241, 232, 220)');
+  await page.evaluate(()=>document.documentElement.dataset.accentSource='custom');
+  await page.waitForFunction(()=>getComputedStyle(document.querySelector('[name=hour12] + .cq-switch-track')).backgroundColor==='rgb(77, 52, 123)');
+  const [fill,thumb]=await track.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node,'::after').backgroundColor]);
+  assert.deepEqual([fill,thumb],['rgb(77, 52, 123)','rgb(255, 255, 255)']);
+  assert.ok(contrastRatio(thumb,fill)>=4.5);
+  await page.evaluate(()=>document.documentElement.style.setProperty('--font-ui-family','"Aptos", sans-serif'));
+  await page.waitForFunction(()=>getComputedStyle(themePopup).fontFamily==='Aptos, sans-serif' &&
+    getComputedStyle(document.querySelector('.cq-turn-usage')).fontFamily==='Aptos, sans-serif');
+  assert.equal(await conversationButton.evaluate(node=>getComputedStyle(node).fontFamily),'Aptos, sans-serif');
+  assert.deepEqual(await page.locator('.cq-turn-usage').evaluate(node=>[getComputedStyle(node).fontFamily,getComputedStyle(node).color]),
+    ['Aptos, sans-serif','rgb(201, 189, 175)']);
+  assert.equal(await page.evaluate(()=>themePopup.matches(':popover-open')&&themeTrigger.isConnected&&themePopup===document.getElementById('codex-quota-popover')),true);
+  await settle(page);
+  const scans=await page.evaluate(()=>layoutScans);
+  await settle(page);
+  assert.equal(await page.evaluate(()=>layoutScans),scans);
+
+  await page.evaluate(()=>{
+    const key='codex-usage-card.settings.v2';
+    localStorage.setItem(key,JSON.stringify({transparency:'blur',hour12:true}));
+    dispatchEvent(new StorageEvent('storage',{key}));
+  });
+  const cdp=await page.context().newCDPSession(page);
+  const transparency=value=>cdp.send('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-transparency',value}]});
+  await transparency('no-preference');
+  assert.equal(await popup.evaluate(node=>getComputedStyle(node).backdropFilter),'blur(8px)');
+  const [blur]=await cssColors(page,['color-mix(in srgb,#24201d 97%,transparent)']);
+  assert.equal(await popup.evaluate(node=>getComputedStyle(node).backgroundColor),blur);
+  await transparency('reduce');
+  assert.deepEqual(await popup.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).backdropFilter]),
+    ['rgb(36, 32, 29)','none']);
+  await transparency('no-preference');
+  await page.emulateMedia({forcedColors:'active'});
+  const [highlight,highlightText,canvas]=await cssColors(page,['Highlight','HighlightText','Canvas']);
+  assert.deepEqual(await track.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node,'::after').backgroundColor]),[highlight,highlightText]);
+  assert.deepEqual(await popup.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node).backdropFilter]),[canvas,'none']);
+  await page.emulateMedia({forcedColors:'none'});
+  await page.evaluate(()=>{
+    delete document.documentElement.dataset.accentSource;
+    const key='codex-usage-card.settings.v2';
+    localStorage.setItem(key,JSON.stringify({transparency:'solid',hour12:true}));
+    dispatchEvent(new StorageEvent('storage',{key}));
+  });
+  await page.addStyleTag({content:`
+    :root,[data-appearance-preset=midnight] [data-sidebar-navigation-root]{
+      --app-color-background-elevated-primary-opaque:initial;--color-surface-elevated-secondary:initial;--color-text:initial
+    }
+  `});
+  await page.waitForFunction(()=>getComputedStyle(themePopup).backgroundColor==='rgb(19, 19, 21)');
+  assert.equal(await popup.evaluate(node=>getComputedStyle(node).color),'rgb(245, 245, 247)');
+  assert.equal(await trigger.getAttribute('data-cq-custom-accent'),null);
+  const switchColors=()=>track.evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node,'::after').backgroundColor]);
+  assert.deepEqual(await switchColors(),['rgb(245, 245, 247)','rgb(19, 19, 21)']);
+  const [darkTrack,darkThumb]=await cssColors(page,['color-mix(in srgb,#f5f5f7 6.8%,transparent)','color-mix(in srgb,#f5f5f7 11%,#131315)']);
+  assert.deepEqual(await settings.locator('.cq-settings-tabs').evaluate(node=>[getComputedStyle(node).backgroundColor,getComputedStyle(node.querySelector('i')).backgroundColor]),[darkTrack,darkThumb]);
+  await page.evaluate(()=>delete document.documentElement.dataset.appearancePreset);
+  await page.waitForFunction(()=>getComputedStyle(themePopup).backgroundColor==='rgb(255, 255, 255)');
+  assert.equal(await popup.evaluate(node=>getComputedStyle(node).color),'rgb(17, 17, 19)');
+  assert.deepEqual(await switchColors(),['rgb(17, 17, 19)','rgb(255, 255, 255)']);
+ }finally{await close(page);}
+});
+
+test('layout and hints reuse the bundled stylesheet and theme snapshot until their inputs change',async()=>{
+ const page=await sparkbarPage({footer:true});try{
+  const hostStyle=await page.addStyleTag({content:':root{--font-ui-family:Inter,sans-serif}'});
+  const popup=page.locator('#codex-quota-popover'),trigger=page.locator('#codex-quota-trigger');
+  const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  await page.waitForFunction(()=>getComputedStyle(document.getElementById('codex-quota-popover')).fontFamily==='Inter, sans-serif');
+  await settle(page);
+  const hash=await page.evaluate(()=>{
+    const style=globalThis.testStyle=document.getElementById('codex-native-compact-usage-style');
+    const {get,set}=Object.getOwnPropertyDescriptor(Node.prototype,'textContent');
+    globalThis.styleReads=globalThis.styleWrites=globalThis.themeReads=0;
+    Object.defineProperty(style,'textContent',{
+      get(){styleReads++;return get.call(this);},
+      set(value){styleWrites++;set.call(this,value);},
+    });
+    const computed=new WeakSet(),read=getComputedStyle,getProperty=CSSStyleDeclaration.prototype.getPropertyValue;
+    window.getComputedStyle=(...args)=>{const css=read(...args);computed.add(css);return css;};
+    CSSStyleDeclaration.prototype.getPropertyValue=function(name){
+      if(computed.has(this) && name==='--font-ui-family')themeReads++;
+      return getProperty.call(this,name);
+    };
+    return style.dataset.cqBuild;
+  });
+  assert.match(hash,/^[\da-f]{64}$/);
+  const counts=()=>page.evaluate(()=>[styleReads,styleWrites,themeReads]);
+  await trigger.hover();
+  await tip.waitFor();
+  const scans=await page.evaluate(()=>layoutScans);
+  await page.setViewportSize({width:900,height:640});
+  await page.waitForFunction(scans=>layoutScans>scans,scans);
+  await page.locator('#chat').hover();
+  await trigger.hover();
+  assert.deepEqual(await counts(),[0,0,0]);
+
+  await hostStyle.evaluate(node=>{node.firstChild.nodeValue=':root{--font-ui-family:Georgia,serif}';});
+  await page.waitForFunction(()=>getComputedStyle(document.getElementById('cq-refresh-message')).fontFamily==='Georgia, serif');
+  assert.deepEqual(await popup.evaluate(node=>getComputedStyle(node).fontFamily),'Georgia, serif');
+  assert.deepEqual((await counts()).slice(0,2),[0,0]);
+  assert.ok((await counts())[2]>0);
+
+  await page.evaluate(()=>document.querySelector('[data-sidebar-navigation-root]').style.setProperty('--font-ui-family','Aptos,sans-serif'));
+  await page.waitForFunction(()=>getComputedStyle(document.getElementById('cq-refresh-message')).fontFamily==='Aptos, sans-serif');
+  await page.evaluate(()=>document.querySelector('[data-sidebar-navigation-root]').classList.add('nested-theme'));
+  await hostStyle.evaluate(node=>{node.textContent='.nested-theme{--color-text:#773322}';});
+  await page.waitForFunction(()=>getComputedStyle(document.getElementById('cq-refresh-message')).color==='rgb(119, 51, 34)');
+  await page.evaluate(()=>document.body.style.setProperty('--font-code-family','monospace'));
+  await page.waitForFunction(()=>document.getElementById('codex-quota-popover').style.getPropertyValue('--font-code-family')==='monospace');
+  await page.evaluate(()=>document.documentElement.dataset.theme='dark');
+  await page.waitForFunction(()=>document.getElementById('cq-refresh-message').hasAttribute('data-cq-dark'));
+
+  const nextHash='f'.repeat(64);
+  const nextBuild=source.replace(`"hash":"${hash}"`,`"hash":"${nextHash}"`);
+  assert.notEqual(nextBuild,source);
+  await page.evaluate(nextBuild);
+  await settle(page);
+  assert.deepEqual((await counts()).slice(0,2),[0,1]);
+  assert.equal(await page.evaluate(()=>testStyle===document.getElementById('codex-native-compact-usage-style')),true);
+  assert.equal(await page.evaluate(()=>testStyle.dataset.cqBuild),nextHash);
  }finally{await close(page);}
 });

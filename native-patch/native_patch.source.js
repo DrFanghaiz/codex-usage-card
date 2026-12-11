@@ -33,32 +33,56 @@
   let diagnosisRequest = null;
   let alertGeneration = 0;
   let installRetryTimer = null;
-  let quotaRetryTimer;
+  let quotaRetryTimer, summaryFocusFrame;
   const hideRefreshMessage = (button) => {
+    cancelAnimationFrame(summaryFocusFrame);
     const message = document.getElementById("cq-refresh-message");
-    if (!button || message?.cqOwner === button) message?.remove();
+    if (message && (!button || message.cqOwner === button)) {
+      if (message.hasAttribute("data-cq-summary")) message.cqOwner.removeAttribute("aria-describedby");
+      message.remove();
+    }
   };
-  const showRailAlertHint = (button, text) => {
-    if (!text || !button.isConnected || !button.getClientRects().length || document.visibilityState !== "visible") return;
-    const previous = document.getElementById("cq-refresh-message");
-    if (previous?.cqOwner === button && previous.textContent === text) return;
-    hideRefreshMessage();
-    const message = document.createElement("div");
-    message.id = "cq-refresh-message";
-    message.popover = "manual";
-    message.setAttribute("role", "tooltip");
-    message.cqOwner = button;
-    message.textContent = text;
-    const style = getComputedStyle(button.closest(".codex-native-compact-usage") || button);
-    for (const name of ["--cq-solid", "--cq-ink", "--cq-border"]) message.style.setProperty(name, style.getPropertyValue(name));
-    document.body.append(message);
-    message.showPopover();
+  const showTriggerHint = (button, text, detail) => {
+    if (!text || !button.isConnected || !button.getClientRects().length || document.visibilityState !== "visible" ||
+        typeof HTMLElement.prototype.showPopover !== "function") return;
+    let message = document.getElementById("cq-refresh-message");
+    const footer = button.dataset.cqPlacement === "footer";
+    if (message?.cqOwner !== button || message.hasAttribute("data-cq-summary") !== (detail !== undefined)) {
+      hideRefreshMessage();
+      message = document.createElement("div");
+      message.id = "cq-refresh-message";
+      message.popover = "manual";
+      message.setAttribute("role", "tooltip");
+      message.cqOwner = button;
+      if (detail !== undefined) {
+        message.setAttribute("data-cq-summary", "");
+        message.append(document.createElement("div"), document.createElement("div"));
+      }
+      document.body.append(message);
+    }
+    if (detail === undefined) {
+      if (message.textContent !== text) message.textContent = text;
+    } else {
+      if (message.firstChild.textContent !== text) message.firstChild.textContent = text;
+      if (message.lastChild.textContent !== detail) message.lastChild.textContent = detail;
+      button.setAttribute("aria-describedby", message.id);
+    }
+    applyHostTheme(message, getHostTheme());
+    if (!message.matches(":popover-open")) message.showPopover();
+    const scale = message.currentCSSZoom || 1;
     const rect = button.getBoundingClientRect();
-    const side = rect.right + message.offsetWidth + 16 <= innerWidth;
-    message.style.left = Math.max(8, Math.min(innerWidth - message.offsetWidth - 8, side ? rect.right + 8 : rect.right - message.offsetWidth)) + "px";
-    const above = rect.top - message.offsetHeight - 7;
-    const top = side ? rect.top + (rect.height - message.offsetHeight) / 2 : above >= 8 ? above : rect.bottom + 7;
-    message.style.top = Math.max(8, Math.min(innerHeight - message.offsetHeight - 8, top)) + "px";
+    const gap = 8 * (button.currentCSSZoom || 1);
+    const bottom = rect.top - gap;
+    if (footer && bottom <= 8) { hideRefreshMessage(button); return; }
+    message.style.maxWidth = Math.min(280, (innerWidth - 16) / scale) + "px";
+    message.style.maxHeight = (footer ? bottom - 8 : innerHeight - 16) / scale + "px";
+    const {width, height} = message.getBoundingClientRect();
+    const side = rect.right + gap + width <= innerWidth - 8;
+    const left = footer ? rect.left + (rect.width - width) / 2 : side ? rect.right + gap : rect.right - width;
+    const top = footer ? bottom - height : side ? rect.top + (rect.height - height) / 2 :
+      bottom - height >= 8 ? bottom - height : rect.bottom + gap;
+    message.style.left = Math.max(8, Math.min(innerWidth - width - 8, left)) / scale + "px";
+    message.style.top = Math.max(8, Math.min(innerHeight - height - 8, top)) / scale + "px";
   };
   let disposed = false;
   const stopMotion = (element) => {
@@ -169,14 +193,20 @@
     reducedMotion.removeEventListener("change", onMotionPreference);
     document.removeEventListener("visibilitychange", onMotionPreference);
     window.removeEventListener("blur", onMotionPreference);
+    window.removeEventListener("focus", warmSparkbar);
+    document.removeEventListener("visibilitychange", warmSparkbar);
+    document.removeEventListener("keydown", dismissSummaryOnEscape);
     window.removeEventListener("resize", hideRefreshMessageOnMove);
     window.removeEventListener("scroll", hideRefreshMessageOnMove, true);
     const panel = document.getElementById("cq-settings");
     if (panel) { panel.cqCloseSync?.(); panel.onclose = null; panel.remove(); }
   };
+  const dismissSummaryOnEscape = event => {
+    if (event.key === "Escape" && document.querySelector("#cq-refresh-message[data-cq-summary]")) hideRefreshMessage();
+  };
   const hideRefreshMessageOnMove = (event) => {
-    const owner = document.getElementById("cq-refresh-message")?.cqOwner;
-    if (event.type === "resize" || event.target === document || event.target === window ||
+    const message = document.getElementById("cq-refresh-message"), owner = message?.cqOwner;
+    if (message?.hasAttribute("data-cq-summary") || event.type === "resize" || event.target === document || event.target === window ||
         (event.target instanceof Element && owner && event.target.contains(owner))) hideRefreshMessage();
   };
   window.addEventListener("resize", hideRefreshMessageOnMove);
@@ -310,11 +340,13 @@
     const trigger=document.getElementById("codex-quota-trigger");
     if(trigger) {
       const base=words("本机用量","Local usage")+(available?words(` · 可更新 v${releaseState.latestVersion}`,` · Update v${releaseState.latestVersion}`):"");
-      trigger.cqBaseLabel=trigger.cqBaseTitle=base;
+      trigger.cqBaseLabel=base;
+      trigger.cqBaseTitle=trigger.hasAttribute("data-cq-collapsed") && typeof HTMLElement.prototype.showPopover === "function" ? "" : base;
       trigger.toggleAttribute("data-cq-update",available);
       const badge=trigger.querySelector(".cq-trigger-update");
       if(badge) badge.hidden=!available;
-      if(!trigger.hasAttribute("data-cq-alert")) { trigger.title=base; trigger.setAttribute("aria-label",base); }
+      if(!trigger.hasAttribute("data-cq-alert")) { trigger.title=trigger.cqBaseTitle; trigger.setAttribute("aria-label",base); }
+      if (trigger.hasAttribute("aria-describedby")) showSparkbarSummary(trigger);
     }
     if(link) {
       link.href=available?releaseBase+"tag/v"+releaseState.latestVersion:releaseBase+"latest";
@@ -513,8 +545,8 @@
   };
   const syncRailAlertHint = trigger => {
     if (trigger.matches('[data-cq-collapsed][data-cq-alert-visible]:is(:hover,:focus-visible)')) {
-      showRailAlertHint(trigger, inlineAlert?.announced);
-    } else hideRefreshMessage(trigger);
+      showTriggerHint(trigger, inlineAlert?.announced);
+    } else if (!trigger.hasAttribute("aria-describedby")) hideRefreshMessage(trigger);
   };
   const removeNotice = () => {
     suspendInlineAlert();
@@ -1474,6 +1506,19 @@
     if(!estimate.range)return "—";
     const [low,high]=estimate.range.map(localPercent);return `≈ ${low}${low===high ? "" : `–${high}`}%`;
   };
+  const usageReferenceBaselines = (reference, selectedPlan) => {
+    if (!['ok','stale','snapshot'].includes(reference?.status)) return null;
+    const entries = reference.models && typeof reference.models === 'object' && !Array.isArray(reference.models) ? Object.entries(reference.models) : [];
+    const apiEntries = reference.apiModels && typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels) ? Object.entries(reference.apiModels) : [];
+    const valid = [null,'plus',...proReferencePlans].includes(reference.selectedPlan) &&
+      (reference.planName !== 'pro' || reference.selectedPlan === selectedPlan && Boolean(selectedPlan)) &&
+      (reference.selectedPlan !== 'pro200' || reference.referenceKind === 'legacy20x') &&
+      (reference.selectedPlan !== 'pro200-current' || reference.referenceKind === 'current') && entries.length <= 16 &&
+      entries.every(([name,value]) => /^gpt-[a-z0-9.-]{1,60}$/.test(name) && Number.isFinite(value) && value > 0 && value < 1e14) &&
+      (reference.apiModels == null || typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels)) &&
+      apiEntries.length <= 16 && apiEntries.every(([name,value]) => entries.some(([model]) => model === name) && Number.isFinite(value) && value > 0 && value < 1e9);
+    return valid ? [new Map(entries), new Map(apiEntries)] : null;
+  };
   const moneyText = value => value > 0 && value < .01 ? "<$0.01" : new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format(value);
   let wallFormatter, wallFormatterZone;
   const localWallStamp = date => {
@@ -1506,7 +1551,7 @@
     }
     return null;
   };
-  let localUsageTimer, localUsageRequestId, localUsageSequence = 0;
+  let localUsageTimer, localUsageRequestId, localUsageRequestScope, localUsageRequestPlan, localUsageSequence = 0;
   const numberText = value => new Intl.NumberFormat(navigator.language, {maximumFractionDigits: 0}).format(value);
   const compactLocalTokens = (value, localUnits = false) => {
     const units = localUnits ? [[1e8,"亿"],[1e4,"万"]] : [[1e9,"B"],[1e6,"M"],[1e3,"K"]];
@@ -1548,6 +1593,114 @@
     return actual.size === expected.size && [...expected].every(([model,values])=>actual.has(model) &&
       values.every((value,index)=>Number.isSafeInteger(value) && value === actual.get(model)[index])) &&
       data.daily.reduce((sum,day)=>sum+day.eventCount,0) === data.eventCount;
+  };
+  let sparkbar, sparkbarRequestId, sparkbarRange, sparkbarResetScope;
+  const sparkbarOfficialPlan = () => globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() || "";
+  const sparkbarPlanKey = () => localOnly ? "" : `${sparkbarOfficialPlan()}:${turnPlan()}`;
+  const sparkbarDays = () => {
+    const scope = globalThis.__codexQuotaSessionScope, timeZone = usageZoneId();
+    if (!sparkbar || sparkbar.scope !== scope || sparkbar.timeZone !== timeZone || sparkbar.preference !== preferences.timeZone) {
+      if (scope !== sparkbarResetScope) sparkbarResetScope = null;
+      sparkbar = {scope, timeZone, preference: preferences.timeZone, days: new Map(), requestedAt: null};
+      sparkbarRequestId = null;
+    }
+    const today = localDayIndex(localDate(new Date()));
+    const dates = Array.from({length: 5}, (_, index) => localDayKey(today - 4 + index));
+    for (const day of sparkbar.days.keys()) if (!dates.includes(day)) sparkbar.days.delete(day);
+    return dates;
+  };
+  const showSparkbarSummary = trigger => {
+    if (!trigger.matches('[data-cq-collapsed][aria-expanded="false"]:not([data-cq-alert-visible])') || !visible(trigger)) return;
+    const days = sparkbarDays().map(date => sparkbar.days.get(date));
+    const today = days.at(-1);
+    const estimate = today?.plan === sparkbarPlanKey() && today.estimate;
+    const primary = today?.tokens
+      ? words("今日 ", "Today ") + (estimate ? estimate + " · " : "") + compactLocalTokens(today.tokens).text +
+        (!estimate && today.price ? " · " + today.price : "")
+      : today?.partial ? words("今日用量暂不可用", "Today's usage unavailable")
+      : today ? words("今日暂无本机记录", "No local usage today") : words("本机用量", "Local usage");
+    const total = days.reduce((sum, day) => sum + (day?.tokens || 0), 0);
+    const context = days.some(Boolean)
+      ? words("近 5 日 ", "Last 5 days ") + (days.every(day => day && !day.partial) ? "" : "≥ ") + compactLocalTokens(total).text
+      : words("点开查看本机用量统计", "Open to view local usage");
+    const price = estimate && today.price ? today.price + " · " : "";
+    showTriggerHint(trigger, primary, price + context + (hasNewRelease() ? words(" · 有新版本可用", " · Update available") : ""));
+  };
+  const renderSparkbar = () => {
+    if (!quotaShell) return;
+    const {trigger, gauge, fallback, bars} = quotaShell;
+    const tokens = sparkbarDays().map(date => sparkbar.days.get(date)?.tokens || 0);
+    const peak = Math.max(...tokens);
+    if (peak) {
+      if (gauge.firstChild === fallback) gauge.replaceChildren(bars);
+      [...bars.querySelectorAll(".cq-spark-bar")].forEach((bar, index) => {
+        const value = tokens[index];
+        const height = value ? Math.max(2.6, Math.round((value / peak) * 11 * 10) / 10) : 1.85;
+        bar.setAttribute("height", height);
+        bar.setAttribute("y", (14.4 - height).toFixed(2));
+        bar.setAttribute("opacity", value ? 1 : index === 4 ? .65 : .45);
+      });
+    } else if (gauge.firstChild !== fallback) gauge.replaceChildren(fallback);
+    if (trigger.hasAttribute("aria-describedby")) showSparkbarSummary(trigger);
+  };
+  const mergeSparkbarDays = (data, requestPlan, interval, includesToday) => {
+    const dates = sparkbarDays(), today = dates.at(-1);
+    const unknownDayPartial = Boolean(data.issues?.some(issue => issue.dateUnknown && issue.affectsTotals)) ||
+      Boolean(data.partial && !data.daily.some(row => row.partial));
+    let mergedToday = false;
+    for (const date of dates) {
+      if (date < data.start || date > data.end) continue;
+      // Exact-interval rows can omit usage on the first or last day. Prefer the Helper's calendar totals.
+      if (interval && (date === data.start && !localWallStamp(new Date(interval.start)).endsWith("T00:00:00") ||
+          date === data.end && (!includesToday || date !== today))) continue;
+      const day = data.daily.find(row => row.date === date);
+      const tokens = day?.models.reduce((sum, row) => sum + row.totalTokens, 0) || 0;
+      const partial = day ? day.partial : unknownDayPartial;
+      const costs = day?.models.filter(row => row.totalTokens > 0).map(apiEquivalent) || [];
+      let price = "";
+      if (costs.length && costs.every(Boolean)) {
+        const [low, high] = costs.reduce(([low, high], cost) => [low + cost[0], high + cost[1]], [0, 0]);
+        price = "≈ " + moneyText(low) + (high > low ? " – " + moneyText(high) : "");
+      }
+      const entry = {tokens, partial, price};
+      if (date === today) {
+        mergedToday = true;
+        const officialPlan = sparkbarOfficialPlan();
+        const reference = data.reference;
+        const baselines = !localOnly && tokens && (officialPlan === "plus" || officialPlan === "pro") &&
+          reference?.planName === officialPlan &&
+          (officialPlan !== "plus" || reference.selectedPlan === "plus") ? usageReferenceBaselines(reference, turnPlan()) : null;
+        if (baselines?.some(map => map.size)) {
+          const estimate = localQuotaEstimate(day.models, ...baselines);
+          if (estimate.range) Object.assign(entry, {estimate: localEstimateText(estimate), plan: sparkbarPlanKey()});
+        }
+      }
+      sparkbar.days.set(date, entry);
+    }
+    if (mergedToday && dates.every(date => sparkbar.days.has(date))) {
+      sparkbar.requestedAt = Date.now();
+      sparkbar.requestedDay = today;
+      sparkbar.requestedPlan = requestPlan;
+    }
+    renderSparkbar();
+  };
+  const warmSparkbar = () => {
+    renderSparkbar();
+    if (!sparkbar?.scope || sparkbar.scope === sparkbarResetScope || document.visibilityState !== "visible" ||
+        !visible(quotaShell?.trigger) || quotaShell.trigger.matches('[aria-expanded="true"]') ||
+        (localUsageTimer && localUsageRequestScope === sparkbar.scope)) return;
+    const dates = sparkbarDays();
+    const today = dates.at(-1), now = Date.now(), plan = sparkbarPlanKey();
+    if (sparkbar.requestedAt !== null && now - sparkbar.requestedAt < 60000 &&
+        (sparkbar.requestedDay === today || sparkbar.days.has(today)) && sparkbar.requestedPlan === plan) return;
+    sparkbar.requestedAt = now;
+    sparkbar.requestedDay = today;
+    sparkbar.requestedPlan = plan;
+    sparkbarRequestId = "sparkbar-" + requestEpoch + "-" + (++requestSequence);
+    sparkbarRange = {start: dates[0], end: today, ...(preferences.timeZone ? {timeZone: preferences.timeZone} : {}),
+      ...(localOnly ? {} : {referencePlan: turnPlan()})};
+    // The inline query belongs to this ID. The panel owns __codexQuotaLocalUsageRange.
+    console.info("__codexQuotaSparkbarRequest__", sparkbarRequestId, JSON.stringify(sparkbarRange));
   };
   const stopLocalMotions = root => {
     for (const node of [...motions.keys()]) if (node === root || root.contains(node)) stopMotion(node);
@@ -1609,7 +1762,9 @@
       .map(([node,names])=>[node,names.map(name=>[name,node.style.getPropertyValue(name),node.style.getPropertyPriority(name)])])};
     const canvasTop=Math.min(oldTop,end.top), canvasBottom=Math.max(oldBottom,end.bottom);
     popup.style.height = (canvasBottom-canvasTop)/scale + "px";
-    popup.style.top = canvasTop/scale + "px";
+    // The opening spring's translation is already included in the measured rectangles.
+    const sharedY = sharedPopover ? new DOMMatrixReadOnly(css.transform).m42 : 0;
+    popup.style.top = (canvasTop/scale - sharedY) + "px";
     popup.style.overflow = "clip";
     const box = popup.getBoundingClientRect(), from = (oldTop-box.top)/scale, to = (end.top-box.top)/scale;
     Object.assign(panel.style,{position:"absolute",left:css.paddingLeft,top:(parseFloat(css.paddingTop)-state.scroll)+"px",width:panelBox.width/scale+"px"});
@@ -1931,11 +2086,13 @@
     const start=localDate(new Date(interval.intervalStart)),end=localDate(new Date(interval.intervalEnd));
     panel.cqCloseCalendar?.(false);
     clearTimeout(localUsageTimer);
+    sparkbarRequestId = null;
+    localUsageRequestScope = globalThis.__codexQuotaSessionScope;
+    localUsageRequestPlan = sparkbarPlanKey();
     localUsageRequestId = `local-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
-    if(localReferenceScope!==globalThis.__codexQuotaSessionScope) {localReferencePlan=globalThis.__codexQuotaReferencePlan || "";localReferenceScope=globalThis.__codexQuotaSessionScope;}
     globalThis.__codexQuotaLocalUsageRange = {start, end, ...interval,
       ...(preferences.timeZone ? {timeZone:preferences.timeZone} : {}),
-      referencePlan:localReferencePlan, ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
+      referencePlan:turnPlan(), ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
       ...(refreshReference ? {refreshReference:true} : {})};
     const result = panel.querySelector(".cq-local-result");
     animateLocalLayout(panel,()=>{
@@ -1957,9 +2114,22 @@
     console.info("__codexQuotaLocalUsageRequest__", id, JSON.stringify(globalThis.__codexQuotaLocalUsageRange));
   };
   globalThis.__codexQuotaUpdateLocalUsage = (reply, requestId) => {
+    const previousSparkbar = sparkbar;
+    sparkbarDays();
+    if (sparkbar !== previousSparkbar) renderSparkbar();
+    const validCalendarDays = (data, range) => data && !data.errorCode && data.start === range.start && data.end === range.end &&
+      Array.isArray(data.daily) && validLocalModels(data.models) &&
+      Number.isSafeInteger(data.eventCount) && data.eventCount >= 0 && typeof data.partial === "boolean" &&
+      validLocalIssues(data.issues) && validLocalDaily(data);
+    if (sparkbarRequestId && requestId === sparkbarRequestId) {
+      sparkbarRequestId = null;
+      if (validCalendarDays(reply, sparkbarRange)) mergeSparkbarDays(reply, sparkbar.requestedPlan);
+      return;
+    }
     const panel = document.getElementById("cq-local-usage");
-    if (!panel || requestId !== localUsageRequestId) return;
+    if (!panel || requestId !== localUsageRequestId || localUsageRequestScope !== globalThis.__codexQuotaSessionScope) return;
     clearTimeout(localUsageTimer);
+    localUsageTimer = null;
     const result = panel.querySelector(".cq-local-result"), status = panel.querySelector(".cq-local-status");
     const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
     const range = globalThis.__codexQuotaLocalUsageRange;
@@ -1989,6 +2159,9 @@
       });
       return;
     }
+    if (validCalendarDays(reply, range)) mergeSparkbarDays(reply, localUsageRequestPlan);
+    else if (Array.isArray(data.daily)) mergeSparkbarDays(data, localUsageRequestPlan, reply.interval, ["today", "week"].includes(panel.cqPeriod));
+    if (localUsageRequestPlan !== sparkbarPlanKey()) warmSparkbar();
     const foldStates = new Map([...result.querySelectorAll("details")].map(node=>[node.className,node.open]));
     const previousBars = localBarSnapshots(result);
     const shares = new Map();
@@ -2828,7 +3001,9 @@
       button.onclick=()=>choose(button.dataset.period);
     }
     installLocalDetails(panel);
-    popup.append(panel);syncReleaseUI();
+    popup.append(panel);
+    applyHostTheme(panel, getHostTheme());
+    syncReleaseUI();
     installIntervalControls(panel);
     installLocalCalendar(panel);
     choose("today");
@@ -2866,32 +3041,12 @@
     return {kind: "fallback", planName, windows};
   };
 
-  const ensureStyle = () => {
-    const style = document.getElementById(styleId) || document.createElement("style");
-    const css = __codexQuotaTailwindCss + `
+  const styleCss = __codexQuotaTailwindCss + `
       #codex-quota-trigger, #codex-quota-popover, #cq-local-usage {
-        --cq-solid: var(--color-surface-elevated-secondary, var(--color-token-main-surface-primary, #f5f3eb));
-        --cq-ink: var(--color-text, var(--color-token-text-primary, #202522));
-        --cq-muted: var(--color-text-secondary, var(--color-token-text-secondary, #63675d));
-        --cq-border: var(--color-border, #e1ded5);
-        --cq-hover: var(--color-background-primary-ghost-hover, color-mix(in srgb, var(--cq-ink) 7%, transparent));
-        --cq-accent: var(--cq-ink);
-        --cq-fill: #8e4617;
-        --cq-track: #e2d8c4;
-        --cq-warning: var(--color-text-warning-surface, #98601c);
         color: var(--cq-ink);
-        font: 13px/1.4 var(--default-font-family, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif);
+        font: 13px/1.4 var(--cq-ui-font);
         font-variant-numeric: tabular-nums;
         box-sizing: border-box;
-      }
-      #codex-quota-trigger[data-cq-dark], #codex-quota-popover[data-cq-dark], #cq-local-usage[data-cq-dark] {
-        --cq-solid: var(--color-surface-elevated-secondary, var(--color-token-main-surface-primary, Canvas));
-        --cq-ink: var(--color-text, var(--color-token-text-primary, CanvasText));
-        --cq-muted: var(--color-text-secondary, var(--color-token-text-secondary, var(--cq-ink)));
-        --cq-border: var(--color-border, color-mix(in srgb, var(--cq-ink) 12%, transparent));
-        --cq-track: color-mix(in srgb, var(--cq-ink) 24%, var(--cq-solid));
-        --cq-fill: color-mix(in srgb, var(--cq-ink) 65%, #8e4617);
-        --cq-warning: var(--color-text-warning-surface, #e2bb78);
       }
       #codex-quota-footer { flex: none; box-sizing: border-box; padding: 0 8px; }
       #codex-quota-trigger { --cq-entry-border-width: 1px; display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; margin: 0; padding: 0 8px; border: var(--cq-entry-border-width) solid var(--cq-border); border-radius: var(--radius-sm, 6px); background: var(--cq-solid); box-shadow: 0 1px 3px #00000006; text-align: left; cursor: pointer; transition: background 110ms, border-color 110ms; }
@@ -2924,8 +3079,31 @@
       #codex-quota-trigger .cq-warning, #codex-quota-popover [data-cq-low] .cq-value-group { color: var(--cq-warning); }
       #codex-quota-trigger .cq-trigger-weekly-bar.cq-warning { --cq-fill: var(--cq-warning); }
       #codex-quota-trigger[data-cq-collapsed] { width: 36px; height: 36px; flex: none; justify-content: center; padding: 8px; align-self: center; border: 0; border-radius: var(--cq-rail-radius, 12px); background: transparent; box-shadow: none; backdrop-filter: none; color: var(--color-text-tertiary, var(--cq-muted)); }
+      #codex-quota-trigger[data-cq-collapsed][data-cq-placement="footer"] { border-radius: var(--radius-full, 9999px); color: var(--cq-footer-ink, var(--color-text-secondary-ghost, var(--color-text-tertiary, var(--cq-muted)))); }
       #codex-quota-trigger[data-cq-collapsed]:is(:hover,[aria-expanded="true"]) { background: var(--cq-hover); color: var(--cq-ink); }
+      #codex-quota-trigger[data-cq-collapsed][data-cq-placement="footer"]:is(:hover,[aria-expanded="true"]) { background: var(--cq-footer-hover, var(--color-background-secondary-ghost-hover, var(--cq-hover))); color: var(--cq-footer-hover-ink, var(--color-text-secondary-ghost-hover, var(--cq-ink))); }
       #codex-quota-trigger[data-cq-collapsed] .cq-trigger-icon { display: block; width: 20px; height: 20px; }
+      #codex-quota-trigger {
+        --cq-spark-past: color-mix(in srgb, var(--cq-ink) 24%, transparent);
+        --cq-spark-base: color-mix(in srgb, var(--cq-ink) 20%, transparent);
+        --cq-spark-today: var(--cq-ink);
+      }
+      #codex-quota-trigger[data-cq-alert-visible] { --cq-spark-today: currentColor; }
+      #codex-quota-trigger .cq-spark-base { stroke: var(--cq-spark-base); }
+      #codex-quota-trigger .cq-spark-bar {
+        fill: var(--cq-spark-past);
+        stroke: none;
+        transition: y .34s cubic-bezier(.22,1,.36,1), height .34s cubic-bezier(.22,1,.36,1), fill .22s ease, opacity .22s ease;
+      }
+      #codex-quota-trigger .cq-spark-bar:last-child { fill: var(--cq-spark-today); }
+      #codex-quota-trigger[data-cq-instant] .cq-spark-bar { transition: none; }
+      @media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-spark-bar { transition: none; } }
+      @media (forced-colors: active) {
+        #codex-quota-trigger { --cq-spark-past: GrayText; --cq-spark-base: GrayText; }
+        #codex-quota-trigger .cq-spark-base, #codex-quota-trigger .cq-spark-bar { forced-color-adjust: none; }
+        #codex-quota-trigger .cq-spark-bar:last-child { fill: CanvasText; }
+        #codex-quota-trigger:is(:hover,[aria-expanded="true"]) .cq-spark-bar:last-child { fill: Highlight; }
+      }
       #codex-quota-trigger .cq-gauge-needle { transform-origin: 10px 11px; transition: transform 240ms cubic-bezier(.2,.8,.2,1); }
       #codex-quota-trigger .cq-gauge-needle[hidden] { display: none; }
       #codex-quota-trigger[data-cq-instant] .cq-gauge-needle { transition: none; }
@@ -2963,8 +3141,7 @@
       #codex-quota-popover .cq-shared-surface { position: absolute; z-index: 0; transform-origin: 0 0; pointer-events: none; }
       #codex-quota-popover .cq-shared-actor { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; will-change: transform; }
       :is(#codex-quota-trigger,#codex-quota-popover) [data-cq-shared-hidden] { visibility: hidden !important; }
-      #cq-local-usage { --cq-chart-input: #a46b40; --cq-chart-cache: #708771; --cq-chart-output: #6c8299; position: relative; width: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: var(--cq-ink); box-shadow: none; user-select: text; font-variant-numeric: tabular-nums; }
-      #codex-quota-popover[data-cq-dark] #cq-local-usage { --cq-chart-input: #d3a879; --cq-chart-cache: #a1b49a; --cq-chart-output: #9cb2c8; }
+      #cq-local-usage { position: relative; width: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: var(--cq-ink); box-shadow: none; user-select: text; font-variant-numeric: tabular-nums; }
       #cq-local-usage * { box-sizing: border-box; }
       #cq-local-usage [hidden] { display: none !important; }
       #cq-local-usage header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; margin-bottom: 16px; padding: 0 var(--cq-control-right, 6px) 0 8px; }
@@ -2996,7 +3173,7 @@
       #cq-local-usage .cq-calendar-grid button { min-width: 0; width: 100%; height: 24px; padding: 0; font-size: 11px; font-variant-numeric: tabular-nums; border-radius: 4px; }
       #cq-local-usage .cq-calendar-grid button[data-other-month] { color: var(--cq-muted); }
       #cq-local-usage .cq-calendar-grid button[aria-current=date] { text-decoration: underline; text-underline-offset: 3px; }
-      #cq-local-usage .cq-calendar-grid button[aria-selected=true] { background: var(--cq-ink); color: var(--cq-solid); font-weight: 600; }
+      #cq-local-usage .cq-calendar-grid button[aria-selected=true] { background: var(--p-accent-solid); color: var(--p-accent-solid-ink); font-weight: 600; }
       #cq-local-usage .cq-local-calendar button:disabled { opacity: .28; cursor: default; }
       #cq-local-usage .cq-calendar-footer { display: flex; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 4px; border-top: 1px solid var(--cq-border); }
       #cq-local-usage .cq-calendar-footer button { color: var(--cq-muted); padding: 2px 4px; }
@@ -3132,8 +3309,8 @@
       #cq-settings .cq-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
       #cq-settings .cq-switch-track { width:100%; height:100%; border-radius:99px; background:var(--cq-s7); pointer-events:none; transition:background 130ms ease; }
       #cq-settings .cq-switch-track::after { content:""; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:99px; background:var(--cq-solid); box-shadow:0 1px 2px #0003; transition:transform 130ms ease; }
-      #cq-settings .cq-switch input:checked + .cq-switch-track { background:var(--cq-ink); }
-      #cq-settings .cq-switch input:checked + .cq-switch-track::after { transform:translateX(14px); }
+      #cq-settings .cq-switch input:checked + .cq-switch-track { background:var(--p-accent-solid); }
+      #cq-settings .cq-switch input:checked + .cq-switch-track::after { transform:translateX(14px); background:var(--p-switch-thumb); }
       #cq-settings .cq-switch input:focus-visible + .cq-switch-track { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
       #cq-local-usage .cq-local-recent { padding-top:0; }
       #cq-local-usage .cq-local-recent-row { column-gap:12px; padding:4px 0 12px; }
@@ -3155,31 +3332,14 @@
       #cq-settings .cq-release-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       #cq-settings .cq-release-link span:last-child { flex: none; }
       @media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } #codex-quota-trigger .cq-trigger-update { forced-color-adjust: none; background: Highlight; color: HighlightText; outline-color: Canvas; } }
-      #cq-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--default-font-family, sans-serif); margin: 8px 16px 0 8px; user-select: text; }
+      #cq-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--cq-code-font); margin: 8px 16px 0 8px; user-select: text; }
       #cq-settings pre:empty { display: none; }
-      :is(#codex-quota-popover,#cq-conversation-total) {
-        --cq-s1:#fdfdfc; --cq-s2:#f9f9f8; --cq-s3:#f1f0ef; --cq-s4:#e9e8e6; --cq-s5:#e2e1de; --cq-s6:#dad9d6;
-        --cq-s7:#cfceca; --cq-s8:#bcbbb5; --cq-s9:#8d8d86; --cq-s10:#82827c; --cq-s11:#63635e; --cq-s12:#21201c;
-        --cq-solid:var(--color-surface-elevated-secondary,var(--cq-s2)); --cq-ink:var(--cq-s12); --cq-muted:var(--cq-s11); --cq-border:var(--cq-s7); --cq-hover:var(--cq-s4); --cq-track:var(--cq-s3);
-        --cq-warning:#ce2c31; --cq-warning-bg:#feebec; --cq-warning-border:#f4a9aa; --cq-fill:var(--cq-s12);
-        --cq-selection:var(--cq-s1);
-      }
       #codex-quota-popover {
         --cq-pane-height:calc(var(--cq-available-height,calc(100dvh - 24px)) - 2px);
-        padding:0; border:1px solid transparent; border-radius:22px; background:var(--cq-solid); backdrop-filter:none; overflow:hidden;
-        box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040;
+        padding:0; overflow:hidden;
       }
-      :is(#codex-quota-popover,#cq-conversation-total)[data-cq-dark] {
-        --cq-selection:var(--cq-s5);
-        --cq-s1:#111110; --cq-s2:#191918; --cq-s3:#222221; --cq-s4:#2a2a28; --cq-s5:#31312e; --cq-s6:#3b3a37;
-        --cq-s7:#494844; --cq-s8:#62605b; --cq-s9:#6f6d66; --cq-s10:#7c7b74; --cq-s11:#b5b3ad; --cq-s12:#eeeeec;
-        --cq-warning:#ff9592; --cq-warning-bg:#3b1219; --cq-warning-border:#8c333a;
-        --cq-solid:var(--color-surface-elevated-secondary,var(--cq-s2)); --cq-ink:var(--cq-s12); --cq-muted:var(--cq-s11); --cq-border:var(--cq-s7); --cq-hover:var(--cq-s4); --cq-track:var(--cq-s3); --cq-fill:var(--cq-s12);
-      }
-      #cq-local-usage, #cq-local-usage[data-cq-dark] { --cq-solid:inherit; --cq-ink:inherit; --cq-muted:inherit; --cq-border:inherit; --cq-hover:inherit; --cq-track:inherit; --cq-warning:inherit; --cq-fill:inherit; }
       :is(#cq-local-usage,#cq-settings) { --cq-grid-margin:12px; }
-      #cq-local-usage { --cq-grid-gutter:8px; --cq-space-tight:8px; --cq-space-item:12px; --cq-chart-input:#d8dce0; --cq-chart-cache:#30a46c; --cq-chart-output:#0d74ce; font-size:11px; line-height:1.5; }
-      #codex-quota-popover[data-cq-dark] #cq-local-usage { --cq-chart-input:#4a5058; --cq-chart-cache:#30a46c; --cq-chart-output:#70b8ff; }
+      #cq-local-usage { --cq-grid-gutter:8px; --cq-space-tight:8px; --cq-space-item:12px; --cq-chart-input:var(--p-mix-in); --cq-chart-cache:var(--p-mix-cache); --cq-chart-output:var(--p-mix-out); font-size:11px; line-height:1.5; }
       :is(#cq-local-usage,#cq-settings) { caret-color:var(--cq-ink); }
       :is(#cq-local-usage,#cq-settings) ::selection { color:var(--cq-solid); background:var(--cq-ink); }
       :is(#cq-local-usage,#cq-settings) header { flex:none; min-height:28px; gap:4px; margin:0; padding:0 var(--cq-grid-margin); justify-content:flex-start; }
@@ -3241,12 +3401,12 @@
       #cq-local-usage .cq-local-highlights:hover { background:var(--cq-hover); }
       #cq-local-usage .cq-local-highlights:focus-visible { outline-offset:0; border-radius:4px; }
       #cq-local-usage .cq-local-usage-details > .cq-local-detail-body { padding-top:8px; }
-      #cq-conversation-trigger { anchor-name:--cq-conversation; -webkit-app-region:no-drag; display:inline-flex; align-items:center; gap:4px; flex:0 1 auto; min-width:0; max-width:30vw; min-height:24px; margin-inline-start:4px; border:0; border-radius:6px; padding:0 6px; background:transparent; color:var(--color-text-secondary, CanvasText); font:inherit; font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; cursor:pointer; }
+      #cq-conversation-trigger { anchor-name:--cq-conversation; -webkit-app-region:no-drag; display:inline-flex; align-items:center; gap:4px; flex:0 1 auto; min-width:0; max-width:30vw; min-height:24px; margin-inline-start:4px; border:0; border-radius:var(--radius-full,9999px); padding:0 6px; background:transparent; color:var(--color-text-secondary, CanvasText); font:inherit; font-family:var(--cq-ui-font); font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; cursor:pointer; }
       #cq-conversation-trigger svg { flex:none; width:11px; height:11px; }
       #cq-conversation-trigger span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
       #cq-conversation-trigger:hover, #cq-conversation-trigger[aria-expanded="true"] { background:var(--color-background-primary-ghost-hover, ButtonFace); }
       #cq-conversation-trigger:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
-      #cq-conversation-total { --cq-conversation-width:240px; position:fixed; position-anchor:--cq-conversation; inset:auto; top:anchor(bottom); left:clamp(12px,anchor(left),calc(100% - var(--cq-conversation-width) - 12px)); box-sizing:border-box; width:min(var(--cq-conversation-width),calc(100vw - 24px)); margin:6px 0 0; padding:12px; border:1px solid var(--cq-border); border-radius:16px; background:var(--cq-solid); color:var(--cq-ink); box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040; font:11px/16px var(--default-font-family,"Segoe UI Variable","Segoe UI",sans-serif); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+      #cq-conversation-total { --cq-conversation-width:240px; position:fixed; position-anchor:--cq-conversation; inset:auto; top:anchor(bottom); left:clamp(12px,anchor(left),calc(100% - var(--cq-conversation-width) - 12px)); box-sizing:border-box; width:min(var(--cq-conversation-width),calc(100vw - 24px)); margin:6px 0 0; padding:12px; border:1px solid var(--cq-border); border-radius:16px; background:var(--cq-solid); color:var(--cq-ink); box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040; font:11px/16px var(--cq-ui-font); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
       #cq-conversation-total dl, #cq-conversation-total dd { margin:0; }
       #cq-conversation-total dl > div { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:baseline; }
       #cq-conversation-total dl > div + div { margin-top:4px; }
@@ -3335,8 +3495,8 @@
       #cq-local-usage .cq-interval-actions { display:flex; align-items:center; gap:4px; min-height:36px; padding:4px 8px; border-top:1px solid var(--cq-s6); color:var(--cq-muted); font-size:11px; }
       #cq-local-usage .cq-interval-actions output { margin-inline-end:auto; font-variant-numeric:tabular-nums; }
       #cq-local-usage .cq-interval-actions button { flex:none; min-width:0; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:600; }
-      #cq-local-usage .cq-interval-actions [type=submit] { background:var(--cq-ink); color:var(--cq-solid); }
-      #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
+      #cq-local-usage .cq-interval-actions [type=submit] { background:var(--p-accent-solid); color:var(--p-accent-solid-ink); }
+      #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { box-shadow:inset 0 0 0 1px currentColor; }
       #cq-local-usage .cq-interval-controls[data-cq-dirty] [type=submit]::before { content:""; display:inline-block; width:4px; height:4px; margin-inline-end:4px; border-radius:50%; background:currentColor; vertical-align:middle; }
       #cq-local-usage .cq-local-calendar { position:static; inset:auto; grid-column:1/-1; width:100%; margin-top:var(--cq-space-tight); max-height:none; padding:8px; border-radius:8px; box-shadow:none; }
       #cq-local-usage .cq-calendar-heading button { width:28px; height:28px; }
@@ -3356,10 +3516,10 @@
       #cq-settings .cq-sync-form-card { display:grid; gap:9px; padding:10px; }
       #cq-settings .cq-sync :is(.cq-sync-field,.cq-sync-composer,.cq-sync-invite-bar) input { flex:1; min-width:0; height:26px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); font:inherit; }
       #cq-settings .cq-sync .cq-sync-form-card input, #cq-settings .cq-sync-form-card button { height:30px; }
-      #cq-settings .cq-sync input:is([name=sync-invite],[readonly]) { font-family:ui-monospace,Consolas,monospace; }
+      #cq-settings .cq-sync input:is([name=sync-invite],[readonly]) { font-family:var(--cq-code-font); }
       #cq-settings .cq-sync button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex:none; white-space:nowrap; border-radius:6px; transition:background-color 140ms,color 140ms; }
-      #cq-settings .cq-sync .cq-sync-primary { padding:0 9px; color:var(--cq-solid); background:var(--cq-ink); font-weight:600; }
-      #cq-settings .cq-sync .cq-sync-primary:hover { background:color-mix(in srgb,var(--cq-ink) 87%,var(--cq-solid)); }
+      #cq-settings .cq-sync .cq-sync-primary { padding:0 9px; color:var(--p-accent-solid-ink); background:var(--p-accent-solid); font-weight:600; }
+      #cq-settings .cq-sync .cq-sync-primary:hover { box-shadow:inset 0 0 0 1px currentColor; }
       #cq-settings .cq-sync :is(button,input,select,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
       #cq-settings .cq-sync p { margin:5px 0 0; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-sync p:empty { display:none; }
@@ -3386,7 +3546,7 @@
       #cq-settings .cq-sync-members-toggle { width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }
       #cq-settings .cq-sync-members-toggle:hover { background:var(--cq-hover); color:var(--cq-ink); }
       #cq-settings .cq-sync-more button { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
-      #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-warning-bg); color:var(--cq-warning); }
+      #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-danger-bg); color:var(--cq-danger); }
       #cq-settings .cq-sync-skeleton { padding:8px 10px; }
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
       #cq-settings .cq-sync-skeleton i + i { width:45%; }
@@ -3436,7 +3596,7 @@
           max-block-size:min(228px,50dvh); box-sizing:border-box;
           margin-block:4px; padding:4px; overflow:auto; overscroll-behavior:contain;
           border:1px solid var(--cq-border); border-radius:12px;
-          color:var(--cq-ink); background:var(--cq-solid); box-shadow:0 6px 18px #0003;
+          color:var(--cq-ink); background:var(--p-material); box-shadow:var(--p-shadow);
           font:inherit; scrollbar-width:thin; scrollbar-color:var(--cq-border) transparent;
         }
         #codex-quota-popover select option { min-height:28px; padding:4px 8px; gap:12px; border-radius:7px; cursor:pointer; }
@@ -3477,9 +3637,9 @@
       #cq-settings .cq-tools .cq-release-row { display:flex; align-items:center; }
       #cq-settings .cq-tools .cq-release-link { flex:1 1 auto; gap:4px; }
       #cq-settings .cq-release-row:has(.cq-self-update:not([hidden])) .cq-release-link { padding-inline-end:6px; }
-      #cq-settings .cq-tools .cq-self-update { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; white-space:nowrap; width:auto; min-height:24px; padding:0 7px; margin-inline-end:8px; background:var(--cq-fill); color:var(--cq-solid); }
+      #cq-settings .cq-tools .cq-self-update { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; white-space:nowrap; width:auto; min-height:24px; padding:0 7px; margin-inline-end:8px; background:var(--p-accent-solid); color:var(--p-accent-solid-ink); }
       #cq-settings .cq-tools .cq-self-update[hidden], #cq-settings .cq-self-update:not([data-stage]) svg { display:none; }
-      #cq-settings .cq-tools .cq-self-update:disabled { color:var(--cq-solid); opacity:.8; }
+      #cq-settings .cq-tools .cq-self-update:disabled { color:var(--p-accent-solid-ink); opacity:.8; }
       #cq-settings .cq-self-update svg { width:11px; height:11px; flex:none; }
       #cq-settings .cq-self-update-status { margin:0; padding:0 10px 8px; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-self-update-status:empty { display:none; }
@@ -3498,7 +3658,7 @@
       #cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:20px; color:var(--cq-muted); }
       #cq-settings .cq-setting-row:is(button) { text-align:start; }
       #cq-settings :is(.cq-settings-feedback,pre) { margin:8px 2px 0; font-size:11px; }
-      #cq-settings pre { margin-inline:0; padding:8px 10px; border-radius:10px; background:var(--cq-track); font-family:ui-monospace,Consolas,monospace; }
+      #cq-settings pre { margin-inline:0; padding:8px 10px; border-radius:10px; background:var(--cq-track); font-family:var(--cq-code-font); }
       #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])) { min-width:0; max-width:60%; margin-inline-end:-6px; padding:0 5px; height:26px; min-height:26px; border:1px solid transparent; border-radius:6px; background:transparent; color:var(--cq-muted); text-align:end; font:inherit; }
       #codex-quota-popover #cq-settings .cq-setting-row .cq-threshold-field input { max-width:100%; margin:0; padding-inline-end:20px; }
       #cq-settings .cq-threshold-field { margin-inline-end:-6px; }
@@ -3527,13 +3687,18 @@
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true], #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; forced-color-adjust:none; }
         #cq-local-usage .cq-interval-actions [type=submit], #cq-local-usage .cq-interval-actions [type=submit]:is(:hover,:active) { background:Highlight; color:HighlightText; forced-color-adjust:none; }
       }
-      #codex-quota-trigger { position: relative; gap: 8px; font-variant-numeric: tabular-nums; --cq-alert-ink: #b42318; --cq-alert-label: #8f453e; --cq-alert-surface: #fbe4e1; --cq-alert-border: #dca29b; }
-      #codex-quota-trigger[data-cq-dark] { --cq-alert-ink: #ff958c; --cq-alert-label: #e0aaa4; --cq-alert-surface: #4a2929; --cq-alert-border: #965654; }
+      #codex-quota-trigger {
+        position: relative; gap: 8px; font-variant-numeric: tabular-nums;
+        --cq-alert-ink: var(--color-text-danger-surface, light-dark(#b42318, #ff958c));
+        --cq-alert-label: var(--color-text-danger-surface, light-dark(#8f453e, #e0aaa4));
+        --cq-alert-surface: var(--color-background-danger-surface, light-dark(#fbe4e1, #4a2929));
+        --cq-alert-border: var(--color-border-strong, light-dark(#dca29b, #965654));
+      }
       #codex-quota-trigger[data-cq-alert="recovery"] { --cq-alert-ink: var(--cq-ink); --cq-alert-label: var(--cq-muted); --cq-alert-surface: var(--cq-solid); --cq-alert-border: var(--cq-border); }
       #codex-quota-trigger > :is(.cq-trigger-plan,.cq-trigger-chevron,.cq-trigger-icon) { position: relative; z-index: 1; }
       :is(#codex-quota-trigger,#codex-quota-popover) .cq-plan-badge:is([data-cq-tier="pro"],[data-cq-tier="plus"]) { width: 30px; padding-inline: 0; text-align: center; }
       #codex-quota-trigger .cq-inline-surface { position: absolute; inset: -1px; border: 1px solid var(--cq-alert-border); border-radius: inherit; background: var(--cq-alert-surface); pointer-events: none; }
-      #codex-quota-trigger .cq-inline-alert { position: absolute; height: 24px; display: flex; align-items: baseline; justify-content: space-between; overflow: hidden; pointer-events: none; z-index: 1; font-family: "Noto Sans SC", "Microsoft YaHei UI", "Segoe UI", sans-serif; line-height: 24px; white-space: nowrap; }
+      #codex-quota-trigger .cq-inline-alert { position: absolute; height: 24px; display: flex; align-items: baseline; justify-content: space-between; overflow: hidden; pointer-events: none; z-index: 1; font-family: var(--cq-ui-font); line-height: 24px; white-space: nowrap; }
       #codex-quota-trigger .cq-inline-alert > :is(.cq-inline-label,.cq-inline-value) { position: relative; transform-origin: left center; }
       #codex-quota-trigger .cq-inline-label { font-size: 12px; font-weight: 400; color: var(--cq-alert-label); }
       #codex-quota-trigger .cq-inline-value { font-size: 14px; font-weight: 600; color: var(--cq-alert-ink); }
@@ -3542,23 +3707,35 @@
       #codex-quota-trigger .cq-inline-source > * { transform-origin: left center; }
       #codex-quota-trigger[data-cq-alert-visible] > :is(.cq-trigger-copy,.cq-trigger-graphics) { visibility: hidden; }
       #codex-quota-trigger[data-cq-alert-visible]:not([data-cq-collapsed])::after { visibility: hidden; }
-      #codex-quota-trigger[data-cq-collapsed][data-cq-alert-visible] { color: var(--cq-alert-ink); }
-      #codex-quota-trigger[data-cq-collapsed][data-cq-alert="low"][data-cq-alert-visible]::after { content:"!"; display:grid; place-items:center; box-sizing:border-box; position:absolute; inset:3px 3px auto auto; width:12px; height:12px; margin:0; border:1px solid var(--cq-alert-border); border-radius:50%; background:var(--cq-alert-surface); color:var(--cq-alert-ink); font:700 9px/1 system-ui,sans-serif; text-align:center; pointer-events:none; z-index:2; }
-      #codex-quota-trigger .cq-trigger-update { position:absolute; inset:3px 3px auto auto; display:grid; place-items:center; width:13px; height:13px; border-radius:50%; background:var(--cq-fill); color:var(--cq-solid); outline:1.5px solid var(--cq-solid); pointer-events:none; z-index:2; }
+      #codex-quota-trigger[data-cq-collapsed][data-cq-alert-visible],
+      #codex-quota-trigger[data-cq-collapsed][data-cq-placement="footer"][data-cq-alert-visible] { color: var(--cq-alert-ink); }
+      #codex-quota-trigger[data-cq-collapsed][data-cq-alert="low"][data-cq-alert-visible]::after { content:"!"; display:grid; place-items:center; box-sizing:border-box; position:absolute; inset:3px 3px auto auto; width:12px; height:12px; margin:0; border:1px solid var(--cq-alert-border); border-radius:50%; background:var(--cq-alert-surface); color:var(--cq-alert-ink); font:700 9px/1 var(--cq-ui-font); text-align:center; pointer-events:none; z-index:2; }
+      #codex-quota-trigger .cq-trigger-update { position:absolute; inset:3px 3px auto auto; display:grid; place-items:center; width:13px; height:13px; border-radius:50%; background:var(--p-accent-solid); color:var(--p-accent-solid-ink); outline:1.5px solid var(--cq-solid); pointer-events:none; z-index:2; }
+      #codex-quota-trigger[data-cq-placement="footer"] .cq-trigger-update, #codex-quota-trigger[data-cq-collapsed][data-cq-placement="footer"][data-cq-alert="low"][data-cq-alert-visible]::after { inset:5px 5px auto auto; }
       #codex-quota-trigger .cq-trigger-update svg { display:block; width:9px; height:9px; }
       #codex-quota-trigger .cq-trigger-update[hidden], #codex-quota-trigger[data-cq-alert="low"][data-cq-alert-visible] .cq-trigger-update { display:none; }
       #codex-quota-trigger :is(.cq-inline-alert,.cq-inline-surface)[hidden] { display: none; }
       #cq-inline-announcement { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; pointer-events: none; }
       @media (forced-colors: active) { #codex-quota-trigger[data-cq-alert] { --cq-alert-ink: CanvasText; --cq-alert-label: CanvasText; --cq-alert-surface: Canvas; --cq-alert-border: Highlight; } }
-      #cq-refresh-message { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 24px)); box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--cq-border, ButtonBorder); border-radius: 8px; background: var(--cq-solid, Canvas); color: var(--cq-ink, CanvasText); font: 12px/1.5 var(--default-font-family, sans-serif); pointer-events: none; overflow-wrap: anywhere; }
+      #cq-refresh-message { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 24px)); box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--cq-border, ButtonBorder); border-radius: 8px; background: var(--cq-solid, Canvas); color: var(--cq-ink, CanvasText); font: 12px/1.5 var(--cq-ui-font); pointer-events: none; overflow-wrap: anywhere; overflow: hidden; }
+      #cq-refresh-message[data-cq-summary] {
+        padding: 6px 9px; border-radius: 9px; border-color: var(--p-rim);
+        box-shadow: var(--p-shadow);
+        font: 550 11px/1.45 var(--cq-ui-font);
+        font-variant-numeric: tabular-nums; text-align: center;
+      }
+      #cq-refresh-message[data-cq-summary] > div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      #cq-refresh-message[data-cq-summary] > :last-child { color: var(--p-ink-2); font-size: 10.5px; font-weight: 400; }
+      @media (forced-colors: active) {
+        #cq-refresh-message[data-cq-summary] { background: Canvas; color: CanvasText; border-color: CanvasText; }
+        #cq-refresh-message[data-cq-summary] > :last-child { color: GrayText; }
+      }
       @media (prefers-reduced-motion: reduce) { #codex-quota-popover, #codex-quota-popover:popover-open, #codex-quota-trigger { transition: none; transform: none; } }
       @media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-trigger-plan, #codex-quota-trigger .cq-trigger-copy, #codex-quota-trigger .cq-trigger-graphics, #codex-quota-trigger .cq-trigger-graphics > *, #codex-quota-trigger .cq-trigger-chevron { transition: none !important; } }
       @media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-gauge-needle { transition: none; } }
       #codex-quota-popover[data-cq-instant], #codex-quota-trigger[data-cq-instant], #codex-quota-trigger[data-cq-instant] .cq-trigger-plan, #codex-quota-trigger[data-cq-instant] .cq-trigger-copy, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics > *, #codex-quota-trigger[data-cq-instant] .cq-trigger-chevron { transition: none !important; }
       @media (prefers-reduced-motion: reduce) { #cq-settings .cq-switch-track, #cq-settings .cq-switch-track::after { transition: none; } }
-      @media (prefers-contrast: more) { #codex-quota-trigger, #codex-quota-trigger[data-cq-dark], #codex-quota-popover, #codex-quota-popover[data-cq-dark] { --cq-muted: var(--cq-ink); --cq-border: var(--cq-ink); } }
       @media (prefers-contrast: more), (forced-colors: active) { #codex-quota-trigger, #codex-quota-trigger:is(:hover,[aria-expanded="true"]) { background: var(--cq-solid); border-color: var(--cq-border); backdrop-filter: none; box-shadow: none; } }
-      @media (prefers-contrast: more), (forced-colors: active) { #codex-quota-popover { background: var(--cq-solid); border: .8px solid var(--cq-border); backdrop-filter: none; } }
       @media (forced-colors: active) {
         :is(#codex-quota-trigger,#codex-quota-popover) .cq-plan-badge { background: Canvas; color: CanvasText; }
         #codex-quota-trigger, #codex-quota-popover { --cq-solid: Canvas; --cq-ink: CanvasText; --cq-muted: CanvasText; --cq-border: ButtonBorder; --cq-track: GrayText; --cq-fill: Highlight; --cq-warning: CanvasText; box-shadow: none; }
@@ -3568,42 +3745,102 @@
         #cq-settings .cq-switch input:checked + .cq-switch-track::after { background: HighlightText; }
       }
 
-      /* Usage card surfaces and shared controls. */
-      #codex-quota-popover {
-        --p-bg:#ffffff; --p-surface:rgb(0 0 0 / 0.032); --p-surface-hover:rgb(0 0 0 / 0.052);
-        --p-track:rgb(0 0 0 / 0.048); --p-thumb:#ffffff;
+      /* Host tokens are copied to detached popovers as well as the sidebar trigger. */
+      :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger,#cq-conversation-trigger) {
+        --cq-ui-font:var(--font-ui-family,var(--default-font-family,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable","PingFang SC","Microsoft YaHei UI",sans-serif));
+        --cq-code-font:var(--font-code-family,ui-monospace,Consolas,monospace);
+        --p-bg:var(--app-color-background-elevated-primary-opaque,var(--color-surface-elevated-secondary,var(--color-surface-card,var(--color-token-main-surface-primary,var(--p-bg-default,#ffffff)))));
+        --p-ink:var(--color-text,var(--color-token-text-primary,var(--p-ink-default,#111113)));
+        --p-ink-2:var(--color-text-secondary,var(--color-token-text-secondary,color-mix(in srgb,var(--p-ink) 56%,transparent)));
+        --p-ink-3:var(--color-text-tertiary,color-mix(in srgb,var(--p-ink) 38%,transparent));
+        --p-surface:color-mix(in srgb,var(--p-ink) var(--p-surface-strength,3.4%),transparent);
+        --p-surface-hover:var(--color-background-primary-ghost-hover,color-mix(in srgb,var(--p-ink) 5.5%,transparent));
+        --p-track:color-mix(in srgb,var(--p-ink) var(--p-track-strength,5.2%),transparent);
+        --p-thumb:var(--color-background-segmented-form-selected,var(--p-thumb-default,var(--color-surface-card,var(--p-bg))));
+        --p-line:var(--color-border,color-mix(in srgb,var(--p-ink) 7.5%,transparent));
+        --p-rim:var(--color-border-overlay,var(--color-border,color-mix(in srgb,var(--p-ink) 8%,transparent)));
+        --p-specular:transparent;
         --p-thumb-shadow:0 1px 2.5px rgb(0 0 0 / 0.08), 0 0.5px 1px rgb(0 0 0 / 0.04);
-        --p-ink:#111113; --p-ink-2:rgb(17 17 19 / 0.54); --p-ink-3:rgb(17 17 19 / 0.34);
-        --p-line:rgb(17 17 19 / 0.068); --p-rim:rgb(17 17 19 / 0.07); --p-specular:transparent;
-        --p-shadow:0 1px 2px rgb(0 0 0 / 0.04), 0 10px 26px -8px rgb(0 0 0 / 0.09), 0 24px 48px -18px rgb(0 0 0 / 0.08);
-        --p-bar:rgb(17 17 19 / 0.12); --p-bar-hover:rgb(17 17 19 / 0.24); --p-bar-active:#111113;
-        --p-green:#16a34a; --p-green-text:#15803d; --p-green-bg:rgb(22 163 74 / 0.085);
-        --p-green-rim:rgb(22 163 74 / 0.14); --p-green-glow:rgb(22 163 74 / 0.34);
-        --p-mix-in:#c7c7cc; --p-mix-cache:#27272a; --p-mix-out:#8e8e93;
-        --p-ease:cubic-bezier(0.22, 1, 0.36, 1);
-        border:1px solid var(--p-rim); border-radius:20px; background:var(--p-bg); color:var(--p-ink);
-        box-shadow:inset 0 1px 0 var(--p-specular), var(--p-shadow);
-        font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable","PingFang SC","Microsoft YaHei UI",sans-serif;
-        font-size:12px; line-height:1.4; -webkit-font-smoothing:antialiased;
-      }
-      #codex-quota-popover[data-cq-dark] {
-        --p-bg:#131315; --p-surface:rgb(255 255 255 / 0.04); --p-surface-hover:rgb(255 255 255 / 0.07);
-        --p-track:rgb(255 255 255 / 0.062); --p-thumb:#252528;
-        --p-thumb-shadow:inset 0 1px 0 rgb(255 255 255 / 0.085), 0 1px 3px rgb(0 0 0 / 0.45);
-        --p-ink:#f5f5f7; --p-ink-2:rgb(245 245 247 / 0.54); --p-ink-3:rgb(245 245 247 / 0.32);
-        --p-line:rgb(255 255 255 / 0.075); --p-rim:rgb(255 255 255 / 0.085); --p-specular:rgb(255 255 255 / 0.075);
-        --p-shadow:0 2px 4px rgb(0 0 0 / 0.38), 0 14px 34px -8px rgb(0 0 0 / 0.68), 0 28px 56px -18px rgb(0 0 0 / 0.74);
-        --p-bar:rgb(255 255 255 / 0.14); --p-bar-hover:rgb(255 255 255 / 0.27); --p-bar-active:#f5f5f7;
-        --p-green:#4ade80; --p-green-text:#4ade80; --p-green-bg:rgb(74 222 128 / 0.10);
-        --p-green-rim:rgb(74 222 128 / 0.16); --p-green-glow:rgb(74 222 128 / 0.38);
-        --p-mix-in:#3f3f46; --p-mix-cache:#e4e4e7; --p-mix-out:#8e8e93;
-      }
-      #codex-quota-popover, #codex-quota-popover[data-cq-dark] {
+        --p-elevation:0 1px 2px rgb(0 0 0 / 0.04),0 10px 26px -8px rgb(0 0 0 / 0.09),0 24px 48px -18px rgb(0 0 0 / 0.08);
+        --p-shadow:var(--shadow-dropdown-overlay,var(--p-elevation));
+        --p-bar:color-mix(in srgb,var(--p-ink) 13%,transparent);
+        --p-bar-hover:color-mix(in srgb,var(--p-ink) 25%,transparent);
+        --p-bar-active:var(--p-ink);
+        --p-mix-in:color-mix(in srgb,var(--p-ink) 22%,var(--p-bg));
+        --p-mix-cache:color-mix(in srgb,var(--p-ink) 86%,var(--p-bg));
+        --p-mix-out:color-mix(in srgb,var(--p-ink) 48%,var(--p-bg));
+        --p-green:var(--color-text-success-surface,light-dark(#16a34a,#4ade80));
+        --p-green-text:var(--color-text-success-surface,light-dark(#15803d,#4ade80));
+        --p-green-bg:var(--color-background-success-surface,color-mix(in srgb,var(--p-green) 9%,transparent));
+        --p-green-rim:var(--color-border-success-outline,color-mix(in srgb,var(--p-green) 15%,transparent));
+        --p-green-glow:color-mix(in srgb,var(--p-green) 36%,transparent);
+        --p-accent:var(--p-ink);
+        --p-accent-ink:var(--p-green-text);
+        --p-accent-bg:var(--p-green-bg);
+        --p-accent-rim:var(--p-green-rim);
+        --p-accent-solid:var(--p-ink);
+        --p-accent-solid-ink:var(--p-bg);
+        --p-switch-thumb:var(--p-bg);
         --cq-solid:var(--p-bg); --cq-ink:var(--p-ink); --cq-muted:var(--p-ink-2); --cq-track:var(--p-track);
         --cq-border:var(--p-line); --cq-hover:var(--p-surface-hover); --cq-fill:var(--p-ink);
-        --cq-s4:var(--p-track); --cq-s5:var(--p-surface-hover); --cq-s6:var(--p-line); --cq-s7:var(--p-bar);
+        --cq-s4:var(--p-track); --cq-s5:var(--p-surface-hover); --cq-s6:var(--p-line);
+        --cq-s7:var(--p-bar); --cq-s8:var(--p-bar); --cq-s10:var(--p-ink-3); --cq-selection:var(--p-thumb);
+        --cq-warning:var(--color-text-warning-surface,light-dark(#ce2c31,#ff9592));
+        --cq-warning-bg:var(--color-background-warning-surface,light-dark(#feebec,#3b1219));
+        --cq-warning-border:var(--color-border-strong,light-dark(#f4a9aa,#8c333a));
+        --cq-danger:var(--color-text-danger-surface,var(--cq-warning));
+        --cq-danger-bg:var(--color-background-danger-surface,var(--cq-warning-bg));
       }
-      :is(#cq-local-usage,#cq-settings) { padding:0; font-size:12px; line-height:1.4; }
+      :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger)[data-cq-dark] {
+        --p-bg-default:#131315; --p-ink-default:#f5f5f7;
+        --p-surface-strength:4.5%; --p-track-strength:6.8%;
+        --p-thumb-default:color-mix(in srgb,var(--p-ink) 11%,var(--p-bg));
+        --p-thumb-shadow:inset 0 1px 0 rgb(255 255 255 / 0.085), 0 1px 3px rgb(0 0 0 / 0.45);
+        --p-specular:color-mix(in srgb,var(--p-ink) 7.5%,transparent);
+        --p-elevation:0 2px 4px rgb(0 0 0 / 0.38),0 14px 34px -8px rgb(0 0 0 / 0.68),0 28px 56px -18px rgb(0 0 0 / 0.74);
+      }
+      :is(#codex-quota-popover,#codex-quota-trigger)[data-cq-custom-accent] {
+        --p-accent-tint:var(--color-accent,var(--color-text-accent));
+        --p-accent:var(--p-accent-tint,var(--p-ink));
+        --p-accent-ink:var(--color-text-accent,var(--p-green-text));
+        --p-accent-tint-bg:color-mix(in srgb,var(--p-accent-tint) 12%,transparent);
+        --p-accent-tint-rim:color-mix(in srgb,var(--p-accent-tint) 25%,transparent);
+        --p-accent-bg:var(--color-background-accent-soft-alpha,var(--p-accent-tint-bg,var(--p-green-bg)));
+        --p-accent-rim:var(--p-accent-tint-rim,var(--p-green-rim));
+      }
+      @supports (color:contrast-color(white)) {
+        :is(#codex-quota-popover,#codex-quota-trigger)[data-cq-custom-accent] {
+          --p-accent-fill:var(--color-background-accent-solid,var(--p-accent-tint));
+          --p-accent-fill-ink:contrast-color(var(--p-accent-fill));
+          --p-accent-solid:var(--p-accent-fill,var(--p-ink));
+          --p-accent-solid-ink:var(--p-accent-fill-ink,var(--p-bg));
+          --p-switch-thumb:#fff;
+        }
+      }
+      :is(#codex-quota-popover,#codex-quota-trigger)[data-cq-accent-solid] {
+        --p-accent-solid:var(--color-background-accent-solid);
+        --p-accent-solid-ink:var(--color-text-accent-solid);
+        --p-switch-thumb:#fff;
+      }
+      #codex-quota-popover {
+        --p-ease:cubic-bezier(0.22, 1, 0.36, 1);
+        --p-material:var(--p-bg);
+        border:1px solid var(--p-rim); border-radius:20px; background:var(--p-material); color:var(--p-ink);
+        box-shadow:inset 0 1px 0 var(--p-specular), var(--p-elevation);
+        backdrop-filter:none;
+        font-size:12px; line-height:1.4; -webkit-font-smoothing:antialiased;
+      }
+      @media (prefers-reduced-transparency:no-preference) and (prefers-contrast:no-preference) and (forced-colors:none) {
+        @supports (backdrop-filter:blur(8px)) {
+          #codex-quota-popover[data-cq-blur] {
+            --p-material:color-mix(in srgb,var(--p-bg) 97%,transparent);
+            backdrop-filter:blur(8px);
+          }
+          #codex-quota-popover[data-cq-blur] select::picker(select) { backdrop-filter:blur(8px); }
+        }
+      }
+      #cq-conversation-total { border-color:var(--p-rim); box-shadow:var(--p-shadow); }
+      :is(#cq-local-usage,#cq-settings) { padding:0; font-family:var(--cq-ui-font); font-size:12px; line-height:1.4; }
       :is(#cq-local-usage,#cq-settings) header {
         box-sizing:border-box; min-height:39px; height:39px; align-items:center; gap:2px; padding:13px 12px 0 16px;
       }
@@ -3617,7 +3854,7 @@
       #cq-local-usage header .cq-settings-button { margin-inline-start:0; }
       #cq-local-usage header :is(.cq-local-refresh,.cq-settings-button) svg, #cq-settings header button svg { width:14px; height:14px; }
       #codex-quota-popover .cq-settings-button[data-cq-update]::after {
-        top:5px; right:5px; width:4.5px; height:4.5px; background:var(--p-ink);
+        top:5px; right:5px; width:4.5px; height:4.5px; background:var(--p-accent);
         outline:0; box-shadow:0 0 0 1.5px var(--p-bg);
       }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) {
@@ -3668,8 +3905,8 @@
       #cq-local-usage .cq-local-cost::before { content:none; }
       #cq-local-usage .cq-account-sampling > summary {
         position:absolute; inset:18px 16px auto auto; display:inline-flex; align-items:center; min-height:0;
-        padding:1.5px 6.5px; border:1px solid var(--p-green-rim); border-radius:999px; background:var(--p-green-bg);
-        color:var(--p-green-text); font-size:10px; font-weight:550; line-height:14px; white-space:nowrap;
+        padding:1.5px 6.5px; border:1px solid var(--p-accent-rim); border-radius:999px; background:var(--p-accent-bg);
+        color:var(--p-accent-ink); font-size:10px; font-weight:550; line-height:14px; white-space:nowrap;
       }
       #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:inherit; font:inherit; }
       #cq-local-usage .cq-account-sampling > .cq-local-detail-body { padding:8px 0 0; }
@@ -3820,7 +4057,7 @@
       #cq-settings .cq-network-card { margin-top:6px; }
       #cq-settings .cq-switch, #cq-settings .cq-sync .cq-switch { width:30px; height:17px; }
       #cq-settings .cq-switch-track { background:var(--p-bar); transition:background 160ms ease; }
-      #cq-settings .cq-switch-track::after { width:13px; height:13px; box-shadow:0 1px 2px rgb(0 0 0 / 0.22); transition:transform 160ms var(--p-ease); }
+      #cq-settings .cq-switch-track::after { width:13px; height:13px; box-shadow:0 0 0 .5px rgb(0 0 0 / 0.18),0 1px 2px rgb(0 0 0 / 0.22); transition:transform 160ms var(--p-ease); }
       #cq-settings :is(.cq-switch,.cq-sync .cq-switch) input:checked + .cq-switch-track::after { transform:translateX(13px); }
       #cq-settings .cq-release { border-radius:12px; background:var(--p-surface); }
       #cq-settings .cq-release-row { position:relative; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:10px 12px; }
@@ -3829,7 +4066,7 @@
       #cq-settings .cq-release-link > span:last-child { font-size:10px; color:var(--p-ink-2); overflow-wrap:anywhere; }
       #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) {
         display:flex; align-items:center; gap:4px; flex:none; min-height:24px; padding:4.5px 10px; border-radius:999px;
-        background:var(--p-ink); color:var(--p-bg); font-size:10.5px; font-weight:550; white-space:nowrap;
+        background:var(--p-accent-solid); color:var(--p-accent-solid-ink); font-size:10.5px; font-weight:550; white-space:nowrap;
       }
       #cq-settings .cq-release-row button[hidden] { display:none; }
       #cq-settings .cq-release-row .cq-check-release[data-cq-secondary] {
@@ -3868,32 +4105,50 @@
           transition:none !important; animation:none !important;
         }
       }
+      @media (prefers-contrast:more) {
+        :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger) {
+          --p-ink-2:var(--p-ink); --p-ink-3:var(--p-ink); --p-line:var(--p-ink); --p-rim:var(--p-ink);
+        }
+      }
       @media (forced-colors:active) {
-        #codex-quota-popover, #codex-quota-popover[data-cq-dark] {
+        :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger),
+        :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger):is([data-cq-dark],[data-cq-custom-accent],[data-cq-accent-solid]) {
           --p-bg:Canvas; --p-ink:CanvasText; --p-ink-2:CanvasText; --p-ink-3:GrayText; --p-rim:ButtonBorder;
           --p-line:ButtonBorder; --p-surface:Canvas; --p-surface-hover:ButtonFace; --p-track:Canvas;
           --p-thumb:Highlight; --p-thumb-shadow:none; --p-bar:GrayText; --p-bar-hover:CanvasText; --p-bar-active:Highlight;
           --p-green-text:CanvasText; --p-green-bg:Canvas; --p-green-rim:ButtonBorder;
+          --p-accent:Highlight; --p-accent-ink:CanvasText; --p-accent-bg:Canvas; --p-accent-rim:ButtonBorder;
+          --p-accent-solid:Highlight; --p-accent-solid-ink:HighlightText;
+          --cq-warning:CanvasText; --cq-warning-bg:Canvas; --cq-warning-border:ButtonBorder;
+          --cq-danger:CanvasText; --cq-danger-bg:Canvas;
           --p-mix-in:CanvasText; --p-mix-cache:Highlight; --p-mix-out:GrayText;
           box-shadow:none;
         }
         #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker,.cq-local-day-bar,.cq-local-composition-track i),
         #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { forced-color-adjust:none; }
+        #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker),
+        #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { background:Highlight; }
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
         #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; }
         #cq-local-usage .inset-group, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
         #cq-local-usage :is(.cq-local-model-track,.cq-group-track) i { background:Highlight; opacity:1; }
         #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) { forced-color-adjust:none; background:Highlight; color:HighlightText; }
+        #cq-settings .cq-sync .cq-sync-primary { forced-color-adjust:none; }
         #cq-settings .cq-release-row button:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; }
         #cq-settings .cq-switch-track { background:Canvas; }
         #cq-settings .cq-switch-track::after { background:ButtonText; }
         #cq-settings .cq-switch input:checked + .cq-switch-track { background:Highlight; }
-        #cq-settings .cq-switch input:checked + .cq-switch-track::after { background:HighlightText; }
+        #cq-settings .cq-switch input:checked + .cq-switch-track::after { background:HighlightText; box-shadow:none; }
+        #codex-quota-trigger .cq-trigger-update { forced-color-adjust:none; }
         #codex-quota-popover .cq-settings-button[data-cq-update]::after { background:Highlight; outline:1px solid Canvas; }
         #cq-local-usage .cq-interval-controls input[type=text]:focus-visible { outline:2px solid Highlight; outline-offset:-2px; box-shadow:none; }
       }
     `;
-    if (style.textContent !== css) style.textContent = css;
+  const ensureStyle = () => {
+    const style = document.getElementById(styleId) || document.createElement("style");
+    if (style.isConnected && style.dataset.cqBuild === __codexQuotaBuild.hash) return;
+    style.textContent = styleCss;
+    style.dataset.cqBuild = __codexQuotaBuild.hash;
     if (!style.isConnected) { style.id = styleId; document.head.append(style); }
   };
 
@@ -4098,18 +4353,25 @@
       globalThis.__codexQuotaOfficialRetryReason = data?.retryReason || (data?.errorCode === "RATE_LIMITED" ? "server" : null);
     }
     syncQuotaRetry();
-    if (awaitingSession && !globalThis.__codexQuotaAwaitingFreshSession) installLayout();
+    if (awaitingSession && !globalThis.__codexQuotaAwaitingFreshSession) {
+      sparkbarResetScope = null;
+      installLayout();
+    }
+    if (!localOnly && previousTurnPlan !== globalThis.__codexQuotaOfficialPayload?.planName) warmSparkbar();
     scheduleAutoRefresh();
   };
 
   // These anchors are from the installed host shell, not the offline prototype.
-  const columnSelector = ".sidebar-navigation";
   const railSelector = 'nav[data-app-navigation-rail="true"]';
+  const sidebarRootSelector = '[data-sidebar-navigation-root="true"]';
+  const footerSelector = '.relative.z-20.shrink-0';
+  const footerControlsSelector = '.h-toolbar > .flex.items-center[class~="empty:hidden"]';
   let anchors = null;
   const localPopoverMinWidth = 280;
   let profileMenuWidth = localPopoverMinWidth;
   let quotaShell = null;
   const clipsOverflow = value => /^(hidden|clip|scroll|auto)$/.test(value);
+  const clipsPaint = style => /\b(?:paint|content|strict)\b/.test(style.contain);
   const visibleRect = (node) => {
     if (!(node instanceof Element) || !node.isConnected || !node.getClientRects().length) return null;
     const rect = node.getBoundingClientRect();
@@ -4120,15 +4382,16 @@
       const style = getComputedStyle(parent);
       if (parent.hidden || parent.inert || style.display === "none" || style.visibility !== "visible" || Number(style.opacity) === 0) return null;
       // The host can collapse by clipping a still full-width sidebar.
-      if (parent !== node && style.display !== "contents" && (clipsOverflow(style.overflowX) || clipsOverflow(style.overflowY))) {
+      const paintClipped = clipsPaint(style);
+      if (parent !== node && style.display !== "contents" && (paintClipped || clipsOverflow(style.overflowX) || clipsOverflow(style.overflowY))) {
         const box = parent.getBoundingClientRect();
         const scaleX = parent.offsetWidth ? box.width / parent.offsetWidth : 1;
         const scaleY = parent.offsetHeight ? box.height / parent.offsetHeight : 1;
-        if (clipsOverflow(style.overflowX)) {
+        if (paintClipped || clipsOverflow(style.overflowX)) {
           const edge = box.left + parent.clientLeft * scaleX;
           left = Math.max(left, edge); right = Math.min(right, edge + parent.clientWidth * scaleX);
         }
-        if (clipsOverflow(style.overflowY)) {
+        if (paintClipped || clipsOverflow(style.overflowY)) {
           const edge = box.top + parent.clientTop * scaleY;
           top = Math.max(top, edge); bottom = Math.min(bottom, edge + parent.clientHeight * scaleY);
         }
@@ -4138,7 +4401,25 @@
     return right - left >= 1 && bottom - top >= 1 ? {left, right, top, bottom, width: right - left, height: bottom - top} : null;
   };
   const visible = node => Boolean(visibleRect(node));
+  const findUnifiedSidebarAnchors = () => {
+    for (const host of document.querySelectorAll(sidebarRootSelector)) {
+      if (host.closest('[data-app-shell-sidebar-open="false"]') || !visible(host)) continue;
+      for (const footer of host.querySelectorAll(footerSelector)) {
+        const stack = footer.querySelector(footerControlsSelector);
+        if (!stack || !visible(stack.parentElement)) continue;
+        const profile = stack.previousElementSibling?.querySelector('.sidebar-item button');
+        const official = [...stack.querySelectorAll('button[aria-haspopup="menu"]')].find(button => visible(button) &&
+          (button.matches('[data-color="secondary"][data-variant="ghost"][data-pill][data-size="xl"][data-uniform]') ||
+            button.querySelector('svg path[pathLength="100"]')));
+        if (!official && !visible(profile)) continue;
+        return {placement: "footer", host, footer, stack, profile, official};
+      }
+    }
+    return null;
+  };
   const findAnchors = () => {
+    const footer = findUnifiedSidebarAnchors();
+    if (footer) return footer;
     const rail = [...document.querySelectorAll(railSelector)].find(visible);
     if (!rail) return null;
     const stack = rail.querySelector(':scope > div.relative.shrink-0.w-9 > div.flex.items-center.flex-col');
@@ -4158,13 +4439,14 @@
         profileMenuWidth = menu.offsetWidth;
       }
     }
-    return {rail, avatar, stack, profile, official, column: null};
+    return {placement: "rail", host: rail, avatar, stack, profile, official};
   };
   const positionPopover = () => {
     const popup = quotaShell?.popup, trigger = quotaShell?.trigger;
     if (paneMotion || localLayout || !popup?.matches(":popover-open") || !visible(trigger)) { syncInlineAlert(); return; }
     const rect = trigger.getBoundingClientRect();
-    popup.style.width = Math.max(localPopoverMinWidth,profileMenuWidth) + "px";
+    const footer = anchors?.placement === "footer";
+    popup.style.width = (footer ? localPopoverMinWidth : Math.max(localPopoverMinWidth, profileMenuWidth)) + "px";
     popup.style.maxWidth = "none";
     const cssWidth = parseFloat(getComputedStyle(popup).width);
     // Client rectangles include CSS zoom; fixed-position styles use unscaled CSS units.
@@ -4172,12 +4454,15 @@
     const anchorScale = trigger.offsetWidth && rect.width/trigger.offsetWidth || scale;
     popup.style.maxWidth = Math.max(0,(innerWidth - 24)/scale) + "px";
     const width = popup.getBoundingClientRect().width;
-    const bottom = Math.min(innerHeight - 12,rect.bottom);
-    popup.style.maxHeight = Math.max(0,(innerHeight - 24)/scale) + "px";
-    popup.style.setProperty('--cq-available-height',Math.max(0,(innerHeight - 24)/scale)+"px");
-    const preferred = rect.right + 4 * anchorScale;
-    popup.style.left = Math.max(12,Math.min(innerWidth - width - 12,preferred))/scale + "px";
-    popup.style.top = Math.max(12,bottom - popup.getBoundingClientRect().height)/scale + "px";
+    const bottom = footer ? rect.top - 8 * Math.max(anchorScale, scale) : Math.min(innerHeight - 12,rect.bottom);
+    const availableHeight = Math.max(0, (footer ? bottom - 12 : innerHeight - 24) / scale);
+    popup.style.maxHeight = availableHeight + "px";
+    popup.style.setProperty("--cq-available-height", availableHeight + "px");
+    const preferredLeft = footer
+      ? Math.max(anchors.host.getBoundingClientRect().left + 10 * anchorScale, rect.right + 8 * anchorScale - width)
+      : rect.right + 4 * anchorScale;
+    popup.style.left = Math.max(12, Math.min(innerWidth - width - 12, preferredLeft)) / scale + "px";
+    popup.style.top = Math.max(12, bottom - popup.getBoundingClientRect().height) / scale + "px";
     popup.style.setProperty("--cq-control-right","8px");
     syncReleaseUI(); syncInlineAlert();
   };
@@ -4248,7 +4533,8 @@
     if(reducedMotion.matches || document.visibilityState!=="visible" || !visible(trigger)) {finishSharedPopover();return;}
     if(!sharedPopover) {
       positionPopover();
-      sharedPopover={initial:open?0:1,framesAt:value=>[[popup,{opacity:Math.max(0,Math.min(1,value)),transform:`translateX(${-4*(1-value)}px)`}]]};
+      const isFooter = anchors?.placement === "footer";
+      sharedPopover={initial:open?0:1,framesAt:value=>[[popup,{opacity:Math.max(0,Math.min(1,value)),transform:isFooter?`translateY(${6*(1-value)}px)`:`translateX(${-4*(1-value)}px)`}]]};
     }
     popup.setAttribute("data-cq-rail-motion","");
     const state=sharedPopover;
@@ -4291,7 +4577,8 @@
     } else if (localLayout) {
       const box=popup.getBoundingClientRect(), clip=verticalClip(popup), cssWidth=parseFloat(getComputedStyle(popup).width);
       const scale=cssWidth && box.width/cssWidth || 1;
-      presentationTop=box.top+clip.top*scale;
+      const sharedY = sharedPopover ? new DOMMatrixReadOnly(getComputedStyle(popup).transform).m42 : 0;
+      presentationTop=box.top+(clip.top-sharedY)*scale;
       presentation.height=box.height/scale-clip.top-clip.bottom;
     }
     finishLocalLayout();
@@ -4323,15 +4610,16 @@
       };
       if(presentationTop!==undefined)presentation.top=(presentationTop-box.top)/scale;
       paneMotion = {host, panel, box, scale, radius: css.borderTopLeftRadius, endpoint, current: {...endpoint(Boolean(initial)), ...presentation}, initial: 0,
-        settings, open, column: anchors?.column};
+        settings, open};
       popup.setAttribute("data-cq-pane", "");
     }
     const state = paneMotion;
     const elapsed = Number(state.animations?.[0]?.currentTime || 0);
     const from = state.frameAt ? state.frameAt(state.generator.next(elapsed).value) : state.current;
     const rail = trigger.hasAttribute("data-cq-collapsed");
+    const isFooter = anchors?.placement === "footer";
     const to = open ? state.endpoint(settings) : rail
-      ? {...from, opacity: 0, x: Math.max((12-state.box.left)/state.scale,-6)}
+      ? isFooter ? {...from, opacity: 0, y: 6} : {...from, opacity: 0, x: Math.max((12-state.box.left)/state.scale,-6)}
       : {...from, height: trigger.getBoundingClientRect().height/state.scale, quota: 0, settings: 0, arrow: 0};
     // Carry the visible edge's velocity when retargeting, including mid-pane close/reopen.
     const distance = to.height - from.height;
@@ -4356,26 +4644,87 @@
       if (active) node.removeAttribute("aria-hidden"); else node.setAttribute("aria-hidden", "true");
     }
     trigger.toggleAttribute("data-cq-replaced", !trigger.hasAttribute("data-cq-collapsed"));
-    trigger.tabIndex = open ? -1 : 0;
+    trigger.tabIndex = open && !rail ? -1 : 0;
     if (reducedMotion.matches || document.visibilityState !== "visible" || !visible(trigger)) { finishPaneMotion(); return; }
     playSpring(state, 1, () => { if (paneMotion === state) finishPaneMotion(); });
   };
-  const syncSurface = () => {
-    const railStyle = getComputedStyle(anchors.rail);
-    const dark = railStyle.colorScheme === "dark" || document.documentElement.classList.contains("dark") ||
-      (railStyle.colorScheme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
-    for (const node of [document.getElementById("codex-quota-trigger"), document.getElementById("codex-quota-popover"), document.getElementById("cq-local-usage"), document.getElementById("cq-conversation-total")].filter(Boolean)) {
-      node.toggleAttribute("data-cq-dark", dark);
-      node.style.colorScheme = dark ? "dark" : "light";
-      // Scoped theme variables may live on the shell rather than :root.
-      for (const name of ["--spacing", "--color-surface-elevated-secondary", "--color-token-main-surface-primary", "--color-text", "--color-token-text-primary", "--color-text-secondary", "--color-token-text-secondary", "--color-text-tertiary", "--color-text-warning-surface", "--color-border", "--color-border-strong", "--color-background-primary-ghost-hover", "--radius-sm", "--radius-2xl", "--shadow-dropdown-overlay", "--default-font-family"]) {
-        const value = railStyle.getPropertyValue(name);
-        if (value) node.style.setProperty(name, value);
-        else node.style.removeProperty(name);
-      }
-      const navigationButton = anchors.rail.querySelector('button[aria-current], button:not(#codex-quota-trigger)');
-      if (navigationButton) node.style.setProperty("--cq-rail-radius", getComputedStyle(navigationButton).borderRadius);
+  const themeAttributes = ["class", "style", "data-theme", "data-color-theme", "data-appearance-preset", "data-accent-source"];
+  const themeTokens = [
+    "--font-ui-family", "--font-code-family", "--default-font-family",
+    "--app-color-background-elevated-primary-opaque", "--color-surface-elevated-secondary",
+    "--color-surface-card", "--color-token-main-surface-primary",
+    "--color-background-segmented-form-selected",
+    "--color-background-primary-ghost-hover", "--color-background-secondary-ghost-hover",
+    "--color-text", "--color-token-text-primary", "--color-text-secondary", "--color-token-text-secondary",
+    "--color-text-tertiary", "--color-border", "--color-border-strong", "--color-border-overlay", "--shadow-dropdown-overlay",
+    "--color-accent", "--color-text-accent", "--color-background-accent-solid", "--color-text-accent-solid", "--color-background-accent-soft-alpha",
+    "--color-text-success-surface", "--color-background-success-surface", "--color-border-success-outline",
+    "--color-text-warning-surface", "--color-background-warning-surface", "--color-text-danger-surface", "--color-background-danger-surface",
+    "--spacing", "--radius-sm", "--radius-2xl", "--radius-full",
+  ];
+  const readHostTheme = host => {
+    const root = document.documentElement;
+    const rootStyle = getComputedStyle(root);
+    const hostStyle = host ? getComputedStyle(host) : rootStyle;
+    const dark = hostStyle.colorScheme === "dark" || root.classList.contains("dark") ||
+      root.dataset.theme === "dark" || root.dataset.colorTheme === "dark" ||
+      (hostStyle.colorScheme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches);
+    const tokens = Object.fromEntries(themeTokens.map(name => [
+      name, hostStyle.getPropertyValue(name).trim() || rootStyle.getPropertyValue(name).trim(),
+    ]));
+    const solidAccent = Boolean(tokens["--color-background-accent-solid"] && tokens["--color-text-accent-solid"]);
+    const accent = solidAccent || root.dataset.accentSource === "custom" || Boolean(tokens["--color-text-accent"] || tokens["--color-accent"]);
+    return {dark, accent, solidAccent, tokens};
+  };
+  let hostThemeCache, anchorTheme;
+  const invalidateHostTheme = () => { hostThemeCache = null; };
+  const getHostTheme = () => {
+    const host = anchors?.host;
+    if (!hostThemeCache || hostThemeCache.host !== host) hostThemeCache = {host, theme: readHostTheme(host)};
+    return hostThemeCache.theme;
+  };
+  const applyHostTheme = (node, theme) => {
+    const previous = node.cqHostTheme;
+    if (previous === theme) return;
+    node.cqHostTheme = theme;
+    const {dark, accent, solidAccent, tokens} = theme;
+    node.toggleAttribute("data-cq-dark", dark);
+    node.toggleAttribute("data-cq-custom-accent", accent);
+    node.toggleAttribute("data-cq-accent-solid", solidAccent);
+    const scheme = dark ? "dark" : "light";
+    if (node.style.colorScheme !== scheme) node.style.colorScheme = scheme;
+    // Clear scoped tokens when the shell or active preset stops providing them.
+    for (const [name, value] of Object.entries(tokens)) {
+      if ((previous?.tokens[name] || "") === value) continue;
+      if (value) node.style.setProperty(name, value);
+      else node.style.removeProperty(name);
     }
+  };
+  const syncSurface = () => {
+    const theme = getHostTheme();
+    for (const id of ["codex-quota-trigger", "codex-quota-popover", "cq-local-usage", "cq-conversation-trigger", "cq-conversation-total", "cq-refresh-message"]) {
+      const node = document.getElementById(id);
+      if (node) applyHostTheme(node, theme);
+    }
+    quotaShell.popup.toggleAttribute("data-cq-blur", preferences.transparency === "blur");
+    if (!anchors) return;
+    const trigger = quotaShell.trigger;
+    const footer = anchors.placement === "footer";
+    const button = footer ? anchors.official : anchors.host.querySelector('button[aria-current], button:not(#codex-quota-trigger)');
+    if (anchorTheme?.theme === theme && anchorTheme.button === button) return;
+    anchorTheme = {theme, button};
+    if (footer) {
+      const officialStyle = button && getComputedStyle(button);
+      for (const [name, token] of [
+        ["--cq-footer-ink", "--button-text-color"],
+        ["--cq-footer-hover-ink", "--button-text-color-hover"],
+        ["--cq-footer-hover", "--button-background-color"],
+      ]) {
+        const value = officialStyle?.getPropertyValue(token);
+        if (value) trigger.style.setProperty(name, value);
+        else trigger.style.removeProperty(name);
+      }
+    } else if (button) trigger.style.setProperty("--cq-rail-radius", getComputedStyle(button).borderRadius);
   };
   const ensureShell = () => {
     if (quotaShell) {
@@ -4388,7 +4737,8 @@
     trigger.type = "button";
     trigger.dataset.cqKind = "local";
     trigger.setAttribute("data-cq-collapsed", "");
-    trigger.cqBaseLabel = trigger.cqBaseTitle = words("本机用量", "Local usage");
+    trigger.cqBaseLabel = words("本机用量", "Local usage");
+    trigger.cqBaseTitle = typeof HTMLElement.prototype.showPopover === "function" ? "" : trigger.cqBaseLabel;
     trigger.title = trigger.cqBaseTitle; trigger.setAttribute("aria-label",trigger.cqBaseLabel);
     trigger.setAttribute("aria-controls", "codex-quota-popover");
     trigger.setAttribute("aria-expanded", "false");
@@ -4400,6 +4750,11 @@
     const gauge = createElement([
       ["path", {d: "M3.25 16h13.5M5.5 12.5V7.5M10 12.5V3.5M14.5 12.5v-3.5"}],
     ], {class: "cq-trigger-icon", viewBox: "0 0 20 20", width: "20", height: "20", "stroke-width": "1.33", "aria-hidden": "true", focusable: "false"});
+    const fallback = gauge.firstChild;
+    const bars = createElement([["g", {}, [
+      ["path", {class: "cq-spark-base", d: "M2.6 16.4h14.8", "stroke-width": "1.25", "stroke-linecap": "round"}],
+      ...[2.9, 6, 9.1, 12.2, 15.3].map(x => ["rect", {class: "cq-spark-bar", x, y: 12.55, height: 1.85, width: 1.85, rx: .925}]),
+    ]]], {}).firstChild;
     trigger.append(gauge, badge, Object.assign(document.createElement("span"), {className: "cq-trigger-copy"}));
     const graphics = document.createElement("span");
     graphics.className = "cq-trigger-graphics";
@@ -4428,8 +4783,28 @@
     announcement.setAttribute("aria-atomic", "true");
     document.body.append(announcement);
     const updateAlertInteraction = () => { syncRailAlertHint(trigger); updateInlineTimer(); };
-    for (const event of ["pointerenter", "pointerleave", "focusin"]) trigger.addEventListener(event, updateAlertInteraction);
-    trigger.addEventListener("focusout", () => queueMicrotask(updateAlertInteraction));
+    const refreshSparkbarOnHint = () => {
+      const today = sparkbarDays().at(-1);
+      if (sparkbar.requestedAt !== null && sparkbar.requestedDay !== today && !sparkbar.days.has(today)) warmSparkbar();
+      else renderSparkbar();
+      showSparkbarSummary(trigger);
+    };
+    trigger.addEventListener("pointerenter", event => {
+      updateAlertInteraction();
+      if (event.pointerType !== "touch") refreshSparkbarOnHint();
+    });
+    trigger.addEventListener("focusin", () => {
+      updateAlertInteraction();
+      if (!trigger.matches(":focus-visible")) return;
+      // Closing a native popover can restore focus before its toggle has completed.
+      summaryFocusFrame = requestAnimationFrame(() => {
+        if (!disposed && trigger.matches(":focus-visible")) refreshSparkbarOnHint();
+      });
+    });
+    for (const event of ["pointerleave", "focusout"]) trigger.addEventListener(event, () => {
+      hideRefreshMessage(trigger);
+      queueMicrotask(updateAlertInteraction);
+    });
     trigger.addEventListener("keydown", event => { if (event.key === "Escape") hideRefreshMessage(trigger); });
     const popup = document.createElement("div");
     popup.id = "codex-quota-popover";
@@ -4487,6 +4862,7 @@
     popup.addEventListener("beforetoggle", event => {
       const open = event.newState === "open";
       if (open) {
+        sparkbarRequestId = null;
         if (inlineAlert && !sharedPopover && !paneMotion) inlineAlert.opening = captureInlineAlert();
         suspendInlineAlert();
       }
@@ -4527,6 +4903,7 @@
         popup.removeAttribute("data-cq-opening");
         animatePopover(false);
         hideRefreshMessage();
+        if (sparkbar.requestedPlan !== undefined && sparkbar.requestedPlan !== sparkbarPlanKey()) warmSparkbar();
         popup.querySelectorAll(".cq-local-refresh > svg,.cq-range-spinner").forEach(stopMotion);
         if (escapeClose) trigger.focus({preventScroll: true});
         escapeClose = false;
@@ -4539,22 +4916,36 @@
       positionPopover();
     });
     document.body.append(trigger,popup);
-    quotaShell = {trigger,popup,collapse};
+    quotaShell = {trigger,popup,collapse,gauge,fallback,bars};
     syncReleaseUI();
     return trigger;
   };
   const mountShell = () => {
+    if (!globalThis.__codexQuotaAwaitingFreshSession) sparkbarResetScope = null;
     const trigger=ensureShell(); anchors=findAnchors();
     const {popup}=quotaShell; trigger.hidden=!anchors;
-    if(!anchors) {if(popup.matches(":popover-open"))popup.hidePopover();syncInlineAlert();return false;}
-    const {official,stack,profile}=anchors, parent=official?.parentElement || stack;
-    const next=official || parent.firstElementChild;
-    if(trigger.parentElement!==parent || (official && trigger.nextElementSibling!==official)) parent.insertBefore(trigger,next);
-    const button=official || profile, box=button.getBoundingClientRect();
-    const scale=button.offsetWidth ? box.width/button.offsetWidth : 1;
-    trigger.style.width=box.width/scale+"px"; trigger.style.height=box.height/scale+"px";
+    if (!anchors) {
+      syncSurface();
+      hideRefreshMessage(trigger);
+      trigger.removeAttribute("data-cq-placement");
+      if (popup.matches(":popover-open")) popup.hidePopover();
+      syncInlineAlert();
+      return false;
+    }
+    const {placement, official, stack, profile} = anchors;
+    const parent = official?.parentElement || stack;
+    if (trigger.parentElement !== parent || (official && trigger.nextElementSibling !== official)) {
+      parent.insertBefore(trigger, official || parent.firstElementChild);
+    }
+    trigger.dataset.cqPlacement = placement;
+    const button = official || (placement === "rail" ? profile : null);
+    trigger.style.width = (button?.offsetWidth || 36) + "px";
+    trigger.style.height = (button?.offsetHeight || 36) + "px";
     trigger.style.marginBottom="0";
-    syncSurface();positionPopover();return true;
+    syncSurface();positionPopover();
+    renderSparkbar();
+    if (sparkbar.requestedAt === null) warmSparkbar();
+    return true;
   };
   const renderLayout = () => {
     ensureStyle();mountShell();
@@ -4569,7 +4960,11 @@
   globalThis.__codexQuotaResetSession = () => {
     resetTurnUsage();
     alertGeneration++;
-    clearTimeout(localUsageTimer); localUsageRequestId = null;
+    clearTimeout(localUsageTimer); localUsageTimer = localUsageRequestId = null;
+    sparkbarResetScope = globalThis.__codexQuotaSessionScope;
+    sparkbar = null;
+    sparkbarRequestId = null;
+    renderSparkbar();
     document.getElementById("cq-local-usage")?.remove();
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaNetworkDiagnosis;
@@ -4596,8 +4991,9 @@
   };
   globalThis.__codexQuotaSettingsCleanup?.();
   const refreshUsageTimeZone = () => {
+    renderSparkbar();
     const panel = document.getElementById("cq-local-usage");
-    if (!panel) return;
+    if (!panel) { warmSparkbar(); return; }
     const result = panel.querySelector(".cq-local-result");
     stopLocalMotions(result);
     delete result.dataset.loaded;
@@ -4611,6 +5007,7 @@
   };
   const settingsChanged = (event) => {
     if (event.key === settingsKey || event.key === null) {
+      invalidateHostTheme();
       const priorZone = preferences.timeZone;
       preferences = readSettings();
       if (priorZone !== preferences.timeZone) refreshUsageTimeZone();
@@ -4639,8 +5036,8 @@
     globalThis.__codexQuotaThemeCleanup?.();
     let scheduled = false;
     const observed = new Map();
-    const owned = '#codex-quota-footer, #codex-quota-trigger, #codex-quota-popover, #cq-refresh-message, #cq-inline-announcement';
-    const hostSelector = railSelector;
+    const owned = '#codex-quota-footer, #codex-quota-trigger, #codex-quota-popover, #cq-refresh-message, #cq-inline-announcement, #cq-conversation-trigger, #cq-conversation-total, .cq-turn-usage';
+    const hostSelector = `${railSelector}, ${sidebarRootSelector}`;
     const schedule = () => {
       if (scheduled || disposed) return;
       scheduled = true;
@@ -4652,12 +5049,10 @@
       });
     };
     const observeAnchors = () => {
-      const current = new Set(anchors ? [anchors.rail, anchors.stack, anchors.avatar, anchors.official, anchors.official?.parentElement].filter(Boolean) : []);
-      for (const anchor of [anchors?.rail]) {
-        for (let node = anchor?.parentElement; node; node = node.parentElement) {
-          const style = getComputedStyle(node);
-          if (style.display !== "contents" && (clipsOverflow(style.overflowX) || clipsOverflow(style.overflowY))) current.add(node);
-        }
+      const current = new Set([anchors?.host, anchors?.footer, anchors?.stack, anchors?.profile, anchors?.avatar, anchors?.official].filter(Boolean));
+      for (let node = anchors?.host.parentElement; node; node = node.parentElement) {
+        const style = getComputedStyle(node);
+        if (style.display !== "contents" && (clipsPaint(style) || clipsOverflow(style.overflowX) || clipsOverflow(style.overflowY))) current.add(node);
       }
       for (const node of observed.keys()) if (!current.has(node)) { resize.unobserve(node); observed.delete(node); }
       for (const node of current) {
@@ -4667,29 +5062,49 @@
       }
     };
     const observer = new MutationObserver(records => {
-      if (records.some(record => {
+      for (const record of records) {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
-        if (!target || target.id === styleId || target.closest(owned)) return false;
+        if (!target || target.id === styleId || target.closest(owned)) continue;
         // Host extensions can rewrite the same class or stylesheet repeatedly.
         // React only to actual changes; otherwise our render wakes their observers again.
-        if (record.type === "attributes" && record.oldValue === target.getAttribute(record.attributeName)) return false;
-        if (record.type === "characterData" && record.oldValue === record.target.nodeValue) return false;
+        if (record.type === "attributes" && record.oldValue === target.getAttribute(record.attributeName)) continue;
+        if (record.type === "characterData" && record.oldValue === record.target.nodeValue) continue;
         if (record.type === "childList" && record.addedNodes.length === 1 && record.removedNodes.length === 1 &&
             record.addedNodes[0].nodeType === Node.TEXT_NODE && record.removedNodes[0].nodeType === Node.TEXT_NODE &&
-            record.addedNodes[0].nodeValue === record.removedNodes[0].nodeValue) return false;
-        if (target.closest("head")) return target.matches("style, link") || [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && node.matches("style, link"));
-        if (record.type === "attributes") {
-          if (record.attributeName === "value") return target.matches("progress[max='100']");
-          return target.matches(`${hostSelector}, html, body`) || Boolean(anchors && (anchors.stack.contains(target) || [anchors.rail, anchors.avatar, anchors.stack].some(node => node && target.contains(node))));
+            record.addedNodes[0].nodeValue === record.removedNodes[0].nodeValue) continue;
+        if (target.closest("head")) {
+          if (target.matches("style, link") || [...record.addedNodes, ...record.removedNodes].some(node =>
+            node instanceof Element && node.id !== styleId && node.matches("style, link"))) {
+            invalidateHostTheme();
+            schedule();
+          }
+          continue;
         }
-        const changed = [...record.addedNodes, ...record.removedNodes].filter(node => !(node instanceof Element && node.matches(owned)));
-        if (!changed.length) return false;
-        if (target.closest(railSelector) || target.closest("[role='status'].rounded-2xl")) return true;
-        return changed.some(node => node instanceof Element && (node.matches(hostSelector) || node.querySelector(hostSelector)));
-      })) schedule();
+        if (record.type === "attributes") {
+          if (record.attributeName === "value") {
+            if (target.matches("progress[max='100']")) schedule();
+            continue;
+          }
+          const root = target === document.documentElement || target === document.body;
+          if (themeAttributes.includes(record.attributeName)) {
+            if (root || target === anchors?.host) invalidateHostTheme();
+            if (target === anchorTheme?.button) anchorTheme = null;
+          }
+          if (root || record.attributeName === "data-app-shell-sidebar-open" ||
+              (anchors ? target.contains(anchors.host) || observed.has(target) || anchors.placement === "rail" && anchors.stack.contains(target)
+                : target.matches(hostSelector) || target.querySelector(hostSelector))) schedule();
+          continue;
+        }
+        const changed = [...record.addedNodes, ...record.removedNodes].filter(node => node instanceof Element && !node.matches(owned));
+        if (!changed.length) continue;
+        if (target.closest(railSelector) || target.closest("[role='status'].rounded-2xl") ||
+            anchors?.footer?.contains(target) && !anchors.official?.contains(target)) { schedule(); continue; }
+        const selector = target.closest(sidebarRootSelector) ? footerSelector : hostSelector;
+        if (changed.some(node => node.matches(selector) || node.querySelector(selector))) schedule();
+      }
     });
     observer.observe(document.documentElement, {childList: true, subtree: true, attributes: true, attributeOldValue: true,
-      attributeFilter: ["value", "class", "style", "hidden", "inert", "data-theme", "data-color-theme", "data-state", "aria-haspopup", "aria-expanded", "aria-description"]});
+      attributeFilter: [...themeAttributes, "value", "hidden", "inert", "data-state", "data-app-shell-sidebar-open", "aria-haspopup", "aria-expanded", "aria-description"]});
     observer.observe(document.head, {childList: true, subtree: true, characterData: true, characterDataOldValue: true,
       attributes: true, attributeOldValue: true, attributeFilter: ["href", "media", "rel", "disabled"]});
     const onGeometryChange = () => { settlePopoverMotion(); schedule(); };
@@ -4703,16 +5118,17 @@
     });
     const popupResize = new ResizeObserver(positionPopover);
     const media = matchMedia("(prefers-color-scheme: dark)");
-    const onStylesheetLoad = event => { if (event.target instanceof HTMLLinkElement && event.target.relList.contains("stylesheet")) schedule(); };
+    const onThemeChange = () => { invalidateHostTheme(); schedule(); };
+    const onStylesheetLoad = event => { if (event.target instanceof HTMLLinkElement && event.target.relList.contains("stylesheet")) onThemeChange(); };
     window.addEventListener("resize", onGeometryChange);
     document.fonts?.ready.then(() => { if (!disposed) schedule(); });
-    media.addEventListener("change", schedule);
+    media.addEventListener("change", onThemeChange);
     document.addEventListener("load", onStylesheetLoad, true);
     globalThis.__codexQuotaGeometryCleanup = () => {
       resize.disconnect(); popupResize.disconnect(); window.removeEventListener("resize", onGeometryChange);
     };
     globalThis.__codexQuotaThemeCleanup = () => {
-      media.removeEventListener("change", schedule);
+      media.removeEventListener("change", onThemeChange);
       document.removeEventListener("load", onStylesheetLoad, true);
     };
     globalThis.__codexQuotaOfficialCardObserver = observer;
@@ -4736,7 +5152,8 @@
   const maxConversationAnchors = 50;
   const conversationName = words("本对话累计用量", "Conversation usage total");
   const conversationLabel = words("累计用量", "Total usage");
-  const turnSelector = `${turnKeySelector} .text-size-chat.text-secondary > button`;
+  const turnDisclosure = 'button[data-turn-disclosure-button]';
+  const turnSelector = `${turnKeySelector} :is(${turnDisclosure}, .text-size-chat.text-secondary > button)`;
   const turnDescription = localOnly ? words("本机记录，金额为 API 等值估算","Local records with estimated API equivalents") :
     words("按本机用量估算周额度","Weekly quota estimate based on local usage");
   const turnButtons = () => {
@@ -4793,8 +5210,14 @@
     if (!title) {
       conversationTrigger.remove();conversationOutput.remove();
     } else {
-      if (title.nextElementSibling!==conversationTrigger) title.after(conversationTrigger);
-      if (!conversationOutput.isConnected) document.body.append(conversationOutput);
+      if (title.nextElementSibling!==conversationTrigger) {
+        applyHostTheme(conversationTrigger, getHostTheme());
+        title.after(conversationTrigger);
+      }
+      if (!conversationOutput.isConnected) {
+        applyHostTheme(conversationOutput, getHostTheme());
+        document.body.append(conversationOutput);
+      }
       if (conversationOutput.matches(":popover-open") && !CSS.supports("top: anchor(bottom)")) {
         const rect=conversationTrigger.getBoundingClientRect();
         conversationOutput.style.top=`${rect.bottom}px`;
@@ -4856,6 +5279,8 @@
       const control = getComputedStyle(button);
       const native = text?.parentElement && text.parentElement !== button ? getComputedStyle(text.parentElement) : control;
       const styles = Object.fromEntries(turnStyleProperties.map(property=>[property,native[property]]));
+      styles.fontFamily = native.getPropertyValue("--font-ui-family").trim() ||
+        native.getPropertyValue("--default-font-family").trim() || styles.fontFamily;
       styles.verticalAlign = control.verticalAlign;
       return styles;
     });
@@ -4982,18 +5407,7 @@
     clearTimeout(turnRequestTimer);
     turnPending = null;
     delete globalThis.__codexQuotaTurnUsageQuery;
-    const reference = payload?.reference;
-    const entries = reference?.models && typeof reference.models === 'object' && !Array.isArray(reference.models) ? Object.entries(reference.models) : [];
-    const apiEntries = reference?.apiModels && typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels) ? Object.entries(reference.apiModels) : [];
-    const validReference = ['ok','stale','snapshot'].includes(reference?.status) &&
-      [null,'plus',...proReferencePlans].includes(reference.selectedPlan) &&
-      (reference.planName !== 'pro' || reference.selectedPlan === pending.plan && Boolean(pending.plan)) &&
-      (reference.selectedPlan !== 'pro200' || reference.referenceKind === 'legacy20x') &&
-      (reference.selectedPlan !== 'pro200-current' || reference.referenceKind === 'current') && entries.length <= 16 &&
-      entries.every(([name,value]) => /^gpt-[a-z0-9.-]{1,60}$/.test(name) && Number.isFinite(value) && value > 0 && value < 1e14) &&
-      (reference.apiModels == null || typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels)) &&
-      apiEntries.length <= 16 && apiEntries.every(([name,value]) => entries.some(([model]) => model === name) && Number.isFinite(value) && value > 0 && value < 1e9);
-    const baselines = new Map(validReference ? entries : []), apiBaselines = new Map(validReference ? apiEntries : []);
+    const [baselines, apiBaselines] = usageReferenceBaselines(payload?.reference, pending.plan) || [new Map(), new Map()];
     if (pending.conversation) {
       showConversationUsage(pending.conversation,payload?.conversation,baselines,apiBaselines);
       scheduleTurnScan();
@@ -5072,7 +5486,7 @@
         if (target.closest?.(turnSelector) || target.matches?.('.text-size-chat.text-secondary') && [...record.addedNodes,...record.removedNodes].some(node => !node.classList?.contains('cq-turn-usage')) ||
             [...record.addedNodes,...record.removedNodes].some(node => node.nodeType === 1 && (node.matches('[data-content-search-turn-key]') || node.querySelector('[data-content-search-turn-key]') ||
               node.matches(toolbarSelector) || node.querySelector(toolbarSelector) || target.closest?.(toolbarSelector) && (node.matches('.text-conversation-title') || node.querySelector('.text-conversation-title')) ||
-              target.closest?.('[data-content-search-turn-key]') && (node.matches('.text-size-chat.text-secondary') || node.querySelector('.text-size-chat.text-secondary'))))) {
+              target.closest?.(turnKeySelector) && (node.matches(`${turnDisclosure}, .text-size-chat.text-secondary`) || node.querySelector(`${turnDisclosure}, .text-size-chat.text-secondary`))))) {
           scheduleTurnScan();
           break;
         }
@@ -5080,8 +5494,8 @@
     });
     turnObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['data-content-search-turn-key']});
     turnThemeObserver = new MutationObserver(() => scheduleTurnScan());
-    turnThemeObserver.observe(document.documentElement,{attributes:true,attributeFilter:['class','style','data-theme','data-color-theme']});
-    turnThemeObserver.observe(document.body,{attributes:true,attributeFilter:['class','data-theme','data-color-theme']});
+    turnThemeObserver.observe(document.documentElement,{attributes:true,attributeFilter:themeAttributes});
+    turnThemeObserver.observe(document.body,{attributes:true,attributeFilter:themeAttributes});
     const onTurnEnvironmentChange = () => scheduleTurnScan();
     const turnColorScheme = matchMedia('(prefers-color-scheme: dark)');
     const onTurnScroll = event => {
@@ -5117,6 +5531,9 @@
       return true;
     } catch (error) { console.error("Codex quota UI installation failed", error); return false; }
   };
+  window.addEventListener("focus", warmSparkbar);
+  document.addEventListener("visibilitychange", warmSparkbar);
+  document.addEventListener("keydown", dismissSummaryOnEscape);
   scheduleReleaseCheck();
   if (install()) {
     if (restoreOpen && visible(document.getElementById("codex-quota-trigger"))) document.getElementById("codex-quota-trigger").click();

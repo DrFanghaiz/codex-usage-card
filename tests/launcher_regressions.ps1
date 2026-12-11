@@ -30,7 +30,8 @@ using System.Threading.Tasks;
 public static class LauncherRegressions
 {
     private static string NativeScript, LastArguments, LastAppId, ProcessPath;
-    private static int Launches, Focuses, Messages, Queries, Opens, Kills, Waits, FailureLogs;
+    private static int Launches, Focuses, Messages, Queries, Opens, Kills, Waits, FailureLogs, QueryTimeouts;
+    private static Action OnQueryTimeout;
     private static bool QueryFails, KillFails, LaunchFails, ExitAllowed, HandleAvailable;
     private static DateTime ProcessStart;
     private static Action OnExit;
@@ -42,6 +43,12 @@ public static class LauncherRegressions
     private static string FindInstalledCodexAppId()
     {
         Queries++;
+        if (QueryTimeouts > 0)
+        {
+            QueryTimeouts--;
+            if (OnQueryTimeout != null) OnQueryTimeout();
+            throw new TimeoutException("Synthetic package query timeout");
+        }
         if (QueryFails) throw new InvalidOperationException("Synthetic query failure");
         return "OpenAI.Codex_publisher!App";
     }
@@ -55,6 +62,8 @@ public static class LauncherRegressions
     {
         if (error != null) { Check(stage.EndsWith("-failed"), "Startup failure must be labelled"); FailureLogs++; }
     }
+    private static string ConfigurationRoot() { throw new Exception("Explicit launcher accessed usage configuration"); }
+    private static class LocalUsage { public static void Prewarm(string root) { throw new Exception("Explicit launcher prewarmed usage"); } }
     private static Task MainAsync() { throw new Exception("Explicit launcher entered the background service"); }
     private static class ModelDialReferences { public static Task RunAsync(string root) { throw new Exception("Explicit launcher started reference checks"); } }
     private sealed class OfficialShortcutMonitor : IDisposable
@@ -91,7 +100,7 @@ public static class LauncherRegressions
         Roots.Clear(); ObservedCodexRoots.Clear();
         Launches = Focuses = Messages = Queries = Opens = Kills = Waits = FailureLogs = 0;
         QueryFails = KillFails = LaunchFails = false; ExitAllowed = HandleAvailable = true;
-        OnExit = null; Environment.ExitCode = 0;
+        QueryTimeouts = 0; OnQueryTimeout = null; OnExit = null; Environment.ExitCode = 0;
     }
     private static CodexProcessInfo OrdinaryRoot()
     {
@@ -146,6 +155,18 @@ public static class LauncherRegressions
 
         Reset(); OrdinaryRoot(); QueryFails = true; ExpectFailure(() => InspectCodexStartup());
         Check(Queries == 1 && Opens == 0 && Kills == 0 && Launches == 0, "Package resolution failure must happen before stop"); passed++;
+
+        Reset(); OrdinaryRoot(); QueryTimeouts = 1;
+        InspectCodexStartup(); InspectCodexStartup();
+        Check(Queries == 2 && Opens == 1 && Kills == 1 && Launches == 1 && FailureLogs == 0, "One package timeout may recover before stopping the client"); passed++;
+
+        Reset(); OrdinaryRoot(); QueryTimeouts = 2;
+        ExpectFailure(() => InspectCodexStartup()); InspectCodexStartup();
+        Check(Queries == 2 && Opens == 0 && Kills == 0 && Launches == 0 && FailureLogs == 1, "A repeated package timeout is final for this identity"); passed++;
+
+        Reset(); OrdinaryRoot(); QueryTimeouts = 1; OnQueryTimeout = () => Roots.Clear();
+        InspectCodexStartup();
+        Check(Queries == 1 && Opens == 0 && Kills == 0 && Launches == 0, "A root that vanishes during package lookup needs no retry"); passed++;
 
         foreach (bool killFails in new[] { true, false }) {
             Reset(); OrdinaryRoot(); KillFails = killFails; ExitAllowed = false;

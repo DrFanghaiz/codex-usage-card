@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.14 在官方额度图标上方提供本机用量分析入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.15 适配新版 Codex 统一侧栏底栏与自定义主题外观，以近 5 日实时微柱状图与悬停速览提供本机用量入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.14。
+以下安装命令对应 v3.2.15。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.14 在官方额度图标上方提供本机用量分析入�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.14/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.15/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,18 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.14'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.15'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.15 新版统一侧栏适配、近 5 日活柱图标与自定义主题继承
+
+- **新版 Codex 统一侧栏底栏适配（双锚点兼容）**：原生嵌入新版 Codex（`26.1209+`）左下角底栏官方用量圆环左侧（36×36px 圆形按钮），面板与提示向上弹出且避开官方圆环；无官方环的仅本机模式自动适配，侧栏收起同步隐藏，同时完整兼容旧版独立窄导航轨与新版轮次折叠按钮（`data-turn-disclosure-button`）。
+- **近 5 日实时微柱状图与悬停速览气泡**：入口图标由静态三柱升级为数据驱动的近 5 日微柱状图（前 4 天柔和浅灰、今日深色实柱，未加载或全零时平滑回退静态三柱）；悬停或键盘聚焦显示两行速览（今日周额度估算 % / Token / API 等值 + 近 5 日汇总与更新提醒），采用独立轻量预读通道、无后台轮询，并支持跨午夜自动补读。
+- **自定义外观主题与字体自动继承**：用量卡片、设置页、悬停气泡、对话累计按钮、单轮用量与入口柱图自动继承宿主的自定义主题配色、强调色与 UI/代码字体，在 Codex 设置里切换外观或强调色时实时跟随变色；修复浅亮强调色下开关圆钮反色与外框双描边，并缓存样式表与主题快照减少热路径重读。
+- **MSIX 更新重连加固**：Codex 自动更新期间若遇安装包查询偶发超时，启动助手会自动重试一次并重新校验进程身份，降低更新后漏连调试端口的概率。
+- 安装包校验值与升级说明见 [v3.2.15 发布记录](docs/releases/v3.2.15.md)。
 
 ## v3.2.14 账号隔离统计、Pro 首次选档与极简界面改版
 
