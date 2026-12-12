@@ -141,7 +141,8 @@
   const toolIcons = {
     refresh: [["path", {d: "M13.3 8a5.3 5.3 0 1 1-1.3-3.5"}], ["path", {d: "M13.3 2.7v2.4h-2.4"}]],
     usage: [["path", {d: "M2.5 12.5h11M4 9V5.5M8 9V2.5M12 9V7"}]],
-    settings: [["circle", {cx: "8", cy: "8", r: "2.2"}], ["path", {d: "M13.2 8a5.2 5.2 0 0 0-.1-.9l1.3-1-1.2-2.1-1.5.6a5 5 0 0 0-1.5-.9L10 2.1H7.6l-.2 1.6a5 5 0 0 0-1.5.9l-1.5-.6-1.2 2.1 1.3 1a5.2 5.2 0 0 0 0 1.8l-1.3 1 1.2 2.1 1.5-.6a5 5 0 0 0 1.5.9l.2 1.6H10l.2-1.6a5 5 0 0 0 1.5-.9l1.5.6 1.2-2.1-1.3-1c.1-.3.1-.6.1-.9Z"}]],
+    // Six teeth, symmetric about (8,8). Bounds x=[2.29,13.71], y=[2.1,13.9].
+    settings: [["circle", {cx:"8",cy:"8",r:"2.25"}], ["path", {d:"M6.8 2.1H9.2L9.5 3.7Q10.35 3.98 10.97 4.55L12.51 4.01 13.71 6.09 12.47 7.15Q12.65 8 12.47 8.85L13.71 9.91 12.51 11.99 10.97 11.45Q10.35 12.02 9.5 12.3L9.2 13.9H6.8L6.5 12.3Q5.65 12.02 5.03 11.45L3.49 11.99 2.29 9.91 3.53 8.85Q3.35 8 3.53 7.15L2.29 6.09 3.49 4.01 5.03 4.55Q5.65 3.98 6.5 3.7Z"}]],
     done: [["path", {d: "m3.5 8.25 3 3 6.25-6.5"}]],
     warning: [["circle", {cx: "8", cy: "8", r: "5.5"}], ["path", {d: "M8 4.75v3.5M8 11.25h.01"}]],
     back: [["path", {d: "M10 3.5 5.5 8 10 12.5"}]],
@@ -280,10 +281,10 @@
   let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
   const selfUpdateStages = {
-    checking: {progress:8, step:words("确认","Check"), button:words("正在确认…","Checking…"), label:words("正在确认版本…","Checking version…")},
-    downloading: {progress:12, step:words("下载","Download"), button:words("正在下载…","Downloading…"), label:words("正在下载安装包","Downloading package")},
-    verifying: {progress:82, step:words("校验","Verify"), button:words("正在校验…","Verifying…"), label:words("正在校验安装包…","Verifying package…")},
-    installing: {progress:90, step:words("安装","Install"), button:words("正在安装…","Installing…"), label:words("校验通过，正在切换助手…","Verified. Switching Helper…")}
+    checking: {progress:8, step:words("确认","Check"), label:words("正在确认","Checking")},
+    downloading: {progress:12, step:words("下载","Download"), label:words("正在下载","Downloading")},
+    verifying: {progress:82, step:words("校验","Verify"), label:words("正在校验","Verifying")},
+    installing: {progress:90, step:words("安装","Install"), label:words("正在安装","Installing")}
   };
   const updateSteps=Object.keys(selfUpdateStages);
   const updateBytes = bytes => bytes < 1024 ? `${bytes} B` :
@@ -301,6 +302,14 @@
     SELF_UPDATE_TIMEOUT: words("更新响应超时，请重试。", "Update timed out. Try again.")
   };
   let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
+  const selfUpdateSeenKey="codex-usage-card.self-update-seen.v1";
+  try { globalThis.__codexQuotaSelfUpdateSeen=localStorage.getItem(selfUpdateSeenKey) || globalThis.__codexQuotaSelfUpdateSeen; } catch {}
+  const dismissSeenUpdate = () => {
+    if(selfUpdate?.status!=="succeeded" || globalThis.__codexQuotaSelfUpdateSeen!==selfUpdate.completedAt)return;
+    clearTimeout(selfUpdateNotice);
+    selfUpdateNotice=null;
+    selfUpdate=null;
+  };
   const installedVersion = () => releaseState?.currentVersion || globalThis.__codexQuotaInstalledVersion;
   const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion :
     selfUpdate?.status==="succeeded" && (!hasNewRelease() || !newerRelease(releaseState.latestVersion,selfUpdate.targetVersion)) ? null :
@@ -317,6 +326,10 @@
   const restoreSelfUpdate = data => {
     if(selfUpdateId || !releaseVersion(data?.targetVersion))return;
     if(data.status==="installing") {
+      if(data.targetVersion===installedVersion()) {
+        if(selfUpdate?.stage==="installing") { clearTimeout(selfUpdateDeadline); selfUpdate=null; }
+        return;
+      }
       if(selfUpdate?.stage!=="installing") {
         selfUpdate={...data,stage:"installing"};
         watchSelfUpdate();
@@ -331,6 +344,11 @@
       globalThis.__codexQuotaSelfUpdateSeen===data.completedAt))return;
     clearTimeout(selfUpdateDeadline);
     selfUpdate={...data,stage:null};
+  };
+  const settingsLayout = (node,change) => {
+    const panel=node.closest("#cq-settings");
+    if(panel && !paneMotion && !panel.inert && node.getClientRects().length) animateLocalLayout(panel,change);
+    else change();
   };
   const syncReleaseUI = () => {
     const available=hasNewRelease(), panel=document.getElementById("cq-settings"),link=panel?.querySelector(".cq-release-link");
@@ -373,46 +391,55 @@
       check.textContent = releaseRequest ? words("正在检查…","Checking…") : words("检查更新","Check for updates");
       check.title = releaseState && releaseDue>Date.now() ? words(`下次检查 ${new Date(releaseDue).toLocaleString()}`, `Next check ${new Date(releaseDue).toLocaleString()}`) : "";
     }
-    const update=panel?.querySelector(".cq-self-update"), status=panel?.querySelector(".cq-self-update-status");
-    if(update) {
-      const stage=selfUpdate?.stage;
+    const release=panel?.querySelector(".cq-release");
+    if(!release)return;
+    const stage=selfUpdate?.stage, succeeded=selfUpdate?.status==="succeeded";
+    const mode=stage ? "running" : selfUpdate?.status || "idle";
+    const progress=release.querySelector(".cq-self-update-progress");
+    const bytes=stage==="downloading" && Number.isSafeInteger(selfUpdate.receivedBytes)
+      ? " · "+updateBytes(selfUpdate.receivedBytes)+(selfUpdate.totalBytes>0 ? " / "+updateBytes(selfUpdate.totalBytes) : "") : "";
+    // A byte readout may wrap on narrow cards. Animate its arrival and removal, not every tick.
+    const layoutChanged=release.dataset.mode!==mode ||
+      Boolean(bytes)!==Boolean(progress.querySelector(".cq-self-update-bytes").textContent);
+    const render=()=>{
+      release.dataset.mode=mode;
+      const row=release.querySelector(".cq-release-row"), update=row.querySelector(".cq-self-update");
+      row.hidden=Boolean(stage || succeeded);
+      progress.hidden=!row.hidden;
       update.hidden=!selfUpdateTarget();
       check.toggleAttribute("data-cq-secondary",!update.hidden);
       update.disabled=Boolean(stage || releaseRequest);
-      if(stage) update.dataset.stage=stage; else delete update.dataset.stage;
-      update.lastElementChild.textContent=stage ? selfUpdateStages[stage].button : selfUpdate?.status==="failed" ?
-        words("重试更新","Retry update") : words("立即更新","Update now");
-      const succeeded=selfUpdate?.status==="succeeded";
-      const message=stage ? selfUpdateStages[stage].label :
+      update.textContent=mode==="failed" ? words("重试更新","Retry update") : words("立即更新","Update now");
+      const message=stage ? `${selfUpdateStages[stage].label} v${selfUpdate.targetVersion}` :
         succeeded ? words(`已更新至 v${selfUpdate.targetVersion}`,`Updated to v${selfUpdate.targetVersion}`) :
-        selfUpdate?.status==="failed" ? selfUpdateErrors[selfUpdate.errorCode] || selfUpdateErrors.SELF_UPDATE_INSTALL_FAILED : "";
+        mode==="failed" ? selfUpdateErrors[selfUpdate.errorCode] || selfUpdateErrors.SELF_UPDATE_INSTALL_FAILED : "";
+      const status=release.querySelector(".cq-self-update-status");
       if(status.textContent!==message) status.textContent=message;
-      const progress=panel.querySelector(".cq-self-update-progress");
-      progress.hidden=!stage && !succeeded;
-      if(!progress.hidden) {
-        const value=succeeded ? 100 : selfUpdate.progress ?? selfUpdateStages[stage].progress;
-        const {receivedBytes,totalBytes}=selfUpdate;
-        const bytes=stage==="downloading" && Number.isSafeInteger(receivedBytes)
-          ? " · "+updateBytes(receivedBytes)+(totalBytes>0 ? " / "+updateBytes(totalBytes) : "") : "";
-        progress.dataset.stage=stage || "succeeded";
-        progress.querySelector(".cq-self-update-label").textContent=message;
-        progress.querySelector(".cq-self-update-bytes").textContent=bytes;
-        progress.querySelector(".cq-self-update-percent").textContent=value+"%";
-        const track=progress.querySelector(".cq-self-update-track");
-        track.setAttribute("aria-label",message+bytes);
-        track.setAttribute("aria-valuenow",value);
-        track.querySelector(".cq-self-update-fill").style.width=value+"%";
-        const active=succeeded ? updateSteps.length : updateSteps.indexOf(stage);
-        progress.querySelectorAll(".cq-self-update-steps span").forEach((step,index)=>{
-          step.dataset.state=index<active ? "done" : index===active ? "active" : "pending";
-        });
+      if(progress.hidden) {
+        progress.querySelector(".cq-self-update-bytes").textContent="";
+        return;
       }
-      if(succeeded && !selfUpdateNotice && document.visibilityState==="visible" &&
-        !panel.inert && panel.closest(":popover-open") && visible(progress)) {
-        globalThis.__codexQuotaSelfUpdateSeen=selfUpdate.completedAt;
-        const shown=selfUpdate;
-        selfUpdateNotice=setTimeout(()=>{selfUpdateNotice=null;if(selfUpdate===shown){selfUpdate=null;syncReleaseUI();}},6000);
-      }
+      const value=succeeded ? 100 : selfUpdate.progress ?? selfUpdateStages[stage].progress;
+      progress.dataset.stage=stage || "succeeded";
+      progress.querySelector(".cq-self-update-label").textContent=message;
+      progress.querySelector(".cq-self-update-bytes").textContent=bytes;
+      progress.querySelector(".cq-self-update-percent").textContent=value+"%";
+      const track=progress.querySelector(".cq-self-update-track");
+      track.setAttribute("aria-label",message+bytes);
+      track.setAttribute("aria-valuenow",value);
+      track.querySelector(".cq-self-update-fill").style.width=value+"%";
+      const active=succeeded ? updateSteps.length : updateSteps.indexOf(stage);
+      progress.querySelectorAll(".cq-self-update-steps span").forEach((step,index)=>{
+        step.dataset.state=index<active ? "done" : index===active ? "active" : "pending";
+      });
+    };
+    if(release.dataset.mode && layoutChanged) settingsLayout(release,render);
+    else render();
+    if(succeeded && !selfUpdateNotice && !localLayout && !paneMotion && !disposed && document.visibilityState==="visible" &&
+       !panel.inert && panel.closest(":popover-open") && visible(progress)) {
+      globalThis.__codexQuotaSelfUpdateSeen=selfUpdate.completedAt;
+      try {localStorage.setItem(selfUpdateSeenKey,selfUpdate.completedAt);} catch {}
+      selfUpdateNotice=setTimeout(()=>{dismissSeenUpdate();syncReleaseUI();},3000);
     }
   };
   const scheduleReleaseCheck = () => {
@@ -466,6 +493,10 @@
       if(changed)watchSelfUpdate();
     } else if(data.status==="failed" || data.status==="succeeded") {
       clearTimeout(selfUpdateDeadline);selfUpdateId=null;
+      if(data.status==="succeeded" && releaseState) {
+        releaseState={...releaseState,currentVersion:data.targetVersion};
+        globalThis.__codexQuotaReleasePayload=releaseState;
+      }
       selfUpdate={...data,stage:null};
     } else return;
     syncReleaseUI();scheduleReleaseCheck();
@@ -801,11 +832,14 @@
       [words("版本一致性", "Build match"), data.UiBuildMatches === true ? words("匹配", "Matched") :
         data.UiBuildMatches === false ? words("不匹配", "Mismatch") : words("无法核对", "Unverified")],
     ].map(([label, value]) => `${label}: ${value}`).join("\n") : "";
-    output.closest("#cq-settings").querySelector(".cq-copy").hidden=Boolean(data?.errorCode && !buildLines);
+    const showDiagnosis = text => settingsLayout(output.parentElement, () => {
+      output.closest("#cq-settings").querySelector(".cq-copy").hidden=Boolean(data.errorCode && !buildLines);
+      output.textContent=text;
+    });
     if (data?.errorCode) {
       const message = data.errorCode === "PWSH7_NOT_FOUND" ? words("请安装 PowerShell 7 或将 pwsh.exe 加入 PATH，再运行自检。", "Install PowerShell 7 or add pwsh.exe to PATH, then retry.") :
         words("自检未完成，请重试或运行 doctor.ps1。", "Diagnosis unavailable. Retry or run doctor.ps1.");
-      output.textContent = [message, buildLines].filter(Boolean).join("\n");
+      showDiagnosis([message, buildLines].filter(Boolean).join("\n"));
       return;
     }
     const labels = {TaskActionMatches: words("启动任务", "Startup task"), HelperWindowless: words("无窗口 Helper", "Windowless helper"),
@@ -818,12 +852,12 @@
       [words("最近请求错误", "Last request error"), network?.LastRequestError ? requestErrorReasons[network.LastRequestError] : network ? words("无", "None") : unknown],
       [words("网络记录时间", "Network checked at"), network ? new Date(network.NetworkCheckedAt).toLocaleString(navigator.language, {hour12: preferences.hour12}) : unknown],
     ];
-    output.textContent = Object.entries(labels).map(([key, label]) => `${label}: ${data[key] === true
+    showDiagnosis(Object.entries(labels).map(([key, label]) => `${label}: ${data[key] === true
       ? words("正常", "OK") : data[key] === false ? words("未就绪", "Not ready") : words("未检查", "Not checked")}`).join("\n") +
       (Number.isInteger(data.WindowCount) ? `\n${words("可见入口／主窗口", "Visible entries / main windows")}: ${data.VisibleCardCount} / ${data.WindowCount}${data.UninspectedWindowCount ? ` (${words("未检查", "not checked")}: ${data.UninspectedWindowCount})` : ""}` : "") +
       (Array.isArray(data.StageCodes) && data.StageCodes.length ? "\n" + data.StageCodes.join(", ") : "") +
       "\n" + networkLines.map(([label, value]) => `${label}: ${value}`).join("\n") +
-      (buildLines ? "\n" + buildLines : "");
+      (buildLines ? "\n" + buildLines : ""));
   };
 
   const syncAge = stamp => {
@@ -893,12 +927,34 @@
       };
       return el;
     };
-    const confirmButton = (parent, label, confirm, query) => {
-      const el = button(parent, label, () => {
-        if (el.textContent === confirm) { el.textContent = label; delete el.dataset.confirm; send(query); }
-        else { el.textContent = confirm; el.dataset.confirm = ""; }
+    const confirmAction = (trigger, warning, confirm, commit) => {
+      const strip = document.createElement("div");
+      strip.className = "cq-sync-confirm";
+      if (warning) add(strip, "span", warning);
+      const actions = add(strip, "div");
+      const close = () => {
+        strip.remove();
+        trigger.hidden = false;
+      };
+      const cancel = button(actions, words("取消", "Cancel"), () => {
+        animateLocalLayout(panel, close);
+        (trigger.querySelector("input") || trigger).focus({preventScroll:true});
       });
-      el.onblur = () => { el.textContent = label; delete el.dataset.confirm; };
+      const accept = button(actions, confirm, event => {
+        if (event.detail > 1) return;
+        animateLocalLayout(panel, close);
+        commit();
+      });
+      accept.dataset.confirm = "";
+      // A second click at the old Remove position lands on Cancel.
+      if (!warning) actions.prepend(accept);
+      animateLocalLayout(panel, () => {
+        controls.querySelector(".cq-sync-confirm")?.cqCancel();
+        strip.cqCancel = close;
+        trigger.hidden = trigger.tagName === "BUTTON";
+        trigger.after(strip);
+      });
+      cancel.focus({preventScroll:true});
     };
     let pending, timer, inviteCode = "", syncChanged = false, membersExpanded = false;
     const send = query => {
@@ -907,7 +963,7 @@
       pending = id;
       controls.dataset.pending = query.action;
       controls.disabled = true;
-      feedback.textContent = "";
+      if(feedback.textContent) settingsLayout(section,()=>{feedback.textContent="";});
       timer = setTimeout(() => globalThis.__codexQuotaUpdateSync?.({ok:false, errorCode:"TIMEOUT"}, id), 20000);
       // The console retains arguments. Pass credentials only to the Helper's one-time read.
       globalThis.__codexQuotaTakeSyncRequest = requestId => {
@@ -926,6 +982,7 @@
     };
     const render = data => {
       const moreOpen = controls.querySelector(".cq-sync-more")?.open;
+      const adminOpen = controls.querySelector(".cq-sync-admin-fold")?.open ?? true;
       controls.replaceChildren();
       if (!data.configured) {
         inviteCode = "";
@@ -982,6 +1039,12 @@
       card.className = "cq-sync-card";
       const enabled = toggle(card, "sync-enabled", "", data.enabled);
       const top = enabled.closest("label");
+      enabled.onchange = () => {
+        if (enabled.checked) { save(); return; }
+        enabled.checked = true;
+        confirmAction(top, words("暂停后将停止上传并从合用合计中移除本机","Pausing stops uploads and excludes this device"),
+          words("确认关闭","Turn off"), () => { enabled.checked = false; save(); });
+      };
       const title = document.createElement("span");
       top.prepend(title);
       const dot = add(title, "i");
@@ -1015,7 +1078,11 @@
         releaseDate(data.lastSyncAt) ? words("上次同步 ", "Last sync ") + syncAge(data.lastSyncAt) : syncAge(data.lastSyncAt));
       lastSync.toggleAttribute("data-cq-warning", !!data.lastError);
       const refresh = (parent, label, action, iconOnly) => {
-        const btn = button(parent, iconOnly ? "" : label, () => send({action}));
+        const btn = button(parent, iconOnly ? "" : label, event => {
+          event.preventDefault();
+          event.stopPropagation();
+          send({action});
+        });
         btn.setAttribute("aria-label", label);
         btn.dataset.action = action;
         btn.prepend(toolIcon("refresh", "cq-sync-refresh"));
@@ -1025,10 +1092,14 @@
         const isAdmin=data.role==="admin";
         const admin = add(controls, "section");
         admin.className = "cq-sync-admin";
-        const head = add(admin, "h3");
-        add(head, "span", (isAdmin ? words("成员","Members") : words("设备状态","Device status")) + ` (${members.length})`);
+        const fold = add(admin, "details");
+        fold.className = "cq-sync-admin-fold";
+        fold.open = adminOpen;
+        const head = add(fold, "summary");
+        add(head, "span", words("成员","Members") + ` (${members.length})`);
         if(isAdmin)refresh(head,words("刷新成员","Refresh members"),"list_members",true);
-        const adminCard = add(admin, "div");
+        head.append(toolIcon("chevron","cq-local-detail-arrow"));
+        const adminCard = add(fold, "div");
         adminCard.className = "cq-sync-admin-card";
         if(isAdmin) {
           const bar = add(adminCard, "div");
@@ -1069,8 +1140,9 @@
           const status=add(item,"small",presence==="active" || presence==="online" ? syncPresenceLabel(presence) : ageText);
           status.title=subtitle;
           if(presence==="active")status.dataset.presence=presence;
-          if (isAdmin && !member.isLocal) confirmButton(item, words("移出", "Remove"),
-            words("确认", "Confirm"), {action:"revoke_member", memberId:member.memberId});
+          if (isAdmin && !member.isLocal) button(item, words("移出", "Remove"), event =>
+            confirmAction(event.currentTarget, "", words("确认移出", "Confirm removal"),
+              () => send({action:"revoke_member", memberId:member.memberId})));
         }
         if (ordered.length > limit) {
           const hiddenCount = ordered.length - limit;
@@ -1086,7 +1158,9 @@
       more.open = moreOpen || false;
       add(more, "summary", words("更多", "More")).append(toolIcon("chevron","cq-local-detail-arrow"));
       const samples = toggle(more, "sync-share-samples", words("合并官方采样", "Merge official samples"), data.shareSamples);
-      confirmButton(more, words("退出合用组", "Leave group"), words("确认退出？", "Confirm"), {action:"leave_group"});
+      button(more, words("退出合用组", "Leave group"), event =>
+        confirmAction(event.currentTarget, words("退出后需重新获取邀请码才能再次加入","You will need a new invite code to rejoin"),
+          words("确认退出","Leave group"), () => send({action:"leave_group"}))).className="cq-sync-leave";
       localDetailBodies(controls);
     };
     section.cqOpen = () => {
@@ -1104,11 +1178,13 @@
         delete globalThis.__codexQuotaTakeSyncRequest;
         controls.disabled = false;
         if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
-          feedback.textContent = syncError(data?.errorCode);
-          for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
-          for (const select of controls.querySelectorAll("select[data-confirmed]")) select.value = select.dataset.confirmed;
-          skeleton.remove();
-          if (!controls.children.length) button(controls, words("重试", "Retry"), () => send({action:"status"}));
+          settingsLayout(section, () => {
+            feedback.textContent = syncError(data?.errorCode);
+            for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
+            for (const select of controls.querySelectorAll("select[data-confirmed]")) select.value = select.dataset.confirmed;
+            skeleton.remove();
+            if (!controls.children.length) button(controls, words("重试", "Retry"), () => send({action:"status"}));
+          });
           return;
         }
         feedback.textContent = "";
@@ -1164,7 +1240,7 @@
       <section class="cq-alert-pane"><h3></h3><div class="cq-alert-options" role="group"></div></section>
       <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button>
         <div class="cq-release"><div class="cq-release-row"><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a>
-          <button type="button" class="cq-self-update" hidden><span></span></button></div>
+          <button type="button" class="cq-self-update" hidden></button></div>
           <div class="cq-self-update-progress" hidden>
             <div class="cq-self-update-progress-head" aria-hidden="true"><span><span class="cq-self-update-label"></span><span class="cq-self-update-bytes"></span></span><span class="cq-self-update-percent"></span></div>
             <div class="cq-self-update-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="cq-self-update-fill"></div></div>
@@ -1329,8 +1405,10 @@
     doctor.textContent = words("运行自检", "Run diagnosis");
     doctor.append(toolIcon("chevron","cq-local-detail-arrow"));
     doctor.onclick = () => {
-      panel.querySelector(".cq-copy").hidden=true;
-      panel.querySelector("pre").textContent = words("正在检查…", "Checking…");
+      settingsLayout(doctor, () => {
+        copyButton.hidden=true;
+        panel.querySelector("pre").textContent = words("正在检查…", "Checking…");
+      });
       const id = `${requestEpoch}-diagnosis-${++requestSequence}`;
       diagnosisRequest = {id,scope:globalThis.__codexQuotaSessionScope};
       console.debug("__codexQuotaDoctorRequest__", id);
@@ -1344,6 +1422,7 @@
       catch { feedback.textContent = words("复制失败，请选中文字手动复制。", "Copy failed; select the diagnostic text to copy manually."); }
     };
     panel.cqReturn = () => {
+      dismissSeenUpdate();
       const refreshAfterSync = panel.cqSyncDirty?.();
       panel.cqCloseSync();
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
@@ -1377,13 +1456,13 @@
     checkRelease.onclick = () => requestReleaseCheck(true);
     release.querySelector(".cq-release-row").append(checkRelease);
     tools.querySelector(".cq-self-update").onclick = requestSelfUpdate;
-    tools.querySelector(".cq-self-update").prepend(toolIcon("refresh", "cq-self-update-spinner"));
     const network = document.createElement("section");
     network.className = "cq-network";
-    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><p role="status"></p><button type="button"></button></div></div>';
+    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><p class="cq-network-hint"></p><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><p role="status"></p><button type="button"></button></div></div>';
     network.querySelector("h3").textContent = words("连接与诊断", "Connection and diagnosis");
     const proxyMode = network.querySelector("select"), proxyAddress = network.querySelector("input");
-    const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("p");
+    const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("[role=status]");
+    const proxyHint = network.querySelector(".cq-network-hint");
     proxyMode.previousElementSibling.textContent = words("网络连接", "Network connection");
     proxyMode.add(new Option(words("系统网络", "System network"), "system"));
     proxyMode.add(new Option(words("HTTP 代理", "HTTP proxy"), "proxy"));
@@ -1392,10 +1471,19 @@
     let confirmedMode, confirmedAddress;
     const syncNetworkFields = () => {
       const usesProxy=proxyMode.value==="proxy";
+      proxyHint.textContent=usesProxy
+        ? words("仅为本插件指定独立 HTTP 代理，不影响系统与其他应用","Uses a dedicated HTTP proxy for this plugin only; system and other apps stay unchanged.")
+        : words("跟随 Windows 系统代理设置；未设代理时直连网络","Follows Windows system proxy settings, or connects directly if none is set.");
       proxyAddress.parentElement.hidden=!usesProxy;
       proxySave.hidden=confirmedMode===proxyMode.value && (!usesProxy || proxyAddress.value===confirmedAddress);
     };
-    proxyMode.onchange=proxyAddress.oninput=syncNetworkFields;
+    proxyMode.onchange=()=>settingsLayout(network, () => {
+      if(!networkPending) proxyStatus.textContent="";
+      syncNetworkFields();
+    });
+    proxyAddress.oninput=()=>{
+      if(proxySave.hidden!==(confirmedMode==="proxy" && proxyAddress.value===confirmedAddress)) settingsLayout(network,syncNetworkFields);
+    };
     let networkPending, networkSequence = 0, networkTimeout;
     const requestNetwork = query => {
       if (networkPending) return;
@@ -1410,16 +1498,18 @@
       if (disposed || !panel.isConnected || !networkPending || networkPending !== id) return;
       clearTimeout(networkTimeout);
       networkPending = null;
-      proxySave.disabled = false;
-      if (!["system", "proxy"].includes(data?.NetworkMode)) {
-        proxyStatus.textContent = words("无法读取或保存网络设置。", "Could not read or save network settings.");
-        return;
-      }
-      proxyMode.value=confirmedMode=data.NetworkMode;
-      proxyAddress.value=confirmedAddress=data.NetworkMode === "proxy" && typeof data.ProxyEndpoint === "string" ? data.ProxyEndpoint : "";
-      syncNetworkFields();
-      proxyStatus.textContent="";
-      proxyAddress.title=words("带凭据的代理请用命令行设置。", "Use the command line for proxies that require credentials.");
+      settingsLayout(network, () => {
+        proxySave.disabled = false;
+        if (!["system", "proxy"].includes(data?.NetworkMode)) {
+          proxyStatus.textContent = words("无法读取或保存网络设置。", "Could not read or save network settings.");
+          return;
+        }
+        proxyMode.value=confirmedMode=data.NetworkMode;
+        proxyAddress.value=confirmedAddress=data.NetworkMode === "proxy" && typeof data.ProxyEndpoint === "string" ? data.ProxyEndpoint : "";
+        syncNetworkFields();
+        proxyStatus.textContent="";
+        proxyAddress.title=words("带凭据的代理请用命令行设置。", "Use the command line for proxies that require credentials.");
+      });
     };
     proxySave.onclick = () => {
       if (proxyMode.value === "system") { requestNetwork({mode:"system"}); return; }
@@ -1428,7 +1518,7 @@
       try { url = new URL(text); } catch {}
       if (text.length > 512 || !url || url.protocol !== "http:" || !url.hostname || text.includes("@") || url.port === "0" ||
           url.pathname !== "/" || url.search || url.hash) {
-        proxyStatus.textContent = words("请输入不含凭据的 HTTP 代理地址。", "Enter an HTTP proxy address without credentials.");
+        settingsLayout(network, () => { proxyStatus.textContent = words("请输入不含凭据的 HTTP 代理地址。", "Enter an HTTP proxy address without credentials."); });
         return;
       }
       requestNetwork({mode:"proxy",endpoint:url.origin});
@@ -1455,7 +1545,6 @@
       body.scrollTop=0;
       feedback.textContent=active==="alerts" && (!navigator.locks || !globalThis.__codexQuotaSessionScope)
         ? words("提醒等待兼容的 Helper 与浏览器连接。", "Alerts require a compatible helper and browser connection.") : "";
-      syncQuotaRetry();
       if (active === "tools") requestNetwork({});
       if (active === "sync") syncSection.cqOpen();
       else panel.cqCloseSync();
@@ -1465,7 +1554,7 @@
       const button=document.createElement("button");button.type="button";button.dataset.settings=key;button.textContent=label;
       button.onclick=()=>{
         if(button.getAttribute("aria-pressed")==="true")return;
-        animateLocalLayout(panel,()=>panel.cqShowSettings(key));syncReleaseUI();
+        animateLocalLayout(panel,()=>panel.cqShowSettings(key));syncQuotaRetry();syncReleaseUI();
       };
       tabs.append(button);body.append(area);
     }
@@ -1477,12 +1566,13 @@
   };
 
   // Only the helper's matched public references can produce a weekly estimate.
-  const localUsageBaselines = new Map();
-  const localApiBaselines = new Map();
-  const proReferencePlans = ["pro100", "pro200-current", "pro200", "pro500"];
-  let localReferencePlan="", localReferenceScope=globalThis.__codexQuotaSessionScope;
-  localReferencePlan=globalThis.__codexQuotaReferencePlan || "";
-  if (!proReferencePlans.includes(localReferencePlan)) localReferencePlan="";
+  let localUsageBaselines = new Map(), localApiBaselines = new Map();
+  const proReferencePlans = ["pro100", "pro200", "pro500"];
+  const savedReferencePlan = () => {
+    const plan = globalThis.__codexQuotaReferencePlan;
+    return plan === "pro200-current" ? "pro200" : proReferencePlans.includes(plan) ? plan : "";
+  };
+  let localReferencePlan=savedReferencePlan(), localReferenceScope=globalThis.__codexQuotaSessionScope;
   // OpenAI Standard short-context USD per million tokens.
   const localApiPriceCheckedAt = "2026-12-12";
   const localApiPrices = new Map([
@@ -1493,9 +1583,17 @@
     ["gpt-6-sol", [2, .2, 10, 2.5, 5]], ["gpt-5.6-sol", [5, .5, 30, 6.25, 12.5]],
     ["gpt-5.6-terra", [2, .2, 12, 2.5, 5]], ["gpt-5.6-luna", [.2, .02, 1.2, .25, .5]],
   ]);
-  // Equal API prices do not imply equal subscription allowances.
-  const localDirectReferenceOnly = new Set(["gpt-6.3-astra"]);
-  const localProxyPredecessors = new Map([["gpt-6.2-astra","gpt-6-astra"],["gpt-6.2-sol","gpt-6.1-sol"]]);
+  // Project the official 5h allowance ratio (18/6 = 150/50) onto weekly
+  // references at identical prices. Older Astra metering gives a wider USD bracket.
+  const localProxyRules = new Map([
+    ["gpt-6.3-astra", [{anchor:"gpt-6.2-astra",tokenScale:3,apiScale:3}, {anchor:"gpt-6-astra",apiScale:[2.14,2.88]}]],
+    ["gpt-6.2-astra", [{anchor:"gpt-6-astra",apiScale:1}]],
+    ["gpt-6.2-sol", [{anchor:"gpt-6.1-sol",apiScale:1}]],
+    ["gpt-6.1-terra", [{anchor:"gpt-6.1-sol",apiScale:1}]],
+    ["gpt-6-luna", [{anchor:"gpt-6-sol",apiScale:1}, {anchor:"gpt-6.1-sol",apiScale:1}]],
+    ["gpt-5.6-terra", [{anchor:"gpt-5.6-sol",apiScale:1}]],
+    ["gpt-5.6-luna", [{anchor:"gpt-5.6-sol",apiScale:1}]],
+  ]);
   const localIssueLabels = {
     SOURCE_UNCONFIRMED: words("来源未确认", "Unconfirmed source"),
     ACCOUNT_UNCONFIRMED: words("账号归属未确认", "Account ownership unconfirmed"),
@@ -1532,38 +1630,60 @@
       ? priced.reduce((sum,{row,cost})=>[sum[0]+cost[0]/apiBaselines.get(row.model)*100,sum[1]+cost[1]/apiBaselines.get(row.model)*100],[0,0]) : null;
     const anchors=['gpt-6-astra','gpt-6.1-sol'].map(name=>apiBaselines.get(name));
     const fallback=anchors.every(value=>Number.isFinite(value) && value>0) ? [Math.max(...anchors),Math.min(...anchors)] : null;
-    const proxy=models.flatMap(row=>{
-      if(row.model===quotaExemptModel || baselines.has(row.model) || localDirectReferenceOnly.has(row.model))return [];
-      const predecessor=localProxyPredecessors.get(row.model), reference=apiBaselines.get(predecessor);
-      const basis=predecessor ? [reference,reference] : fallback;
-      const cost=basis?.[0]>0 ? apiEquivalent(row) : null;
-      return cost ? [{row,range:[cost[0]/basis[0]*100,cost[1]/basis[1]*100]}] : [];
-    });
-    const indirect=proxy.reduce((sum,{range})=>[sum[0]+range[0],sum[1]+range[1]],[0,0]);
-    const directRange=token===null ? [0,0] : directApi ? [Math.min(token,directApi[0]),Math.max(token,directApi[1])] : [token,token];
-    const api=directApi || !covered.length ? [indirect[0]+(directApi?.[0] || 0),indirect[1]+(directApi?.[1] || 0)] : null;
-    const counted=covered.length+proxy.length+exempt.length;
-    const exemptOnly=exempt.length>0 && counted===models.length && !covered.length && !proxy.length;
-    return {token,api:directApi || proxy.length ? api : null,range:covered.length || proxy.length || exemptOnly ? [directRange[0]+indirect[0],directRange[1]+indirect[1]] : null,
-      partial:counted<models.length || proxy.some(({row})=>row.cacheWriteKnown===false),proxy:proxy.length>0,covered:counted,exempt:exempt.length>0,exemptOnly};
+    let counted=covered.length+exempt.length, excluded=0, proxy=false, partial=false;
+    let tokenTotal=covered.length ? token : 0, api=covered.length ? directApi : [0,0];
+    const range=token===null ? [0,0] : directApi ? [Math.min(token,directApi[0]),Math.max(token,directApi[1])] : [token,token];
+    for(const row of models) {
+      if(row.model===quotaExemptModel || baselines.has(row.model)) continue;
+      const cost=apiEquivalent(row), rules=localProxyRules.get(row.model);
+      let tokenPct=null, basis=rules ? null : fallback;
+      for(const {anchor,tokenScale,apiScale} of rules || []) {
+        if(tokenScale && baselines.has(anchor)) tokenPct=row.totalTokens/(baselines.get(anchor)*tokenScale)*100;
+        const ref=apiBaselines.get(anchor);
+        if(ref) {
+          const [low,high]=Array.isArray(apiScale) ? apiScale : [apiScale,apiScale];
+          basis=[ref*high,ref*low];
+        }
+        if(tokenPct!==null || basis) break;
+      }
+      if(!cost || (!basis && tokenPct===null)) { excluded+=row.totalTokens; continue; }
+      const usd=basis && [cost[0]/basis[0]*100,cost[1]/basis[1]*100];
+      range[0]+=Math.min(tokenPct ?? Infinity,usd?.[0] ?? Infinity);
+      range[1]+=Math.max(tokenPct ?? 0,usd?.[1] ?? 0);
+      // Only display method totals when that method covers every estimated row.
+      tokenTotal=tokenPct!==null && tokenTotal!==null ? tokenTotal+tokenPct : null;
+      api=usd && api ? [api[0]+usd[0],api[1]+usd[1]] : null;
+      counted++;
+      proxy=true;
+      partial ||= row.cacheWriteKnown===false;
+    }
+    const exemptOnly=exempt.length>0 && exempt.length===models.length;
+    const estimated=covered.length || proxy;
+    return {token:estimated ? tokenTotal : null,api:estimated ? api : null,range:estimated || exemptOnly ? range : null,
+      partial:partial || counted<models.length,proxy,covered:counted,excluded,exempt:exempt.length>0,exemptOnly};
   };
   const localPercent = value => value>0 && value<.01 ? "<0.01" : new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(value);
   const localEstimateText = estimate => {
     if(!estimate.range)return "—";
     const [low,high]=estimate.range.map(localPercent);return `≈ ${low}${low===high ? "" : `–${high}`}%`;
   };
+  const referenceMaps = reference => {
+    if (![null,"plus",...proReferencePlans].includes(reference.selectedPlan) ||
+        reference.selectedPlan==="pro200" && !["legacy20x","current"].includes(reference.referenceKind) ||
+        reference.referenceCheckFailed!=null && typeof reference.referenceCheckFailed!=="boolean") return null;
+    const maps=[];
+    for(const [values,limit] of [[reference.models,1e14],[reference.apiModels,1e9]]) {
+      if(values!=null && (typeof values!=="object" || Array.isArray(values))) return null;
+      const entries=Object.entries(values ?? {});
+      if(entries.length>16 || !entries.every(([model,value])=>/^gpt-[a-z0-9.-]{1,60}$/.test(model) && Number.isFinite(value) && value>0 && value<limit)) return null;
+      maps.push(new Map(entries));
+    }
+    return maps;
+  };
   const usageReferenceBaselines = (reference, selectedPlan) => {
-    if (!['ok','stale','snapshot'].includes(reference?.status)) return null;
-    const entries = reference.models && typeof reference.models === 'object' && !Array.isArray(reference.models) ? Object.entries(reference.models) : [];
-    const apiEntries = reference.apiModels && typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels) ? Object.entries(reference.apiModels) : [];
-    const valid = [null,'plus',...proReferencePlans].includes(reference.selectedPlan) &&
-      (reference.planName !== 'pro' || reference.selectedPlan === selectedPlan && Boolean(selectedPlan)) &&
-      (reference.selectedPlan !== 'pro200' || reference.referenceKind === 'legacy20x') &&
-      (reference.selectedPlan !== 'pro200-current' || reference.referenceKind === 'current') && entries.length <= 16 &&
-      entries.every(([name,value]) => /^gpt-[a-z0-9.-]{1,60}$/.test(name) && Number.isFinite(value) && value > 0 && value < 1e14) &&
-      (reference.apiModels == null || typeof reference.apiModels === 'object' && !Array.isArray(reference.apiModels)) &&
-      apiEntries.length <= 16 && apiEntries.every(([name,value]) => entries.some(([model]) => model === name) && Number.isFinite(value) && value > 0 && value < 1e9);
-    return valid ? [new Map(entries), new Map(apiEntries)] : null;
+    if (!["ok","stale","snapshot"].includes(reference?.status) ||
+        reference.planName==="pro" && (!selectedPlan || reference.selectedPlan!==selectedPlan)) return null;
+    return referenceMaps(reference);
   };
   const moneyText = value => value > 0 && value < .01 ? "<$0.01" : new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format(value);
   let wallFormatter, wallFormatterZone;
@@ -1751,7 +1871,7 @@
   const stopLocalMotions = root => {
     for (const node of [...motions.keys()]) if (node === root || root.contains(node)) stopMotion(node);
   };
-  const finishLocalLayout = () => {
+  const finishLocalLayout = (retargeting=false) => {
     const state = localLayout;
     if (!state) return;
     localLayout = null;
@@ -1762,10 +1882,12 @@
     for (const ghost of state.ghosts) ghost.remove();
     state.popup.scrollTop=state.scroll;
     positionPopover();
+    if(!retargeting && !disposed && selfUpdate?.status==="succeeded") syncReleaseUI();
   };
   const localBlocks = panel => [...(panel.id === "cq-settings" ? panel.querySelector("form") : panel).children]
     .flatMap(node => node.matches(".cq-local-body,.cq-settings-body") ? [...node.children] : [node])
-    .flatMap(node => node.matches(".cq-local-result") ? [...node.children] : [node]);
+    .flatMap(node => node.matches(".cq-local-result,.cq-more-pane") ? [...node.children] :
+      node.matches(".cq-sync") ? [...node.querySelector("fieldset").children,node.lastElementChild] : [node]);
   const verticalClip = popup => {
     const clip = getComputedStyle(popup).clipPath;
     const edges = /^inset\(([^)]*?)(?: round|\))/.exec(clip)?.[1].split(" ").map(parseFloat);
@@ -1797,7 +1919,7 @@
         const css=getComputedStyle(visible);
         return {node:visible.cqSource || visible,box:visible.getBoundingClientRect(),copy:visible.cloneNode(true),opacity:css.opacity,clipPath:css.clipPath,padding:css.padding};
       });
-    finishLocalLayout();
+    finishLocalLayout(true);
     change();localDetailBodies(panel);positionPopover();
     if (!panel.isConnected) return;
     const end = popup.getBoundingClientRect(), targets = new Map(localBlocks(panel).map(node=>[node,node.getBoundingClientRect()]));
@@ -2228,25 +2350,19 @@
     reference.querySelector(".cq-local-estimate-methods")?.remove();
     reference.querySelectorAll(".cq-local-excluded").forEach(node=>node.remove());
     {
-      const source=data.reference || {models:null,status:"unavailable",selectedPlan:null,planName:""}, entries=source.models && typeof source.models==="object" && !Array.isArray(source.models) ? Object.entries(source.models) : [];
-      const apiEntries=source.apiModels && typeof source.apiModels==='object' && !Array.isArray(source.apiModels) ? Object.entries(source.apiModels) : [];
-      const validReference=["ok","stale","snapshot","needs_plan","unavailable"].includes(source.status) &&
-        [null,"plus",...proReferencePlans].includes(source.selectedPlan) &&
-        (source.selectedPlan!=='pro200' || source.referenceKind==='legacy20x') &&
-        (source.selectedPlan!=='pro200-current' || source.referenceKind==='current') &&
-        entries.length<=16 && entries.every(([model,tokens])=>/^gpt-[a-z0-9.-]{1,60}$/.test(model) && Number.isFinite(tokens) && tokens>0 && tokens<1e14) &&
-        (source.apiModels==null || typeof source.apiModels==='object' && !Array.isArray(source.apiModels) && apiEntries.length<=16 && apiEntries.every(([model,usd])=>entries.some(([name])=>name===model) && Number.isFinite(usd) && usd>0 && usd<1e9)) &&
-        (source.referenceCheckFailed==null || typeof source.referenceCheckFailed==='boolean');
-      localUsageBaselines.clear();localApiBaselines.clear();
-      if(validReference) {for(const [model,tokens] of entries) localUsageBaselines.set(model,tokens);for(const [model,usd] of apiEntries)localApiBaselines.set(model,usd);}
+      const source=data.reference || {models:null,status:"unavailable",selectedPlan:null,planName:""};
+      const validReference=["ok","stale","snapshot","needs_plan","unavailable"].includes(source.status) && referenceMaps(source);
+      [localUsageBaselines,localApiBaselines]=validReference || [new Map(),new Map()];
+      const modelNames=new Set([...localUsageBaselines.keys(),...localApiBaselines.keys()]);
       const weekly=reference.querySelector(".cq-local-weekly-reference"), table=weekly.querySelector("dl");
       table.replaceChildren();
-      table.hidden=!localUsageBaselines.size;
+      table.hidden=!modelNames.size;
       weekly.querySelector("strong").textContent=words("周额度参考", "Weekly reference");
-      const unit=weekly.querySelector('.cq-local-reference-heading > span');unit.textContent=localApiBaselines.size ? 'Token / USD' : 'token';unit.hidden=!localUsageBaselines.size;
-      for(const [model,tokens] of localUsageBaselines) {
+      const unit=weekly.querySelector('.cq-local-reference-heading > span');unit.textContent=localApiBaselines.size ? 'Token / USD' : 'token';unit.hidden=!modelNames.size;
+      for(const model of modelNames) {
+        const tokens=localUsageBaselines.get(model);
         const row=document.createElement("div"),name=document.createElement("dt"),value=document.createElement("dd");
-        name.textContent=model.replace(/^gpt-/,"GPT-");value.textContent=compactLocalTokens(tokens).text;value.title=`${numberText(tokens)} token`;row.append(name,value);
+        name.textContent=model.replace(/^gpt-/,"GPT-");value.textContent=tokens ? compactLocalTokens(tokens).text : "—";if(tokens)value.title=`${numberText(tokens)} token`;row.append(name,value);
         if(localApiBaselines.has(model)){row.dataset.dual="";const api=document.createElement('dd');api.textContent=moneyText(localApiBaselines.get(model));api.title=words('每周 API 等值参考','Weekly API-equivalent reference');row.append(api);}
         table.append(row);
       }
@@ -2279,8 +2395,9 @@
     result.replaceChildren();
     const totals = data.models.reduce((sum,row) => ({input:sum.input+row.inputTokens, cache:sum.cache+row.cachedInputTokens,
       output:sum.output+row.outputTokens, tokens:sum.tokens+row.totalTokens}), {input:0,cache:0,output:0,tokens:0});
-    const excluded = data.models.filter(row => row.model!==quotaExemptModel && !localUsageBaselines.has(row.model)).reduce((sum,row) => sum+row.totalTokens,0);
+    const hasBaselines=localUsageBaselines.size || localApiBaselines.size;
     const estimate=localQuotaEstimate(data.models);
+    const excluded=estimate.excluded;
     const priced = data.models.map(row => ({row,cost:apiEquivalent(row)})).filter(item => item.cost);
     const cost = priced.reduce((sum,item)=>[sum[0]+item.cost[0],sum[1]+item.cost[1]],[0,0]);
     const unpriced = data.models.filter(row => !localApiPrices.has(row.model)).reduce((sum,row)=>sum+row.totalTokens,0);
@@ -2370,7 +2487,7 @@
       if (data.eventCount && !localOnly) intervalValue.title=words("无可比基准","No comparable reference");
     }
     if(estimate.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
-    const partialEstimate=!localOnly && !needsProTier && data.eventCount && localUsageBaselines.size>0 && estimate.partial;
+    const partialEstimate=!localOnly && !needsProTier && data.eventCount && hasBaselines && estimate.partial;
     if (partialEstimate || estimate.range && (data.partial || estimate.partial)) {
       const count=data.models.length;
       const note=estimate.covered<count
@@ -2443,7 +2560,7 @@
     }
     if(partialEstimate && estimate.covered<data.models.length) addText("p","cq-local-method-note",
       words("部分模型暂无周额度参考，未计入估算","Models without a weekly reference are excluded"),methods);
-    if(estimate.proxy)addText("p","cq-local-method-note",words("部分模型按 API 等值间接估算","Some models use API-equivalent estimates"),methods);
+    if(estimate.proxy)addText("p","cq-local-method-note",words("部分模型按官方额度比例与 API 等值间接换算","Some models use indirect estimates from official allowance ratios and API equivalents"),methods);
     if(estimate.exemptOnly)addText("p","cq-local-method-note",words("自动审核不占周额度","Automatic review uses no weekly quota"),methods);
     const cacheRate = totals.input ? totals.cache / totals.input * 100 : null;
     const cacheShare = totals.tokens ? Math.round(totals.cache / totals.tokens * 100) + "%" : "—";
@@ -2571,7 +2688,7 @@
       }
     }
     // Reference coverage never changes which recorded tokens are counted.
-    if(excluded && localUsageBaselines.size) addText("p","cq-local-excluded",words(`${compactLocalTokens(excluded).text} token 无周参考`,`${compactLocalTokens(excluded).text} tokens without weekly references`),reference.querySelector(".cq-local-weekly-reference"));
+    if(excluded && hasBaselines) addText("p","cq-local-excluded",words(`${compactLocalTokens(excluded).text} token 无周参考`,`${compactLocalTokens(excluded).text} tokens without weekly references`),reference.querySelector(".cq-local-weekly-reference"));
     if(unpriced) addText("p","cq-local-excluded",words(`${compactLocalTokens(unpriced).text} token 未计价`,`${compactLocalTokens(unpriced).text} tokens not priced`),reference.querySelector(".cq-local-api-reference"));
     if(priced.some(item=>item.row.cacheWriteKnown===false)) addText("p","cq-local-excluded",words("写缓存计数不完整，等值可能偏低。","Cache-write counts are incomplete; equivalent may be understated."),reference.querySelector(".cq-local-api-reference"));
     const missing = issues.filter(issue => issue.affectsTotals);
@@ -2598,7 +2715,7 @@
       fold.open = foldStates.get("cq-group-usage") ?? false;
       const summary = addText("summary", "", "", fold);
       const label = addText("span", "", words(`成员 · ${members.length}`, `Members · ${members.length}`), summary);
-      if (combined.partial || combined.staleMembers > 0 || localUsageBaselines.size > 0 && Boolean(combinedQuota.partial)) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
+      if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
       const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
       const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
       appendPresenceDot(label, activeCount ? "active" : onlineCount ? "online" : "offline");
@@ -2981,7 +3098,7 @@
     planRow.hidden=globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase()!=="pro";
     const planChoice=referenceText("select","cq-local-reference-plan","",planRow);
     planChoice.setAttribute("aria-label",words("Pro 参考套餐", "Pro reference tier"));
-    for(const [value,label] of [["",words("选择 Pro 套餐", "Choose Pro tier")],["pro100","Pro $100"],["pro200-current",words("Pro $200 · 现行","Pro $200 · Current")],["pro200","Pro $200 · 20x"],["pro500","Pro $500"]]) {
+    for(const [value,label] of [["",words("选择 Pro 套餐", "Choose Pro tier")],["pro100","Pro $100"],["pro200","Pro $200"],["pro500","Pro $500"]]) {
       const option=document.createElement("option");option.value=value;option.textContent=label;planChoice.append(option);
     }
     planChoice.value=localReferencePlan;
@@ -3379,7 +3496,6 @@
       #cq-settings .cq-local-detail-arrow { margin-left:auto; width:12px; height:12px; color:var(--cq-muted); transform:rotate(270deg); }
       #cq-settings .cq-tools { display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 0; margin: 8px 16px 0 8px; padding-top: 8px; border-top: 1px solid var(--cq-border); font-size: 11px; line-height: 16px; color: var(--cq-muted); }
       #cq-settings .cq-tools :is(button,a) { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border-radius: 4px; text-decoration: none; }
-      #cq-settings .cq-tools .cq-release-link { flex-basis: 100%; min-width: 0; justify-content: space-between; gap: 8px; }
       #cq-settings .cq-release-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       #cq-settings .cq-release-link span:last-child { flex: none; }
       @media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } #codex-quota-trigger .cq-trigger-update { forced-color-adjust: none; background: Highlight; color: HighlightText; outline-color: Canvas; } }
@@ -3596,8 +3712,16 @@
       #cq-settings .cq-sync-invite-bar { display:grid; gap:4px; padding:8px; background:var(--cq-solid); }
       #cq-settings .cq-sync-members-toggle { width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }
       #cq-settings .cq-sync-members-toggle:hover { background:var(--cq-hover); color:var(--cq-ink); }
-      #cq-settings .cq-sync-more button { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
-      #cq-settings .cq-sync button[data-confirm], #cq-settings .cq-sync-more button:hover { background:var(--cq-danger-bg); color:var(--cq-danger); }
+      #cq-settings .cq-sync .cq-sync-leave { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
+      #cq-settings .cq-sync .cq-sync-leave:hover, #cq-settings .cq-sync-confirm { background:var(--cq-danger-bg); color:var(--cq-danger); }
+      #cq-settings .cq-sync .cq-sync-confirm { padding:8px 10px; font-size:10.5px; line-height:1.4; }
+      #cq-settings .cq-sync-confirm > div { display:flex; justify-content:flex-end; gap:4px; }
+      #cq-settings .cq-sync-confirm > span + div { margin-top:6px; }
+      #cq-settings .cq-sync .cq-sync-confirm button { padding:0 6px; min-height:24px; color:var(--p-ink); background:var(--p-surface); }
+      #cq-settings .cq-sync .cq-sync-confirm button[data-confirm] { color:var(--cq-danger); font-weight:600; box-shadow:inset 0 0 0 1px currentColor; }
+      #cq-settings .cq-sync .cq-sync-member .cq-sync-confirm { flex:none; padding:0; border-radius:6px; }
+      #cq-settings .cq-sync-member:has(.cq-sync-confirm) > small, #cq-settings .cq-sync button[hidden] { display:none; }
+      #cq-settings .cq-sync-member:has(.cq-sync-confirm) > span { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
       #cq-settings .cq-sync-skeleton { padding:8px 10px; }
       #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
       #cq-settings .cq-sync-skeleton i + i { width:45%; }
@@ -3685,25 +3809,19 @@
       #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { box-sizing:border-box; min-height:34px; width:100%; padding:0 10px; font-size:11px; line-height:16px; }
       #cq-settings .cq-tools :is(button,a) { text-align:start; color:var(--cq-ink); }
       #cq-settings .cq-tools a > span:last-child, #cq-settings .cq-tools button:disabled { color:var(--cq-muted); }
-      #cq-settings .cq-tools .cq-release-row { display:flex; align-items:center; }
-      #cq-settings .cq-tools .cq-release-link { flex:1 1 auto; gap:4px; }
       #cq-settings .cq-release-row:has(.cq-self-update:not([hidden])) .cq-release-link { padding-inline-end:6px; }
-      #cq-settings .cq-tools .cq-self-update { display:inline-flex; flex:none; align-items:center; justify-content:center; gap:4px; white-space:nowrap; width:auto; min-height:24px; padding:0 7px; margin-inline-end:8px; background:var(--p-accent-solid); color:var(--p-accent-solid-ink); }
-      #cq-settings .cq-tools .cq-self-update[hidden], #cq-settings .cq-self-update:not([data-stage]) svg { display:none; }
-      #cq-settings .cq-tools .cq-self-update:disabled { color:var(--p-accent-solid-ink); opacity:.8; }
-      #cq-settings .cq-self-update svg { width:11px; height:11px; flex:none; }
       #cq-settings .cq-self-update-status { margin:0; padding:0 10px 8px; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-self-update-status:empty { display:none; }
       #cq-settings .cq-self-update-progress:not([hidden]) + .cq-self-update-status {
         position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0;
       }
-      #cq-settings .cq-self-update-progress { margin:0 12px; padding:8px 0 10px; border-top:1px solid var(--p-line); font-size:10.5px; line-height:1.4; color:var(--p-ink-2); font-variant-numeric:tabular-nums; }
+      #cq-settings .cq-self-update-progress { padding:9px 12px; font-size:10.5px; line-height:1.4; color:var(--p-ink-2); font-variant-numeric:tabular-nums; }
       #cq-settings .cq-self-update-progress-head, #cq-settings .cq-self-update-steps { display:flex; justify-content:space-between; gap:6px; }
       #cq-settings .cq-self-update-progress-head { align-items:baseline; }
       #cq-settings .cq-self-update-progress-head > span:first-child { min-width:0; }
       #cq-settings .cq-self-update-bytes { white-space:nowrap; }
       #cq-settings .cq-self-update-percent { flex:none; font-weight:600; color:var(--p-ink); }
-      #cq-settings .cq-self-update-track { height:6px; margin:6px 0; border-radius:999px; background:var(--p-bar); overflow:hidden; }
+      #cq-settings .cq-self-update-track { height:5px; margin:6px 0; border-radius:999px; background:var(--p-bar); overflow:hidden; }
       #cq-settings .cq-self-update-fill {
         position:relative; height:100%; border-radius:inherit; overflow:hidden; background:var(--p-accent-solid);
         background-image:linear-gradient(90deg,transparent,color-mix(in srgb,white 14%,transparent));
@@ -3713,7 +3831,12 @@
       #cq-settings .cq-self-update-steps [data-state=done] { color:var(--p-accent-ink); }
       #cq-settings .cq-self-update-steps [data-state=active] { color:var(--p-ink); font-weight:650; }
       @media (prefers-reduced-motion:no-preference) {
-        #cq-settings .cq-self-update[data-stage] svg { animation:cq-sync-spin 850ms linear infinite; }
+        #cq-settings :is(.cq-sync-confirm,.cq-copy,.cq-network-actions,.cq-setting-row:has([name=proxy-endpoint])) { animation:cq-settings-reveal 180ms ease-out; }
+        @keyframes cq-settings-reveal { from { opacity:.3; transform:translateY(-2px); } }
+        @keyframes cq-release-fade { from { opacity:.25; } to { opacity:1; } }
+        #cq-settings .cq-release-row:not([hidden]), #cq-settings .cq-self-update-progress:not([hidden]),
+        #cq-settings .cq-release[data-mode=succeeded] .cq-self-update-progress-head,
+        #cq-settings .cq-self-update-status:not(:empty) { animation:cq-release-fade 180ms ease-out; }
         #cq-settings .cq-self-update-fill { transition:width 240ms cubic-bezier(.22,1,.36,1); }
         #cq-settings .cq-self-update-progress:not([data-stage=succeeded]) .cq-self-update-fill::after {
           content:""; position:absolute; inset:0; background:linear-gradient(105deg,transparent 20%,rgb(255 255 255 / .25),transparent 80%);
@@ -3727,8 +3850,6 @@
         #cq-settings .cq-self-update-fill::after { display:none; }
         #cq-settings .cq-self-update-steps [data-state=pending] { color:GrayText; }
         #cq-settings .cq-self-update-steps [data-state=active] { text-decoration:underline; }
-        #cq-settings .cq-tools .cq-self-update { forced-color-adjust:none; background:Highlight; color:HighlightText; }
-        #cq-settings .cq-tools .cq-self-update:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; outline-offset:-1px; }
       }
       #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
       #cq-settings :is(.cq-budget,.cq-reference-pane > .cq-local-reference,.cq-sync-more) { margin:10px 0 0; }
@@ -4112,7 +4233,9 @@
       /* Settings and interval editor use the same inset groups. */
       #cq-settings .cq-settings-body { padding:12px 14px 14px; }
       #cq-settings .cq-sync-card { margin-top:10px; }
-      #cq-settings .cq-sync-admin h3 { margin-top:10px; margin-bottom:4px; }
+      #cq-settings .cq-sync-admin-fold > summary { display:flex; align-items:center; gap:5px; min-height:26px; margin:6px 0 2px; padding:0 4px; list-style:none; cursor:pointer; font-size:10.5px; font-weight:550; color:var(--p-ink-3); }
+      #cq-settings .cq-sync-admin-fold > summary span { margin-inline-end:auto; }
+      #cq-settings .cq-sync-admin-fold > summary .cq-local-detail-arrow { margin-inline-start:0; }
       #cq-settings .cq-sync-member { min-height:36px; padding:0 12px; }
       #cq-settings .cq-sync-member > small { margin-inline-start:auto; text-align:end; }
       #cq-settings .cq-sync-member > small[data-presence=active] { color:var(--p-green-text); }
@@ -4138,6 +4261,8 @@
       #cq-settings .cq-reference-links > .cq-local-reference > summary { color:var(--p-ink); }
       #cq-settings :is(.cq-network,.cq-reference-pane) h3 { margin-top:2px; }
       #cq-settings .cq-network-card { margin-top:6px; }
+      #cq-settings .cq-network-card .cq-network-hint { padding:0 12px 8px; color:var(--p-ink-3); text-wrap:pretty; }
+      #cq-settings .cq-network .cq-network-card > .cq-network-hint::before { display:none; }
       #cq-settings .cq-switch, #cq-settings .cq-sync .cq-switch { width:30px; height:17px; }
       #cq-settings .cq-switch-track { background:var(--p-bar); transition:background 160ms ease; }
       #cq-settings .cq-switch-track::after { width:13px; height:13px; box-shadow:0 0 0 .5px rgb(0 0 0 / 0.18),0 1px 2px rgb(0 0 0 / 0.22); transition:transform 160ms var(--p-ease); }
@@ -4157,10 +4282,9 @@
         background:var(--p-surface); color:var(--p-ink-2); font-size:9px; opacity:0;
       }
       #cq-settings .cq-release:is(:hover,:focus-within) .cq-check-release[data-cq-secondary] { opacity:1; }
-      #cq-settings .cq-release:has(.cq-self-update-progress:not([hidden])) .cq-check-release[data-cq-secondary] { display:none; }
+      #cq-settings .cq-release > [hidden] { display:none; }
       #cq-settings .cq-network-actions:has(p:empty):has(button[hidden]) { display:none; }
       #cq-settings .cq-release-row button:disabled { opacity:.8; }
-      #cq-settings .cq-release-row svg { width:11px; height:11px; flex:none; display:block; }
       #cq-settings .cq-connection-card { overflow:hidden; border-radius:12px; background:var(--p-surface); }
       #cq-settings .cq-connection-card :is(.cq-network-card,.cq-tools) { border-radius:0; background:transparent; margin:0; }
       #cq-settings .cq-connection-card .cq-tools { position:relative; border:0; }
@@ -4252,12 +4376,17 @@
     const status = document.getElementById("cq-quota-retry");
     if (!status) return;
     const seconds = Math.ceil((quotaTiming().cooldownUntil-Date.now()) / 1000);
-    status.hidden = seconds <= 0;
-    if (status.hidden || document.visibilityState !== "visible" || status.closest("[hidden],[inert]") || !status.closest(":popover-open")) return;
+    if (seconds<=0) {
+      if(!status.hidden) settingsLayout(status.parentElement, () => { status.hidden=true; });
+      return;
+    }
+    if (document.visibilityState !== "visible" || status.parentElement.closest("[hidden],[inert]") || !status.closest(":popover-open")) return;
     const reason = globalThis.__codexQuotaOfficialRetryReason;
     const label = reason === "server" ? words("官方要求等待", "Server cooldown") : reason === "network" ? words("网络故障", "Network error") : words("官方额度暂不可用", "Official quota unavailable");
     const duration = seconds < 60 ? words(`${seconds} 秒`, `${seconds}s`) : words(`${Math.ceil(seconds/60)} 分钟`, `${Math.ceil(seconds/60)} min`);
-    status.textContent = words(`${label} · ${duration}后重试`, `${label} · Retry in ${duration}`);
+    const text=words(`${label} · ${duration}后重试`, `${label} · Retry in ${duration}`);
+    if(status.hidden) settingsLayout(status.parentElement, () => { status.textContent=text; status.hidden=false; });
+    else status.textContent=text;
     quotaRetryTimer = setTimeout(syncQuotaRetry, 1000);
   };
 
@@ -4414,7 +4543,7 @@
         resetTurnUsage();
         const local = document.getElementById("cq-local-usage");
         if (data.planName && local?.querySelector(".cq-local-result")?.dataset.loaded === "true" &&
-            !localUsageBaselines.size && local.querySelector(".cq-local-result").getAttribute("aria-busy") !== "true")
+            !localUsageBaselines.size && !localApiBaselines.size && local.querySelector(".cq-local-result").getAttribute("aria-busy") !== "true")
           requestLocalUsage(local);
       }
       globalThis.__codexQuotaOfficialErrorCode = null;
@@ -4981,6 +5110,7 @@
         queueMicrotask(startOpen);
       } else {
         openingPending = false;
+        dismissSeenUpdate();
         popup.querySelector("#cq-settings")?.cqCloseSync?.();
         clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
         diagnosisRequest = null;
@@ -5261,7 +5391,7 @@
   const turnPlan = () => {
     if (localReferenceScope !== globalThis.__codexQuotaSessionScope) {
       localReferenceScope = globalThis.__codexQuotaSessionScope;
-      localReferencePlan = proReferencePlans.includes(globalThis.__codexQuotaReferencePlan) ? globalThis.__codexQuotaReferencePlan : '';
+      localReferencePlan = savedReferencePlan();
     }
     return localReferencePlan;
   };
@@ -5533,10 +5663,10 @@
         turnRows.set(id, {text:words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
           chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan});
       } else {
-        const partial = row.partial || estimate.partial || !estimate.api && !estimate.exemptOnly;
+        const partial = row.partial || estimate.partial;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
         const text = `${estimate.proxy ? words('周额度间接估算','Weekly proxy est.') : words('周估算','Weekly est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
-        turnRows.set(id, {text,display,retryAt,title:`${title}${estimate.proxy ? words(' · 按已有模型的周 API 等值间接推算',' · Approximated from weekly API equivalents of established models') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
+        turnRows.set(id, {text,display,retryAt,title:`${title}${estimate.proxy ? words(' · 按官方额度比例与 API 等值间接换算',' · Estimated from official allowance ratios and API equivalents') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
       }
     }
     renderTurns();

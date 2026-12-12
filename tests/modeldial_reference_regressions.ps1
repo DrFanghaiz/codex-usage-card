@@ -106,8 +106,10 @@ public static class ModelDialRegression
             });
             Assert(publicCandidates==2,"Metadata module must not block the second candidate containing weekly data");
             Assert(state["errorCode"]==null&&state["legacyErrorCode"]==null&&(int)state["failureCount"]==0,"Saved public sources parse independently and reset failure backoff");
-            var current=ModelDialReferences.Snapshot("pro","200");var tokens=(Dictionary<string,object>)current["models"];var usd=(Dictionary<string,object>)current["apiModels"];
-            Assert((string)current["referenceSourceUrl"]==sourceUrl&&(double)tokens["gpt-6-astra"]==876923076.9230769d&&(double)tokens["gpt-6.1-sol"]==4707692307.692307d,"Public literal weekly values and exact selected asset");
+            var current=ModelDialReferences.Snapshot("pro","200");
+            Assert((string)current["referenceKind"]=="current" && Json.Serialize(current["models"])==Json.Serialize(((Dictionary<string,object>)state["plans"])["200"]),"Public current 200 catalog");
+            var legacy=(Dictionary<string,object>)state["legacy"];var tokens=(Dictionary<string,object>)legacy["models"];var usd=(Dictionary<string,object>)legacy["apiModels"];
+            Assert((string)legacy["sourceUrl"]==sourceUrl&&(double)tokens["gpt-6-astra"]==876923076.9230769d&&(double)tokens["gpt-6.1-sol"]==4707692307.692307d,"Public literal weekly values and exact selected asset");
             Assert((double)usd["gpt-6-astra"]==1337.076923076923d&&(double)usd["gpt-6.1-sol"]==961.8461538461538d,"Public literal weekly USD values");
             Console.WriteLine("PASS saved public HTML, real metadata-first candidate order and 770050-character canonical source offline, without HTTP or production state");return;
         }
@@ -126,7 +128,7 @@ public static class ModelDialRegression
         var prices=ModelDialReferences.Parse(html,true);Assert((double)((Dictionary<string,object>)prices["plus"])["gpt-6-astra"]==669,"API USD parsed separately");
         prices=ModelDialReferences.Parse(html.Replace("$669","$1,669.25"),true);Assert((double)((Dictionary<string,object>)prices["plus"])["gpt-6-astra"]==1669.25,"Grouped decimal API USD");
         var emptyPrices=ModelDialReferences.Parse(Regex.Replace(html,@"<span class=""subscription-module__apiValue"">[\s\S]*?</span>",""),true);Assert(((Dictionary<string,object>)emptyPrices["plus"]).Count==0,"Missing price remains absent");
-        var cold=ModelDialReferences.Snapshot("pro","200");Assert((string)cold["status"]=="snapshot"&&cold["lastSuccessAt"]==null&&(string)cold["referenceKind"]=="legacy20x","Cold snapshot has no fabricated success");
+        var cold=ModelDialReferences.Snapshot("pro","200-current");Assert((string)cold["selectedPlan"]=="pro200","Cold alias normalizes");Assert((string)cold["status"]=="snapshot"&&cold["lastSuccessAt"]==null&&(string)cold["referenceKind"]=="legacy20x","Cold snapshot has no fabricated success");
         Assert((double)((Dictionary<string,object>)cold["models"])["gpt-6-astra"]==849560154,"Explicit weekly fallback, not displayed month total");
         Console.WriteLine("PASS API currency parsing, absent prices and explicit cold legacy weekly snapshot");
         foreach(var invalid in new[]{html.Replace("单位：亿","单位：万"),html.Replace("4.38","-1"),html.Replace("23.54","0"),html.Replace("gpt-6.1-sol","unknown"),html.Replace("period=week","period=month"),html+html})
@@ -137,8 +139,8 @@ public static class ModelDialRegression
         Func<string> fetch=()=>{calls++;return html;};
         ModelDialReferences.Check(root,now,fetch,fetchAsset);ModelDialReferences.Check(root,now.AddHours(23),fetch,fetchAsset);Assert(calls==1&&assets==1,"Daily durable cache includes legacy assets");
         var snap=ModelDialReferences.Snapshot("pro","200");Assert((string)snap["status"]=="ok"&&(string)snap["selectedPlan"]=="pro200","Selected Pro tier");
-        Assert((double)((Dictionary<string,object>)snap["models"])["gpt-6-astra"]==849560154&&Math.Abs((double)((Dictionary<string,object>)snap["apiModels"])["gpt-6.1-sol"]-942.1581147136362)<1e-9,"Legacy weekly pairs never use monthly totals");
-        Assert((string)snap["referenceSnapshotAt"]=="2026-10-28"&&(string)snap["lastSuccessAt"]==now.ToString("o"),"Legacy success belongs to actual legacy fetch");
+        Assert((string)snap["referenceKind"]=="current"&&(double)((Dictionary<string,object>)snap["models"])["gpt-6-astra"]==438000000&&(double)((Dictionary<string,object>)snap["apiModels"])["gpt-6.1-sol"]==481,"Pro 200 uses current weekly pairs");
+        Assert((string)snap["referenceSnapshotAt"]=="2026-10-28"&&(string)snap["lastSuccessAt"]==now.ToString("o"),"Pro 200 uses current verification time");
         Assert((string)ModelDialReferences.Snapshot("pro",null)["status"]=="needs_plan","No Pro tier guessed");
         Assert((string)ModelDialReferences.Snapshot("plus","500")["selectedPlan"]=="plus","Plus ignores Pro selection");
         Assert((string)ModelDialReferences.Snapshot("enterprise","200")["status"]=="unavailable","Unsupported plan cannot inherit paid reference");
@@ -151,7 +153,7 @@ public static class ModelDialRegression
         Console.WriteLine("PASS source layout drift retains confirmed data");
         ModelDialReferences.Check(root,now.AddDays(3),()=>html.Replace("4.38","4.39"),url=>LegacyFixture().Replace("849560154","849560155"));
         Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","100")["models"])["gpt-6-astra"]==439000000,"New modern daily reference applied");
-        Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"])["gpt-6-astra"]==849560155,"New daily legacy reference applied");
+        Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"])["gpt-6-astra"]==439000000,"New daily Pro 200 reference applied");
         Console.WriteLine("PASS new daily source values replace prior reference");
         var first=Path.Combine(root,"first");Directory.CreateDirectory(first);
         ModelDialReferences.Check(first,now,()=>{throw new WebException("offline");});
@@ -178,14 +180,14 @@ public static class ModelDialRegression
         var old=Path.Combine(root,"old");Directory.CreateDirectory(old);int oldCalls=0;
         File.WriteAllText(Path.Combine(old,"modeldial-state.json"),Json.Serialize(new Dictionary<string,object>{{"plans",plans},{"lastAttemptAt",now.ToString("o")},{"lastSuccessAt",now.ToString("o")},{"errorCode",null}}));
         ModelDialReferences.Check(old,now,()=>{oldCalls++;return html;});
-        var oldModern=ModelDialReferences.Snapshot("pro","100");var oldLegacy=ModelDialReferences.Snapshot("pro","200");
+        var oldModern=ModelDialReferences.Snapshot("pro","100");var old200=ModelDialReferences.Snapshot("pro","200");
         Assert(oldCalls==0&&oldModern["apiModels"]==null&&(string)oldModern["status"]=="ok","Old token-only cache and durable limit preserved");
-        Assert((string)oldLegacy["status"]=="snapshot"&&oldLegacy["lastSuccessAt"]==null&&(double)((Dictionary<string,object>)oldLegacy["models"])["gpt-6-astra"]==849560154,"Old modern-200 cache never substituted for legacy");
+        Assert((string)old200["status"]=="ok"&&old200["apiModels"]==null&&(double)((Dictionary<string,object>)old200["models"])["gpt-6-astra"]==438000000,"Existing token-only 200 cache applies");
         ModelDialReferences.Check(old,now.AddDays(1),()=>html,fetchAsset);
         ModelDialReferences.Check(old,now.AddDays(2),()=>html,url=>LegacyFixture().Replace("weekly_tokens","month_only"));
-        oldLegacy=ModelDialReferences.Snapshot("pro","200");oldModern=ModelDialReferences.Snapshot("pro","100");
-        Assert((string)oldLegacy["status"]=="stale"&&(bool)oldLegacy["referenceCheckFailed"]&&(string)oldLegacy["lastSuccessAt"]==now.AddDays(1).ToString("o"),"Failed legacy refresh retains actual legacy success");
-        Assert((string)oldModern["status"]=="ok"&&(string)oldModern["lastSuccessAt"]==now.AddDays(2).ToString("o"),"Modern success cannot masquerade as legacy success");
+        old200=ModelDialReferences.Snapshot("pro","200");oldModern=ModelDialReferences.Snapshot("pro","100");
+        Assert((string)old200["status"]=="ok"&&(string)old200["lastSuccessAt"]==now.AddDays(2).ToString("o"),"Legacy errors cannot mark the current 200 tier stale");
+        Assert((string)oldModern["status"]=="ok"&&(string)oldModern["lastSuccessAt"]==now.AddDays(2).ToString("o"),"Current tiers share verification time");
         Console.WriteLine("PASS old cache migration and independent legacy/modern update outcomes");
         var currentHtml=html.Replace("Token 单位：亿","Token：亿").Replace("pro-5x","pro-100");
         Assert(((Dictionary<string,object>)ModelDialReferences.Parse(currentHtml)["100"]).Count==2,"Current Pro 100 IDs and shortened token caption");
@@ -230,7 +232,7 @@ public static class ModelDialRegression
         var model62State=ModelDialReferences.Check(model62Root,now,()=>modern62,url=>source62);
         Assert(model62State["errorCode"]==null&&model62State["legacyErrorCode"]==null,"Current 6.2-only source and canonical legacy data both update");
         ModelDialReferences.Check(model62Root,now.AddMinutes(1),()=>{throw new Exception("A fresh cache must not fetch");});
-        foreach(var tier in new[]{"plus","100","200-current","500"})
+        foreach(var tier in new[]{"plus","100","200","500"})
         {
             var selected62=ModelDialReferences.Snapshot(tier=="plus"?"plus":"pro",tier);
             Assert((string)selected62["selectedPlan"]==(tier=="plus"?"plus":"pro"+tier)&&
@@ -240,16 +242,17 @@ public static class ModelDialRegression
             Assert((double)tokens62["gpt-6.2-astra"]==438000000&&(double)tokens62["gpt-6.2-sol"]==2354000000,"Direct 6.2 token references survive cache reload");
             Assert((double)usd62["gpt-6.2-astra"]==669&&(double)usd62["gpt-6.2-sol"]==481,"Direct 6.2 API references survive cache reload");
         }
-        var legacy62=(Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"];
-        Assert(legacy62.Count==2&&!legacy62.ContainsKey("gpt-6.2-astra"),"Do not substitute modern Pro 200 for legacy 20x");
+        var alias62=ModelDialReferences.Snapshot("pro","200-current");
+        Assert((string)alias62["selectedPlan"]=="pro200" && (string)alias62["referenceKind"]=="current","Old selection reads the current Pro 200 catalog");
         var historicalPro62=currentPro62.Replace("openai-pro-200-","openai-pro-20x-").Replace("\"Pro 200\"","\"Pro 20x\"").Replace("\"current\"","\"historical\"");
         ModelDialReferences.Check(model62Root,now.AddDays(1),()=>modern62,url=>source62+historicalPro62);
-        ModelDialReferences.Check(model62Root,now.AddDays(1).AddMinutes(1),()=>{throw new Exception("A fresh cache must not fetch");});
-        var legacySelected62=ModelDialReferences.Snapshot("pro","200");
-        legacy62=(Dictionary<string,object>)legacySelected62["models"];
+        var cached62=ModelDialReferences.Check(model62Root,now.AddDays(1).AddMinutes(1),()=>{throw new Exception("A fresh cache must not fetch");});
+        Assert(((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"]).ContainsKey("gpt-6.2-sol"),"Legacy rows never displace the current catalog");
+        var legacySelected62=(Dictionary<string,object>)cached62["legacy"];
+        var legacy62=(Dictionary<string,object>)legacySelected62["models"];
         var legacyUsd62=(Dictionary<string,object>)legacySelected62["apiModels"];
         Assert((double)legacy62["gpt-6.2-astra"]==1696798125.732136d&&(double)legacyUsd62["gpt-6.2-astra"]==1337.076923076923d,"Explicit historical 6.2 data may be used and cached");
-        Assert(!legacy62.ContainsKey("gpt-6.2-sol"),"Without historical 6.2 data use only indirect estimate");
+        Assert(!legacy62.ContainsKey("gpt-6.2-sol"),"Current Sol stays out of historical data");
         bool mislabeled=false;
         try{ReadLegacy(modern62,url=>source62+currentPro62.Replace("openai-pro-200-","openai-pro-20x-"));}
         catch(InvalidDataException){mislabeled=true;}
@@ -257,13 +260,15 @@ public static class ModelDialRegression
         Console.WriteLine("PASS direct 6.2 weekly references, legacy isolation and explicit historical cache round trip");
         var independent=Path.Combine(root,"independent");Directory.CreateDirectory(independent);
         ModelDialReferences.Check(independent,now,()=>html,fetchAsset);
-        ModelDialReferences.Check(independent,now.AddDays(1),()=>currentHtml.Replace("Token：亿","Token：万"),url=>canonical);
-        var currentLegacy=ModelDialReferences.Snapshot("pro","200");var failedModern=ModelDialReferences.Snapshot("pro","100");
-        Assert((string)currentLegacy["status"]=="ok"&&(string)currentLegacy["lastSuccessAt"]==now.AddDays(1).ToString("o"),"Modern parsing failure cannot prevent a proven legacy refresh");
+        var refreshedLegacy=ModelDialReferences.Check(independent,now.AddDays(1),()=>currentHtml.Replace("Token：亿","Token：万"),url=>canonical);
+        var current200=ModelDialReferences.Snapshot("pro","200");var failedModern=ModelDialReferences.Snapshot("pro","100");
+        Assert((string)current200["status"]=="stale"&&(string)current200["lastSuccessAt"]==now.ToString("o"),"Pro 200 retains last current catalog on failure");
+        Assert((string)((Dictionary<string,object>)refreshedLegacy["legacy"])["checkedAt"]==now.AddDays(1).ToString("o"),"Modern parse failure still allows independent legacy refresh");
         Assert((string)failedModern["status"]=="stale"&&(string)failedModern["lastSuccessAt"]==now.ToString("o"),"Modern failure retains its own success time");
         var independentFailure=ModelDialReferences.Check(independent,now.AddDays(1).AddHours(1),()=>currentHtml,url=>"invalid legacy asset");
         Assert((string)ModelDialReferences.Snapshot("pro","100")["lastSuccessAt"]==now.AddDays(1).AddHours(1).ToString("o"),"Modern refresh does not depend on legacy success");
-        Assert((string)ModelDialReferences.Snapshot("pro","200")["lastSuccessAt"]==now.AddDays(1).ToString("o")&&(string)ModelDialReferences.Snapshot("pro","200")["status"]=="stale","Legacy failure retains its independent data and check time");
+        Assert((string)ModelDialReferences.Snapshot("pro","200")["lastSuccessAt"]==now.AddDays(1).AddHours(1).ToString("o")&&(string)ModelDialReferences.Snapshot("pro","200")["status"]=="ok","Legacy failure does not affect Pro 200");
+        Assert((string)((Dictionary<string,object>)independentFailure["legacy"])["checkedAt"]==now.AddDays(1).ToString("o"),"Legacy failure retains its independent check time");
         Assert((int)independentFailure["failureCount"]==0&&(string)independentFailure["nextCheckAt"]==now.AddDays(2).AddHours(1).ToString("o"),"A good primary catalog keeps its daily schedule through a legacy failure");
         var tokenOnly=ModelDialReferences.CollectWeekly(Fixture().Replace("API 等值<!-- --> ≈ $","API 等值<!-- --> ≈ X"),null,now);
         Assert(tokenOnly.ContainsKey("plans")&&!tokenOnly.ContainsKey("apiPlans"),"Missing API-equivalent data does not discard verified token values");
@@ -313,7 +318,7 @@ public static class ModelDialRegression
         var feed=ModelDialReferences.Check(feedRoot,now.AddHours(2),()=>{throw new Exception("Complete feed must not read HTML");},null,()=>published);
         Assert((int)feed["failureCount"]==0&&(string)feed["lastSuccessAt"]==now.ToString("o"),"Read the complete feed without changing the real verification date");
         Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200-current")["models"])["gpt-6.2-astra"]==1200123456d &&
-            !((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"]).ContainsKey("gpt-6.2-astra"),"Feed preserves the selected historical or current plan");
+            ((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","200")["models"]).ContainsKey("gpt-6.2-astra"),"Both 200 selections use the current feed");
         var fallbackAt=now.AddHours(27);
         var fallback=ModelDialReferences.Check(feedRoot,fallbackAt,()=>rebuiltHtml,url=>raw,()=>published.Replace("\"period\":\"week\"","\"period\":\"month\""));
         Assert((string)fallback["lastSuccessAt"]==fallbackAt.ToString("o"),"An incompatible feed falls back to verified upstream");

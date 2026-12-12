@@ -28,7 +28,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.16";
+    internal const string ProductVersion = "3.2.17";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -4173,20 +4173,22 @@ try {
             if (accountKey == null || !Regex.IsMatch(accountKey, @"\A[A-Za-z0-9+/]{43}=\z")) throw new ArgumentException("Invalid account key");
             return Path.Combine(root, "account-reference-plans", accountKey.Replace('+', '-').Replace('/', '_').TrimEnd('=') + ".txt");
         }
-        private static bool Valid(string plan) { return plan == "" || plan == "pro100" || plan == "pro200" || plan == "pro200-current" || plan == "pro500"; }
-        public static string Tier(string plan) { return !String.IsNullOrEmpty(plan) && Valid(plan) ? plan.Substring(3) : ""; }
+        private static string Normalize(string plan) { return plan == "pro200-current" ? "pro200" : plan; }
+        private static bool Valid(string plan) { return plan == "" || plan == "pro100" || plan == "pro200" || plan == "pro500"; }
+        public static string Tier(string plan) { plan = Normalize(plan); return !String.IsNullOrEmpty(plan) && Valid(plan) ? plan.Substring(3) : ""; }
         public static string Read(string root, string accountKey)
         {
             if (accountKey == null) return "";
             lock (Gate)
             {
-                try { var plan = File.ReadAllText(PathFor(root, accountKey), Encoding.UTF8).Trim(); return Valid(plan) ? plan : ""; }
+                try { var plan = Normalize(File.ReadAllText(PathFor(root, accountKey), Encoding.UTF8).Trim()); return Valid(plan) ? plan : ""; }
                 catch (IOException) { return ""; }
                 catch (UnauthorizedAccessException) { return ""; }
             }
         }
         public static void Write(string root, string accountKey, string plan)
         {
+            plan = Normalize(plan);
             if (!Valid(plan)) throw new ArgumentException("Invalid reference plan");
             lock (Gate)
             {
@@ -5952,11 +5954,12 @@ try {
         public static Dictionary<string, object> Snapshot(string planName, string selectedProTier)
         {
             var state = Current;
+            if (selectedProTier == "200-current") selectedProTier = "200";
             var tier = String.Equals(planName, "plus", StringComparison.OrdinalIgnoreCase) ? "plus" :
                 String.Equals(planName, "pro", StringComparison.OrdinalIgnoreCase) &&
-                    (selectedProTier == "100" || selectedProTier == "200" || selectedProTier == "200-current" || selectedProTier == "500") ? selectedProTier : null;
+                    (selectedProTier == "100" || selectedProTier == "200" || selectedProTier == "500") ? selectedProTier : null;
             var plans = state["plans"] as Dictionary<string, object>;
-            if (tier == "200")
+            if (tier == "200" && plans == null)
             {
                 // ModelDial's explicit weekly fields, not the insights chart's monthly totals.
                 var legacy = state["legacy"] as Dictionary<string, object>;
@@ -5965,13 +5968,12 @@ try {
                     { "apiModels", legacy != null ? legacy["apiModels"] : new Dictionary<string, object> { { "gpt-6-astra", 1313.419998084d }, { "gpt-6.1-sol", 942.1581147136362d } } },
                     { "referenceKind", "legacy20x" }, { "referenceSnapshotAt", legacy != null ? ((string)legacy["checkedAt"]).Substring(0, 10) : "2026-10-30" },
                     { "referenceSourceUrl", legacy != null ? legacy["sourceUrl"] : "https://modeldial.com/_next/static/chunks/0yf-t1ygnk8ho.js" },
-                    { "status", legacy == null ? "snapshot" : state["legacyErrorCode"] != null ? "stale" : "ok" }, { "referenceCheckFailed", state["legacyErrorCode"] != null }, { "lastSuccessAt", legacy != null ? legacy["checkedAt"] : null },
+                    { "status", "snapshot" }, { "referenceCheckFailed", state["legacyErrorCode"] != null }, { "lastSuccessAt", legacy != null ? legacy["checkedAt"] : null },
                     { "lastAttemptAt", state["lastAttemptAt"] }, { "nextCheckAt", state.ContainsKey("nextCheckAt") ? state["nextCheckAt"] : null }, { "sourceUrl", SourceUrl } };
             }
             var apiPlans = state["apiPlans"] as Dictionary<string, object>;
-            var catalogTier = tier == "200-current" ? "200" : tier;
-            return new Dictionary<string, object> { { "planName", planName }, { "selectedPlan", tier == null ? null : tier == "plus" ? "plus" : "pro" + tier }, { "models", catalogTier != null && plans != null ? plans[catalogTier] : null },
-                { "apiModels", catalogTier != null && apiPlans != null ? apiPlans[catalogTier] : null }, { "referenceKind", "current" }, { "referenceSnapshotAt", state["lastSuccessAt"] != null ? ((string)state["lastSuccessAt"]).Substring(0, 10) : null }, { "referenceSourceUrl", state["catalogSourceUrl"] ?? SourceUrl },
+            return new Dictionary<string, object> { { "planName", planName }, { "selectedPlan", tier == null ? null : tier == "plus" ? "plus" : "pro" + tier }, { "models", tier != null && plans != null ? plans[tier] : null },
+                { "apiModels", tier != null && apiPlans != null ? apiPlans[tier] : null }, { "referenceKind", "current" }, { "referenceSnapshotAt", state["lastSuccessAt"] != null ? ((string)state["lastSuccessAt"]).Substring(0, 10) : null }, { "referenceSourceUrl", state["catalogSourceUrl"] ?? SourceUrl },
                 { "status", tier == null ? String.Equals(planName, "pro", StringComparison.OrdinalIgnoreCase) ? "needs_plan" : "unavailable" : plans == null ? "unavailable" : state["errorCode"] != null ? "stale" : "ok" },
                 { "lastSuccessAt", state["lastSuccessAt"] }, { "lastAttemptAt", state["lastAttemptAt"] },
                 { "nextCheckAt", state.ContainsKey("nextCheckAt") ? state["nextCheckAt"] : null }, { "sourceUrl", SourceUrl } };

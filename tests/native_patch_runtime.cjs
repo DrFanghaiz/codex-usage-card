@@ -401,19 +401,27 @@ test('dual Token and API reference estimates preserve same-model envelopes, part
  }finally{await close(page);}
 });
 
-test('other priced models use both API reference anchors without counting unknown models',async()=>{
+test('priced models prefer calibrated siblings and only unruled models use both fallback anchors',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000},apiModels:{'gpt-6-astra':100,'gpt-6.1-sol':200}};
   const terra={model:'gpt-6.1-terra',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
   const astra={...terra,model:'gpt-6-astra',cachedInputTokens:1000000};
   const set=async(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:1,reference:ref}),id);
-  await set([terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.5.*1%/);
+  await set([terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.5%$/);
   assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/间接估算/);
-  assert.match(await page.locator('.cq-local-method-note').textContent(),/间接估算/);
-  await set([astra,terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/1.5.*11%/);
+  assert.match(await page.locator('.cq-local-method-note').textContent(),/官方额度比例与 API 等值间接换算/);
+  await set([astra,terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 1\.5–10\.5%$/);
+  const hero=page.locator('.cq-local-primary-estimate');
+  for(const [model,anchor,value] of [['gpt-6-luna','gpt-6-sol','0.1'],['gpt-5.6-terra','gpt-5.6-sol','2'],['gpt-5.6-luna','gpt-5.6-sol','0.2']]) {
+    await set([{...terra,model}],{...reference,apiModels:{...reference.apiModels,[anchor]:100}});
+    assert.equal(await hero.textContent(),'≈ '+value+'%');
+  }
+  await set([{...terra,model:'gpt-6-luna'}]);assert.equal(await hero.textContent(),'≈ 0.05%');
+  await set([{...terra,model:'gpt-6-sol'}]);assert.equal(await hero.textContent(),'≈ 1–2%');
+  await set([{...terra,model:'gpt-5.6-luna'}]);assert.equal(await hero.textContent(),'—部分');
   const review={...terra,model:'codex-auto-review'};
-  await set([terra,review]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.5.*1%/);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/个模型可估算/);
+  await set([terra,review]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.5%$/);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/个模型可估算/);
   assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'2,000,000 token');
   await set([review]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);assert.match(await page.locator('.cq-local-primary-estimate').getAttribute('title'),/审核不占周额度/);
   assert.match(await page.locator('.cq-local-cost').innerText(),/未计价/);
@@ -433,7 +441,7 @@ test('6.2 uses Standard API prices and the matching predecessor until a direct r
   await set([astra,sol]);
   assert.equal(await estimate.textContent(),'≈ 6.84–7.84%');
   assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/60\.40.*70\.40/);
-  assert.match(await page.locator('.cq-local-method-note').textContent(),/间接估算/);
+  assert.match(await page.locator('.cq-local-method-note').textContent(),/官方额度比例与 API 等值间接换算/);
   await set([sol],{...reference,apiModels:{'gpt-6.1-sol':200}});
   assert.equal(await estimate.textContent(),'≈ 1%','a matching reference is enough');
   await set([astra],{...reference,apiModels:{'gpt-6.1-sol':200}});
@@ -444,7 +452,7 @@ test('6.2 uses Standard API prices and the matching predecessor until a direct r
  }finally{await close(page);}
 });
 
-test('6.3 Astra counts all usage but only a direct weekly reference enables its estimate',async()=>{
+test('6.3 Astra prefers direct then 3x weekly references, with an older Astra USD bracket',async()=>{
  const page=await pageFor(officialPayload(),{width:252,height:760});try{
   await showLocalUsage(page);
   const {range,id}=await localUsageRequest(page);
@@ -462,22 +470,33 @@ test('6.3 Astra counts all usage but only a direct weekly reference enables its 
   const hero=page.locator('.cq-local-primary-estimate'),badge=hero.locator('.cq-mini-tag');
   const group=page.locator('.cq-group-usage > summary .cq-mini-tag');
   for(const [models,expected,total,cost,credits] of [
-    [[astra],'—部分','4,000,000','≈ $58.40 – $68.40','1,410'],
-    [[astra,sol],'≈ 2%部分','5,000,000','≈ $60.40 – $70.40','1,460'],
+    [[astra],'≈ 2.03–3.2%','4,000,000','≈ $58.40 – $68.40','1,410'],
+    [[astra,sol],'≈ 4.03–5.2%','5,000,000','≈ $60.40 – $70.40','1,460'],
   ]){
     await render(models);
     assert.equal(await hero.textContent(),expected);
-    assert.equal(await badge.isVisible(),true);
-    assert.equal(await badge.getAttribute('title'),(models.length-1)+' / '+models.length+' 个模型可估算');
-    assert.equal(await group.innerText(),'部分');
-    const tag=await badge.boundingBox(),measured=await page.locator('.cq-account-sampling > summary').boundingBox();
-    assert.ok(tag.y>=measured.y+measured.height || tag.x+tag.width<=measured.x,'badge clears the measured pill');
+    assert.equal(await badge.count(),0);
+    assert.equal(await group.count(),0);
+    assert.equal(await page.locator('.cq-local-weekly-reference .cq-local-excluded').count(),0);
     assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),total+' token');
     assert.equal(await page.locator('.cq-local-cost').textContent(),cost);
     assert.equal(await page.locator('.cq-local-credit-row a').textContent(),'折算 ≈ '+credits+' Credits');
   }
-  assert.match(await page.locator('.cq-local-estimate-methods .cq-local-method-note').textContent(),/暂无周额度参考/);
-  await render([astra],{...reference,models:{...reference.models,[astra.model]:400000000}});
+  const calibrated={...reference,models:{...reference.models,'gpt-6.2-astra':100000000},apiModels:{...reference.apiModels,'gpt-6.2-astra':500}};
+  await render([astra],calibrated);
+  assert.equal(await hero.textContent(),'≈ 1.33–4.56%');
+  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 1.33%','≈ 3.89–4.56%']);
+  await render([astra],{...calibrated,apiModels:reference.apiModels});
+  assert.equal(await hero.textContent(),'≈ 1.33%');
+  await render([astra],{...calibrated,models:{}});
+  assert.equal(await hero.textContent(),'≈ 3.89–4.56%');
+  await render([{...astra,cacheWriteKnown:false}],calibrated);
+  assert.equal(await badge.innerText(),'部分');
+  await render([astra,{...sol,model:'unknown-model'}],calibrated);
+  assert.equal(await badge.getAttribute('title'),'1 / 2 个模型可估算');
+  assert.equal(await group.innerText(),'部分');
+  await render([astra],{...calibrated,models:{...calibrated.models,[astra.model]:400000000}});
+  assert.equal(await page.locator('.cq-local-method-note').count(),0);
   assert.equal(await hero.textContent(),'≈ 1%');
   assert.equal(await badge.count(),0);
   assert.equal(await group.count(),0);
@@ -512,6 +531,16 @@ test('6.3 Astra with a chosen Pro tier never prompts again and partial conversat
   assert.match(await trigger.innerText(),/200万 token/);
   assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dd').innerText(),'≈ 1%');
   assert.equal(await page.locator('#cq-conversation-total p').innerText(),'估算不完整');
+  await page.keyboard.press('Escape');
+  await trigger.click();
+  await page.waitForFunction(()=>requests.length===3);
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[2]),{
+    reference:{...reference,models:{'gpt-6.2-astra':100000000},apiModels:{'gpt-6.2-astra':1000}},
+    conversation:{eventCount:1,models:[astra],partial:false,issues:[]}
+  });
+  assert.match(await trigger.innerText(),/0\.27–0\.33%/);
+  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dt').innerText(),'周额度间接估算');
+  assert.equal(await page.locator('#cq-conversation-total p').count(),0);
  }finally{await close(page);}
 });
 
@@ -700,17 +729,18 @@ test('reference selection lives in settings, preserves the selected exact range 
   const plan=page.locator('.cq-local-reference-plan');
   assert.equal(await plan.evaluate(el=>el===document.activeElement),true);
   assert.equal(await page.locator('#cq-settings .cq-local-reference').count(),1);
-  await plan.selectOption('pro200-current');
+  assert.deepEqual(await plan.locator('option').allTextContents(),['选择 Pro 套餐','Pro $100','Pro $200','Pro $500']);
+  await plan.selectOption('pro200');
   const catalog=await localUsageRequest(page);
-  assert.equal(catalog.range.referencePlan,'pro200-current');
+  assert.equal(catalog.range.referencePlan,'pro200');
   assert.equal(catalog.range.saveReferencePlan,true);
   const model='gpt-6.2-astra';
   const sample={model,inputTokens:1000000,cachedInputTokens:1000000,outputTokens:0,totalTokens:1000000,cacheWriteKnown:true};
-  const directReference={...ref,selectedPlan:'pro200-current',referenceKind:'current',status:'ok',models:{[model]:100000000},apiModels:{[model]:100}};
+  const directReference={...ref,selectedPlan:'pro200',referenceKind:'current',status:'ok',models:{[model]:100000000},apiModels:{[model]:100}};
   await updateLocalUsage(page,localUsagePayload(catalog.range,{models:[sample],eventCount:1,reference:directReference}),catalog.id);
   assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0\.4–1%/);
   assert.equal(await page.locator('.cq-local-method-note').count(),0);
-  await page.locator('.cq-local-reference-plan').selectOption('pro200');const next=await localUsageRequest(page);assert.equal(next.range.referencePlan,'pro200');assert.equal(next.range.intervalStart,range.intervalStart);
+  const next=catalog;assert.equal(next.range.intervalStart,range.intervalStart);
   for(let i=0;i<3;i++)await updateLocalUsage(page,localUsagePayload(next.range),next.id);assert.equal(await page.locator('.cq-local-estimate-methods').count(),1);
   const changed=localUsagePayload(next.range,{models:[{model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000}],eventCount:1});
   await updateLocalUsage(page,changed,next.id);
@@ -1379,11 +1409,23 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     assert.equal(await section.locator('.cq-sync-admin-card .cq-mini-tag').innerText(), 'You');
     assert.equal(await section.evaluate(el => [el,...el.querySelectorAll('*')].filter(n => n.clientWidth && n.tagName !== 'INPUT')
       .every(n => n.scrollWidth <= n.clientWidth)), true);
+    const fold=section.locator('.cq-sync-admin-fold');
+    assert.equal(await fold.evaluate(el=>el.open),true);
+    await fold.locator('summary').click();
+    assert.equal(await section.locator('.cq-sync-admin-card').isVisible(),false);
     await click('Refresh members');
+    assert.equal(await fold.evaluate(el=>el.open),false);
     await syncReply(page, {action:'list_members'}, members);
+    assert.equal(await fold.evaluate(el=>el.open),false);
+    await fold.locator('summary').click();
+    await section.getByRole('button',{name:'Remove',exact:true}).dblclick();
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    if(await section.locator('.cq-sync-confirm').count())await click('Cancel');
     await click('Remove');
     assert.equal(await page.evaluate(() => syncCalls.length), 0);
-    await click('Confirm');
+    await click('Cancel');
+    await click('Remove');
+    await click('Confirm removal');
     await syncReply(page, {action:'revoke_member',memberId:'peer'}, {...saved,members:[syncSelf,{...peer,revokedAt:new Date().toISOString()}]});
     assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 0);
     assert.equal(await output.count(), 0);
@@ -1409,7 +1451,10 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await more.locator('summary').click();
     await click('Leave group');
     assert.equal(await page.evaluate(() => syncCalls.length), 0);
-    await click('Confirm');
+    assert.match(await more.innerText(),/new invite code/);
+    await click('Cancel');
+    await click('Leave group');
+    await click('Leave group');
     await syncReply(page, {action:'leave_group'}, syncOff);
     assert.equal(await section.locator('[name=sync-invite]').inputValue(), '');
     const storage = await page.evaluate(() => JSON.stringify([localStorage,sessionStorage]));
@@ -1550,7 +1595,16 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
     assert.deepEqual(cadenceTimedOut.query, {action:'update_settings', enabled:true, nickname:'Owner', shareSamples:true, syncIntervalMinutes:30});
     await page.clock.fastForward(20001);
     assert.equal(await cadence.inputValue(), '5');
-    await enabled.uncheck();
+    await enabled.click();
+    assert.equal(await enabled.isChecked(),true);
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    const warning=page.locator('.cq-sync-card .cq-sync-confirm');
+    assert.match(await warning.innerText(),/Pausing stops uploads/);
+    await warning.getByText('Cancel').click();
+    assert.equal(await warning.count(),0);
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    await enabled.click();
+    await warning.getByText('Turn off').click();
     const timedOut = await page.evaluate(() => syncCalls.shift());
     assert.deepEqual(timedOut.query, {action:'update_settings', enabled:false, nickname:'Owner', shareSamples:true, syncIntervalMinutes:5});
     await page.clock.fastForward(20001);
@@ -1610,6 +1664,7 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     const progress=page.locator('.cq-self-update-progress'),track=progress.getByRole('progressbar');
     const verify=async(value,active)=>{
       assert.equal(await progress.isVisible(),true);
+      assert.equal(await page.locator('.cq-release-row').isVisible(),false);
       assert.equal(await track.getAttribute('aria-valuenow'),String(value));
       assert.equal(await track.getAttribute('aria-valuemin'),'0');
       assert.equal(await track.getAttribute('aria-valuemax'),'100');
@@ -1636,16 +1691,16 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     assert.equal(target,'2.8.0');
     const respond=(reply,request=id)=>page.evaluate(({reply,request})=>__codexQuotaUpdateSelfUpdate(reply,request),{reply:{targetVersion:target,...reply},request});
     await respond({stage:'verifying'},'unrelated-request');
-    assert.equal(await update.innerText(),'正在确认…');
+    assert.equal(await progress.locator('.cq-self-update-label').innerText(),'正在确认 v2.8.0');
     assert.equal(await check.isDisabled(),true);
     assert.equal(await update.isDisabled(),true);
     await verify(8,0);
     await respond({stage:'downloading'});
-    assert.equal(await update.innerText(),'正在下载…');
+    assert.equal(await progress.locator('.cq-self-update-label').innerText(),'正在下载 v2.8.0');
     await verify(12,1);
     await respond({stage:'downloading',progress:15,receivedBytes:32768});
     const label=progress.locator('.cq-self-update-progress-head');
-    assert.match(await label.innerText(),/正在下载安装包 · 32 KB/);
+    assert.match(await label.innerText(),/正在下载 v2.8.0 · 32 KB/);
     await respond({stage:'downloading',progress:50,receivedBytes:184*1024,totalBytes:312*1024});
     await verify(50,1);
     assert.match(await label.innerText(),/184 KB \/ 312 KB/);
@@ -1655,13 +1710,13 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     await respond({stage:'checking',progress:8});
     await verify(50,1);
     await respond({stage:'verifying'});
-    assert.equal(await update.innerText(),'正在校验…');
+    assert.equal(await progress.locator('.cq-self-update-label').innerText(),'正在校验 v2.8.0');
     await verify(82,2);
     assert.doesNotMatch(await label.innerText(),/KB/);
     await respond({stage:'installing'});
-    assert.equal(await update.innerText(),'正在安装…');
+    assert.equal(await progress.locator('.cq-self-update-label').innerText(),'正在安装 v2.8.0');
     await verify(90,3);
-    assert.equal(await status.innerText(),'校验通过，正在切换助手…');
+    assert.equal(await status.innerText(),'正在安装 v2.8.0');
     await respond({status:'failed',errorCode:'SELF_UPDATE_HASH_MISMATCH',completedAt:new Date().toISOString()});
     assert.equal(await status.innerText(),'安装包校验失败。');
     assert.equal(await status.isVisible(),true);
@@ -1680,9 +1735,9 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     },{data,target});
     await page.evaluate(source);await settle(page);
     await openMaintenance(page);
-    assert.equal(await update.innerText(),'正在安装…');
-    assert.equal(await check.isDisabled(),true);
-    await verify(90,3);
+    assert.equal(await progress.isVisible(),false);
+    assert.equal(await check.isEnabled(),true);
+    await check.click();
     await page.waitForFunction(()=>__releaseRequests.length===3);
     const success={status:'succeeded',targetVersion:target,completedAt:new Date().toISOString()};
     await replyRelease(page,{...data,currentVersion:target,selfUpdate:success},await page.evaluate(()=>__releaseRequests.at(-1)));
@@ -1698,7 +1753,58 @@ test('maintenance forces a check, handles update stages and retries, then shows 
   }finally{await close(page);}
 });
 
-test('download reports do not extend the stage deadline and success clears after six seconds',async()=>{
+test('completion waits for the animated More tab and stays dismissed across close and reload',async()=>{
+ const {context,pages:[page]}=await sharedPages(1,{locale:'en-US',reducedMotion:'no-preference'});
+ try{
+  const success={status:'succeeded',targetVersion:'2.8.0',completedAt:new Date().toISOString()};
+  const release=releasePayload({currentVersion:'2.8.0'});
+  const inject=async()=>{
+    await page.evaluate(({success,release})=>{
+      __codexQuotaSelfUpdateStatus=success;__codexQuotaReleasePayload=release;
+    },{success,release});
+    await page.evaluate(source);await settle(page);
+  };
+  await inject();
+  await openMaintenance(page);
+  const progress=page.locator('.cq-self-update-progress');
+  await page.waitForFunction(()=>localStorage.getItem('codex-usage-card.self-update-seen.v1')===__codexQuotaSelfUpdateStatus.completedAt);
+  assert.equal(await progress.isVisible(),true);
+  await page.locator('#cq-settings header button').click();
+  await finishAnimations(page);
+  await openMaintenance(page);
+  assert.equal(await progress.isVisible(),false);
+  await page.reload();await setup(page,null);await inject();await openMaintenance(page);
+  assert.equal(await progress.isVisible(),false);
+ }finally{await context.close();}
+});
+
+test('closing the popover clears a seen success before its timer expires',async()=>{
+ const page=await pageFor();try{
+  const data=releasePayload({currentVersion:'2.8.0'});
+  const id=await releaseProbe(page);
+  await replyRelease(page,{...data,selfUpdate:{status:'succeeded',targetVersion:'2.8.0',completedAt:new Date().toISOString()}},id);
+  await openMaintenance(page);
+  const progress=page.locator('.cq-self-update-progress');
+  assert.equal(await progress.isVisible(),true);
+  await page.evaluate(()=>document.getElementById('codex-quota-popover').hidePopover());
+  await openMaintenance(page);
+  assert.equal(await progress.isVisible(),false);
+ }finally{await close(page);}
+});
+
+test('settings gear is concentric at the 16px tool center',async()=>{
+ const page=await pageFor();try{
+  await open(page);
+  const center=await page.locator('.cq-settings-button svg').evaluate(svg=>{
+    const box=svg.querySelector('path').getBBox(),hole=svg.querySelector('circle');
+    return [box.x+box.width/2,box.y+box.height/2,hole.cx.baseVal.value,hole.cy.baseVal.value,hole.r.baseVal.value];
+  });
+  assert.ok(center.slice(0,4).every(n=>Math.abs(n-8)<.05));
+  assert.equal(center[4],2.25);
+ }finally{await close(page);}
+});
+
+test('download reports do not extend the stage deadline and success clears after three seconds',async()=>{
  const page=await pageFor();try{
   await page.clock.install();
   const data=releasePayload(),id=await releaseProbe(page);
@@ -1716,10 +1822,12 @@ test('download reports do not extend the stage deadline and success clears after
   assert.equal(await update.innerText(),'重试更新');
   await update.click();
   await respond({status:'succeeded',progress:100,completedAt:new Date().toISOString()});
-  await page.clock.fastForward(5500);
+  await page.clock.fastForward(2500);
   assert.equal(await progress.isVisible(),true);
   await page.clock.fastForward(600);
   assert.equal(await progress.isVisible(),false);
+  assert.equal(await page.locator('.cq-release-link span').first().innerText(),'v2.8.0');
+  assert.equal(await update.isVisible(),false);
  }finally{await close(page);}
 });
 
@@ -1737,29 +1845,23 @@ test('inline update controls fit 228px and 260px in both locales and all contras
       assert.equal((await geometry(page)).popup.width,width);
       const update=page.locator('.cq-self-update');
       assert.equal(await update.innerText(),locale==='zh-CN'?'立即更新':'Update now');
-      const idleHeight=(await update.boundingBox()).height;
+      assert.ok(await update.evaluate(el=>el.parentElement.scrollWidth<=el.parentElement.clientWidth));
       await update.click();
       await page.evaluate(targetVersion=>__codexQuotaUpdateSelfUpdate({targetVersion,stage:'downloading',receivedBytes:184*1024,totalBytes:312*1024,progress:50},__selfUpdateArgs.at(-1)[0]),data.latestVersion);
-      assert.equal(await update.innerText(),locale==='zh-CN'?'正在下载…':'Downloading…');
-      const layout=await update.evaluate(el=>{
-        const box=node=>node.getBoundingClientRect(), style=getComputedStyle(el);
-        const row=el.parentElement, link=row.querySelector('.cq-release-link');
-        return {
-          display:style.display,whiteSpace:style.whiteSpace,fit:box(el).right<=box(row).right&&box(link).right<=box(el).left,
-          overflow:[el,link,row,row.parentElement,row.closest('.cq-settings-body')].some(node=>node.scrollWidth>node.clientWidth),
-          svg:getComputedStyle(el.firstElementChild).display,anim:getComputedStyle(el.firstElementChild).animationName,height:box(el).height
-        };
-      });
-      assert.deepEqual(layout,{display:'flex',whiteSpace:'nowrap',fit:true,overflow:false,svg:'block',anim:'none',height:idleHeight},`${locale} ${width}px ${mode}`);
+      assert.equal(await page.locator('.cq-release-row').isVisible(),false);
+      const progress=page.locator('.cq-self-update-progress');
+      assert.equal(await progress.locator('.cq-self-update-label').innerText(),locale==='zh-CN'?'正在下载 v3.12.34':'Downloading v3.12.34');
+      assert.ok(await progress.evaluate(el=>[el,el.parentElement,...el.querySelectorAll('div'),el.closest('.cq-settings-body')]
+        .every(node=>node.scrollWidth<=node.clientWidth)),`${locale} ${width}px ${mode}`);
       const steps=page.locator('.cq-self-update-steps');
       assert.deepEqual(await steps.locator('span').allTextContents(),locale==='zh-CN'?['确认','下载','校验','安装']:['Check','Download','Verify','Install']);
       assert.ok(await steps.evaluate(el=>el.scrollWidth<=el.clientWidth && new Set([...el.children].map(step=>step.offsetTop)).size===1));
       const fill=page.locator('.cq-self-update-fill');
       assert.equal(await fill.evaluate(el=>getComputedStyle(el,'::after').animationName),'none');
-      assert.equal(await fill.evaluate(el=>el.parentNode.getBoundingClientRect().height),6);
+      assert.equal(await fill.evaluate(el=>el.parentNode.getBoundingClientRect().height),5);
       if(locale==='en-US' && width===228 && mode==='light'){
         await page.emulateMedia({reducedMotion:'no-preference'});
-        assert.equal(await update.locator('svg').evaluate(el=>getComputedStyle(el).animationName),'cq-sync-spin');
+        assert.equal(await progress.evaluate(el=>getComputedStyle(el).animationName),'cq-release-fade');
         assert.equal(await fill.evaluate(el=>getComputedStyle(el,'::after').animationName),'cq-update-sheen');
       }
     }finally{await close(page);}
@@ -1978,6 +2080,42 @@ test('viewed versions persist across reinjection and cannot regress between two 
   }finally{for(const page of pages)await close(page);await context.close();}
 });
 
+test('network, diagnosis and update changes animate the visible settings layout',async()=>{
+ const page=await pageFor();try{
+  const id=await releaseProbe(page);
+  await replyRelease(page,releasePayload(),id);
+  await page.evaluate(()=>{
+    const debug=console.debug;
+    console.debug=(event,id,...args)=>{
+      if(event==='__codexQuotaNetworkRequest__')globalThis.networkId=id;
+      if(event==='__codexQuotaDoctorRequest__')globalThis.doctorId=id;
+      debug(event,id,...args);
+    };
+  });
+  await openMaintenance(page);
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  const animated=async()=>{
+    assert.ok(await page.locator('#codex-quota-popover').evaluate(el=>el.getAnimations()
+      .some(a=>a.effect.getKeyframes().some(frame=>frame.clipPath))));
+    await finishAnimations(page);
+  };
+  await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkId));
+  await animated();
+  await page.locator('[name=proxy-mode]').selectOption('proxy');
+  await animated();
+  await page.locator('.cq-doctor').click();
+  await animated();
+  await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:true},doctorId));
+  await animated();
+  assert.equal(await page.locator('.cq-copy').isVisible(),true);
+  await page.locator('.cq-self-update').click();
+  await animated();
+  await page.evaluate(()=>__codexQuotaUpdateSelfUpdate({targetVersion:'2.8.0',status:'failed'},__selfUpdateArgs.at(-1)[0]));
+  await animated();
+  assert.equal(await page.locator('.cq-release-row').isVisible(),true);
+ }finally{await close(page);}
+});
+
 test('proxy settings send only validated endpoints and retry local transport failures without bypassing the server',async()=>{
   const page=await pageFor();
   try {
@@ -1992,7 +2130,10 @@ test('proxy settings send only validated endpoints and retry local transport fai
     await page.locator('[data-settings=tools]').click();
     assert.deepEqual(await page.evaluate(()=>networkRequests[0].query),{});
     await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkRequests[0].id));
+    const hint=page.locator('.cq-network-hint');
+    assert.match(await hint.innerText(),/跟随 Windows 系统代理设置/);
     await page.locator('[name=proxy-mode]').selectOption('proxy');
+    assert.match(await hint.innerText(),/不影响系统与其他应用/);
     const endpoint=page.locator('[name=proxy-endpoint]');
     await endpoint.fill('http://user:fixture@localhost:8080');
     await page.locator('.cq-network button').click();
@@ -2258,7 +2399,7 @@ test('a new Pro account can choose a reference tier before it has usage', async 
 
 test('account tier survives helper reinjection and stays isolated between accounts',async()=>{
  const page=await pageFor();try{
-  await page.evaluate(()=>{__codexQuotaSessionScope='account-a-first';__codexQuotaReferencePlan='pro200'});
+  await page.evaluate(()=>{__codexQuotaSessionScope='account-a-first';__codexQuotaReferencePlan='pro200-current'});
   await page.evaluate(source);await settle(page);await showLocalUsage(page);
   let {range,id}=await localUsageRequest(page);assert.equal(range.referencePlan,'pro200');
   await updateLocalUsage(page,localUsagePayload(range),id);
@@ -2433,7 +2574,7 @@ test('turn estimates follow native duration controls and reject stale or incompl
   await page.evaluate(({recycled,reference,row4})=>__codexQuotaUpdateTurnUsage({reference,turns:[row4]},recycled.id),{recycled,reference:proxyReference,row4:row('turn-4',{models:[sol,{...sol,model:'codex-auto-review'}]})});
   assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/间接估算.*0\.1%/);
   assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/不完整/);
-  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/周 API 等值/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/官方额度比例与 API 等值间接换算/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/审核不占周额度/);
   await page.evaluate(()=>{document.querySelector('[data-content-search-turn-key="turn-4"]').dataset.contentSearchTurnKey='turn-5'});
   await page.waitForFunction(()=>turnRequests.length===4);const exempt=await page.evaluate(()=>turnRequests[3]);
@@ -3050,8 +3191,8 @@ test('same-account login starts a fresh sparkbar read only after official sessio
  }finally{await close(page);}
 });
 
-test('6.3 Astra hover suppresses pure and mixed partial percentages until the direct reference arrives',async()=>{
- for(const [mixed,direct,expected] of [[false,false,'Today 1M · ≈ $8.00'],[true,false,'Today 2M · ≈ $10.00'],[false,true,'Today ≈ 1% · 1M']]){
+test('6.3 Astra hover uses calibrated estimates and prefers direct references',async()=>{
+ for(const [mixed,direct,expected] of [[false,false,'Today ≈ 0.28–0.37% · 1M'],[true,false,'Today ≈ 2.28–2.37% · 2M'],[false,true,'Today ≈ 1% · 1M']]){
   const page=await sparkbarPage({footer:true,locale:'en-US'});try{
     const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
     const data=sparkbarPayload(range,[0,0,0,0,1000000],'gpt-6.3-astra');
@@ -3068,7 +3209,7 @@ test('6.3 Astra hover suppresses pure and mixed partial percentages until the di
     await page.locator('#codex-quota-trigger').hover();
     const tip=page.locator('#cq-refresh-message[data-cq-summary]');
     assert.equal(await tip.locator(':scope > div').first().innerText(),expected);
-    if(!direct)assert.doesNotMatch(await tip.innerText(),/%/);
+    assert.match(await tip.innerText(),/%/);
   }finally{await close(page);}
  }
 });

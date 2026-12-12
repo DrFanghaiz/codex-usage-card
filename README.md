@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.16 补齐 GPT-6.3 Astra 官方计价与防误估保护，为应用内自更新加入真实字节与分阶段进度条，并适配新版 Codex 统一侧栏底栏与自定义主题外观。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.17 建立跨模型周额度换算规则（含 GPT-6.3 Astra），优化应用内原位自更新进度与全控件过渡动画，收敛 Pro 参考档位并强化同步组折叠与高风险二次确认。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.16。
+以下安装命令对应 v3.2.17。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.16 补齐 GPT-6.3 Astra 官方计价与防误估保护，�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.16/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.17/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,17 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.16'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.17'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.17 跨模型额度换算、原位更新进度与交互细节打磨
+
+- **跨模型额度换算（含 GPT-6.3 Astra）**：未获直接周参考的模型按官方包含额度比例与同代锚点换算（`gpt-6.3-astra` 按 `gpt-6.2-astra` 3× 双口径换算，同代 `terra`/`luna` 分别锚定对应 `sol` 基准），并在明细中标明间接换算口径，待 ModelDial 上线直接基准后自动切换。
+- **原位自更新进度与全控件过渡动画**：更新进度在原版本卡片内原位平滑过渡、完成后 3 秒自动退出且已读状态持久化防反复弹出；同步补全网络切换、自检结果、同步组确认条与重试提示的布局动画。
+- **界面与管理细节**：修正右上角设置齿轮居中偏移；Pro 参考档位合并收敛为 `$100 / $200 / $500` 三档（旧 `pro200-current` 自动迁移）；同步组「成员」支持折叠展开，关闭合用同步、退出组与移出成员升级为明确的双按钮危险确认条；网络连接下方增加「系统网络 / HTTP 代理」说明。
+- 安装包校验值与升级说明见 [v3.2.17 发布记录](docs/releases/v3.2.17.md)。
 
 ## v3.2.16 GPT-6.3 Astra 计价适配与自更新进度条
 
