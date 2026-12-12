@@ -1,10 +1,12 @@
 [CmdletBinding()]
 param(
   [switch]$Check,
+  [switch]$CiCheck,
   [string]$CompilerPath
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CiCheck) { $Check = $true }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $helperSource = Join-Path $projectRoot 'native-patch/CodexNativeQuotaPatch.cs'
 $assembler = Join-Path $projectRoot 'scripts/assemble_helper.mjs'
@@ -58,15 +60,24 @@ try {
   & $CompilerPath $options $references "/out:$candidate" $helperSource
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'Helper compilation failed.' }
 
-  $bytes = [IO.File]::ReadAllBytes($candidate)
-  $pe = [BitConverter]::ToInt32($bytes, 0x3c)
-  if ([BitConverter]::ToUInt16($bytes, $pe + 92) -ne 2) { throw 'Expected a windowless Windows executable.' }
-  $version = [regex]::Match([IO.File]::ReadAllText($helperSource), '\bconst string ProductVersion = "(\d+\.\d+\.\d+)";').Groups[1].Value
-  $binaryVersion = (Get-Item -LiteralPath $candidate).VersionInfo
-  if (-not $version -or $binaryVersion.ProductVersion -cne $version -or $binaryVersion.FileVersion -cne ($version + '.0')) {
-    throw 'Helper file metadata does not match the source version.'
+  function Assert-HelperBinary([string]$Path, [string]$ExpectedVersion) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing Helper binary: $Path" }
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+    if ([BitConverter]::ToUInt16($bytes, $pe + 92) -ne 2) { throw "Expected a windowless Windows executable: $Path" }
+    $binaryVersion = (Get-Item -LiteralPath $Path).VersionInfo
+    if (-not $ExpectedVersion -or $binaryVersion.ProductVersion -cne $ExpectedVersion -or $binaryVersion.FileVersion -cne ($ExpectedVersion + '.0')) {
+      throw "Helper file metadata does not match the source version: $Path"
+    }
   }
-  foreach ($path in $binaryPaths) { $mirrors[$path] = $candidate }
+
+  $version = [regex]::Match([IO.File]::ReadAllText($helperSource), '\bconst string ProductVersion = "(\d+\.\d+\.\d+)";').Groups[1].Value
+  Assert-HelperBinary $candidate $version
+  if ($CiCheck) {
+    Assert-HelperBinary "$skill/assets/native-patch/$helperName" $version
+  } else {
+    foreach ($path in $binaryPaths) { $mirrors[$path] = $candidate }
+  }
 
   if (-not $Check) {
     npm run build

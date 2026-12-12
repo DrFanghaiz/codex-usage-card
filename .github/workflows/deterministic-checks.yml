@@ -55,7 +55,7 @@ jobs:
 
       - name: Verify Helper deterministic build & mirrors
         shell: pwsh
-        run: ./scripts/sync_and_verify.ps1 -Check
+        run: ./scripts/sync_and_verify.ps1 -CiCheck
 
       - name: Run Windows PowerShell deterministic regressions
         shell: pwsh
