@@ -119,7 +119,7 @@ test('running turns in different replies keep independent refresh deadlines and 
     `<div data-content-search-turn-key="${id}"><div class="text-size-chat text-secondary"><button>用时 1m</button><button>上 2 条消息</button></div></div>`);},ids);
   const reply=(index,statuses)=>page.evaluate(({index,statuses})=>{
    const {id,ids}=observedTurns[index];
-   const turns=ids.map((turnId,i)=>({turnId,models:[],eventCount:0,partial:false,issues:[],status:statuses[i]}));
+   const turns=ids.map((turnId,i)=>({turnId,models:[],eventCount:statuses[i]==='complete'?1:0,partial:false,issues:[],status:statuses[i]}));
    __codexQuotaUpdateTurnUsage({turns},id);
    return ids;
   },{index,statuses});
@@ -135,7 +135,7 @@ test('running turns in different replies keep independent refresh deadlines and 
   assert.deepEqual(await reply(3,['complete']),['turn-b']);
   await page.clock.runFor(21000);
   assert.deepEqual(await reply(4,['unavailable']),['turn-c']);
-  await page.clock.fastForward(31000);
+  await page.clock.runFor(31000);
   assert.equal(await page.evaluate(()=>observedTurns.length),5);
  }finally{await close(page);}
 });
