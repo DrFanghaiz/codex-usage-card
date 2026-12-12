@@ -28,7 +28,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.18";
+    internal const string ProductVersion = "3.2.19";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -1668,7 +1668,7 @@ try {
                 TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 var local = (Map)interval["account"];
-                if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history"))
+                if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset"))
                 {
                     var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
                     if (points.Length == 0) return;
@@ -4355,33 +4355,70 @@ try {
             }
         }
 
+        private static bool SameDeadline(Sample previous, Sample current, DateTimeOffset epoch)
+        {
+            var stillActive = previous.Reset > (current.At - epoch).TotalSeconds;
+            return current.Reset == previous.Reset || (stillActive && Math.Abs(current.Reset - previous.Reset) <= 1);
+        }
+
+        private static bool IsMidCycleReset(Sample previous, Sample current, DateTimeOffset epoch)
+        {
+            var stillActive = previous.Reset > (current.At - epoch).TotalSeconds;
+            return stillActive && SameDeadline(previous, current, epoch) && current.Used < previous.Used &&
+                (current.Used == 0 || (previous.Used - current.Used >= 20 && current.Used <= 10));
+        }
+
         public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now)
         {
             var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
             var first = now.AddDays(-14);
-            var rows = new List<object[]>();
+            var ordered = new List<Sample>();
             lock (Gate)
             {
                 int revision;
                 long boundary;
                 var folder = ClockFolder(Folder(root, accountKey), now.UtcTicks, out revision, out boundary);
-                var next = (long)(now - epoch).TotalSeconds;
-                for (var date = now.UtcDateTime.Date; date >= first.UtcDateTime.Date && rows.Count < 2000; date = date.AddDays(-1))
+                for (var date = first.UtcDateTime.Date; date <= now.UtcDateTime.Date; date = date.AddDays(1))
                 {
                     var path = Path.Combine(folder, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl");
                     if (!File.Exists(path)) continue;
                     string error;
                     var samples = ReadFile(path, out error);
                     if (error != null) throw new IOException(error);
-                    for (int i = samples.Count - 1; i >= 0 && rows.Count < 2000; i--)
+                    foreach (var sample in samples)
                     {
-                        var sample = samples[i];
-                        var seconds = (long)(sample.At - epoch).TotalSeconds;
-                        if (sample.At < first || sample.At > now || sample.At.UtcTicks < boundary || seconds > next) continue;
-                        rows.Add(new object[] { seconds, sample.Used, (long)sample.Reset });
-                        next = seconds - 300;
+                        if (sample.At < first || sample.At > now || sample.At.UtcTicks < boundary) continue;
+                        ordered.Add(sample);
                     }
                 }
+            }
+            var subCycles = new int[ordered.Count];
+            var cycle = 0;
+            Sample prevActive = null;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var sample = ordered[i];
+                if (sample.Reset <= (sample.At - epoch).TotalSeconds) { subCycles[i] = -1; continue; }
+                if (prevActive != null && (!SameDeadline(prevActive, sample, epoch) || IsMidCycleReset(prevActive, sample, epoch))) cycle++;
+                subCycles[i] = cycle;
+                prevActive = sample;
+            }
+            var rows = new List<object[]>();
+            var next = (long)(now - epoch).TotalSeconds;
+            Sample lastEmitted = null;
+            var lastEmittedCycle = -1;
+            for (int i = ordered.Count - 1; i >= 0 && rows.Count < 2000; i--)
+            {
+                var sample = ordered[i];
+                var seconds = (long)(sample.At - epoch).TotalSeconds;
+                if (seconds > next) continue;
+                // Never emit an earlier same-deadline pre-reset sample that would hide an in-cycle reset from peers.
+                if (lastEmitted != null && subCycles[i] >= 0 && lastEmittedCycle >= 0 && subCycles[i] != lastEmittedCycle &&
+                    SameDeadline(sample, lastEmitted, epoch) && !IsMidCycleReset(sample, lastEmitted, epoch)) continue;
+                rows.Add(new object[] { seconds, sample.Used, (long)sample.Reset });
+                lastEmitted = sample;
+                lastEmittedCycle = subCycles[i];
+                next = seconds - 300;
             }
             rows.Reverse();
             return rows.ToArray();
@@ -4394,7 +4431,7 @@ try {
                 { "requestedEndAt", end.ToString("o", CultureInfo.InvariantCulture) },
                 { "sampledStartAt", null }, { "sampledEndAt", null }, { "usedPercent", null }, { "status", "insufficient_history" },
                 { "coveredSeconds", 0d }, { "fullWindow", false }, { "coverageStartAt", null }, { "coverageEndAt", null },
-                { "hasGaps", false }, { "historyError", null }, { "crossReset", false }, { "resetAdjusted", false }, { "clockChanged", false },
+                { "hasGaps", false }, { "historyError", null }, { "crossReset", false }, { "weeklyReset", false }, { "earlyReset", false }, { "resetAdjusted", false }, { "inCycleReset", false }, { "clockChanged", false },
                 { "segments", new List<Dictionary<string, object>>() } };
             if (String.IsNullOrEmpty(accountKey)) { result["status"] = "unavailable"; return result; }
             var account = Folder(root, accountKey);
@@ -4454,37 +4491,100 @@ try {
                 if (external != null && !(bool)result["clockChanged"] && result["historyError"] == null)
                 {
                     var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
-                    var timeline = new SortedDictionary<DateTimeOffset, Sample>();
-                    foreach (var sample in samples) timeline.Add(sample.At, sample);
+                    var extList = new List<Sample>();
                     foreach (var row in external)
                     {
                         var at = origin.AddSeconds(Convert.ToInt64(row[0]));
                         if (at < start || at > end) continue;
-                        var used = Convert.ToDouble(row[1]);
-                        var reset = Convert.ToDouble(row[2]);
-                        Sample existing;
-                        if (timeline.TryGetValue(at, out existing))
+                        extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
+                    }
+                    extList.Sort((a, b) => a.At.CompareTo(b.At));
+                    var localResets = new List<Tuple<Sample, Sample, double>>();
+                    Sample lp = null;
+                    for (int i = 0; i < samples.Count; i++)
+                    {
+                        var s = samples[i];
+                        if (s.Reset <= (s.At - origin).TotalSeconds) continue;
+                        if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin)))
                         {
-                            if (existing.Used != used || existing.Reset != reset) return result;
+                            var maxAfter = s.Used;
+                            for (int j = i + 1; j < samples.Count; j++)
+                            {
+                                var sj = samples[j];
+                                if (sj.Reset <= (sj.At - origin).TotalSeconds) continue;
+                                if (!SameDeadline(s, sj, origin) || IsMidCycleReset(s, sj, origin)) break;
+                                if (sj.Used > maxAfter) maxAfter = sj.Used;
+                            }
+                            localResets.Add(Tuple.Create(lp, s, maxAfter));
                         }
-                        else timeline.Add(at, new Sample { At = at, Used = used, Reset = reset });
+                        lp = s;
                     }
-                    samples = new List<Sample>(timeline.Values);
-                    string segment = null;
-                    foreach (var sample in samples) if (sample.Segment != null) { segment = sample.Segment; break; }
-                    foreach (var sample in samples)
+                    var extResets = new List<Tuple<Sample, Sample>>();
+                    Sample ep = null;
+                    foreach (var s in extList)
                     {
-                        if (sample.Segment == null) sample.Segment = segment;
-                        else segment = sample.Segment;
+                        if (s.Reset <= (s.At - origin).TotalSeconds) continue;
+                        if (ep != null && (!SameDeadline(ep, s, origin) || IsMidCycleReset(ep, s, origin))) extResets.Add(Tuple.Create(ep, s));
+                        ep = s;
                     }
-                    if (samples.Count > 0)
+                    var resetConflict = false;
+                    foreach (var lr in localResets)
                     {
-                        var lower = samples[0].At;
-                        var upper = samples[samples.Count - 1].At;
-                        if (result["coverageStartAt"] == null || lower < DateTimeOffset.Parse((string)result["coverageStartAt"], CultureInfo.InvariantCulture))
-                            result["coverageStartAt"] = lower.ToString("o", CultureInfo.InvariantCulture);
-                        if (result["coverageEndAt"] == null || upper > DateTimeOffset.Parse((string)result["coverageEndAt"], CultureInfo.InvariantCulture))
-                            result["coverageEndAt"] = upper.ToString("o", CultureInfo.InvariantCulture);
+                        var extSawPostReset = false;
+                        foreach (var es in extList)
+                        {
+                            if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
+                            if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
+                            if (SameDeadline(lr.Item2, es, origin))
+                            {
+                                var afterSec = (es.At - lr.Item2.At).TotalSeconds;
+                                if (afterSec < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
+                                if (es.Used <= 10 && es.Used < lr.Item1.Used) extSawPostReset = true;
+                                else if (!extSawPostReset && es.Used >= lr.Item1.Used && lr.Item3 < es.Used) { resetConflict = true; break; }
+                            }
+                        }
+                        if (resetConflict) break;
+                    }
+                    if (!resetConflict) foreach (var er in extResets)
+                    {
+                        foreach (var ls in samples)
+                        {
+                            if (ls.At < er.Item2.At || ls.Reset <= (ls.At - origin).TotalSeconds) continue;
+                            if (!SameDeadline(er.Item2, ls, origin) && SameDeadline(er.Item1, ls, origin)) { resetConflict = true; break; }
+                            if (SameDeadline(er.Item2, ls, origin) && (ls.At - er.Item2.At).TotalSeconds < 300 && ls.Used > er.Item2.Used) { resetConflict = true; break; }
+                        }
+                        if (resetConflict) break;
+                    }
+                    if (!resetConflict)
+                    {
+                        var timeline = new SortedDictionary<DateTimeOffset, Sample>();
+                        foreach (var sample in samples) timeline.Add(sample.At, sample);
+                        foreach (var es in extList)
+                        {
+                            Sample existing;
+                            if (timeline.TryGetValue(es.At, out existing))
+                            {
+                                if (existing.Used != es.Used || existing.Reset != es.Reset) return result;
+                            }
+                            else timeline.Add(es.At, es);
+                        }
+                        samples = new List<Sample>(timeline.Values);
+                        string segment = null;
+                        foreach (var sample in samples) if (sample.Segment != null) { segment = sample.Segment; break; }
+                        foreach (var sample in samples)
+                        {
+                            if (sample.Segment == null) sample.Segment = segment;
+                            else segment = sample.Segment;
+                        }
+                        if (samples.Count > 0)
+                        {
+                            var lower = samples[0].At;
+                            var upper = samples[samples.Count - 1].At;
+                            if (result["coverageStartAt"] == null || lower < DateTimeOffset.Parse((string)result["coverageStartAt"], CultureInfo.InvariantCulture))
+                                result["coverageStartAt"] = lower.ToString("o", CultureInfo.InvariantCulture);
+                            if (result["coverageEndAt"] == null || upper > DateTimeOffset.Parse((string)result["coverageEndAt"], CultureInfo.InvariantCulture))
+                                result["coverageEndAt"] = upper.ToString("o", CultureInfo.InvariantCulture);
+                        }
                     }
                 }
                 if (samples.Count == 0) return result;
@@ -4511,13 +4611,17 @@ try {
                     {
                         if (sample.Segment != previous.Segment) result["hasGaps"] = true;
                         var stillActive = previous.Reset > (sample.At - epoch).TotalSeconds;
-                        var sameCycle = sample.Reset == previous.Reset ||
-                            (stillActive && Math.Abs(sample.Reset - previous.Reset) <= 1 && sample.Used >= previous.Used);
+                        var sameDeadline = SameDeadline(previous, sample, epoch);
+                        var midCycleReset = IsMidCycleReset(previous, sample, epoch);
+                        var sameCycle = sameDeadline && !midCycleReset;
                         if (!sameCycle)
                         {
                             crossed = true; result["crossReset"] = true;
-                            var adjusted = sample.Reset <= previous.Reset || previous.Reset > (sample.At - epoch).TotalSeconds;
+                            var adjusted = midCycleReset || sample.Reset <= previous.Reset || stillActive;
                             if (adjusted) result["resetAdjusted"] = true;
+                            else result["weeklyReset"] = true;
+                            if (midCycleReset) result["inCycleReset"] = true;
+                            else if (adjusted) result["earlyReset"] = true;
                             if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
                             periodStart = null;
                         }

@@ -733,6 +733,23 @@
     if (reducedMotion.matches || document.visibilityState !== "visible") complete();
     else playSpring(visual, target, complete);
   };
+  const isMidCycleReset = (previousUsed, currentUsed) =>
+    Number.isFinite(previousUsed) && Number.isFinite(currentUsed) && currentUsed < previousUsed &&
+    (currentUsed === 0 || (previousUsed - currentUsed >= 20 && currentUsed <= 10));
+  const isInlineAlertStale = (item, latest) => {
+    if (!latest || !Number.isFinite(latest.usedPercent) || !Number.isFinite(latest.resetAt) ||
+        latest.resetAt <= Date.now() / 1000 || Math.abs(latest.resetAt - item.resetAt) > 1) return true;
+    const latestRemaining = 100 - latest.usedPercent;
+    if (item.recovered) return latestRemaining < item.remaining - 10 || (preferences.alerts && thresholds().some(limit => latestRemaining <= limit));
+    return isMidCycleReset(100 - item.remaining, latest.usedPercent);
+  };
+  const pruneInlineQueue = () => {
+    const windows = globalThis.__codexQuotaOfficialPayload?.windows || [];
+    for (let i = inlineQueue.length - 1; i >= 0; i--) {
+      const latest = windows.find(item => item.label === inlineQueue[i].window);
+      if (isInlineAlertStale(inlineQueue[i], latest)) inlineQueue.splice(i, 1);
+    }
+  };
   const syncInlineAlert = () => {
     const trigger = document.getElementById("codex-quota-trigger");
     if (!trigger || disposed) return;
@@ -743,8 +760,8 @@
       return;
     }
     const latest = globalThis.__codexQuotaOfficialPayload?.windows?.find(item => item.label === state.item.window);
-    // Never continue an old reset cycle's reminder with a new cycle's percentage.
-    if (!latest || latest.resetAt !== state.item.resetAt) { nextInlineAlert(); return; }
+    // Never continue an old reset cycle's reminder or reversed recovery banner with stale semantics.
+    if (isInlineAlertStale(state.item, latest)) { pruneInlineQueue(); nextInlineAlert(); return; }
     state.item.remaining = 100 - latest.usedPercent;
     const item = state.item;
     const label = `${item.label}${words(item.recovered ? "已恢复" : "剩余", item.recovered ? " replenished" : " remaining")}`;
@@ -848,31 +865,46 @@
       if (disposed || generation !== alertGeneration || scope !== globalThis.__codexQuotaSessionScope ||
           (document.visibilityState !== "visible" && !canNotify())) return;
       const key = "codex-usage-card.alerts.v2";
-      let stored;
-      try { stored = JSON.parse(localStorage.getItem(key) || "{}"); }
+      let rawStored;
+      try { rawStored = localStorage.getItem(key); }
       catch { return; } // Shared storage is required to guarantee cross-window deduplication.
-      const records = stored?.scope === scope && stored.records ? stored.records : {};
+      let stored = {};
+      if (rawStored) {
+        try { const parsed = JSON.parse(rawStored); if (parsed && typeof parsed === "object") stored = parsed; }
+        catch { stored = {}; }
+      }
+      const rawRecords = stored?.scope === scope && stored.records && typeof stored.records === "object" ? stored.records : {};
+      const records = {};
+      for (const [k, v] of Object.entries(rawRecords)) {
+        if (v && typeof v === "object" && Number.isFinite(v.remaining) && v.remaining >= 0 && v.remaining <= 100 &&
+            Number.isFinite(v.resetAt) && v.resetAt > 0) {
+          records[k] = {remaining: v.remaining, resetAt: v.resetAt, sent: Array.isArray(v.sent) ? v.sent.filter(Number.isFinite) : []};
+        }
+      }
       const messages = [];
       const details = [];
+      const nowSec = Date.now() / 1000;
       for (const item of windows || []) {
-        if (!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100) continue;
+        if (!Number.isFinite(item.usedPercent) || item.usedPercent < 0 || item.usedPercent > 100 ||
+            !Number.isFinite(item.resetAt) || item.resetAt <= nowSec) continue;
         const remaining = 100 - item.usedPercent;
         const label = item.label === "Weekly" ? words("本周", "Weekly") : item.label === "5h" ? words("5 小时", "5h") : item.label;
         const detail = {label, window: item.label, remaining, resetAt: item.resetAt};
-        const previous = records[item.label];
-        const replenished = previous && remaining > previous.remaining &&
-          item.resetAt > previous.resetAt;
-        const cycleChanged = previous && item.resetAt > previous.resetAt;
-        const sent = cycleChanged || replenished ? [] : previous?.sent || [];
-        if (preferences.recovery && replenished) {
-          messages.push(`${item.label}: ${words("额度已恢复，剩余", "Quota replenished, remaining")} ${formatPercent(remaining)}%`);
-          details.push({...detail, recovered: true});
-        }
+        const previous = records[item.label] || null;
+        const previousUsed = previous ? 100 - previous.remaining : null;
+        const resetShifted = Boolean(previous && Math.abs(item.resetAt - previous.resetAt) > 1);
+        const inCycleReset = Boolean(previous && isMidCycleReset(previousUsed, item.usedPercent));
+        const cycleChanged = resetShifted || inCycleReset;
+        const replenished = Boolean(previous && remaining > previous.remaining && cycleChanged);
+        const sent = cycleChanged ? [] : previous?.sent || [];
         const crossed = preferences.alerts ? thresholds().filter(limit => remaining <= limit && !sent.includes(limit)) : [];
         if (crossed.length) {
           messages.push(`${item.label}: ${words("额度偏低，剩余", "Low quota, remaining")} ${formatPercent(remaining)}%`);
           details.push(detail);
           sent.push(...crossed);
+        } else if (preferences.recovery && replenished) {
+          messages.push(`${item.label}: ${words("额度已恢复，剩余", "Quota replenished, remaining")} ${formatPercent(remaining)}%`);
+          details.push({...detail, recovered: true});
         }
         records[item.label] = {remaining, resetAt: item.resetAt, sent};
       }
@@ -2597,7 +2629,22 @@
       addText("span","",words("采样首末时间","Sample bounds"),sampling);
       addText("span","",intervalStamp(account.sampledStartAt,account.sampledEndAt),sampling);
       const notes=[words("官方周进度差值 · 含其他设备","Change in official weekly usage · Includes other devices")];
-      if (account.crossReset===true) notes.push(words("跨周期","Cross-cycle"),words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
+      if (account.crossReset===true) {
+        notes.push(words("跨周期","Cross-cycle"));
+        const hasEarly = account.earlyReset === true || (account.resetAdjusted === true && account.inCycleReset !== true);
+        const kinds = [];
+        if (account.weeklyReset === true) kinds.push(words("周重置","Weekly"));
+        if (hasEarly) kinds.push(words("提前重置","Early"));
+        if (account.inCycleReset === true) kinds.push(words("周期内重置","In-cycle"));
+        if (kinds.length === 1) {
+          notes.push(account.weeklyReset === true
+            ? words("周自动重置","Weekly reset")
+            : hasEarly ? words("含提前重置","Early reset") : words("含周期内重置","In-cycle reset"));
+        } else if (kinds.length > 1) {
+          notes.push(words(`含${kinds.join("与")}`, `${kinds.join(" & ")} reset`));
+        }
+        notes.push(words(`计入 ${account.segments.length} 段`,`${account.segments.length} sampled segments`));
+      }
       if (account.status==="partial" || account.hasGaps) notes.push(words("部分","Partial"));
       if (account.mergedFromSync === true) notes.push(words("含成员合并采样", "Includes merged member samples"));
       if (account.clockChanged === true) notes.push(words("跨时钟回拨，仅计回拨后采样","Clock moved backward; includes newer samples only"));
@@ -4915,7 +4962,6 @@
     }
     if (data && !data.errorCode && !data.error && officialPresentation(data)) {
       globalThis.__codexQuotaAwaitingFreshSession = false;
-      void checkAlerts("official", data);
       const fingerprint = quotaUsageFingerprint(data);
       const previousFingerprint = globalThis.__codexQuotaOfficialUsageFingerprint;
       if (previousFingerprint && previousFingerprint !== fingerprint) {
@@ -4923,6 +4969,9 @@
       }
       globalThis.__codexQuotaOfficialUsageFingerprint = fingerprint;
       globalThis.__codexQuotaOfficialPayload = data;
+      pruneInlineQueue();
+      syncInlineAlert();
+      void checkAlerts("official", data);
       if (previousTurnPlan !== data.planName) {
         resetTurnUsage();
         const local = document.getElementById("cq-local-usage");

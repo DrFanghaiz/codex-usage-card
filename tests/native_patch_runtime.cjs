@@ -610,12 +610,130 @@ test('account sampling shows one compact readout and preserves missing and parti
   data.interval.account={...sample,status:'partial',crossReset:true,resetAdjusted:true,usedPercent:5,segments};
   await updateLocalUsage(page,data,id);
   assert.equal(await row.innerText(),'实测 +5%');
-  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*计入 2 段.*部分/);
+  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*含提前重置.*计入 2 段.*部分/);
+  data.interval.account={...sample,status:'partial',crossReset:true,resetAdjusted:true,inCycleReset:true,usedPercent:5,segments};
+  await updateLocalUsage(page,data,id);
+  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*含周期内重置.*计入 2 段.*部分/);
+  data.interval.account={...sample,status:'partial',crossReset:true,weeklyReset:true,inCycleReset:true,resetAdjusted:true,usedPercent:5,segments};
+  await updateLocalUsage(page,data,id);
+  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*含周重置与周期内重置.*计入 2 段.*部分/);
+  data.interval.account={...sample,status:'partial',crossReset:true,weeklyReset:true,usedPercent:5,segments};
+  await updateLocalUsage(page,data,id);
+  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*周自动重置.*计入 2 段.*部分/);
+  data.interval.account={...sample,status:'partial',crossReset:true,earlyReset:true,inCycleReset:true,resetAdjusted:true,usedPercent:5,segments};
+  await updateLocalUsage(page,data,id);
+  assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*含提前重置与周期内重置.*计入 2 段.*部分/);
   assert.equal(await row.locator('summary, details').count(),0);
   data.interval.account.segments[1].startAt=segments[0].startAt;
   await updateLocalUsage(page,data,id);
   assert.equal(await row.count(),0);
  }finally{await close(page);}
+});
+
+test('alerts recognize weekly auto-reset, early resetAt shift, and same-deadline reset cards without false triggers on minor dips', async () => {
+  const baseReset = Math.floor(Date.now() / 1000) + 302400;
+  const payload = (usedPercent, resetAt) => ({planName:'pro', windows:[{label:'Weekly', usedPercent, resetAt}]});
+  const {context, pages:[page]} = await sharedPages(1);
+  try {
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=alerts]').click();
+    await page.locator('label').filter({has:page.locator('input[name=alerts]')}).click();
+    await page.locator('label').filter({has:page.locator('input[name=recovery]')}).click();
+    await page.locator('#cq-settings header button').click();
+    await collapse(page);
+    const push = async (usedPercent, resetAt) => {
+      await update(page, payload(usedPercent, resetAt));
+      await page.waitForTimeout(80);
+    };
+    const trigger = page.locator('#codex-quota-trigger');
+    const announcement = page.locator('#cq-inline-announcement');
+    // Seed initial baseline then drop into low quota (<=20% remaining).
+    await push(70, baseReset);
+    await push(85, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    assert.match(await announcement.textContent(), /本周剩余 15%/);
+    // Minor counter wobble (85 -> 82, same resetAt) must NOT trigger recovery or clear sent thresholds.
+    await push(82, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    // Same-deadline reset card (82 -> 0, same resetAt) must dismiss low alert, fire recovery, and re-arm 20% threshold.
+    await push(0, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery');
+    assert.match(await announcement.textContent(), /本周已恢复 100%/);
+    await push(85, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    assert.match(await announcement.textContent(), /本周剩余 15%/);
+    // Same-deadline reset card with immediate post-reset usage (85 -> 4, same resetAt) must also fire recovery and re-arm.
+    await push(4, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery');
+    assert.match(await announcement.textContent(), /本周已恢复 96%/);
+    await push(88, baseReset);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    // Early official reset shifting resetAt earlier (baseReset - 3600) must also fire recovery and re-arm.
+    await push(0, baseReset - 3600);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery');
+    assert.match(await announcement.textContent(), /本周已恢复 100%/);
+    await push(86, baseReset - 3600);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    // Scheduled weekly auto-reset (resetAt + 604800) fires recovery as before.
+    await push(0, baseReset + 604800);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery');
+    assert.match(await announcement.textContent(), /本周已恢复 100%/);
+    // P2-1: Expired resetAt must NOT trigger recovery.
+    await push(85, baseReset + 604800);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'low');
+    await push(0, 0);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), null, 'expired resetAt clears stale low alert without fake recovery');
+    // P2-2: 85 -> 84 with resetAt + 2s stays in low-quota territory (must emit ONLY low alert, not dual recovery+low).
+    await page.evaluate(() => {
+      globalThis.__notifs = [];
+      globalThis.Notification = class {
+        static permission = 'granted';
+        static requestPermission = async () => 'granted';
+        constructor(t, o) { globalThis.__notifs.push(o.body); }
+      };
+    });
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=alerts]').click();
+    await page.locator('label').filter({has:page.locator('input[name=system]')}).click();
+    await page.locator('#cq-settings header button').click();
+    await collapse(page);
+    const r2 = baseReset + 1209600;
+    await push(85, r2);
+    await page.evaluate(() => { globalThis.__notifs.length = 0; });
+    await push(84, r2 + 2);
+    const dualNotifs = await page.evaluate(() => globalThis.__notifs.slice());
+    assert.equal(dualNotifs.some(b => /已恢复/.test(b)), false, JSON.stringify(dualNotifs));
+    assert.equal(dualNotifs.some(b => /偏低/.test(b)), true, JSON.stringify(dualNotifs));
+    // P1-2a: With recovery OFF, same-deadline reset card immediately clears stale red low alert without needing resize.
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=alerts]').click();
+    await page.locator('label').filter({has:page.locator('input[name=recovery]')}).click();
+    await page.locator('#cq-settings header button').click();
+    await collapse(page);
+    await push(0, r2 + 2);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), null, 'stale low alert clears immediately on reset even with recovery off');
+    // P1-2b: With only recovery ON, burning back to 85% clears green recovery banner instead of showing "已恢复 15%".
+    await open(page);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=alerts]').click();
+    await page.locator('label').filter({has:page.locator('input[name=alerts]')}).click();
+    await page.locator('label').filter({has:page.locator('input[name=recovery]')}).click();
+    await page.locator('#cq-settings header button').click();
+    await collapse(page);
+    await push(85, r2 + 2);
+    await push(0, r2 + 2);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery');
+    await push(85, r2 + 2);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), null, 'recovery banner clears on sharp reversal instead of showing 已恢复 15%');
+    // P2-4: Corrupt JSON or null remaining in localStorage recovers cleanly.
+    await page.evaluate(() => localStorage.setItem('codex-usage-card.alerts.v2', '{"scope":"bad",NaN}'));
+    await push(85, r2 + 2);
+    await push(0, r2 + 2);
+    assert.equal(await trigger.getAttribute('data-cq-alert'), 'recovery', 'corrupt alert history self-heals');
+  } finally { await context.close(); }
 });
 
 test('local log quota is a dated observation independent of account sampling', async () => {

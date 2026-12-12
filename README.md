@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.18 为合用成员横条新增模型分段展示、单行自适应图例与暗色微胶囊明细提示，将卡片等比精简至 `252px` 紧凑排版，并隐藏 Pro 参考档位下拉占位项。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.19 完整补齐周自动重置、官方提前重置与用户重置卡（周期内重置）的分段实测计算、合用同步防冲突保护以及提醒恢复与阈值复位机制。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.18。
+以下安装命令对应 v3.2.19。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.18 为合用成员横条新增模型分段展示、单行�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.18/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.19/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,17 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.18'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.19'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.19 完整三类重置识别、分段实测计算与提醒加固
+
+- **全场景重置切段与状态区分**：完整支持周自动重置、官方提前重置与同周期重置卡清零/骤降的自动切段累加，在实测覆盖明细中清晰区分展示各类重置原因；严格过滤伴随 `±1` 秒漂移的小幅计数回退，防止误算消费。
+- **合用同步重置防抹平与防虚增**：5 分钟降采样保留同周期重置安全边界；本机单点重置支持合并干净队友采样补全，同时自动拦截跨设备滞后旧读数避免实测虚增。
+- **提醒恢复与状态自愈**：任意重置到达后立即撤除过期低额度红条并复位低额度阈值；修复恢复提醒反向消耗显示倒置、过期截止时间误报、同回包双通知冲突以及损坏提醒历史自愈。
+- 安装包校验值与升级说明见 [v3.2.19 发布记录](docs/releases/v3.2.19.md)。
 
 ## v3.2.18 成员横条模型分段、单行自适应图例与 252px 紧凑排版
 

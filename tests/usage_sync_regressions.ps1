@@ -385,6 +385,41 @@ $code += @'
         var resetPoints=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,99,transition},new object[]{(long)(to-Epoch).TotalSeconds,1,reset}};
         var crossing=RecentUsage.Read(Path.Combine(baseRoot,"empty"),keyA,from,to,resetPoints);
         Check((bool)crossing["crossReset"] && crossing["usedPercent"]==null,"No cross-reset subtraction in a peer-only interval");
+        var resetCardPoints=new object[][] {
+            new object[]{(long)(from.AddMinutes(-15)-Epoch).TotalSeconds,75,reset},
+            new object[]{(long)(from.AddMinutes(-10)-Epoch).TotalSeconds,85,reset},
+            new object[]{(long)(from.AddMinutes(-5)-Epoch).TotalSeconds,0,reset},
+            new object[]{(long)(from-Epoch).TotalSeconds,4,reset}
+        };
+        var cardMerged=RecentUsage.Read(Path.Combine(baseRoot,"empty"),keyA,from.AddMinutes(-15),from,resetCardPoints);
+        Check((double)cardMerged["usedPercent"]==14 && (bool)cardMerged["inCycleReset"] && ((List<Dictionary<string,object>>)cardMerged["segments"]).Count==2,"300s-spaced peer samples across an in-cycle reset card sum both segments");
+        // P1-3: SharedSamples 5-minute downsampling must not bridge an erased same-deadline in-cycle reset into fake fullWindow=true.
+        var p13Root=Path.Combine(baseRoot,"p13");
+        Sample("p13",from,5,reset); Sample("p13",from.AddMinutes(1),9,reset); Sample("p13",from.AddMinutes(2),0,reset); Sample("p13",from.AddMinutes(5),6,reset);
+        var p13Shared=RecentUsage.SharedSamples(p13Root,keyA,from.AddMinutes(5));
+        var p13Peer=RecentUsage.Read(Path.Combine(baseRoot,"empty"),keyA,from,from.AddMinutes(5),p13Shared);
+        Check(p13Peer["usedPercent"]==null && !(bool)p13Peer["fullWindow"],"SharedSamples never bridges an erased in-cycle reset into fake 1pp fullWindow");
+        // P1-4: Real AttachInterval must reject stale/skewed peer pre-reset reading arriving 1s after local reset (no +95pp inflation),
+        // while still rescuing a local status=reset interval when peer samples are clean and 300s-spaced.
+        var baseCacheA=Cache("A");
+        var templatePeer=(Map)((object[])baseCacheA["peers"])[0];
+        Func<string,object[][],Map> attachP14=(tag,peerSamples)=>{
+            var r=Path.Combine(baseRoot,tag);
+            Directory.CreateDirectory(Path.Combine(r,"logs"));
+            Directory.CreateDirectory(Path.Combine(r,"sync-cache"));
+            File.Copy(Path.Combine(baseRoot,"A","sync-config.json"),Path.Combine(r,"sync-config.json"),true);
+            Sample(tag,from.AddMinutes(1),85,reset); Sample(tag,from.AddMinutes(5),0,reset);
+            var peerCopy=new Map(templatePeer);
+            peerCopy["accountSamples"]=peerSamples;
+            var c=new Map(baseCacheA);
+            c["peers"]=new object[]{peerCopy};
+            File.WriteAllText(Path.Combine(r,"sync-cache",account+".json"),Json.Serialize(c),new UTF8Encoding(false));
+            return (Map)Interval(tag,from,from.AddMinutes(10))["account"];
+        };
+        var p14StaleAttached=attachP14("p14-stale",new object[][]{new object[]{(long)(from-Epoch).TotalSeconds,75,reset},new object[]{(long)(from.AddMinutes(5).AddSeconds(1)-Epoch).TotalSeconds,85,reset}});
+        Check((string)p14StaleAttached["status"]=="reset" && p14StaleAttached["usedPercent"]==null && !p14StaleAttached.ContainsKey("mergedFromSync"),"AttachInterval rejects stale peer sample 1s after local reset instead of inflating +95pp");
+        var p14ValidAttached=attachP14("p14-valid",new object[][]{new object[]{(long)(from-Epoch).TotalSeconds,75,reset},new object[]{(long)(from.AddMinutes(10)-Epoch).TotalSeconds,4,reset}});
+        Check(p14ValidAttached.ContainsKey("mergedFromSync") && object.Equals(p14ValidAttached["mergedFromSync"],true) && (double)p14ValidAttached["usedPercent"]==14 && (bool)p14ValidAttached["inCycleReset"] && ((List<Dictionary<string,object>>)p14ValidAttached["segments"]).Count==2,"AttachInterval rescues local status=reset when peer samples are clean and 300s-spaced");
         Act("A","update_settings",new Map{{"shareSamples",false}});
         Check(!((Map)Interval("A",from,to)["account"]).ContainsKey("mergedFromSync"),"Disabled sample merging");
         Act("A","sync_now");Act("B","sync_now");
