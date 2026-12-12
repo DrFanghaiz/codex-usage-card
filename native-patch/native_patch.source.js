@@ -280,11 +280,14 @@
   let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
   const selfUpdateStages = {
-    checking: words("正在确认…", "Checking…"),
-    downloading: words("正在下载…", "Downloading…"),
-    verifying: words("正在校验…", "Verifying…"),
-    installing: words("正在安装…", "Installing…")
+    checking: {progress:8, step:words("确认","Check"), button:words("正在确认…","Checking…"), label:words("正在确认版本…","Checking version…")},
+    downloading: {progress:12, step:words("下载","Download"), button:words("正在下载…","Downloading…"), label:words("正在下载安装包","Downloading package")},
+    verifying: {progress:82, step:words("校验","Verify"), button:words("正在校验…","Verifying…"), label:words("正在校验安装包…","Verifying package…")},
+    installing: {progress:90, step:words("安装","Install"), button:words("正在安装…","Installing…"), label:words("校验通过，正在切换助手…","Verified. Switching Helper…")}
   };
+  const updateSteps=Object.keys(selfUpdateStages);
+  const updateBytes = bytes => bytes < 1024 ? `${bytes} B` :
+    bytes < 1048576 ? `${Math.round(bytes/1024)} KB` : `${(bytes/1048576).toFixed(1)} MB`;
   const selfUpdateErrors = {
     SELF_UPDATE_DEV_CHECKOUT: words("开发副本不能自动更新。", "Updates are disabled in a development checkout."),
     SELF_UPDATE_INVALID_VERSION: words("请选择更新的版本。", "Choose a newer version."),
@@ -299,7 +302,9 @@
   };
   let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
   const installedVersion = () => releaseState?.currentVersion || globalThis.__codexQuotaInstalledVersion;
-  const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion : hasNewRelease() ? releaseState.latestVersion :
+  const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion :
+    selfUpdate?.status==="succeeded" && (!hasNewRelease() || !newerRelease(releaseState.latestVersion,selfUpdate.targetVersion)) ? null :
+    hasNewRelease() ? releaseState.latestVersion :
     selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion : null;
   const watchSelfUpdate = () => {
     clearTimeout(selfUpdateDeadline);
@@ -375,14 +380,35 @@
       check.toggleAttribute("data-cq-secondary",!update.hidden);
       update.disabled=Boolean(stage || releaseRequest);
       if(stage) update.dataset.stage=stage; else delete update.dataset.stage;
-      update.lastElementChild.textContent=stage ? selfUpdateStages[stage] : selfUpdate?.status==="failed" ?
+      update.lastElementChild.textContent=stage ? selfUpdateStages[stage].button : selfUpdate?.status==="failed" ?
         words("重试更新","Retry update") : words("立即更新","Update now");
-      const message=stage==="installing" ? words("校验通过，正在切换助手…","Verified. Switching Helper…") :
-        selfUpdate?.status==="succeeded" ? words(`已更新至 v${selfUpdate.targetVersion}`,`Updated to v${selfUpdate.targetVersion}`) :
+      const succeeded=selfUpdate?.status==="succeeded";
+      const message=stage ? selfUpdateStages[stage].label :
+        succeeded ? words(`已更新至 v${selfUpdate.targetVersion}`,`Updated to v${selfUpdate.targetVersion}`) :
         selfUpdate?.status==="failed" ? selfUpdateErrors[selfUpdate.errorCode] || selfUpdateErrors.SELF_UPDATE_INSTALL_FAILED : "";
       if(status.textContent!==message) status.textContent=message;
-      if(selfUpdate?.status==="succeeded" && !selfUpdateNotice && document.visibilityState==="visible" &&
-        !panel.inert && panel.closest(":popover-open") && visible(status)) {
+      const progress=panel.querySelector(".cq-self-update-progress");
+      progress.hidden=!stage && !succeeded;
+      if(!progress.hidden) {
+        const value=succeeded ? 100 : selfUpdate.progress ?? selfUpdateStages[stage].progress;
+        const {receivedBytes,totalBytes}=selfUpdate;
+        const bytes=stage==="downloading" && Number.isSafeInteger(receivedBytes)
+          ? " · "+updateBytes(receivedBytes)+(totalBytes>0 ? " / "+updateBytes(totalBytes) : "") : "";
+        progress.dataset.stage=stage || "succeeded";
+        progress.querySelector(".cq-self-update-label").textContent=message;
+        progress.querySelector(".cq-self-update-bytes").textContent=bytes;
+        progress.querySelector(".cq-self-update-percent").textContent=value+"%";
+        const track=progress.querySelector(".cq-self-update-track");
+        track.setAttribute("aria-label",message+bytes);
+        track.setAttribute("aria-valuenow",value);
+        track.querySelector(".cq-self-update-fill").style.width=value+"%";
+        const active=succeeded ? updateSteps.length : updateSteps.indexOf(stage);
+        progress.querySelectorAll(".cq-self-update-steps span").forEach((step,index)=>{
+          step.dataset.state=index<active ? "done" : index===active ? "active" : "pending";
+        });
+      }
+      if(succeeded && !selfUpdateNotice && document.visibilityState==="visible" &&
+        !panel.inert && panel.closest(":popover-open") && visible(progress)) {
         globalThis.__codexQuotaSelfUpdateSeen=selfUpdate.completedAt;
         const shown=selfUpdate;
         selfUpdateNotice=setTimeout(()=>{selfUpdateNotice=null;if(selfUpdate===shown){selfUpdate=null;syncReleaseUI();}},6000);
@@ -431,7 +457,13 @@
   globalThis.__codexQuotaUpdateSelfUpdate = (data,id) => {
     if(disposed || !selfUpdateId || id!==selfUpdateId || data?.targetVersion!==selfUpdate?.targetVersion)return;
     if(Object.hasOwn(selfUpdateStages,data.stage)) {
-      if(data.stage!==selfUpdate.stage) {selfUpdate={...data};watchSelfUpdate();}
+      const changed=data.stage!==selfUpdate.stage;
+      if(changed && updateSteps.indexOf(data.stage)<updateSteps.indexOf(selfUpdate.stage))return;
+      const floor=selfUpdateStages[data.stage].progress;
+      const progress=Math.max(floor,selfUpdate.progress ?? 0,Number.isInteger(data.progress) ? Math.min(100,data.progress) : 0);
+      if(!changed && data.receivedBytes<selfUpdate.receivedBytes)return;
+      selfUpdate=changed ? {...data,progress} : {...selfUpdate,...data,progress};
+      if(changed)watchSelfUpdate();
     } else if(data.status==="failed" || data.status==="succeeded") {
       clearTimeout(selfUpdateDeadline);selfUpdateId=null;
       selfUpdate={...data,stage:null};
@@ -1132,7 +1164,13 @@
       <section class="cq-alert-pane"><h3></h3><div class="cq-alert-options" role="group"></div></section>
       <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button>
         <div class="cq-release"><div class="cq-release-row"><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a>
-          <button type="button" class="cq-self-update" hidden><span></span></button></div><p class="cq-self-update-status" role="status"></p></div>
+          <button type="button" class="cq-self-update" hidden><span></span></button></div>
+          <div class="cq-self-update-progress" hidden>
+            <div class="cq-self-update-progress-head" aria-hidden="true"><span><span class="cq-self-update-label"></span><span class="cq-self-update-bytes"></span></span><span class="cq-self-update-percent"></span></div>
+            <div class="cq-self-update-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="cq-self-update-fill"></div></div>
+            <div class="cq-self-update-steps" aria-hidden="true">${updateSteps.map(key=>`<span>${selfUpdateStages[key].step}</span>`).join("")}</div>
+          </div>
+          <p class="cq-self-update-status" role="status"></p></div>
       </div>
       <p class="cq-settings-feedback" role="status"></p>
       <pre id="cq-diagnosis" role="status"></pre></form>`;
@@ -1446,14 +1484,17 @@
   localReferencePlan=globalThis.__codexQuotaReferencePlan || "";
   if (!proReferencePlans.includes(localReferencePlan)) localReferencePlan="";
   // OpenAI Standard short-context USD per million tokens.
-  const localApiPriceCheckedAt = "2026-12-07";
+  const localApiPriceCheckedAt = "2026-12-12";
   const localApiPrices = new Map([
+    ["gpt-6.3-astra", [8, .4, 40, 10, 20]],
     ["gpt-6.2-astra", [8, .4, 40, 10, 20]], ["gpt-6.2-sol", [2, .1, 10, 2.5, 5]],
     ["gpt-6-astra", [10, 1, 50, 12.5, 25]], ["gpt-6.1-sol", [2, .1, 10, 2.5, 5]],
     ["gpt-6.1-terra", [1, .05, 5, 1.25, 2.5]], ["gpt-6-luna", [.1, .01, .5, .125, .25]],
     ["gpt-6-sol", [2, .2, 10, 2.5, 5]], ["gpt-5.6-sol", [5, .5, 30, 6.25, 12.5]],
     ["gpt-5.6-terra", [2, .2, 12, 2.5, 5]], ["gpt-5.6-luna", [.2, .02, 1.2, .25, .5]],
   ]);
+  // Equal API prices do not imply equal subscription allowances.
+  const localDirectReferenceOnly = new Set(["gpt-6.3-astra"]);
   const localProxyPredecessors = new Map([["gpt-6.2-astra","gpt-6-astra"],["gpt-6.2-sol","gpt-6.1-sol"]]);
   const localIssueLabels = {
     SOURCE_UNCONFIRMED: words("来源未确认", "Unconfirmed source"),
@@ -1473,8 +1514,9 @@
     return [(common + write * rates[3]) / 1e6, (common + write * rates[4]) / 1e6];
   };
   const quotaExemptModel = 'codex-auto-review';
-  // Codex purchased-credit Standard rates per million tokens, checked 2026-12-04.
+  // Codex purchased-credit Standard rates per million tokens, checked 2026-12-12.
   const localCreditRates = new Map([
+    ["gpt-6.3-astra", [200, 10, 1000]],
     ["gpt-6.2-astra", [200, 10, 1000]], ["gpt-6-astra", [250, 25, 1250]],
     ["gpt-6.2-sol", [50, 2.5, 250]], ["gpt-6.1-sol", [50, 2.5, 250]],
     ["gpt-6.1-terra", [25, 1.25, 125]], ["gpt-6-sol", [50, 5, 250]], ["gpt-6-luna", [2.5, .25, 12.5]],
@@ -1491,7 +1533,7 @@
     const anchors=['gpt-6-astra','gpt-6.1-sol'].map(name=>apiBaselines.get(name));
     const fallback=anchors.every(value=>Number.isFinite(value) && value>0) ? [Math.max(...anchors),Math.min(...anchors)] : null;
     const proxy=models.flatMap(row=>{
-      if(row.model===quotaExemptModel || baselines.has(row.model))return [];
+      if(row.model===quotaExemptModel || baselines.has(row.model) || localDirectReferenceOnly.has(row.model))return [];
       const predecessor=localProxyPredecessors.get(row.model), reference=apiBaselines.get(predecessor);
       const basis=predecessor ? [reference,reference] : fallback;
       const cost=basis?.[0]>0 ? apiEquivalent(row) : null;
@@ -1676,7 +1718,7 @@
           (officialPlan !== "plus" || reference.selectedPlan === "plus") ? usageReferenceBaselines(reference, turnPlan()) : null;
         if (baselines?.some(map => map.size)) {
           const estimate = localQuotaEstimate(day.models, ...baselines);
-          if (estimate.range) Object.assign(entry, {estimate: localEstimateText(estimate), plan: sparkbarPlanKey()});
+          if (estimate.range && !estimate.partial) Object.assign(entry, {estimate: localEstimateText(estimate), plan: sparkbarPlanKey()});
         }
       }
       sparkbar.days.set(date, entry);
@@ -2328,13 +2370,15 @@
       if (data.eventCount && !localOnly) intervalValue.title=words("无可比基准","No comparable reference");
     }
     if(estimate.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
-    if (estimate.range && (data.partial || estimate.partial)) {
+    const partialEstimate=!localOnly && !needsProTier && data.eventCount && localUsageBaselines.size>0 && estimate.partial;
+    if (partialEstimate || estimate.range && (data.partial || estimate.partial)) {
       const count=data.models.length;
       const note=estimate.covered<count
         ? words(`${estimate.covered} / ${count} 个模型可估算`,`${estimate.covered} / ${count} models estimated`) +
           (data.partial ? words(" · 日志不完整"," · Incomplete logs") : "")
         : words("统计不完整","Incomplete");
       intervalValue.title=note;
+      if(partialEstimate) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
     }
     if(intervalValue.title)intervalValue.setAttribute("aria-description",intervalValue.title);
     const account = row.account, used = account?.usedPercent;
@@ -2397,6 +2441,8 @@
     for(const [label,value] of [['Token',estimate.token===null ? '—' : `≈ ${localPercent(estimate.token)}%`],[words('API 等值','API equivalent'),estimate.api ? localEstimateText({range:estimate.api}) : '—']]) {
       const pair=addText('div','','',methodValues);addText('dt','',label,pair);addText('dd','',value,pair);
     }
+    if(partialEstimate && estimate.covered<data.models.length) addText("p","cq-local-method-note",
+      words("部分模型暂无周额度参考，未计入估算","Models without a weekly reference are excluded"),methods);
     if(estimate.proxy)addText("p","cq-local-method-note",words("部分模型按 API 等值间接估算","Some models use API-equivalent estimates"),methods);
     if(estimate.exemptOnly)addText("p","cq-local-method-note",words("自动审核不占周额度","Automatic review uses no weekly quota"),methods);
     const cacheRate = totals.input ? totals.cache / totals.input * 100 : null;
@@ -2546,12 +2592,13 @@
       const {members, combined} = group;
       const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
       const total = tokens(combined.models);
-      const combinedEstimate = localEstimateText(localQuotaEstimate(combined.models));
+      const combinedQuota = localQuotaEstimate(combined.models);
+      const combinedEstimate = localEstimateText(combinedQuota);
       const fold = addText("details", "cq-group-usage", "", inset);
       fold.open = foldStates.get("cq-group-usage") ?? false;
       const summary = addText("summary", "", "", fold);
       const label = addText("span", "", words(`成员 · ${members.length}`, `Members · ${members.length}`), summary);
-      if (combined.partial || combined.staleMembers > 0) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
+      if (combined.partial || combined.staleMembers > 0 || localUsageBaselines.size > 0 && Boolean(combinedQuota.partial)) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
       const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
       const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
       appendPresenceDot(label, activeCount ? "active" : onlineCount ? "online" : "offline");
@@ -3647,8 +3694,39 @@
       #cq-settings .cq-self-update svg { width:11px; height:11px; flex:none; }
       #cq-settings .cq-self-update-status { margin:0; padding:0 10px 8px; color:var(--cq-muted); overflow-wrap:anywhere; }
       #cq-settings .cq-self-update-status:empty { display:none; }
-      @media (prefers-reduced-motion:no-preference) { #cq-settings .cq-self-update[data-stage] svg { animation:cq-sync-spin 850ms linear infinite; } }
+      #cq-settings .cq-self-update-progress:not([hidden]) + .cq-self-update-status {
+        position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0;
+      }
+      #cq-settings .cq-self-update-progress { margin:0 12px; padding:8px 0 10px; border-top:1px solid var(--p-line); font-size:10.5px; line-height:1.4; color:var(--p-ink-2); font-variant-numeric:tabular-nums; }
+      #cq-settings .cq-self-update-progress-head, #cq-settings .cq-self-update-steps { display:flex; justify-content:space-between; gap:6px; }
+      #cq-settings .cq-self-update-progress-head { align-items:baseline; }
+      #cq-settings .cq-self-update-progress-head > span:first-child { min-width:0; }
+      #cq-settings .cq-self-update-bytes { white-space:nowrap; }
+      #cq-settings .cq-self-update-percent { flex:none; font-weight:600; color:var(--p-ink); }
+      #cq-settings .cq-self-update-track { height:6px; margin:6px 0; border-radius:999px; background:var(--p-bar); overflow:hidden; }
+      #cq-settings .cq-self-update-fill {
+        position:relative; height:100%; border-radius:inherit; overflow:hidden; background:var(--p-accent-solid);
+        background-image:linear-gradient(90deg,transparent,color-mix(in srgb,white 14%,transparent));
+      }
+      #cq-settings .cq-self-update-progress[data-stage=succeeded] .cq-self-update-fill { background:var(--p-green); }
+      #cq-settings .cq-self-update-steps { white-space:nowrap; font-size:9.5px; color:var(--p-ink-3); }
+      #cq-settings .cq-self-update-steps [data-state=done] { color:var(--p-accent-ink); }
+      #cq-settings .cq-self-update-steps [data-state=active] { color:var(--p-ink); font-weight:650; }
+      @media (prefers-reduced-motion:no-preference) {
+        #cq-settings .cq-self-update[data-stage] svg { animation:cq-sync-spin 850ms linear infinite; }
+        #cq-settings .cq-self-update-fill { transition:width 240ms cubic-bezier(.22,1,.36,1); }
+        #cq-settings .cq-self-update-progress:not([data-stage=succeeded]) .cq-self-update-fill::after {
+          content:""; position:absolute; inset:0; background:linear-gradient(105deg,transparent 20%,rgb(255 255 255 / .25),transparent 80%);
+          animation:cq-update-sheen 1.8s ease-in-out infinite;
+        }
+        @keyframes cq-update-sheen { from { transform:translateX(-100%); } to { transform:translateX(100%); } }
+      }
       @media (forced-colors:active) {
+        #cq-settings .cq-self-update-track { forced-color-adjust:none; background:Canvas; outline:1px solid CanvasText; }
+        #cq-settings .cq-self-update-progress[data-stage] .cq-self-update-fill { background:Highlight; }
+        #cq-settings .cq-self-update-fill::after { display:none; }
+        #cq-settings .cq-self-update-steps [data-state=pending] { color:GrayText; }
+        #cq-settings .cq-self-update-steps [data-state=active] { text-decoration:underline; }
         #cq-settings .cq-tools .cq-self-update { forced-color-adjust:none; background:Highlight; color:HighlightText; }
         #cq-settings .cq-tools .cq-self-update:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; outline-offset:-1px; }
       }
@@ -3895,6 +3973,7 @@
       #cq-local-usage .cq-local-approx { font-size:18px; font-weight:400; color:var(--p-ink-3); margin-right:3px; }
       #cq-local-usage .cq-local-estimate-dash { font-weight:350; color:var(--p-ink-3); margin:0 2px; }
       #cq-local-usage .cq-local-estimate-unit { font-size:17px; font-weight:500; letter-spacing:0; color:var(--p-ink-2); margin-left:2px; }
+      #cq-local-usage .cq-local-primary-estimate .cq-mini-tag { align-self:center; margin-inline-start:6px; letter-spacing:normal; white-space:nowrap; color:var(--p-ink-2); background:var(--p-bar); }
       #cq-local-usage .cq-local-primary-estimate[data-unavailable] { font-size:28px; color:var(--p-ink-3); }
       #cq-local-usage .cq-choose-reference {
         width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; margin:12px 0 0; padding:9px 11px;
@@ -4078,6 +4157,7 @@
         background:var(--p-surface); color:var(--p-ink-2); font-size:9px; opacity:0;
       }
       #cq-settings .cq-release:is(:hover,:focus-within) .cq-check-release[data-cq-secondary] { opacity:1; }
+      #cq-settings .cq-release:has(.cq-self-update-progress:not([hidden])) .cq-check-release[data-cq-secondary] { display:none; }
       #cq-settings .cq-network-actions:has(p:empty):has(button[hidden]) { display:none; }
       #cq-settings .cq-release-row button:disabled { opacity:.8; }
       #cq-settings .cq-release-row svg { width:11px; height:11px; flex:none; display:block; }
@@ -5367,7 +5447,7 @@
       note.textContent=data.partial ? words("统计不完整","Incomplete usage data") : words("估算不完整","Partial estimate");
       conversationOutput.append(note);
     }
-    setConversationSummary(range || `${tokenText} token`);
+    setConversationSummary(range && !estimate.partial ? range : `${tokenText} token`);
   };
   const scanTurns = () => {
     if (!turnInstalled || document.visibilityState === 'hidden') return;
@@ -5451,7 +5531,7 @@
       const estimate = localQuotaEstimate(row.models, baselines, apiBaselines);
       if (!estimate.range) {
         turnRows.set(id, {text:words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
-          chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro'});
+          chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan});
       } else {
         const partial = row.partial || estimate.partial || !estimate.api && !estimate.exemptOnly;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';

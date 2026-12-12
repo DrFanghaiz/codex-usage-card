@@ -157,7 +157,7 @@ public static class SelfUpdateRegressions
         public readonly List<string> Headers = new List<string>();
         public readonly Uri Origin;
 
-        public Server(string script, byte[] archive, string redirect, bool installerRedirect)
+        public Server(string script, byte[] archive, string redirect, bool installerRedirect, bool unknownLength)
         {
             listener.Start();
             Origin = new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/");
@@ -184,17 +184,17 @@ public static class SelfUpdateRegressions
                         else if (path == InstallerPath && !installerRedirect) Write(stream, "200 OK", Encoding.UTF8.GetBytes(script));
                         else if (path == InstallerPath || path == ArchivePath || path == "/cycle")
                             Write(stream, "302 Found", new byte[0], "Location: " + redirect + "\r\n");
-                        else if (path == "/asset") Write(stream, "200 OK", archive);
+                        else if (path == "/asset") Write(stream, "200 OK", archive, unknownLength: unknownLength);
                         else Write(stream, "404 Not Found", new byte[0]);
                     }
                 }
             });
         }
 
-        private static void Write(Stream stream, string status, byte[] body, string extra = "")
+        private static void Write(Stream stream, string status, byte[] body, string extra = "", bool unknownLength = false)
         {
             var metadata = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\n" + extra +
-                "Content-Length: " + body.Length + "\r\nConnection: close\r\n\r\n");
+                (unknownLength ? "" : "Content-Length: " + body.Length + "\r\n") + "Connection: close\r\n\r\n");
             stream.Write(metadata, 0, metadata.Length);
             stream.Write(body, 0, body.Length);
         }
@@ -207,7 +207,8 @@ public static class SelfUpdateRegressions
         var statusPath = Path.Combine(runtime, "self-update-status.json");
         ReleaseUpdates.Save(statusPath, new Map { { "status", "installing" }, { "targetVersion", version },
             { "startedAt", DateTimeOffset.UtcNow.ToString("o") } });
-        Check(StringValue(SelfUpdates.ReadStatus(runtime), "stage") == "installing", "A new renderer can resume progress before the runner completes");
+        var pending = SelfUpdates.ReadStatus(runtime);
+        Check(StringValue(pending, "stage") == "installing" && (int)pending["progress"] == 90, "A new renderer can resume progress before the runner completes");
         var runnerBody = (string)typeof(SelfUpdates).GetField("Runner", BindingFlags.Static | BindingFlags.NonPublic).GetRawConstantValue();
         var runner = Path.Combine(staging, "run-update.ps1");
         var task = registered ? @"[pscustomobject]@{ Actions = @([pscustomobject]@{
@@ -262,7 +263,7 @@ public static class SelfUpdateRegressions
         var cached = scenario == "untrusted";
         if (cached) ReleaseUpdates.Check(runtime, DateTimeOffset.UtcNow, () => Release(NewVersion));
         List<string> headers;
-        using (var server = new Server(script, archive, redirect, scenario == "installer-redirect"))
+        using (var server = new Server(script, archive, redirect, scenario == "installer-redirect", scenario == "unknown-length"))
         {
             testEndpoint = new Uri(server.Origin, ReleasePath).AbsoluteUri;
             SelfUpdates.Run(runtime, NewVersion, replies.Add, () =>
@@ -284,8 +285,27 @@ public static class SelfUpdateRegressions
         Check(installCalls == (handedOff ? 1 : 0), scenario + " installer invocation count");
         if (expectedError != null) Error(replies, expectedError);
         if (expectedError == null)
-            Check(replies.Select(reply => StringValue(reply, "status")).SequenceEqual(new[] { "checking", "downloading", "verifying", "installing", "succeeded" }),
+        {
+            var stages = replies.Where(reply => !reply.ContainsKey("receivedBytes")).ToArray();
+            Check(stages.Select(reply => StringValue(reply, "status")).SequenceEqual(new[] { "checking", "downloading", "verifying", "installing", "succeeded" }),
                 "Ordered download, verify, install and persisted success");
+            Check(stages.Select(reply => (int)reply["progress"]).SequenceEqual(new[] { 8, 12, 82, 90, 100 }), "Stage milestones");
+            var progress = replies.Select(reply => (int)reply["progress"]).ToArray();
+            Check(progress.SequenceEqual(progress.OrderBy(p => p)), "Monotonic across the entire update");
+            var downloads = replies.Where(reply => reply.ContainsKey("receivedBytes")).ToArray();
+            var bytes = downloads.Select(reply => (long)reply["receivedBytes"]).ToArray();
+            Check(bytes.Length >= 2 && bytes.Last() == archive.Length && bytes.First() > 0 &&
+                bytes.SequenceEqual(bytes.Distinct().OrderBy(b => b)), "Real intermediate and final archive byte counts");
+            Check(downloads.All(reply => StringValue(reply, "stage") == "downloading" && StringValue(reply, "targetVersion") == NewVersion)
+                && (int)downloads.Last()["progress"] == 75, "Download completes before verification");
+            if (scenario == "unknown-length")
+                Check(downloads.All(reply => !reply.ContainsKey("totalBytes")) &&
+                    downloads.Take(downloads.Length - 1).All(reply => (int)reply["progress"] == 15), "No invented size for an unbounded response");
+            else
+                Check(downloads.Length >= 3 && downloads.Length <= 8 && downloads.All(reply =>
+                    (long)reply["totalBytes"] == archive.Length && (int)reply["progress"] == 15 + 60 * (long)reply["receivedBytes"] / archive.Length),
+                    "Throttled byte-based progress for a release-sized archive");
+        }
         Check(!Directory.EnumerateDirectories(Path.GetTempPath(), "codex-usage-card-self-update-*").Any(), scenario + " cleanup");
     }
 
@@ -314,6 +334,7 @@ public static class SelfUpdateRegressions
         string digest;
         using (var sha = SHA256.Create()) digest = BitConverter.ToString(sha.ComputeHash(archive)).Replace("-", "");
         Transfer(root, archive, digest, "standalone", null, ReleasePath, InstallerPath, ArchivePath, "/asset");
+        Transfer(root, archive, digest, "unknown-length", null, ReleasePath, InstallerPath, ArchivePath, "/asset");
         Transfer(root, archive, digest, "registered", null, ReleasePath, InstallerPath, ArchivePath, "/asset");
         Transfer(root, archive, digest, "rollback", "SELF_UPDATE_INSTALL_FAILED", ReleasePath, InstallerPath, ArchivePath, "/asset");
         var tampered = (byte[])archive.Clone(); tampered[0] ^= 1;
@@ -347,7 +368,9 @@ try {
   [IO.File]::WriteAllText($harness, $code)
   & $csc /nologo /target:exe "/out:$exe" /reference:System.dll /reference:System.Core.dll /reference:System.Web.Extensions.dll $harness
   if ($LASTEXITCODE -ne 0) { throw 'Self-update harness compilation failed.' }
-  Set-Content -LiteralPath (Join-Path $root 'fixture.txt') -Value 'Synthetic archive payload.'
+  $bytes = New-Object byte[] 311777
+  [Random]::new(1234).NextBytes($bytes)
+  [IO.File]::WriteAllBytes((Join-Path $root 'fixture.txt'), $bytes)
   Compress-Archive -LiteralPath (Join-Path $root 'fixture.txt') -DestinationPath (Join-Path $root 'fixture.zip')
   $env:TMP = $root
   $env:TEMP = $root

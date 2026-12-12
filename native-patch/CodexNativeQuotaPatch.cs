@@ -28,7 +28,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
     private static int NextCommandId;
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.15";
+    internal const string ProductVersion = "3.2.16";
     private sealed class LoginSession
     {
         public readonly string Scope, AccountKey;
@@ -409,7 +409,7 @@ internal static class CodexNativeQuotaPatch
     private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version)
     {
         if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version)) return;
-        Task.Run(() => SelfUpdates.Run(AppDomain.CurrentDomain.BaseDirectory, version, payload =>
+        void Send(Map payload)
         {
             if (CurrentLogin != socket.Login) return;
             try
@@ -423,7 +423,13 @@ internal static class CodexNativeQuotaPatch
                 }
             }
             catch { /* The update continues if the requesting page closes. */ }
-        }, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch));
+        }
+
+        // SelfUpdates emits on a single worker. Queue in order without waiting on CDP in the download loop.
+        Task sent = Task.CompletedTask;
+        Task.Run(() => SelfUpdates.Run(AppDomain.CurrentDomain.BaseDirectory, version,
+            payload => sent = sent.ContinueWith(_ => Send(payload), TaskScheduler.Default),
+            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch));
     }
 
     private static class SelfUpdates
@@ -489,7 +495,11 @@ internal static class CodexNativeQuotaPatch
                     throw new Rejected("SELF_UPDATE_INVALID_INSTALLER");
 
                 Download(new Uri("https://github.com" + Repository + "/releases/download/v" + target + "/" + ArchiveName), archive,
-                    50 * 1024 * 1024, 90000, 5, proxy, loopback);
+                    50 * 1024 * 1024, 90000, 5, proxy, loopback, (received, total, finished) =>
+                    {
+                        var percent = finished ? 75 : total > 0 ? 15 + (int)(60 * received / total) : 15;
+                        publish(Progress(target, "downloading", percent, received, total));
+                    });
                 publish(Progress(target, "verifying"));
                 using (var hash = SHA256.Create())
                 using (var stream = File.OpenRead(archive))
@@ -534,7 +544,8 @@ internal static class CodexNativeQuotaPatch
                 (host == "github.com" || host == "raw.githubusercontent.com" || host.EndsWith(".githubusercontent.com", StringComparison.Ordinal));
         }
 
-        private static void Download(Uri uri, string path, int limit, int timeout, int redirects, IWebProxy proxy, Uri loopback)
+        private static void Download(Uri uri, string path, int limit, int timeout, int redirects, IWebProxy proxy, Uri loopback,
+            Action<long, long, bool> report = null)
         {
             if (loopback != null) uri = new Uri(loopback, uri.PathAndQuery);
             using (var deadline = new CancellationTokenSource(timeout))
@@ -567,12 +578,26 @@ internal static class CodexNativeQuotaPatch
                         using (var source = response.GetResponseStream())
                         using (var output = new FileStream(path, FileMode.CreateNew))
                         {
-                            var buffer = new byte[65536]; int count;
+                            var buffer = new byte[16384];
+                            var total = response.ContentLength;
+                            long received = 0, last = 0;
+                            var elapsed = Stopwatch.StartNew();
+                            int count;
                             while ((count = source.Read(buffer, 0, buffer.Length)) != 0)
                             {
-                                if (output.Length + count > limit) throw new Rejected("SELF_UPDATE_DOWNLOAD_FAILED");
+                                received += count;
+                                if (received > limit) throw new Rejected("SELF_UPDATE_DOWNLOAD_FAILED");
                                 output.Write(buffer, 0, count);
+                                if (report != null && received != total && (elapsed.ElapsedMilliseconds >= 120 ||
+                                    (total > 0 ? (received - last) * 100 >= total * 15 : last == 0)))
+                                {
+                                    report(received, total, false);
+                                    last = received;
+                                    elapsed.Restart();
+                                }
                             }
+                            if (total >= 0 && received != total) throw new Rejected("SELF_UPDATE_DOWNLOAD_FAILED");
+                            report?.Invoke(received, total, true);
                         }
                         return;
                     }
@@ -588,9 +613,13 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
-        private static Map Progress(string target, string stage)
+        private static Map Progress(string target, string stage, int? progress = null, long? receivedBytes = null, long totalBytes = 0)
         {
-            return new Map { { "status", stage }, { "stage", stage }, { "targetVersion", target } };
+            var percent = progress ?? (stage == "checking" ? 8 : stage == "downloading" ? 12 : stage == "verifying" ? 82 : 90);
+            var payload = new Map { { "status", stage }, { "stage", stage }, { "targetVersion", target }, { "progress", percent } };
+            if (receivedBytes.HasValue) payload["receivedBytes"] = receivedBytes.Value;
+            if (totalBytes > 0) payload["totalBytes"] = totalBytes;
+            return payload;
         }
 
         private static Map Failure(string target, string code)
@@ -620,8 +649,10 @@ internal static class CodexNativeQuotaPatch
                 if (!DateTimeOffset.TryParseExact(timestamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out completed)) return null;
                 if (status == "installing" && (Volatile.Read(ref running) != 0 || InstallerRunning())) return Progress(target, "installing");
                 if (status != "succeeded" && status != "failed" && status != "installing") return null;
-                return new Map { { "status", status == "succeeded" ? status : "failed" }, { "targetVersion", target },
+                var result = new Map { { "status", status == "succeeded" ? status : "failed" }, { "targetVersion", target },
                     { "completedAt", timestamp }, { "errorCode", status == "succeeded" ? null : "SELF_UPDATE_INSTALL_FAILED" } };
+                if (status == "succeeded") result["progress"] = 100;
+                return result;
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                 error is ArgumentException || error is InvalidOperationException) { return null; }
@@ -641,6 +672,7 @@ internal static class CodexNativeQuotaPatch
                         "\r\n$ownerTicks = " + self.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture) + "\r\n" + Runner,
                         new UTF8Encoding(true));
                 var pending = Progress(target, "installing");
+                pending.Remove("progress"); // Persist the original handoff schema.
                 pending["startedAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                 ReleaseUpdates.Save(path, pending);
                 using (var process = Process.Start(new ProcessStartInfo
@@ -5469,8 +5501,8 @@ try {
 
         private static bool HasCatalogModels(Dictionary<string, object> models)
         {
-            return (models.ContainsKey("gpt-6-astra") || models.ContainsKey("gpt-6.2-astra")) &&
-                (models.ContainsKey("gpt-6.1-sol") || models.ContainsKey("gpt-6.2-sol"));
+            return models.Keys.Any(model => Regex.IsMatch(model, @"\Agpt-6(?:\.[0-9]+)?-astra\z")) &&
+                models.Keys.Any(model => Regex.IsMatch(model, @"\Agpt-6(?:\.[0-9]+)?-sol\z"));
         }
 
         public static Dictionary<string, object> Parse(string html, bool api = false)

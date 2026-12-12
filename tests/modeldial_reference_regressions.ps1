@@ -216,6 +216,13 @@ public static class ModelDialRegression
         Assert(htmlBound,"HTML and scripts remain independently bounded");
         Console.WriteLine("PASS migration proof, same-model projection, archive flags, duplicates and independent response limits");
         var modern62 = currentHtml.Replace("gpt-6-astra","gpt-6.2-astra").Replace("gpt-6.1-sol","gpt-6.2-sol");
+        var modern63 = modern62.Replace("gpt-6.2-astra","gpt-6.3-astra");
+        var catalog63 = ModelDialReferences.Parse(modern63);
+        Assert((double)((Dictionary<string,object>)catalog63["plus"])["gpt-6.3-astra"]==438000000,
+            "Accept a catalog replacing all earlier Astra rows with 6.3");
+        Assert(ModelDialReferences.Parse(modern63.Replace("gpt-6.2-sol","gpt-6.4-sol")).Count==4,
+            "Future GPT-6 Sol rows also qualify");
+        Console.WriteLine("PASS 6.3 Astra and future GPT-6 Sol catalogs");
         var currentPro62 = "{\"id\":\"openai-pro-200-gpt-6.2-astra\",\"provider\":\"openai\",\"plan\":\"Pro 200\",\"currency\":\"USD\",\"monthly_price\":200,\"record_status\":\"current\",\"weekly_tokens\":1696798125.732136,\"weekly_api_equivalent_usd\":1337.076923076923,\"archive\":false}";
         var source62 = canonical + currentPro62;
         var model62Root = Path.Combine(root,"gpt62");

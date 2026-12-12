@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.15 适配新版 Codex 统一侧栏底栏与自定义主题外观，以近 5 日实时微柱状图与悬停速览提供本机用量入口，并在回复用时或消息摘要旁显示本机额度估算。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间。参考套餐按账号保存在本机。
+Codex Usage Card v3.2.16 补齐 GPT-6.3 Astra 官方计价与防误估保护，为应用内自更新加入真实字节与分阶段进度条，并适配新版 Codex 统一侧栏底栏与自定义主题外观。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.15。
+以下安装命令对应 v3.2.16。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.15 适配新版 Codex 统一侧栏底栏与自定义主题
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.15/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.16/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,16 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.15'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.16'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.16 GPT-6.3 Astra 计价适配与自更新进度条
+
+- **GPT-6.3 Astra 计价与安全周参考策略**：按官方费率（2026-12-12 核对）补齐 `gpt-6.3-astra` 的 Standard API 等值与 Standard 点数；在拿到匹配的 6.3 直接周参考前禁止套用旧模型基准反推，详情、估算明细与合用成员合计标「部分」，侧栏悬停速览与对话胶囊不显示周百分比，Token 总数照常统计；ModelDial 上线 6.3 基准后自动切换为直接周估算。
+- **自更新实时进度条**：「设置 → 更多」更新卡片新增自适应主题进度条、真实下载字节/百分比读数与「确认 · 下载 · 校验 · 安装」四步状态指示，支持高对比度与减弱动态效果偏好，完成后展示 100% 状态并在 6 秒后收起。
+- 安装包校验值与升级说明见 [v3.2.16 发布记录](docs/releases/v3.2.16.md)。
 
 ## v3.2.15 新版统一侧栏适配、近 5 日活柱图标与自定义主题继承
 

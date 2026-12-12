@@ -437,10 +437,81 @@ test('6.2 uses Standard API prices and the matching predecessor until a direct r
   await set([sol],{...reference,apiModels:{'gpt-6.1-sol':200}});
   assert.equal(await estimate.textContent(),'≈ 1%','a matching reference is enough');
   await set([astra],{...reference,apiModels:{'gpt-6.1-sol':200}});
-  assert.equal(await estimate.textContent(),'—','the Sol reference cannot replace the Astra reference');
+  assert.equal(await estimate.textContent(),'—部分','the Sol reference cannot replace the Astra reference');
   await set([astra],{...reference,models:{...reference.models,[astra.model]:20000000},apiModels:{...reference.apiModels,[astra.model]:500}});
   assert.equal(await estimate.textContent(),'≈ 11.68–20%');
   assert.equal(await page.locator('.cq-local-method-note').count(),0);
+ }finally{await close(page);}
+});
+
+test('6.3 Astra counts all usage but only a direct weekly reference enables its estimate',async()=>{
+ const page=await pageFor(officialPayload(),{width:252,height:760});try{
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const astra={model:'gpt-6.3-astra',inputTokens:3000000,cachedInputTokens:1000000,cacheWriteInputTokens:1000000,cacheWriteKnown:true,outputTokens:1000000,totalTokens:4000000};
+  const sol=sparkbarModel(1000000);
+  const reference={planName:'plus',selectedPlan:'plus',status:'ok',
+    models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000,[sol.model]:50000000},
+    apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200,[sol.model]:100}};
+  const render=async(models,ref=reference)=>{
+    const data=localUsagePayload(range,{models,eventCount:models.length,reference:ref});
+    data.interval.account={status:'ok',usedPercent:2.75,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    data.interval.group={enabled:true,members:[{nickname:'Peer',memberId:'peer',models,eventCount:models.length}],combined:{models,partial:false,staleMembers:0}};
+    await updateLocalUsage(page,data,id);
+  };
+  const hero=page.locator('.cq-local-primary-estimate'),badge=hero.locator('.cq-mini-tag');
+  const group=page.locator('.cq-group-usage > summary .cq-mini-tag');
+  for(const [models,expected,total,cost,credits] of [
+    [[astra],'—部分','4,000,000','≈ $58.40 – $68.40','1,410'],
+    [[astra,sol],'≈ 2%部分','5,000,000','≈ $60.40 – $70.40','1,460'],
+  ]){
+    await render(models);
+    assert.equal(await hero.textContent(),expected);
+    assert.equal(await badge.isVisible(),true);
+    assert.equal(await badge.getAttribute('title'),(models.length-1)+' / '+models.length+' 个模型可估算');
+    assert.equal(await group.innerText(),'部分');
+    const tag=await badge.boundingBox(),measured=await page.locator('.cq-account-sampling > summary').boundingBox();
+    assert.ok(tag.y>=measured.y+measured.height || tag.x+tag.width<=measured.x,'badge clears the measured pill');
+    assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),total+' token');
+    assert.equal(await page.locator('.cq-local-cost').textContent(),cost);
+    assert.equal(await page.locator('.cq-local-credit-row a').textContent(),'折算 ≈ '+credits+' Credits');
+  }
+  assert.match(await page.locator('.cq-local-estimate-methods .cq-local-method-note').textContent(),/暂无周额度参考/);
+  await render([astra],{...reference,models:{...reference.models,[astra.model]:400000000}});
+  assert.equal(await hero.textContent(),'≈ 1%');
+  assert.equal(await badge.count(),0);
+  assert.equal(await group.count(),0);
+  await render([astra],null);
+  assert.equal(await hero.textContent(),'—');
+  assert.equal(await group.count(),0);
+ }finally{await close(page);}
+});
+
+test('6.3 Astra with a chosen Pro tier never prompts again and partial conversation totals use tokens',async()=>{
+ const page=await pageFor({...officialPayload(),planName:'pro'});try{
+  await page.evaluate(()=>{
+    __codexQuotaReferencePlan='pro100';
+    const info=console.info; globalThis.requests=[];
+    console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')requests.push(args[1]);info(...args);};
+    document.querySelector('#chat').innerHTML=`<div data-app-shell-header-toolbar="true"><button class="text-conversation-title">当前对话</button></div>
+      <div data-thread-find-target><div data-content-search-turn-key="astra"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div></div>`;
+  });
+  await page.evaluate(source);
+  await page.waitForFunction(()=>requests.length===1);
+  const reference={status:'ok',planName:'pro',selectedPlan:'pro100',models:{'gpt-6.2-sol':100000000}};
+  const astra=sparkbarModel(1000000,'gpt-6.3-astra');
+  assert.equal(await page.evaluate(()=>__codexQuotaTurnUsageQuery.referencePlan),'pro100');
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[0]),
+    {reference,turns:[{turnId:'astra',models:[astra],eventCount:1,partial:false,issues:[],status:'complete'}]});
+  assert.equal(await page.locator('span.cq-turn-usage').innerText(),'周估算缺少基准');
+  const trigger=page.locator('#cq-conversation-trigger');
+  await trigger.click();
+  await page.waitForFunction(()=>requests.length===2);
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[1]),
+    {reference,conversation:{eventCount:2,models:[astra,sparkbarModel(1000000)],partial:false,issues:[]}});
+  assert.match(await trigger.innerText(),/200万 token/);
+  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dd').innerText(),'≈ 1%');
+  assert.equal(await page.locator('#cq-conversation-total p').innerText(),'估算不完整');
  }finally{await close(page);}
 });
 
@@ -1536,6 +1607,18 @@ test('maintenance forces a check, handles update stages and retries, then shows 
   const data=releasePayload();
   const update=page.locator('.cq-self-update'), check=page.locator('.cq-check-release'), status=page.locator('.cq-self-update-status');
   try {
+    const progress=page.locator('.cq-self-update-progress'),track=progress.getByRole('progressbar');
+    const verify=async(value,active)=>{
+      assert.equal(await progress.isVisible(),true);
+      assert.equal(await track.getAttribute('aria-valuenow'),String(value));
+      assert.equal(await track.getAttribute('aria-valuemin'),'0');
+      assert.equal(await track.getAttribute('aria-valuemax'),'100');
+      assert.ok(await track.getAttribute('aria-label'));
+      assert.equal(await progress.locator('.cq-self-update-percent').innerText(),value+'%');
+      assert.equal(await progress.locator('.cq-self-update-fill').evaluate(el=>el.style.width),value+'%');
+      assert.deepEqual(await progress.locator('.cq-self-update-steps span').evaluateAll(nodes=>nodes.map(n=>n.dataset.state)),
+        [0,1,2,3].map(i=>i<active?'done':i===active?'active':'pending'));
+    };
     const releaseId=await releaseProbe(page);
     assert.deepEqual(await page.evaluate(()=>__releaseArgs.at(-1)),[releaseId]);
     await replyRelease(page,{...data,latestVersion:data.currentVersion,releaseUrl:data.releaseUrl.replace('2.8.0','2.7.0')},releaseId);
@@ -1546,6 +1629,7 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     assert.deepEqual(forced,[await page.evaluate(()=>__releaseRequests.at(-1)),'force']);
     await replyRelease(page,data,forced[0]);
     assert.equal(await update.innerText(),'立即更新');
+    assert.equal(await progress.isVisible(),false);
     assert.equal(await page.locator('.cq-release-link').getAttribute('href'),data.releaseUrl);
     await update.click();
     const [id,target]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
@@ -1555,18 +1639,39 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     assert.equal(await update.innerText(),'正在确认…');
     assert.equal(await check.isDisabled(),true);
     assert.equal(await update.isDisabled(),true);
-    for (const [stage,label] of [['downloading','正在下载…'],['verifying','正在校验…'],['installing','正在安装…']]) {
-      await respond({stage});
-      assert.equal(await update.innerText(),label);
-    }
+    await verify(8,0);
+    await respond({stage:'downloading'});
+    assert.equal(await update.innerText(),'正在下载…');
+    await verify(12,1);
+    await respond({stage:'downloading',progress:15,receivedBytes:32768});
+    const label=progress.locator('.cq-self-update-progress-head');
+    assert.match(await label.innerText(),/正在下载安装包 · 32 KB/);
+    await respond({stage:'downloading',progress:50,receivedBytes:184*1024,totalBytes:312*1024});
+    await verify(50,1);
+    assert.match(await label.innerText(),/184 KB \/ 312 KB/);
+    await respond({stage:'downloading',progress:31,receivedBytes:185*1024});
+    await verify(50,1);
+    assert.match(await label.innerText(),/185 KB \/ 312 KB/);
+    await respond({stage:'checking',progress:8});
+    await verify(50,1);
+    await respond({stage:'verifying'});
+    assert.equal(await update.innerText(),'正在校验…');
+    await verify(82,2);
+    assert.doesNotMatch(await label.innerText(),/KB/);
+    await respond({stage:'installing'});
+    assert.equal(await update.innerText(),'正在安装…');
+    await verify(90,3);
     assert.equal(await status.innerText(),'校验通过，正在切换助手…');
     await respond({status:'failed',errorCode:'SELF_UPDATE_HASH_MISMATCH',completedAt:new Date().toISOString()});
     assert.equal(await status.innerText(),'安装包校验失败。');
+    assert.equal(await status.isVisible(),true);
+    assert.equal(await progress.isVisible(),false);
     assert.equal(await update.innerText(),'重试更新');
     assert.equal(await check.isEnabled(),true);
     await update.click();
     const [retry]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
     assert.notEqual(retry,id);
+    await verify(8,0);
     await respond({stage:'installing'},retry);
     await page.evaluate(({data,target})=>{
       __codexQuotaInstalledVersion=target;
@@ -1577,10 +1682,12 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     await openMaintenance(page);
     assert.equal(await update.innerText(),'正在安装…');
     assert.equal(await check.isDisabled(),true);
+    await verify(90,3);
     await page.waitForFunction(()=>__releaseRequests.length===3);
     const success={status:'succeeded',targetVersion:target,completedAt:new Date().toISOString()};
     await replyRelease(page,{...data,currentVersion:target,selfUpdate:success},await page.evaluate(()=>__releaseRequests.at(-1)));
     assert.equal(await status.innerText(),'已更新至 v2.8.0');
+    await verify(100,4);
     assert.equal(await update.isVisible(),false);
     assert.equal(await check.isEnabled(),true);
     assert.equal(await page.locator('.cq-settings-button[data-cq-update]').count(),0);
@@ -1589,6 +1696,31 @@ test('maintenance forces a check, handles update stages and retries, then shows 
     await openMaintenance(page);
     assert.equal(await status.isVisible(),false);
   }finally{await close(page);}
+});
+
+test('download reports do not extend the stage deadline and success clears after six seconds',async()=>{
+ const page=await pageFor();try{
+  await page.clock.install();
+  const data=releasePayload(),id=await releaseProbe(page);
+  await replyRelease(page,data,id);
+  await openMaintenance(page);
+  const update=page.locator('.cq-self-update'),progress=page.locator('.cq-self-update-progress');
+  const respond=reply=>page.evaluate(data=>__codexQuotaUpdateSelfUpdate(data,__selfUpdateArgs.at(-1)[0]),{...reply,targetVersion:data.latestVersion});
+  await update.click();
+  await respond({stage:'downloading',progress:12});
+  await page.clock.fastForward(130000);
+  await respond({stage:'downloading',progress:44,receivedBytes:1000});
+  assert.equal(await progress.isVisible(),true);
+  await page.clock.fastForward(6000);
+  assert.equal(await progress.isVisible(),false);
+  assert.equal(await update.innerText(),'重试更新');
+  await update.click();
+  await respond({status:'succeeded',progress:100,completedAt:new Date().toISOString()});
+  await page.clock.fastForward(5500);
+  assert.equal(await progress.isVisible(),true);
+  await page.clock.fastForward(600);
+  assert.equal(await progress.isVisible(),false);
+ }finally{await close(page);}
 });
 
 test('inline update controls fit 228px and 260px in both locales and all contrast modes',async()=>{
@@ -1607,7 +1739,7 @@ test('inline update controls fit 228px and 260px in both locales and all contras
       assert.equal(await update.innerText(),locale==='zh-CN'?'立即更新':'Update now');
       const idleHeight=(await update.boundingBox()).height;
       await update.click();
-      await page.evaluate(targetVersion=>__codexQuotaUpdateSelfUpdate({targetVersion,stage:'downloading'},__selfUpdateArgs.at(-1)[0]),data.latestVersion);
+      await page.evaluate(targetVersion=>__codexQuotaUpdateSelfUpdate({targetVersion,stage:'downloading',receivedBytes:184*1024,totalBytes:312*1024,progress:50},__selfUpdateArgs.at(-1)[0]),data.latestVersion);
       assert.equal(await update.innerText(),locale==='zh-CN'?'正在下载…':'Downloading…');
       const layout=await update.evaluate(el=>{
         const box=node=>node.getBoundingClientRect(), style=getComputedStyle(el);
@@ -1619,9 +1751,16 @@ test('inline update controls fit 228px and 260px in both locales and all contras
         };
       });
       assert.deepEqual(layout,{display:'flex',whiteSpace:'nowrap',fit:true,overflow:false,svg:'block',anim:'none',height:idleHeight},`${locale} ${width}px ${mode}`);
+      const steps=page.locator('.cq-self-update-steps');
+      assert.deepEqual(await steps.locator('span').allTextContents(),locale==='zh-CN'?['确认','下载','校验','安装']:['Check','Download','Verify','Install']);
+      assert.ok(await steps.evaluate(el=>el.scrollWidth<=el.clientWidth && new Set([...el.children].map(step=>step.offsetTop)).size===1));
+      const fill=page.locator('.cq-self-update-fill');
+      assert.equal(await fill.evaluate(el=>getComputedStyle(el,'::after').animationName),'none');
+      assert.equal(await fill.evaluate(el=>el.parentNode.getBoundingClientRect().height),6);
       if(locale==='en-US' && width===228 && mode==='light'){
         await page.emulateMedia({reducedMotion:'no-preference'});
         assert.equal(await update.locator('svg').evaluate(el=>getComputedStyle(el).animationName),'cq-sync-spin');
+        assert.equal(await fill.evaluate(el=>getComputedStyle(el,'::after').animationName),'cq-update-sheen');
       }
     }finally{await close(page);}
   }
@@ -2909,6 +3048,29 @@ test('same-account login starts a fresh sparkbar read only after official sessio
   assert.equal(await trigger.locator('.cq-spark-bar').count(),5);
   assert.equal(await trigger.getAttribute('aria-expanded'),'false');
  }finally{await close(page);}
+});
+
+test('6.3 Astra hover suppresses pure and mixed partial percentages until the direct reference arrives',async()=>{
+ for(const [mixed,direct,expected] of [[false,false,'Today 1M · ≈ $8.00'],[true,false,'Today 2M · ≈ $10.00'],[false,true,'Today ≈ 1% · 1M']]){
+  const page=await sparkbarPage({footer:true,locale:'en-US'});try{
+    const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+    const data=sparkbarPayload(range,[0,0,0,0,1000000],'gpt-6.3-astra');
+    data.reference={status:'ok',planName:'plus',selectedPlan:'plus',
+      models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000,'gpt-6.2-sol':50000000},
+      apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200}};
+    if(direct)data.reference.models['gpt-6.3-astra']=100000000;
+    if(mixed){
+      data.daily[0].models.push(sparkbarModel(1000000));
+      data.models=data.daily[0].models;
+      data.eventCount=data.daily[0].eventCount=2;
+    }
+    await updateLocalUsage(page,data,id);
+    await page.locator('#codex-quota-trigger').hover();
+    const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+    assert.equal(await tip.locator(':scope > div').first().innerText(),expected);
+    if(!direct)assert.doesNotMatch(await tip.innerText(),/%/);
+  }finally{await close(page);}
+ }
 });
 
 test('sparkbar summary adds weekly estimates from matching references and refreshes on plan and tier changes',async()=>{
