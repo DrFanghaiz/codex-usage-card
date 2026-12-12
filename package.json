@@ -17,6 +17,7 @@
     "esbuild": "0.28.2",
     "lucide": "1.45.0",
     "motion": "13.2.0",
+    "playwright-core": "1.66.0",
     "tailwindcss": "4.3.3"
   }
 }

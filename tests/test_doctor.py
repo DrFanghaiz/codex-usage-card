@@ -4,6 +4,7 @@ import json
 import ipaddress
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -499,17 +500,18 @@ for (const [name, expression] of Object.entries(probes)) {
 """], input=json.dumps(probes), text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    @unittest.skipUnless(shutil.which('node'), 'Node.js required')
+    @unittest.skipUnless(sys.platform == 'win32' and shutil.which('node'), 'Windows + Edge + Node.js required')
     def test_clipped_entry_visibility_in_browser(self):
-        available = subprocess.run(['node', '-e', "require.resolve('playwright')"], capture_output=True, timeout=10)
+        available = subprocess.run(['node', '-e', "try{require.resolve('playwright-core')}catch{require.resolve('playwright')}"], capture_output=True, timeout=10)
         if available.returncode:
-            self.skipTest('Existing Playwright runtime required (set NODE_PATH)')
+            self.skipTest('Existing Playwright runtime required (install playwright-core or set NODE_PATH)')
         expression = ROOT_DOCTOR.split("$expression = @'\n", 1)[1].split("\n'@", 1)[0]
         probes = {'doctor': expression}
         result = subprocess.run(['node', '-e', r"""
 const assert = require('node:assert/strict');
 const probes = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const {chromium} = require('playwright');
+let chromium;
+try { ({chromium} = require('playwright-core')); } catch { ({chromium} = require('playwright')); }
 (async () => {
   const browser = await chromium.launch({headless: true, channel: 'msedge'});
   try {

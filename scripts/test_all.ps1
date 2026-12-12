@@ -13,15 +13,18 @@ $projectRoot = Split-Path -Parent $PSScriptRoot
 
 function Resolve-PlaywrightNodePath {
   if ($env:NODE_PATH) { return $env:NODE_PATH }
-  $localPw = Join-Path $projectRoot 'node_modules\playwright'
-  if (Test-Path -LiteralPath $localPw -PathType Container) { return $null }
+  foreach ($pkg in @('playwright-core', 'playwright')) {
+    if (Test-Path -LiteralPath (Join-Path $projectRoot ("node_modules\" + $pkg)) -PathType Container) { return $null }
+  }
   try {
     $commonGit = (git -C $projectRoot rev-parse --path-format=absolute --git-common-dir 2>$null | Select-Object -First 1)
     if ($commonGit) {
       $mainRoot = Split-Path -Parent $commonGit.Trim()
       $candidate = Join-Path $mainRoot 'node_modules'
-      if (Test-Path -LiteralPath (Join-Path $candidate 'playwright') -PathType Container) {
-        return $candidate
+      foreach ($pkg in @('playwright-core', 'playwright')) {
+        if (Test-Path -LiteralPath (Join-Path $candidate $pkg) -PathType Container) {
+          return $candidate
+        }
       }
     }
   } catch {}

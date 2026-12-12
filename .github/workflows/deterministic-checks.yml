@@ -60,3 +60,27 @@ jobs:
       - name: Run Windows PowerShell deterministic regressions
         shell: pwsh
         run: ./scripts/test_all.ps1 -CiWindowsOnly -SkipHelperBuild
+
+  windows-runtime:
+    name: Windows Playwright UI runtime & Doctor browser tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run Playwright UI runtime suite (Edge)
+        run: npm run test:runtime
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Windows Doctor & Native Helper contract tests (including Edge clipping)
+        run: python -m unittest discover -s tests -p "test_*.py" -v

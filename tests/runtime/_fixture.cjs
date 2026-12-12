@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
 const {before, after} = require('node:test');
-const {chromium} = require('playwright');
+let chromium;
+try { ({chromium} = require('playwright-core')); } catch { ({chromium} = require('playwright')); }
 const source = readFileSync(process.env.QUOTA_SCRIPT || join(__dirname, '../../native-patch/native_patch.js'), 'utf8');
 // Reduced November host fixture: native usage meter and profile share the bottom rail stack.
 const shell = `<!doctype html><html lang="zh"><head><style>
