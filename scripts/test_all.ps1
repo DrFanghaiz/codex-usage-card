@@ -1,0 +1,170 @@
+[CmdletBinding()]
+param(
+  [switch]$Quick,
+  [switch]$SkipPlaywright,
+  [switch]$SkipHelperBuild,
+  [switch]$SkipWindowsRegressions,
+  [switch]$CiWindowsOnly,
+  [string[]]$Only
+)
+
+$ErrorActionPreference = 'Stop'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+
+function Resolve-PlaywrightNodePath {
+  if ($env:NODE_PATH) { return $env:NODE_PATH }
+  $localPw = Join-Path $projectRoot 'node_modules\playwright'
+  if (Test-Path -LiteralPath $localPw -PathType Container) { return $null }
+  try {
+    $commonGit = (git -C $projectRoot rev-parse --path-format=absolute --git-common-dir 2>$null | Select-Object -First 1)
+    if ($commonGit) {
+      $mainRoot = Split-Path -Parent $commonGit.Trim()
+      $candidate = Join-Path $mainRoot 'node_modules'
+      if (Test-Path -LiteralPath (Join-Path $candidate 'playwright') -PathType Container) {
+        return $candidate
+      }
+    }
+  } catch {}
+  return $null
+}
+
+$results = New-Object System.Collections.Generic.List[object]
+
+function Invoke-Suite {
+  param(
+    [string]$Name,
+    [scriptblock]$Action
+  )
+  if ($Only -and $Only.Count -gt 0) {
+    $matched = $false
+    foreach ($pattern in $Only) {
+      if ($Name -like "*$pattern*") { $matched = $true; break }
+    }
+    if (-not $matched) { return }
+  }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  Write-Host ("==> {0}" -f $Name) -ForegroundColor Cyan
+  $ok = $true
+  $errText = $null
+  try {
+    & $Action
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+      $ok = $false
+      $errText = "Exit code $LASTEXITCODE"
+    }
+  } catch {
+    $ok = $false
+    $errText = $_.Exception.Message
+  }
+  $sw.Stop()
+  $status = if ($ok) { 'PASS' } else { 'FAIL' }
+  $color = if ($ok) { 'Green' } else { 'Red' }
+  Write-Host ("    [{0}] {1} ({2:N1}s){3}" -f $status, $Name, $sw.Elapsed.TotalSeconds, $(if ($errText) { " - $errText" } else { "" })) -ForegroundColor $color
+  $results.Add([PSCustomObject]@{
+    Suite    = $Name
+    Status   = $status
+    Seconds  = [math]::Round($sw.Elapsed.TotalSeconds, 1)
+    Error    = $errText
+  })
+}
+
+$windowsRegressions = @(
+  'cdp_port_discovery_regressions.ps1',
+  'developer_task_regressions.ps1',
+  'installer_regressions.ps1',
+  'launcher_regressions.ps1',
+  'local_usage_regressions.ps1',
+  'modeldial_reference_regressions.ps1',
+  'native_helper_regressions.ps1',
+  'network_configuration_regressions.ps1',
+  'network_helper_regressions.ps1',
+  'official_shortcut_regressions.ps1',
+  'recent_usage_regressions.ps1',
+  'reference_plan_regressions.ps1',
+  'release_update_regressions.ps1',
+  'self_update_regressions.ps1',
+  'shortcut_monitor_regressions.ps1',
+  'startup_window_regressions.ps1',
+  'usage_sync_regressions.ps1'
+)
+
+$previousNodePath = $env:NODE_PATH
+$resolvedNodePath = Resolve-PlaywrightNodePath
+if ($resolvedNodePath) { $env:NODE_PATH = $resolvedNodePath }
+
+Push-Location -LiteralPath $projectRoot
+try {
+  if (-not $CiWindowsOnly) {
+    Invoke-Suite 'build:check' {
+      $global:LASTEXITCODE = 0
+      & npm run build:check
+    }
+    Invoke-Suite 'test:mirrors' {
+      $global:LASTEXITCODE = 0
+      & npm run test:mirrors
+    }
+    Invoke-Suite 'test:release-pins' {
+      $global:LASTEXITCODE = 0
+      & npm run test:release-pins
+    }
+    Invoke-Suite 'test:sync-relay' {
+      $global:LASTEXITCODE = 0
+      & npm run test:sync-relay
+    }
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+      Invoke-Suite 'python:unittest' {
+        $global:LASTEXITCODE = 0
+        & python -m unittest discover -s tests -p 'test_*.py'
+      }
+    }
+    if (-not $Quick -and -not $SkipPlaywright) {
+      Invoke-Suite 'test:runtime (Playwright)' {
+        $global:LASTEXITCODE = 0
+        $runtimeDir = Join-Path $projectRoot 'tests\runtime'
+        $runtimeFiles = if (Test-Path -LiteralPath $runtimeDir -PathType Container) {
+          @(Get-ChildItem -LiteralPath $runtimeDir -Filter '*.test.cjs' | Sort-Object Name | ForEach-Object { $_.FullName })
+        } else { @() }
+        if ($runtimeFiles.Count -gt 0) {
+          & node --test @runtimeFiles
+        } else {
+          & node --test (Join-Path $projectRoot 'tests\native_patch_runtime.cjs')
+        }
+      }
+    }
+  }
+
+  $isWindowsHost = ($env:OS -eq 'Windows_NT')
+  if ($isWindowsHost -and -not $Quick -and -not $SkipHelperBuild) {
+    Invoke-Suite 'helper:sync_and_verify -Check' {
+      $global:LASTEXITCODE = 0
+      & (Join-Path $projectRoot 'scripts\sync_and_verify.ps1') -Check
+    }
+  }
+
+  if ($isWindowsHost -and -not $Quick -and -not $SkipWindowsRegressions) {
+    $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
+      throw 'Windows PowerShell 5.1 was not found.'
+    }
+    foreach ($scriptName in $windowsRegressions) {
+      $scriptPath = Join-Path $projectRoot ("tests\" + $scriptName)
+      if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { continue }
+      Invoke-Suite ("ps51:" + $scriptName) {
+        $global:LASTEXITCODE = 0
+        & $ps51 -NoProfile -ExecutionPolicy Bypass -File $scriptPath
+      }
+    }
+  }
+} finally {
+  Pop-Location
+  $env:NODE_PATH = $previousNodePath
+}
+
+Write-Host ""
+Write-Host "================ TEST SUMMARY ================" -ForegroundColor White
+$results | Format-Table -AutoSize
+$passed = @($results | Where-Object { $_.Status -eq 'PASS' }).Count
+$failed = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
+$totalSec = [math]::Round((($results | Measure-Object -Property Seconds -Sum).Sum), 1)
+Write-Host ("Total: {0} suites | Passed: {1} | Failed: {2} | Time: {3:N1}s" -f $results.Count, $passed, $failed, $totalSec) -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
+if ($failed -gt 0) { exit 1 }
