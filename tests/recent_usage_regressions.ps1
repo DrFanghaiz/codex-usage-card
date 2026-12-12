@@ -200,7 +200,8 @@ New-Item -ItemType Directory -Path $root -Force | Out-Null
 $code = Join-Path $root 'history.cs'
 $exe = Join-Path $root 'history.exe'
 [IO.File]::WriteAllText($code,$harness,(New-Object Text.UTF8Encoding $false))
-& 'D:\VSTUDIO\MSBuild\Current\Bin\Roslyn\csc.exe' /nologo /codepage:65001 /target:exe "/out:$exe" /reference:System.dll /reference:System.Core.dll /reference:System.Web.Extensions.dll $code
+$csc = Resolve-RoslynCsc
+& $csc /nologo /codepage:65001 /target:exe "/out:$exe" /reference:System.dll /reference:System.Core.dll /reference:System.Web.Extensions.dll $code
 if($LASTEXITCODE -ne 0){throw 'Account history harness failed to compile'}
 & $exe $root seed
 if($LASTEXITCODE -ne 0){throw 'Account history seed failed'}

@@ -146,9 +146,21 @@ try {
     if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
       throw 'Windows PowerShell 5.1 was not found.'
     }
+    $isServerOs = $false
+    try { $isServerOs = ((Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) } catch {}
     foreach ($scriptName in $windowsRegressions) {
       $scriptPath = Join-Path $projectRoot ("tests\" + $scriptName)
       if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { continue }
+      if ($CiWindowsOnly -and $isServerOs -and $scriptName -eq 'official_shortcut_regressions.ps1') {
+        Write-Host ("    [SKIP] ps51:{0} - Windows Desktop AppsFolder shell namespace required" -f $scriptName) -ForegroundColor Yellow
+        $results.Add([PSCustomObject]@{
+          Suite   = ("ps51:" + $scriptName)
+          Status  = 'SKIP'
+          Seconds = 0.0
+          Error   = 'Windows Server lacks Desktop AppsFolder shell namespace'
+        })
+        continue
+      }
       Invoke-Suite ("ps51:" + $scriptName) {
         $global:LASTEXITCODE = 0
         & $ps51 -NoProfile -ExecutionPolicy Bypass -File $scriptPath
@@ -164,7 +176,8 @@ Write-Host ""
 Write-Host "================ TEST SUMMARY ================" -ForegroundColor White
 $results | Format-Table -AutoSize
 $passed = @($results | Where-Object { $_.Status -eq 'PASS' }).Count
+$skipped = @($results | Where-Object { $_.Status -eq 'SKIP' }).Count
 $failed = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count
 $totalSec = [math]::Round((($results | Measure-Object -Property Seconds -Sum).Sum), 1)
-Write-Host ("Total: {0} suites | Passed: {1} | Failed: {2} | Time: {3:N1}s" -f $results.Count, $passed, $failed, $totalSec) -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
+Write-Host ("Total: {0} suites | Passed: {1} | Skipped: {2} | Failed: {3} | Time: {4:N1}s" -f $results.Count, $passed, $skipped, $failed, $totalSec) -ForegroundColor $(if ($failed -eq 0) { 'Green' } else { 'Red' })
 if ($failed -gt 0) { exit 1 }

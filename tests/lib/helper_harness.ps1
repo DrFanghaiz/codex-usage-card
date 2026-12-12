@@ -38,3 +38,21 @@ function Get-HelperUsings {
     }
     ($imports -join [Environment]::NewLine) + [Environment]::NewLine
 }
+
+function Resolve-RoslynCsc {
+    param([string]$CompilerPath)
+
+    if ($CompilerPath -and (Test-Path -LiteralPath $CompilerPath -PathType Leaf)) {
+        return (Resolve-Path -LiteralPath $CompilerPath).Path
+    }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $found = & $vswhere -latest -products '*' -find 'MSBuild/Current/Bin/Roslyn/csc.exe' | Select-Object -First 1
+        if ($found -and (Test-Path -LiteralPath $found -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $found).Path
+        }
+    }
+    $onPath = Get-Command 'csc.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($onPath) { return $onPath.Source }
+    throw 'Visual Studio Roslyn csc.exe was not found.'
+}

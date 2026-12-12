@@ -387,7 +387,8 @@ New-Item -ItemType Directory -Path $root -Force | Out-Null
 $codePath = Join-Path $root 'regressions.cs'
 $exePath = Join-Path $root 'regressions.exe'
 [IO.File]::WriteAllText($codePath, $harness.Replace('__METHODS__', $methods), (New-Object Text.UTF8Encoding $false))
-& 'D:\VSTUDIO\MSBuild\Current\Bin\Roslyn\csc.exe' /nologo /codepage:65001 /target:exe "/out:$exePath" /reference:System.dll /reference:System.Core.dll /reference:System.Web.Extensions.dll $codePath
+$csc = Resolve-RoslynCsc
+& $csc /nologo /codepage:65001 /target:exe "/out:$exePath" /reference:System.dll /reference:System.Core.dll /reference:System.Web.Extensions.dll $codePath
 if ($LASTEXITCODE -ne 0) { throw 'ModelDial fixture compilation failed' }
 & $exePath $root (Join-Path $PSScriptRoot 'fixtures\modeldial-pro200-migration-20261103.js')
 if ($LASTEXITCODE -ne 0) { throw 'ModelDial regression failed' }
