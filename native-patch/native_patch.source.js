@@ -34,10 +34,10 @@
   let alertGeneration = 0;
   let installRetryTimer = null;
   let quotaRetryTimer, summaryFocusFrame;
-  const hideRefreshMessage = (button) => {
-    cancelAnimationFrame(summaryFocusFrame);
+  const hideRefreshMessage = (root) => {
+    if (!root || root.id === "codex-quota-trigger") cancelAnimationFrame(summaryFocusFrame);
     const message = document.getElementById("cq-refresh-message");
-    if (message && (!button || message.cqOwner === button)) {
+    if (message && (!root || root.contains(message.cqOwner))) {
       if (message.hasAttribute("data-cq-summary")) {
         message.cqOwner.removeAttribute("aria-describedby");
         window.removeEventListener("keydown", dismissSummaryOnEscape);
@@ -50,7 +50,7 @@
         typeof HTMLElement.prototype.showPopover !== "function") return;
     let message = document.getElementById("cq-refresh-message");
     const footer = button.dataset.cqPlacement === "footer";
-    if (message?.cqOwner !== button || message.hasAttribute("data-cq-summary") !== (detail !== undefined)) {
+    if (message?.cqOwner !== button || message.hasAttribute("data-cq-summary") !== (detail !== undefined) || message.hasAttribute("data-cq-breakdown")) {
       hideRefreshMessage();
       message = document.createElement("div");
       message.id = "cq-refresh-message";
@@ -87,6 +87,63 @@
       bottom - height >= 8 ? bottom - height : rect.bottom + gap;
     message.style.left = Math.max(8, Math.min(innerWidth - width - 8, left)) / scale + "px";
     message.style.top = Math.max(8, Math.min(innerHeight - height - 8, top)) / scale + "px";
+  };
+  const showBreakdownHint = (track, anchor, items) => {
+    if (!items.length || !track.isConnected || !track.getClientRects().length || document.visibilityState !== "visible" ||
+        typeof HTMLElement.prototype.showPopover !== "function") return;
+    let message = document.getElementById("cq-refresh-message");
+    if (message?.cqOwner !== track || !message.hasAttribute("data-cq-breakdown")) {
+      hideRefreshMessage();
+      message = document.createElement("div");
+      message.id = "cq-refresh-message";
+      message.popover = "manual";
+      message.setAttribute("role", "tooltip");
+      message.setAttribute("data-cq-summary", "");
+      message.cqOwner = track;
+      document.body.append(message);
+    }
+    message.setAttribute("data-cq-breakdown", items.length === 1 ? "single" : "list");
+    message.replaceChildren(...items.map(item => {
+      const row = document.createElement("div");
+      row.className = "cq-tip-row";
+      row.style.setProperty("--cq-model-color", item.color);
+      const label = document.createElement("span");
+      label.className = "cq-tip-name";
+      label.textContent = item.label;
+      const value = document.createElement("span");
+      value.className = "cq-tip-val";
+      value.textContent = item.value;
+      row.append(label, value);
+      return row;
+    }));
+    track.setAttribute("aria-describedby", message.id);
+    window.addEventListener("keydown", dismissSummaryOnEscape);
+    applyHostTheme(message, getHostTheme());
+    if (!message.matches(":popover-open")) message.showPopover();
+    const scale = message.currentCSSZoom || 1;
+    const trackRect = track.getBoundingClientRect();
+    const anchorRect = (anchor || track).getBoundingClientRect();
+    const cardRect = track.closest("#codex-quota-popover")?.getBoundingClientRect();
+    const gap = 3 * (track.currentCSSZoom || 1);
+    const maxW = cardRect ? Math.min(cardRect.width - 12, innerWidth - 16) : Math.min(240, innerWidth - 16);
+    message.style.maxWidth = maxW / scale + "px";
+    message.style.maxHeight = (innerHeight - 16) / scale + "px";
+    const {width, height} = message.getBoundingClientRect();
+    const minLeft = cardRect ? Math.max(8, cardRect.left + 6) : 8;
+    const maxLeft = cardRect ? Math.min(innerWidth - width - 8, cardRect.right - width - 6) : innerWidth - width - 8;
+    const centered = anchorRect.left + (anchorRect.width - width) / 2;
+    const left = maxLeft >= minLeft ? Math.max(minLeft, Math.min(maxLeft, centered)) : Math.max(8, Math.min(innerWidth - width - 8, centered));
+    const below = trackRect.bottom + gap;
+    const top = below + height <= innerHeight - 8 ? below : trackRect.top - gap - height;
+    message.style.left = left / scale + "px";
+    message.style.top = Math.max(8, Math.min(innerHeight - height - 8, top)) / scale + "px";
+    const scroller = track.closest(".cq-local-body");
+    if (scroller && document.activeElement === track && Math.abs(scroller.scrollTop - (lastScrollTop.get(scroller) ?? 0)) > 0.5) {
+      message.cqPendingFocusScroll = {node: scroller, top: scroller.scrollTop};
+      requestAnimationFrame(() => { if (message.cqPendingFocusScroll?.node === scroller) message.cqPendingFocusScroll = null; });
+    } else {
+      message.cqPendingFocusScroll = null;
+    }
   };
   let disposed = false;
   const stopMotion = (element) => {
@@ -209,8 +266,17 @@
   const dismissSummaryOnEscape = event => {
     if (event.key === "Escape" && document.querySelector("#cq-refresh-message[data-cq-summary]")) hideRefreshMessage();
   };
+  const lastScrollTop = new WeakMap();
   const hideRefreshMessageOnMove = (event) => {
     const message = document.getElementById("cq-refresh-message"), owner = message?.cqOwner;
+    if (event.type === "scroll" && event.target instanceof Element) {
+      const pending = message?.cqPendingFocusScroll;
+      lastScrollTop.set(event.target, event.target.scrollTop);
+      if (pending && pending.node === event.target && Math.abs(event.target.scrollTop - pending.top) <= 0.5) {
+        message.cqPendingFocusScroll = null;
+        return;
+      }
+    }
     if (message?.hasAttribute("data-cq-summary") || event.type === "resize" || event.target === document || event.target === window ||
         (event.target instanceof Element && owner && event.target.contains(owner))) hideRefreshMessage();
   };
@@ -874,7 +940,7 @@
     : state === "offline" ? words("离线", "Offline") : "";
   const appendPresenceDot = (parent, state) => {
     if (!state) return;
-    const dot = document.createElement("i");
+    const dot = document.createElement("span");
     dot.className = "cq-presence-dot";
     dot.dataset.presence = state;
     dot.title = syncPresenceLabel(state);
@@ -1869,6 +1935,7 @@
     console.info("__codexQuotaSparkbarRequest__", sparkbarRequestId, JSON.stringify(sparkbarRange));
   };
   const stopLocalMotions = root => {
+    hideRefreshMessage(root);
     for (const node of [...motions.keys()]) if (node === root || root.contains(node)) stopMotion(node);
   };
   const finishLocalLayout = (retargeting=false) => {
@@ -1895,9 +1962,11 @@
   };
   const localDetailBodies = panel => {
     for (const details of panel.querySelectorAll("details")) {
-      if (details.querySelector(":scope > .cq-local-detail-body")) continue;
-      const body = document.createElement("div");body.className = "cq-local-detail-body";
-      body.append(...[...details.children].filter(node => node.tagName !== "SUMMARY"));details.append(body);
+      if (!details.querySelector(":scope > .cq-local-detail-body")) {
+        const body = document.createElement("div");body.className = "cq-local-detail-body";
+        body.append(...[...details.children].filter(node => node.tagName !== "SUMMARY"));details.append(body);
+      }
+      if (details.open) details.cqFitLegend?.();
     }
   };
   const animateLocalLayout = (panel, change) => {
@@ -2726,6 +2795,220 @@
       const totalLabel=addText("span","cq-group-total",words("合计 ","Total ")+combinedEstimate,summary);
       totalLabel.append(toolIcon("chevron","cq-local-detail-arrow"));
       const drawer = addText("div", "cq-group-drawer", "", fold);
+      const volumes = new Map();
+      for (const {models} of members) for (const {model, totalTokens} of models) {
+        if (totalTokens > 0) volumes.set(model, (volumes.get(model) || 0) + totalTokens);
+      }
+      const modelOrder = [...volumes.keys()].sort((a, b) => volumes.get(b) - volumes.get(a) || (a < b ? -1 : 1));
+      const shortName = model => model === "unknown" ? words("未知", "Unknown") :
+        model === quotaExemptModel ? "auto-review" : model.replace(/^gpt-/, "");
+      const palette = new Map([
+        ["gpt-6.3-astra", ["light-dark(#d97736, #f0a15e)", "#f0a15e"]],
+        ["gpt-6.2-sol", ["light-dark(#4a74d6, #82a8ff)", "#82a8ff"]],
+        ["gpt-6.2-astra", ["light-dark(#c9557a, #f28ba9)", "#f28ba9"]],
+        ["gpt-6.1-sol", ["light-dark(#248f87, #5cc7be)", "#5cc7be"]],
+        ["gpt-6.1-terra", ["light-dark(#6c9247, #a5c978)", "#a5c978"]],
+        ["gpt-6-luna", ["light-dark(#8462c9, #b99af0)", "#b99af0"]],
+        [quotaExemptModel, ["light-dark(#6d819c, #8fa6c4)", "#8fa6c4"]],
+      ]);
+      const otherColor = ["light-dark(#b0b3b8, #7b7f86)", "#9da3ad"];
+      // Reserve the known models' colors first. Volume changes must not recolor other models.
+      const spare = [...palette].filter(([model]) => !volumes.has(model)).map(([, entry]) => entry);
+      for (const model of [...modelOrder].sort()) {
+        if (palette.has(model)) continue;
+        const hue = palette.size * 137.508 % 360;
+        palette.set(model, spare.shift() || [`light-dark(hsl(${hue} 52% 43%), hsl(${hue} 64% 72%))`, `hsl(${hue} 64% 72%)`]);
+      }
+      const featuredModels = modelOrder.length > 5 ? modelOrder.slice(0, 4) : modelOrder;
+      const otherModels = modelOrder.length > 5 ? modelOrder.slice(4) : [];
+      const otherSet = new Set(otherModels);
+      const groupTotalTokens = [...volumes.values()].reduce((sum, n) => sum + n, 0);
+      const tipColor = model => otherSet.has(model) ? otherColor[1] : palette.get(model)[1];
+      const capTipRows = (list, totalBase, mapItem) => {
+        if (list.length <= 8) return list.map(mapItem);
+        const head = list.slice(0, 7).map(mapItem);
+        const rest = list.slice(7);
+        const restTokens = rest.reduce((sum, item) => sum + item.totalTokens, 0);
+        head.push({
+          color: otherColor[1],
+          label: words(`其余 ${rest.length} 个模型`, `${rest.length} more`),
+          value: `${totalBase ? localPercent(restTokens / totalBase * 100) + "%" : "0%"} · ${compactLocalTokens(restTokens).text}`,
+        });
+        return head;
+      };
+      if (modelOrder.length <= 1) delete result.dataset.cqLegendExpanded;
+      if (modelOrder.length) {
+        const legend = addText("div", "cq-group-legend", "", drawer);
+        const highlight = active => {
+          const activeSet = active instanceof Set ? active : active == null ? null : new Set([active]);
+          if (!activeSet) delete drawer.dataset.highlightModel;
+          else drawer.dataset.highlightModel = [...activeSet].join(",");
+          for (const key of legend.querySelectorAll("button")) {
+            const match = activeSet && (key.dataset.model ? activeSet.has(key.dataset.model) : key === overflowBtn && active instanceof Set);
+            key.toggleAttribute("data-dimmed", activeSet != null && !match);
+          }
+          for (const segment of drawer.querySelectorAll(".cq-group-seg"))
+            segment.toggleAttribute("data-dimmed", activeSet != null && !activeSet.has(segment.dataset.model));
+        };
+        const legendKeys = [];
+        for (const model of featuredModels) {
+          const key = addText("button", "", shortName(model), legend);
+          key.type = "button";
+          key.dataset.model = model;
+          key.style.setProperty("--cq-model-color", palette.get(model)[0]);
+          key.onpointerenter = key.onfocus = () => highlight(model);
+          key.onpointerleave = key.onblur = () => highlight(null);
+          legendKeys.push(key);
+        }
+        const groupTipItems = models => capTipRows(
+          models.map(model => ({model, totalTokens: volumes.get(model) || 0})),
+          groupTotalTokens,
+          item => ({
+            color: tipColor(item.model),
+            label: shortName(item.model),
+            value: `${groupTotalTokens ? localPercent(item.totalTokens / groupTotalTokens * 100) + "%" : "0%"} · ${compactLocalTokens(item.totalTokens).text}`,
+          })
+        );
+        let otherKey = null;
+        if (otherModels.length) {
+          otherKey = addText("button", "cq-group-legend-other", words(`其他 +${otherModels.length}`, `Other +${otherModels.length}`), legend);
+          otherKey.type = "button";
+          otherKey.dataset.model = "__other__";
+          otherKey.style.setProperty("--cq-model-color", otherColor[0]);
+          otherKey.hidden = true;
+          otherKey.onpointerenter = otherKey.onfocus = () => {
+            highlight("__other__");
+            showBreakdownHint(otherKey, otherKey, groupTipItems(otherModels));
+          };
+          otherKey.onpointerleave = otherKey.onblur = () => {
+            highlight(null);
+            hideRefreshMessage(otherKey);
+          };
+        }
+        const overflowBtn = addText("button", "cq-group-legend-more", "", legend);
+        overflowBtn.type = "button";
+        overflowBtn.hidden = true;
+        overflowBtn.style.setProperty("--cq-model-color", otherColor[0]);
+        const hiddenLegendKeys = [];
+        const fitGroupBars = () => {
+          for (const fill of drawer.querySelectorAll(".cq-group-track > i")) {
+            const countSegs = fill.children.length;
+            if (countSegs <= 1) { delete fill.dataset.density; continue; }
+            const track = fill.parentElement;
+            const trackRectWidth = track.getBoundingClientRect().width;
+            const scale = track.clientWidth ? trackRectWidth / track.clientWidth : (track.currentCSSZoom || 1);
+            const trackCssWidth = track.clientWidth || (trackRectWidth / (scale || 1));
+            if (!trackCssWidth) continue;
+            const fillCssWidth = trackCssWidth * (parseFloat(fill.style.width) || 0) / 100;
+            if (fillCssWidth >= countSegs * 2 + (countSegs - 1)) delete fill.dataset.density;
+            else if (fillCssWidth >= countSegs * 2) fill.dataset.density = "tight";
+            else fill.dataset.density = "compact";
+          }
+        };
+        const fitLegend = () => {
+          if (!legend.isConnected || !fold.open || !legend.clientWidth) return;
+          const focused = legend.contains(document.activeElement) ? document.activeElement : null;
+          const restoreFocus = () => {
+            if (!focused || !focused.isConnected) return;
+            if (!focused.hidden) {
+              if (document.activeElement !== focused) focused.focus({preventScroll: true});
+            } else if (!overflowBtn.hidden && document.activeElement !== overflowBtn) {
+              overflowBtn.focus({preventScroll: true});
+            }
+          };
+          const expandedLegend = result.dataset.cqLegendExpanded === "true";
+          for (const key of legendKeys) key.hidden = false;
+          if (otherKey) otherKey.hidden = true;
+          legend.removeAttribute("data-collapsed");
+          legend.setAttribute("data-measuring", "");
+          const rectWidth = node => node.getBoundingClientRect().width;
+          const limit = rectWidth(legend);
+          const scale = legend.clientWidth ? limit / legend.clientWidth : (legend.currentCSSZoom || 1);
+          const gap = (parseFloat(getComputedStyle(legend).columnGap) || 7) * scale;
+          const widths = legendKeys.map(rectWidth);
+          let totalWidth = 0;
+          for (let i = 0; i < widths.length; i++) totalWidth += widths[i] + (i ? gap : 0);
+          if ((legendKeys.length === 1 || totalWidth <= limit + 0.5) && !otherModels.length) {
+            overflowBtn.hidden = true;
+            overflowBtn.removeAttribute("data-has-dot");
+            legend.removeAttribute("data-measuring");
+            if (legendKeys.length === 1 && totalWidth > limit + 0.5) legend.setAttribute("data-collapsed", "");
+            hiddenLegendKeys.length = 0;
+            delete result.dataset.cqLegendExpanded;
+            restoreFocus();
+            return;
+          }
+          if (expandedLegend) {
+            legend.removeAttribute("data-measuring");
+            hiddenLegendKeys.length = 0;
+            if (otherKey) otherKey.hidden = false;
+            overflowBtn.hidden = false;
+            overflowBtn.removeAttribute("data-has-dot");
+            overflowBtn.dataset.mode = "collapse";
+            overflowBtn.textContent = words("收起", "Less");
+            overflowBtn.setAttribute("aria-expanded", "true");
+            restoreFocus();
+            return;
+          }
+          overflowBtn.hidden = false;
+          overflowBtn.dataset.mode = "more";
+          overflowBtn.setAttribute("aria-expanded", "false");
+          let keep = otherModels.length ? legendKeys.length : Math.max(1, legendKeys.length - 1);
+          while (keep > 1) {
+            const hiddenCount = (legendKeys.length - keep) + otherModels.length;
+            const hasDot = keep === legendKeys.length && otherModels.length > 0;
+            overflowBtn.toggleAttribute("data-has-dot", hasDot);
+            overflowBtn.textContent = `+${hiddenCount}`;
+            const btnWidth = rectWidth(overflowBtn);
+            let used = 0;
+            for (let i = 0; i < keep; i++) used += widths[i] + gap;
+            if (used + btnWidth <= limit + 0.5) break;
+            keep--;
+          }
+          for (let i = 0; i < legendKeys.length; i++) legendKeys[i].hidden = i >= keep;
+          hiddenLegendKeys.length = 0;
+          for (let i = keep; i < legendKeys.length; i++) hiddenLegendKeys.push(legendKeys[i].dataset.model);
+          const hiddenCount = hiddenLegendKeys.length + otherModels.length;
+          overflowBtn.toggleAttribute("data-has-dot", hiddenLegendKeys.length === 0 && otherModels.length > 0);
+          overflowBtn.textContent = `+${hiddenCount}`;
+          legend.removeAttribute("data-measuring");
+          legend.setAttribute("data-collapsed", "");
+          restoreFocus();
+        };
+        const fitGroupLayout = () => { fitLegend(); fitGroupBars(); };
+        overflowBtn.onpointerenter = overflowBtn.onfocus = () => {
+          if (overflowBtn.dataset.mode !== "more") return;
+          const models = [...hiddenLegendKeys, ...otherModels];
+          if (!models.length) return;
+          const segTargets = new Set(hiddenLegendKeys);
+          if (otherModels.length) segTargets.add("__other__");
+          highlight(segTargets);
+          showBreakdownHint(overflowBtn, overflowBtn, groupTipItems(models));
+        };
+        overflowBtn.onpointerleave = overflowBtn.onblur = () => {
+          highlight(null);
+          hideRefreshMessage(overflowBtn);
+        };
+        overflowBtn.onclick = () => {
+          highlight(null);
+          hideRefreshMessage(overflowBtn);
+          animateLocalLayout(panel, () => {
+            if (result.dataset.cqLegendExpanded === "true") delete result.dataset.cqLegendExpanded;
+            else result.dataset.cqLegendExpanded = "true";
+            fitGroupLayout();
+          });
+        };
+        fold.cqFitLegend = fitGroupLayout;
+        fold.ontoggle = () => {
+          if (fold.open) {
+            fitGroupLayout();
+          } else {
+            delete result.dataset.cqLegendExpanded;
+            highlight(null);
+            hideRefreshMessage(drawer);
+          }
+        };
+      }
       const sorted = members.map(member => ({member, count:tokens(member.models)}))
         .sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
       const limit = 4;
@@ -2743,6 +3026,7 @@
         const {member, count} = item;
         const entry = addText("div", "cq-group-member", "", drawer);
         entry.toggleAttribute("data-self", member.isLocal === true);
+        entry.toggleAttribute("data-empty", member.eventCount === 0);
         if (sorted.length > limit && !visibleSet.has(item)) {
           entry.hidden = !expanded;
           extraEntries.push(entry);
@@ -2756,11 +3040,53 @@
           localEstimateText(localQuotaEstimate(member.models)), header);
         const share = total ? count / total * 100 : 0;
         const track = addText("div", "cq-group-track", "", entry);
-        track.setAttribute("aria-hidden", "true");
         const fill = addText("i", "", "", track);
         fill.dataset.member = member.memberId;
         const width = Math.min(share, 100);
         fill.style.width = width + "%";
+        if (count > 0) {
+          const rows = member.models.filter(row => row.totalTokens > 0)
+            .sort((a, b) => modelOrder.indexOf(a.model) - modelOrder.indexOf(b.model));
+          const percent = row => localPercent(row.totalTokens / count * 100) + "%";
+          const breakdown = rows.map(row => `${shortName(row.model)} ${percent(row)}`).join(" · ");
+          const heading = member.nickname + " · " + words(`${rows.length} 模型`, `${rows.length} model${rows.length === 1 ? "" : "s"}`);
+          track.tabIndex = 0;
+          track.setAttribute("role", "img");
+          track.setAttribute("aria-label", heading + " · " + breakdown);
+          const featuredRows = otherModels.length ? rows.filter(row => !otherSet.has(row.model)) : rows;
+          const tailRows = otherModels.length ? rows.filter(row => otherSet.has(row.model)) : [];
+          for (const row of featuredRows) {
+            const segment = addText("span", "cq-group-seg", "", fill);
+            segment.dataset.model = row.model;
+            segment.style.setProperty("--cq-model-color", palette.get(row.model)[0]);
+            segment.style.flexGrow = String(row.totalTokens);
+          }
+          if (tailRows.length) {
+            const tailSegment = addText("span", "cq-group-seg", "", fill);
+            tailSegment.dataset.model = "__other__";
+            tailSegment.style.setProperty("--cq-model-color", otherColor[0]);
+            tailSegment.style.flexGrow = String(tailRows.reduce((sum, row) => sum + row.totalTokens, 0));
+          }
+          const tipItem = (row, includeEstimate) => {
+            const estimate = includeEstimate ? localQuotaEstimate([row]) : null;
+            return {
+              color: tipColor(row.model),
+              label: shortName(row.model),
+              value: `${percent(row)} · ${compactLocalTokens(row.totalTokens).text}` +
+                (estimate?.range ? ` · ${localEstimateText(estimate)}` : ""),
+            };
+          };
+          const memberTipList = list => capTipRows(list, count, row => tipItem(row, list.length === 1));
+          track.onpointerover = event => {
+            const segModel = event.target.dataset.model;
+            if (segModel === "__other__") return showBreakdownHint(track, event.target, memberTipList(tailRows));
+            const row = featuredRows.find(row => row.model === segModel);
+            if (row) return showBreakdownHint(track, event.target, [tipItem(row, true)]);
+            showBreakdownHint(track, track, memberTipList(rows));
+          };
+          track.onfocus = () => showBreakdownHint(track, track, memberTipList(rows));
+          track.onpointerleave = track.onblur = () => hideRefreshMessage(track);
+        } else track.setAttribute("aria-hidden", "true");
         const prior = shares.get(member.memberId);
         if (fold.open && prior != null && Math.abs(prior - width) > .1)
           move(fill, {width:[prior + "%", fill.style.width]}, {duration:.24,ease:[.22,1,.36,1]});
@@ -3099,7 +3425,9 @@
     const planChoice=referenceText("select","cq-local-reference-plan","",planRow);
     planChoice.setAttribute("aria-label",words("Pro 参考套餐", "Pro reference tier"));
     for(const [value,label] of [["",words("选择 Pro 套餐", "Choose Pro tier")],["pro100","Pro $100"],["pro200","Pro $200"],["pro500","Pro $500"]]) {
-      const option=document.createElement("option");option.value=value;option.textContent=label;planChoice.append(option);
+      const option=document.createElement("option");option.value=value;option.textContent=label;
+      if(!value){option.disabled=true;option.hidden=true;}
+      planChoice.append(option);
     }
     planChoice.value=localReferencePlan;
     planChoice.onchange=()=>{
@@ -3742,9 +4070,7 @@
       #cq-local-usage .cq-group-member { padding:7px 10px; color:var(--cq-muted); }
       #cq-local-usage .cq-group-member[data-self] { color:var(--cq-ink); }
       #cq-local-usage .cq-group-heading strong { text-align:right; font-size:11px; font-weight:600; }
-      #cq-local-usage .cq-group-track { height:3px; margin:4px 0; background:var(--cq-s4); border-radius:99px; overflow:hidden; }
-      #cq-local-usage .cq-group-track i { display:block; height:100%; border-radius:inherit; background:var(--cq-s8); transition:width 240ms cubic-bezier(.22,1,.36,1); }
-      #cq-local-usage .cq-group-member[data-self] i { background:var(--cq-ink); }
+      #cq-local-usage .cq-group-track > i { transition:width 240ms cubic-bezier(.22,1,.36,1); }
       #cq-local-usage .cq-group-meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:0 6px; font-size:10px; line-height:14px; color:var(--cq-muted); }
       #cq-local-usage .cq-group-drawer > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
       #cq-local-usage .cq-group-more { display:flex; align-items:center; justify-content:center; width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }
@@ -3756,7 +4082,7 @@
         #cq-settings [data-pending=list_members] [data-action=list_members] svg { animation:cq-sync-spin 850ms linear infinite; }
       }
       @media (prefers-reduced-motion:reduce) {
-        #cq-settings .cq-sync button, #cq-local-usage .cq-group-track i { transition:none; }
+        #cq-settings .cq-sync button, #cq-local-usage :is(.cq-group-track i,.cq-group-legend button,.cq-group-seg) { transition:none; }
       }
       #cq-local-usage .cq-group-meta [data-cq-warning] { color:var(--cq-warning); }
       @supports (appearance:base-select) and selector(::picker(select)) {
@@ -3774,7 +4100,8 @@
           color:var(--cq-ink); background:var(--p-material); box-shadow:var(--p-shadow);
           font:inherit; scrollbar-width:thin; scrollbar-color:var(--cq-border) transparent;
         }
-        #codex-quota-popover select option { min-height:28px; padding:4px 8px; gap:12px; border-radius:7px; cursor:pointer; }
+        #codex-quota-popover select option { min-height:26px; padding:3px 8px; gap:10px; border-radius:6px; cursor:pointer; }
+      #codex-quota-popover select option[hidden] { display:none; }
         #codex-quota-popover select option:checked { background:var(--cq-track); font-weight:600; }
         #codex-quota-popover select option:is(:hover,:focus-visible) { background:var(--cq-hover); }
         #codex-quota-popover select option::checkmark { order:1; margin-inline-start:auto; }
@@ -3815,7 +4142,7 @@
       #cq-settings .cq-self-update-progress:not([hidden]) + .cq-self-update-status {
         position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0;
       }
-      #cq-settings .cq-self-update-progress { padding:9px 12px; font-size:10.5px; line-height:1.4; color:var(--p-ink-2); font-variant-numeric:tabular-nums; }
+      #cq-settings .cq-self-update-progress { padding:8px 10px; font-size:10px; line-height:1.4; color:var(--p-ink-2); font-variant-numeric:tabular-nums; }
       #cq-settings .cq-self-update-progress-head, #cq-settings .cq-self-update-steps { display:flex; justify-content:space-between; gap:6px; }
       #cq-settings .cq-self-update-progress-head { align-items:baseline; }
       #cq-settings .cq-self-update-progress-head > span:first-child { min-width:0; }
@@ -3877,8 +4204,6 @@
         #codex-quota-popover { --cq-s3:Canvas; --cq-s4:ButtonFace; --cq-s5:ButtonFace; --cq-s6:ButtonBorder; --cq-s7:ButtonBorder; --cq-s8:ButtonBorder; --cq-s10:GrayText; --cq-s11:CanvasText; --cq-s12:CanvasText; }
         #codex-quota-popover { border-color:ButtonBorder; }
         #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:CanvasText; }
-        #cq-local-usage .cq-group-track { forced-color-adjust:none; background:Canvas; outline:1px solid ButtonBorder; }
-        #cq-local-usage .cq-group-member .cq-group-track i { background:Highlight; }
         #cq-settings .cq-sync .cq-sync-primary { color:ButtonText; background:ButtonFace; border:1px solid ButtonText; }
         #cq-settings .cq-sync-dot { forced-color-adjust:none; background:GrayText; }
         #cq-settings .cq-sync-dot[data-state=on] { background:CanvasText; }
@@ -3927,11 +4252,39 @@
         font: 550 11px/1.45 var(--cq-ui-font);
         font-variant-numeric: tabular-nums; text-align: center;
       }
-      #cq-refresh-message[data-cq-summary] > div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-      #cq-refresh-message[data-cq-summary] > :last-child { color: var(--p-ink-2); font-size: 10.5px; font-weight: 400; }
+      #cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+      #cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > :last-child { color: var(--p-ink-2); font-size: 10.5px; font-weight: 400; }
+      #cq-refresh-message[data-cq-breakdown] {
+        display: grid; gap: 2.5px; padding: 2.5px 7px; border-radius: 6px;
+        border: 1px solid rgb(255 255 255 / .09);
+        background: #202220; color: #f6f6f3;
+        box-shadow: 0 4px 12px rgb(0 0 0 / .18);
+        font: 450 9.5px/1.35 var(--cq-ui-font); text-align: start;
+      }
+      #cq-refresh-message[data-cq-dark][data-cq-breakdown] {
+        background: #2b2e33; border-color: rgb(255 255 255 / .12);
+        box-shadow: 0 4px 14px rgb(0 0 0 / .42);
+      }
+      #cq-refresh-message[data-cq-breakdown="list"] { padding: 4.5px 8px; }
+      #cq-refresh-message[data-cq-breakdown] .cq-tip-row {
+        display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap;
+      }
+      #cq-refresh-message[data-cq-breakdown="list"] .cq-tip-row { justify-content: space-between; gap: 10px; }
+      #cq-refresh-message[data-cq-breakdown] .cq-tip-row::before {
+        content: ""; flex: none; width: 5px; height: 5px; border-radius: 99px; background: var(--cq-model-color);
+      }
+      #cq-refresh-message[data-cq-breakdown] .cq-tip-name {
+        font-weight: 550; color: inherit; overflow: hidden; text-overflow: ellipsis;
+      }
+      #cq-refresh-message[data-cq-breakdown="list"] .cq-tip-name { margin-inline-end: auto; }
+      #cq-refresh-message[data-cq-breakdown] .cq-tip-val {
+        flex: none; color: rgb(246 246 243 / .74); font-variant-numeric: tabular-nums;
+      }
       @media (forced-colors: active) {
-        #cq-refresh-message[data-cq-summary] { background: Canvas; color: CanvasText; border-color: CanvasText; }
-        #cq-refresh-message[data-cq-summary] > :last-child { color: GrayText; }
+        #cq-refresh-message[data-cq-summary] { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }
+        #cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > :last-child { color: GrayText; }
+        #cq-refresh-message[data-cq-breakdown] .cq-tip-row::before { forced-color-adjust: none; background: Highlight; }
+        #cq-refresh-message[data-cq-breakdown] .cq-tip-val { color: GrayText; }
       }
       @media (prefers-reduced-motion: reduce) { #codex-quota-popover, #codex-quota-popover:popover-open, #codex-quota-trigger { transition: none; transform: none; } }
       @media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-trigger-plan, #codex-quota-trigger .cq-trigger-copy, #codex-quota-trigger .cq-trigger-graphics, #codex-quota-trigger .cq-trigger-graphics > *, #codex-quota-trigger .cq-trigger-chevron { transition: none !important; } }
@@ -4028,10 +4381,10 @@
       #codex-quota-popover {
         --p-ease:cubic-bezier(0.22, 1, 0.36, 1);
         --p-material:var(--p-bg);
-        border:1px solid var(--p-rim); border-radius:20px; background:var(--p-material); color:var(--p-ink);
+        border:1px solid var(--p-rim); border-radius:17px; background:var(--p-material); color:var(--p-ink);
         box-shadow:inset 0 1px 0 var(--p-specular), var(--p-elevation);
         backdrop-filter:none;
-        font-size:12px; line-height:1.4; -webkit-font-smoothing:antialiased;
+        font-size:11.5px; line-height:1.4; -webkit-font-smoothing:antialiased;
       }
       @media (prefers-reduced-transparency:no-preference) and (prefers-contrast:no-preference) and (forced-colors:none) {
         @supports (backdrop-filter:blur(8px)) {
@@ -4043,186 +4396,213 @@
         }
       }
       #cq-conversation-total { border-color:var(--p-rim); box-shadow:var(--p-shadow); }
-      :is(#cq-local-usage,#cq-settings) { padding:0; font-family:var(--cq-ui-font); font-size:12px; line-height:1.4; }
+      :is(#cq-local-usage,#cq-settings) { padding:0; font-family:var(--cq-ui-font); font-size:11.5px; line-height:1.4; }
       :is(#cq-local-usage,#cq-settings) header {
-        box-sizing:border-box; min-height:39px; height:39px; align-items:center; gap:2px; padding:13px 12px 0 16px;
+        box-sizing:border-box; min-height:34px; height:34px; align-items:center; gap:2px; padding:10px 10px 0 14px;
       }
-      :is(#cq-local-usage,#cq-settings) h2 { margin:0; font-size:12.5px; font-weight:600; letter-spacing:-0.015em; line-height:1.4; }
+      :is(#cq-local-usage,#cq-settings) h2 { margin:0; font-size:12px; font-weight:600; letter-spacing:-0.015em; line-height:1.4; }
       #cq-settings header { gap:4px; }
       #cq-local-usage header :is(.cq-local-refresh,.cq-settings-button), #cq-settings header button {
-        display:grid; place-items:center; width:26px; height:26px; min-height:26px; padding:0;
-        border-radius:8px; color:var(--p-ink-2); transition:background 140ms ease,color 140ms ease;
+        display:grid; place-items:center; width:24px; height:24px; min-height:24px; padding:0;
+        border-radius:7px; color:var(--p-ink-2); transition:background 140ms ease,color 140ms ease;
       }
       #cq-local-usage header .cq-local-refresh { margin-inline-start:auto; }
       #cq-local-usage header .cq-settings-button { margin-inline-start:0; }
-      #cq-local-usage header :is(.cq-local-refresh,.cq-settings-button) svg, #cq-settings header button svg { width:14px; height:14px; }
+      #cq-local-usage header :is(.cq-local-refresh,.cq-settings-button) svg, #cq-settings header button svg { width:13px; height:13px; }
       #codex-quota-popover .cq-settings-button[data-cq-update]::after {
-        top:5px; right:5px; width:4.5px; height:4.5px; background:var(--p-accent);
+        top:4px; right:4px; width:4.5px; height:4.5px; background:var(--p-accent);
         outline:0; box-shadow:0 0 0 1.5px var(--p-bg);
       }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) {
-        --cq-segment-inset:2.5px; margin:10px 14px 0; border-radius:10px; background:var(--p-track);
+        --cq-segment-inset:2px; margin:8px 12px 0; border-radius:9px; background:var(--p-track);
       }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button, #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button {
-        color:var(--p-ink-2); transition:color 180ms ease;
+        height:22px; min-height:22px; font-size:10.5px; color:var(--p-ink-2); transition:color 180ms ease;
       }
       #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
       #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:var(--p-ink); }
       #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i {
-        border-radius:7.5px; background:var(--p-thumb); box-shadow:var(--p-thumb-shadow);
+        border-radius:7px; background:var(--p-thumb); box-shadow:var(--p-thumb-shadow);
       }
 
       /* Main interval, estimate, and official measurement. */
       #cq-local-usage .cq-local-result { display:block; padding:0; }
-      #cq-local-usage .cq-local-recent { position:relative; margin:0; padding:18px 16px 15px; }
-      #cq-local-usage .cq-local-result > .cq-local-budget-status { margin:10px 16px 0; }
-      #cq-local-usage .cq-local-interval-range { min-height:18px; margin:0 0 5px; gap:4px; }
-      #cq-local-usage .cq-local-recent:has(.cq-account-sampling) .cq-local-interval-range { min-height:19px; padding-inline-end:88px; }
+      #cq-local-usage .cq-local-recent { position:relative; margin:0; padding:13px 14px 11px; }
+      #cq-local-usage .cq-local-result > .cq-local-budget-status { margin:8px 14px 0; }
+      #cq-local-usage .cq-local-interval-range { min-height:16px; margin:0 0 3px; gap:4px; }
+      #cq-local-usage .cq-local-recent:has(.cq-account-sampling) .cq-local-interval-range { min-height:17px; padding-inline-end:80px; }
       #cq-local-usage .cq-range-dates {
-        min-height:16px; margin:0; padding:0; font-size:11px; font-weight:450; line-height:16px;
+        min-height:15px; margin:0; padding:0; font-size:10.5px; font-weight:450; line-height:15px;
         color:var(--p-ink-2); background:transparent; transition:color 140ms ease;
       }
       #cq-local-usage .cq-range-dates:hover { color:var(--p-ink); }
-      #cq-local-usage .cq-range-dates svg { width:10.5px; height:10.5px; opacity:0.45; transition:opacity 140ms ease; }
+      #cq-local-usage .cq-range-dates svg { width:10px; height:10px; opacity:0.45; transition:opacity 140ms ease; }
       #cq-local-usage .cq-range-dates:hover svg { opacity:0.85; }
       #cq-local-usage .cq-local-recent:has(.cq-account-sampling) .cq-range-loading { display:none; }
       #cq-local-usage .cq-local-primary-estimate {
         display:flex; flex-wrap:wrap; align-items:baseline; margin:2px 0 0; max-width:100%;
-        color:var(--p-ink); font-size:31px; font-weight:600; line-height:1.06; letter-spacing:-0.035em; overflow-wrap:anywhere;
+        color:var(--p-ink); font-size:27px; font-weight:600; line-height:1.06; letter-spacing:-0.035em; overflow-wrap:anywhere;
       }
       #cq-local-usage .cq-local-primary-estimate > span { min-width:0; max-width:100%; }
-      #cq-local-usage .cq-local-approx { font-size:18px; font-weight:400; color:var(--p-ink-3); margin-right:3px; }
+      #cq-local-usage .cq-local-approx { font-size:16px; font-weight:400; color:var(--p-ink-3); margin-right:2px; }
       #cq-local-usage .cq-local-estimate-dash { font-weight:350; color:var(--p-ink-3); margin:0 2px; }
-      #cq-local-usage .cq-local-estimate-unit { font-size:17px; font-weight:500; letter-spacing:0; color:var(--p-ink-2); margin-left:2px; }
-      #cq-local-usage .cq-local-primary-estimate .cq-mini-tag { align-self:center; margin-inline-start:6px; letter-spacing:normal; white-space:nowrap; color:var(--p-ink-2); background:var(--p-bar); }
-      #cq-local-usage .cq-local-primary-estimate[data-unavailable] { font-size:28px; color:var(--p-ink-3); }
+      #cq-local-usage .cq-local-estimate-unit { font-size:15px; font-weight:500; letter-spacing:0; color:var(--p-ink-2); margin-left:2px; }
+      #cq-local-usage .cq-local-primary-estimate .cq-mini-tag { align-self:center; margin-inline-start:5px; letter-spacing:normal; white-space:nowrap; color:var(--p-ink-2); background:var(--p-bar); }
+      #cq-local-usage .cq-local-primary-estimate[data-unavailable] { font-size:24px; color:var(--p-ink-3); }
       #cq-local-usage .cq-choose-reference {
-        width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; margin:12px 0 0; padding:9px 11px;
-        border-radius:11px; border:1px solid var(--p-line); background:var(--p-surface); color:var(--p-ink);
-        text-align:start; text-decoration:none; font-size:11.5px; font-weight:500; line-height:1.4; transition:background 150ms ease;
+        width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px; margin:9px 0 0; padding:7px 10px;
+        border-radius:10px; border:1px solid var(--p-line); background:var(--p-surface); color:var(--p-ink);
+        text-align:start; text-decoration:none; font-size:11px; font-weight:500; line-height:1.4; transition:background 150ms ease;
       }
       #cq-local-usage .cq-choose-reference:hover { background:var(--p-surface-hover); }
       #cq-local-usage .cq-choose-reference svg { opacity:0.7; }
-      #cq-local-usage .cq-local-highlight-metrics { align-items:center; gap:0 5px; margin-top:9px; font-size:11.5px; line-height:16px; color:var(--p-ink-2); }
+      #cq-local-usage .cq-local-highlight-metrics { align-items:center; gap:0 5px; margin-top:7px; font-size:11px; line-height:15px; color:var(--p-ink-2); }
       #cq-local-usage .cq-local-highlight-metrics strong { color:var(--p-ink); font-weight:600; }
       #cq-local-usage .cq-local-separator { color:var(--p-ink-3); }
       #cq-local-usage .cq-local-cost::before { content:none; }
       #cq-local-usage .cq-account-sampling > summary {
-        position:absolute; inset:18px 16px auto auto; display:inline-flex; align-items:center; min-height:0;
-        padding:1.5px 6.5px; border:1px solid var(--p-accent-rim); border-radius:999px; background:var(--p-accent-bg);
-        color:var(--p-accent-ink); font-size:10px; font-weight:550; line-height:14px; white-space:nowrap;
+        position:absolute; inset:13px 14px auto auto; display:inline-flex; align-items:center; min-height:0;
+        padding:1px 6px; border:1px solid var(--p-accent-rim); border-radius:999px; background:var(--p-accent-bg);
+        color:var(--p-accent-ink); font-size:9.5px; font-weight:550; line-height:14px; white-space:nowrap;
       }
       #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:inherit; font:inherit; }
-      #cq-local-usage .cq-account-sampling > .cq-local-detail-body { padding:8px 0 0; }
-      #cq-local-usage .cq-account-coverage { padding:7px 10px; border-radius:11px; background:var(--p-surface); }
-      #cq-local-usage .cq-local-placeholder { padding:18px 16px 15px; }
+      #cq-local-usage .cq-account-sampling > .cq-local-detail-body { padding:6px 0 0; }
+      #cq-local-usage .cq-account-coverage { padding:6px 9px; border-radius:10px; background:var(--p-surface); }
+      #cq-local-usage .cq-local-placeholder { padding:13px 14px 11px; }
 
       /* Daily totals. Each rail uses the same scale within the visible page. */
-      #cq-local-usage .cq-local-daily { position:relative; margin:0; padding:0 16px 14px; }
+      #cq-local-usage .cq-local-daily { position:relative; margin:0; padding:0 14px 11px; }
       #cq-local-usage .cq-local-chart-heading {
-        position:absolute; top:0; right:16px; display:inline-flex; align-items:center; gap:4px;
+        position:absolute; top:0; right:14px; display:inline-flex; align-items:center; gap:4px;
         margin:0; min-height:15px; pointer-events:auto;
       }
-      #cq-local-usage .cq-local-day-models { margin:0 0 10px; border:0; }
+      #cq-local-usage .cq-local-day-models { margin:0 0 8px; border:0; }
       #cq-local-usage .cq-local-day-models > summary {
-        display:block; min-height:15px; padding:0 74px 0 0; border-radius:4px;
-        font-size:10.5px; line-height:15px; color:var(--p-ink-2);
+        display:block; min-height:15px; padding:0 70px 0 0; border-radius:4px;
+        font-size:10px; line-height:15px; color:var(--p-ink-2);
       }
-      #cq-local-usage .cq-local-daily:has(.cq-local-chart-nav:not([hidden])) .cq-local-day-models > summary { padding-inline-end:106px; }
+      #cq-local-usage .cq-local-daily:has(.cq-local-chart-nav:not([hidden])) .cq-local-day-models > summary { padding-inline-end:102px; }
       #cq-local-usage .cq-local-day-models[data-empty] > summary { cursor:default; }
       #cq-local-usage .cq-local-day-models[data-empty] > summary:hover { background:transparent; }
       #cq-local-usage .cq-local-day-models:not([data-empty]) > summary:hover { background:transparent; color:var(--p-ink); }
       #cq-local-usage .cq-local-day-models > .cq-local-detail-body {
-        display:grid; gap:8px; margin-top:8px; padding:8px 10px; border-radius:10px; background:var(--p-surface);
+        display:grid; gap:6px; margin-top:6px; padding:7px 9px; border-radius:9px; background:var(--p-surface);
       }
       #cq-local-usage .cq-local-day-models:not([open]) > .cq-local-detail-body { display:none; }
       #cq-local-usage .cq-local-day-detail {
         display:flex; flex-wrap:wrap; align-items:baseline; gap:0 4px; margin:0; padding:0;
-        min-width:0; min-height:0; font-size:10.5px; line-height:15px; background:none; overflow:visible;
+        min-width:0; min-height:0; font-size:10px; line-height:15px; background:none; overflow:visible;
       }
       #cq-local-usage .cq-local-day-values::before { content:"·"; }
-      #cq-local-usage .cq-local-chart-scale { color:var(--p-ink-3); font-size:10px; line-height:15px; }
+      #cq-local-usage .cq-local-chart-scale { color:var(--p-ink-3); font-size:9.5px; line-height:15px; }
       #cq-local-usage .cq-local-chart-nav { flex:none; gap:0; }
       #cq-local-usage .cq-local-chart-nav button { min-height:16px; height:16px; width:16px; padding:2px; }
-      #cq-local-usage .cq-local-chart-plot { gap:4px; align-items:end; height:74px; }
-      #cq-local-usage .cq-local-day { align-items:center; min-height:74px; height:74px; gap:5px; padding:0; }
-      #cq-local-usage .cq-local-day-rail { height:52px; border-bottom:1px solid var(--p-line); padding-bottom:3px; }
-      #cq-local-usage .cq-local-day-bar { width:14px; border-radius:4px; background:var(--p-bar); transition:background 160ms ease; }
+      #cq-local-usage .cq-local-chart-plot { gap:4px; align-items:end; height:64px; }
+      #cq-local-usage .cq-local-day { align-items:center; min-height:64px; height:64px; gap:4px; padding:0; }
+      #cq-local-usage .cq-local-day-rail { height:44px; border-bottom:1px solid var(--p-line); padding-bottom:3px; }
+      #cq-local-usage .cq-local-day-bar { width:12px; border-radius:3.5px; background:var(--p-bar); transition:background 160ms ease; }
       #cq-local-usage .cq-local-day:not([data-future],[aria-pressed=true]):hover .cq-local-day-bar { background:var(--p-bar-hover); }
       #cq-local-usage .cq-local-day[aria-pressed=true] .cq-local-day-bar { outline:0; background:var(--p-bar-active); }
-      #cq-local-usage .cq-local-day:is([data-future],[data-no-record]) .cq-local-day-bar { width:8px; border-radius:99px; }
+      #cq-local-usage .cq-local-day:is([data-future],[data-no-record]) .cq-local-day-bar { width:7px; border-radius:99px; }
       #cq-local-usage .cq-local-day[data-future] .cq-local-day-bar { height:2px !important; background:var(--p-line); }
       #cq-local-usage .cq-local-day[data-no-record] .cq-local-day-rail::before { content:none; }
       #cq-local-usage .cq-local-day-label, #cq-local-usage .cq-local-day[data-future] .cq-local-day-label {
-        height:14px; font-size:9.5px; line-height:14px; color:var(--p-ink-3); transition:color 160ms ease;
+        height:13px; font-size:9.5px; line-height:13px; color:var(--p-ink-3); transition:color 160ms ease;
       }
       #cq-local-usage .cq-local-day[aria-pressed=true] .cq-local-day-label { color:var(--p-ink); }
 
       /* Inset usage and membership rows. */
-      #cq-local-usage .rows { padding:0 12px 12px; }
-      #cq-local-usage .inset-group { overflow:hidden; border-radius:13px; background:var(--p-surface); }
+      #cq-local-usage .rows { padding:0 10px 10px; }
+      #cq-local-usage .inset-group { overflow:hidden; border-radius:11px; background:var(--p-surface); }
       #cq-local-usage .inset-group > details { position:relative; margin:0; border:0; }
       #cq-local-usage .inset-group > details + details::before {
-        content:""; position:absolute; top:0; left:12px; right:0; height:1px; background:var(--p-line); pointer-events:none;
+        content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); pointer-events:none;
       }
       #cq-local-usage .inset-group > details > summary {
-        display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:36px; margin:0;
-        padding:0 12px; border-radius:0; font-size:11.5px; font-weight:500; color:var(--p-ink); transition:background 140ms ease;
+        display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:31px; margin:0;
+        padding:0 10px; border-radius:0; font-size:11px; font-weight:500; color:var(--p-ink); transition:background 140ms ease;
       }
       #cq-local-usage .inset-group > details > summary:focus-visible { outline-offset:-2px; }
-      #cq-local-usage :is(.cq-local-details-action,.cq-group-total) { gap:4px; color:var(--p-ink-2); font-size:10.5px; font-weight:450; }
+      #cq-local-usage :is(.cq-local-details-action,.cq-group-total) { gap:4px; color:var(--p-ink-2); font-size:10px; font-weight:450; }
       #cq-local-usage .cq-group-total { display:inline-flex; align-items:center; }
-      :is(#cq-local-usage,#cq-settings) .cq-local-detail-arrow { color:var(--p-ink-3); width:11px; height:11px; flex:none; }
+      :is(#cq-local-usage,#cq-settings) .cq-local-detail-arrow { color:var(--p-ink-3); width:10.5px; height:10.5px; flex:none; }
       #cq-local-usage summary .cq-local-detail-arrow, #cq-settings summary .cq-local-detail-arrow,
       #cq-local-usage .cq-choose-reference .cq-local-detail-arrow { transform:none; }
       #cq-local-usage details[open] > summary .cq-local-detail-arrow, #cq-settings details[open] > summary .cq-local-detail-arrow { transform:rotate(90deg); }
       #cq-local-usage .inset-group > details > .cq-local-detail-body {
-        display:flex; flex-direction:column; gap:10px; padding:2px 12px 12px;
+        display:flex; flex-direction:column; gap:8px; padding:2px 10px 10px;
         border:0; border-top:1px solid var(--p-line); border-radius:0; background:none; overflow:visible;
       }
       #cq-local-usage .inset-group > details:not([open]) > .cq-local-detail-body { display:none; }
       #cq-local-usage .cq-local-usage-group { margin:0; background:none; }
-      #cq-local-usage .cq-local-composition-track { height:4.5px; gap:2px; margin:8px 0 10px; border-radius:99px; background:none; }
+      #cq-local-usage .cq-local-composition-track { height:4px; gap:2px; margin:6px 0 8px; border-radius:99px; background:none; }
       #cq-local-usage .cq-local-composition-track i { border-radius:2px; box-shadow:none; }
       #cq-local-usage .cq-local-composition-track [data-kind=input], #cq-local-usage [data-composition-kind=input] dt::before { background:var(--p-mix-in); }
       #cq-local-usage .cq-local-composition-track [data-kind=cache], #cq-local-usage [data-composition-kind=cache] dt::before { background:var(--p-mix-cache); }
       #cq-local-usage .cq-local-composition-track [data-kind=output], #cq-local-usage [data-composition-kind=output] dt::before { background:var(--p-mix-out); }
       #cq-local-usage .cq-local-composition-values { display:flex; justify-content:space-between; gap:6px; margin:0; }
       #cq-local-usage .cq-local-composition-values > div { display:flex; flex-wrap:wrap; align-items:center; gap:0 4px; margin:0; padding:0; border:0; }
-      #cq-local-usage .cq-local-composition-values :is(dt,dd) { font-size:10px; line-height:14px; }
-      #cq-local-usage .cq-local-composition-values dt::before { width:5px; height:5px; border-radius:50%; box-shadow:none; }
-      #cq-local-usage .cq-local-models { display:grid; gap:8px; padding-top:8px; border-top:1px solid var(--p-line); }
-      #cq-local-usage .cq-local-model { grid-template-columns:minmax(0,1fr) auto; gap:4px 8px; padding:0; font-size:11px; line-height:1.4; }
+      #cq-local-usage .cq-local-composition-values :is(dt,dd) { font-size:9.5px; line-height:13px; }
+      #cq-local-usage .cq-local-composition-values dt::before { width:4.5px; height:4.5px; border-radius:50%; box-shadow:none; }
+      #cq-local-usage .cq-local-models { display:grid; gap:6px; padding-top:6px; border-top:1px solid var(--p-line); }
+      #cq-local-usage .cq-local-model { grid-template-columns:minmax(0,1fr) auto; gap:3px 6px; padding:0; font-size:10.5px; line-height:1.4; }
       #cq-local-usage .cq-local-model-name { color:var(--p-ink); font-weight:500; }
-      #cq-local-usage .cq-local-model-value { color:var(--p-ink-2); font-size:10.5px; font-weight:400; }
-      #cq-local-usage :is(.cq-local-model-track,.cq-group-track) { height:2.5px; border-radius:99px; background:var(--p-line); }
-      #cq-local-usage :is(.cq-local-model-track,.cq-group-track) i { background:var(--p-ink); opacity:0.72; }
+      #cq-local-usage .cq-local-model-value { color:var(--p-ink-2); font-size:10px; font-weight:400; }
+      #cq-local-usage .cq-local-model-track { height:2.5px; border-radius:99px; background:var(--p-line); }
+      #cq-local-usage .cq-local-model-track i { background:var(--p-ink); opacity:0.72; }
       #cq-local-usage .cq-local-detail-foot {
         display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:4px;
-        padding-top:8px; border-top:1px solid var(--p-line); color:var(--p-ink-2); font-size:10px;
+        padding-top:6px; border-top:1px solid var(--p-line); color:var(--p-ink-2); font-size:9.5px;
       }
-      #cq-local-usage .cq-local-credits { margin:0; padding:3px 0; background:none; }
+      #cq-local-usage .cq-local-credits { margin:0; padding:2px 0; background:none; }
       #cq-local-usage .cq-official-usage-link { color:var(--p-ink-2); text-decoration:none; }
       #cq-local-usage .cq-official-usage-link:hover { text-decoration:underline; }
       #cq-local-usage .cq-local-report-actions button {
-        min-height:0; height:auto; padding:3px 7px; border:0; border-radius:6px;
-        background:var(--p-track); color:var(--p-ink-2); font-size:10px; font-weight:500; transition:background 140ms ease,color 140ms ease;
+        min-height:0; height:auto; padding:2.5px 6px; border:0; border-radius:5px;
+        background:var(--p-track); color:var(--p-ink-2); font-size:9.5px; font-weight:500; transition:background 140ms ease,color 140ms ease;
       }
       #cq-local-usage .cq-local-report-actions button:hover { color:var(--p-ink); background:var(--p-surface-hover); }
       #cq-local-usage .cq-local-log-quota, :is(#cq-local-usage,#cq-settings) .cq-local-issues { margin:0; }
-      #cq-local-usage .cq-local-result > :is(.cq-local-log-quota,.cq-local-issues) { margin-inline:16px; }
+      #cq-local-usage .cq-local-result > :is(.cq-local-log-quota,.cq-local-issues) { margin-inline:14px; }
 
-      #cq-local-usage .cq-group-drawer { display:flex; flex-direction:column; gap:10px; border:0; border-radius:0; background:none; }
-      #cq-local-usage .cq-group-member { display:grid; gap:4px; padding:8px 0 0; color:var(--p-ink); }
-      #cq-local-usage .cq-group-heading { align-items:center; font-size:11px; line-height:1.4; }
+      #cq-local-usage .cq-group-drawer { display:flex; flex-direction:column; gap:8px; padding-top:6px; border:0; border-radius:0; background:none; }
+      #cq-local-usage .cq-group-drawer > :not([hidden]) ~ :not([hidden]) { border-top:0; }
+      #cq-local-usage .cq-group-drawer > :is(.cq-group-more,.cq-group-reconciliation) { border-top:1px solid var(--p-line); }
+      #cq-local-usage .cq-group-legend { display:flex; flex-wrap:wrap; align-items:center; gap:2px 7px; padding-bottom:6px; border-bottom:1px solid var(--p-line); }
+      #cq-local-usage .cq-group-legend:is([data-measuring],[data-collapsed]) { flex-wrap:nowrap; overflow:hidden; }
+      #cq-local-usage .cq-group-legend[data-measuring] button { flex:none; max-width:none; }
+      #cq-local-usage .cq-group-legend[data-collapsed] button { flex:0 1 auto; }
+      #cq-local-usage .cq-group-legend[data-collapsed] .cq-group-legend-more { flex:none; }
+      #cq-local-usage .cq-group-legend button { min-width:0; max-width:100%; min-height:15px; padding:0; gap:3.5px; border-radius:3px; color:var(--p-ink-2); font-size:9.5px; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; transition:color 140ms ease,opacity 140ms ease,background 140ms ease; }
+      #cq-local-usage .cq-group-legend button:is(:hover,:focus-visible) { color:var(--p-ink); }
+      #cq-local-usage .cq-group-legend button[data-dimmed] { opacity:0.42; }
+      #cq-local-usage .cq-group-legend button::before { content:""; flex:none; width:5px; height:5px; border-radius:99px; background:var(--cq-model-color); }
+      #cq-local-usage .cq-group-legend .cq-group-legend-more { flex:none; padding:0 5px; border-radius:99px; background:var(--p-track); color:var(--p-ink-2); font-size:9px; font-weight:500; font-variant-numeric:tabular-nums; }
+      #cq-local-usage .cq-group-legend .cq-group-legend-more::before { display:none; }
+      #cq-local-usage .cq-group-legend .cq-group-legend-more[data-has-dot]::before { display:block; background:var(--cq-model-color); }
+      #cq-local-usage .cq-group-legend .cq-group-legend-more:is(:hover,:focus-visible) { background:var(--p-surface-hover); color:var(--p-ink); }
+      #cq-local-usage .cq-group-member { display:grid; gap:3px; padding:0; color:var(--p-ink); }
+      #cq-local-usage .cq-group-heading { align-items:center; font-size:10.5px; line-height:1.35; }
       #cq-local-usage .cq-group-heading > span { min-width:0; font-weight:500; overflow-wrap:anywhere; }
-      #cq-local-usage .cq-group-track { margin:0; }
-      #cq-local-usage .cq-group-member:not([data-self]) .cq-group-track i { opacity:0.38; }
-      #cq-local-usage .cq-group-member:not([data-self]):has(.cq-presence-dot[data-presence=offline]) .cq-group-track i { opacity:0.25; }
-      #cq-local-usage .cq-group-usage .cq-mini-tag { padding:1px 4.5px; font-size:9px; font-weight:500; border-radius:4px; }
-      #cq-local-usage .cq-group-drawer .cq-group-reconciliation { padding:6px 0 0; }
+      #cq-local-usage .cq-group-heading strong { font-size:10.5px; font-weight:600; }
+      #cq-local-usage .cq-group-member[data-empty] .cq-group-heading strong { color:var(--p-ink-3); font-size:10px; font-weight:450; }
+      #cq-local-usage .cq-group-meta { font-size:9.5px; line-height:1.3; color:var(--p-ink-2); }
+      #cq-local-usage .cq-group-member[data-empty] .cq-group-meta { color:var(--p-ink-3); }
+      #cq-local-usage .cq-group-track { height:4px; background:var(--p-line); border-radius:99px; overflow:hidden; }
+      #cq-local-usage .cq-group-track:focus-visible { outline:2px solid var(--p-ink); outline-offset:1px; }
+      #cq-local-usage .cq-group-track > i { display:flex; align-items:stretch; gap:1px; height:100%; border-radius:inherit; overflow:hidden; background:transparent; }
+      #cq-local-usage .cq-group-track > i:is([data-density=tight],[data-density=compact]) { gap:0; }
+      #cq-local-usage .cq-group-track > i:empty { background:var(--p-ink); }
+      #cq-local-usage .cq-group-member:has(.cq-presence-dot[data-presence=offline]) .cq-group-track > i { opacity:0.72; }
+      #cq-local-usage .cq-group-seg { flex-basis:0; background:var(--cq-model-color); transition:opacity 140ms ease; }
+      #cq-local-usage .cq-group-seg:not(:only-child) { min-width:2px; }
+      #cq-local-usage .cq-group-track > i[data-density=compact] > .cq-group-seg { min-width:0; }
+      #cq-local-usage .cq-group-seg[data-dimmed] { opacity:0.26; }
+      #cq-local-usage .cq-group-track:has(.cq-group-seg:hover) .cq-group-seg:not(:hover) { opacity:0.42; }
+      #cq-local-usage .cq-group-usage .cq-mini-tag { padding:0.5px 4px; font-size:8.5px; font-weight:500; border-radius:4px; }
+      #cq-local-usage .cq-group-drawer .cq-group-reconciliation { padding:6px 0 0; font-size:9.5px; color:var(--p-ink-3); }
       :is(#cq-local-usage,#cq-settings) .cq-presence-dot {
-        width:5.5px; height:5.5px; margin-inline-end:6px; background:var(--p-ink-3); --cq-presence-glow:var(--p-green-glow);
+        width:5px; height:5px; margin-inline-end:5px; background:var(--p-ink-3); --cq-presence-glow:var(--p-green-glow);
       }
       :is(#cq-local-usage,#cq-settings,#codex-quota-popover[data-cq-dark]) .cq-presence-dot[data-presence=active] { background:var(--p-green); }
       :is(#cq-local-usage,#cq-settings,#codex-quota-popover[data-cq-dark]) .cq-presence-dot[data-presence=online] {
@@ -4231,61 +4611,61 @@
       #codex-quota-popover .cq-group-meta [data-presence=active] { color:var(--p-green-text); font-weight:500; }
 
       /* Settings and interval editor use the same inset groups. */
-      #cq-settings .cq-settings-body { padding:12px 14px 14px; }
-      #cq-settings .cq-sync-card { margin-top:10px; }
-      #cq-settings .cq-sync-admin-fold > summary { display:flex; align-items:center; gap:5px; min-height:26px; margin:6px 0 2px; padding:0 4px; list-style:none; cursor:pointer; font-size:10.5px; font-weight:550; color:var(--p-ink-3); }
+      #cq-settings .cq-settings-body { padding:10px 12px 12px; }
+      #cq-settings .cq-sync-card { margin-top:8px; }
+      #cq-settings .cq-sync-admin-fold > summary { display:flex; align-items:center; gap:5px; min-height:24px; margin:5px 0 2px; padding:0 4px; list-style:none; cursor:pointer; font-size:10px; font-weight:550; color:var(--p-ink-3); }
       #cq-settings .cq-sync-admin-fold > summary span { margin-inline-end:auto; }
       #cq-settings .cq-sync-admin-fold > summary .cq-local-detail-arrow { margin-inline-start:0; }
-      #cq-settings .cq-sync-member { min-height:36px; padding:0 12px; }
+      #cq-settings .cq-sync-member { min-height:31px; padding:0 10px; }
       #cq-settings .cq-sync-member > small { margin-inline-start:auto; text-align:end; }
       #cq-settings .cq-sync-member > small[data-presence=active] { color:var(--p-green-text); }
-      #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-more-pane,.cq-reference-pane) { display:flex; flex-direction:column; gap:10px; }
+      #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-more-pane,.cq-reference-pane) { display:flex; flex-direction:column; gap:8px; }
       #cq-settings h3 {
-        min-height:0; margin:2px 0 -4px; padding:0 4px; color:var(--p-ink-3); font-size:10px; font-weight:550; line-height:1.4;
+        min-height:0; margin:2px 0 -3px; padding:0 4px; color:var(--p-ink-3); font-size:9.5px; font-weight:550; line-height:1.4;
       }
       #cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton) {
-        background:var(--p-surface); border-radius:12px;
+        background:var(--p-surface); border-radius:11px;
       }
       #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *,.cq-budget > summary,.cq-local-reference > summary,.cq-sync-more > summary) {
-        min-height:36px; padding:0 12px; color:var(--p-ink); font-size:11.5px; line-height:1.4;
+        min-height:31px; padding:0 10px; color:var(--p-ink); font-size:11px; line-height:1.4;
       }
-      #cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:12px; color:var(--p-ink); }
+      #cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:10px; color:var(--p-ink); }
       #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) {
         position:relative; border-top:0;
       }
       #cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
-        content:""; position:absolute; top:0; left:12px; right:0; height:1px; background:var(--p-line); pointer-events:none;
+        content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); pointer-events:none;
       }
       #cq-settings :is(.cq-budget,.cq-reference-links > .cq-local-reference) { margin:0; }
       #cq-settings .cq-reference-links > .cq-local-reference { padding:0; border-radius:0; background:none; }
       #cq-settings .cq-reference-links > .cq-local-reference > summary { color:var(--p-ink); }
       #cq-settings :is(.cq-network,.cq-reference-pane) h3 { margin-top:2px; }
-      #cq-settings .cq-network-card { margin-top:6px; }
-      #cq-settings .cq-network-card .cq-network-hint { padding:0 12px 8px; color:var(--p-ink-3); text-wrap:pretty; }
+      #cq-settings .cq-network-card { margin-top:5px; }
+      #cq-settings .cq-network-card .cq-network-hint { padding:0 10px 7px; font-size:10px; color:var(--p-ink-3); text-wrap:pretty; }
       #cq-settings .cq-network .cq-network-card > .cq-network-hint::before { display:none; }
-      #cq-settings .cq-switch, #cq-settings .cq-sync .cq-switch { width:30px; height:17px; }
+      #cq-settings .cq-switch, #cq-settings .cq-sync .cq-switch { width:28px; height:16px; }
       #cq-settings .cq-switch-track { background:var(--p-bar); transition:background 160ms ease; }
-      #cq-settings .cq-switch-track::after { width:13px; height:13px; box-shadow:0 0 0 .5px rgb(0 0 0 / 0.18),0 1px 2px rgb(0 0 0 / 0.22); transition:transform 160ms var(--p-ease); }
-      #cq-settings :is(.cq-switch,.cq-sync .cq-switch) input:checked + .cq-switch-track::after { transform:translateX(13px); }
-      #cq-settings .cq-release { border-radius:12px; background:var(--p-surface); }
-      #cq-settings .cq-release-row { position:relative; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:10px 12px; }
+      #cq-settings .cq-switch-track::after { width:12px; height:12px; box-shadow:0 0 0 .5px rgb(0 0 0 / 0.18),0 1px 2px rgb(0 0 0 / 0.22); transition:transform 160ms var(--p-ease); }
+      #cq-settings :is(.cq-switch,.cq-sync .cq-switch) input:checked + .cq-switch-track::after { transform:translateX(12px); }
+      #cq-settings .cq-release { border-radius:11px; background:var(--p-surface); }
+      #cq-settings .cq-release-row { position:relative; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:8px 10px; }
       #cq-settings .cq-release-link { display:grid; min-width:0; gap:1px; color:var(--p-ink); text-decoration:none; }
-      #cq-settings .cq-release-link > span:first-child { font-size:11.5px; font-weight:600; }
-      #cq-settings .cq-release-link > span:last-child { font-size:10px; color:var(--p-ink-2); overflow-wrap:anywhere; }
+      #cq-settings .cq-release-link > span:first-child { font-size:11px; font-weight:600; }
+      #cq-settings .cq-release-link > span:last-child { font-size:9.5px; color:var(--p-ink-2); overflow-wrap:anywhere; }
       #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) {
-        display:flex; align-items:center; gap:4px; flex:none; min-height:24px; padding:4.5px 10px; border-radius:999px;
-        background:var(--p-accent-solid); color:var(--p-accent-solid-ink); font-size:10.5px; font-weight:550; white-space:nowrap;
+        display:flex; align-items:center; gap:4px; flex:none; min-height:22px; padding:3.5px 9px; border-radius:999px;
+        background:var(--p-accent-solid); color:var(--p-accent-solid-ink); font-size:10px; font-weight:550; white-space:nowrap;
       }
       #cq-settings .cq-release-row button[hidden] { display:none; }
       #cq-settings .cq-release-row .cq-check-release[data-cq-secondary] {
-        position:absolute; right:10px; bottom:0; min-height:13px; padding:0 2px;
-        background:var(--p-surface); color:var(--p-ink-2); font-size:9px; opacity:0;
+        position:absolute; right:9px; bottom:0; min-height:12px; padding:0 2px;
+        background:var(--p-surface); color:var(--p-ink-2); font-size:8.5px; opacity:0;
       }
       #cq-settings .cq-release:is(:hover,:focus-within) .cq-check-release[data-cq-secondary] { opacity:1; }
       #cq-settings .cq-release > [hidden] { display:none; }
       #cq-settings .cq-network-actions:has(p:empty):has(button[hidden]) { display:none; }
       #cq-settings .cq-release-row button:disabled { opacity:.8; }
-      #cq-settings .cq-connection-card { overflow:hidden; border-radius:12px; background:var(--p-surface); }
+      #cq-settings .cq-connection-card { overflow:hidden; border-radius:11px; background:var(--p-surface); }
       #cq-settings .cq-connection-card :is(.cq-network-card,.cq-tools) { border-radius:0; background:transparent; margin:0; }
       #cq-settings .cq-connection-card .cq-tools { position:relative; border:0; }
       #cq-settings .cq-doctor { display:flex; align-items:center; justify-content:space-between; gap:8px; }
@@ -4299,9 +4679,9 @@
       #cq-settings .cq-sync .cq-setting-row:has([name=sync-nickname]) { color:var(--p-ink); }
       #cq-settings .cq-sync input[name=sync-nickname] { color:var(--p-ink-2); text-align:end; }
       #cq-settings .cq-sync input[name=sync-nickname]:focus { color:var(--p-ink); }
-      #cq-settings .cq-connection-card .cq-tools::before { content:""; position:absolute; top:0; left:12px; right:0; height:1px; background:var(--p-line); }
-      #cq-local-usage .cq-interval-controls { margin:10px 14px 12px; padding:0; border:0; border-radius:0; background:transparent; }
-      #cq-local-usage .cq-interval-endpoints { border-radius:12px; background:var(--p-surface); }
+      #cq-settings .cq-connection-card .cq-tools::before { content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); }
+      #cq-local-usage .cq-interval-controls { margin:8px 12px 10px; padding:0; border:0; border-radius:0; background:transparent; }
+      #cq-local-usage .cq-interval-endpoints { border-radius:11px; background:var(--p-surface); }
       #cq-local-usage .cq-interval-controls input[type=text]:focus-visible {
         outline:0; border-radius:6px; background:var(--p-bg);
         box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--p-ink) 30%,transparent);
@@ -4339,7 +4719,11 @@
         #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
         #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; }
         #cq-local-usage .inset-group, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
-        #cq-local-usage :is(.cq-local-model-track,.cq-group-track) i { background:Highlight; opacity:1; }
+        #cq-local-usage .cq-group-track { forced-color-adjust:none; background:Canvas; outline:1px solid ButtonBorder; }
+        #cq-local-usage .cq-group-member:has(.cq-presence-dot[data-presence=offline]) .cq-group-track > i { opacity:1; }
+        #cq-local-usage .cq-group-legend button::before { forced-color-adjust:none; background:Highlight; }
+        #cq-local-usage .cq-group-legend .cq-group-legend-more { outline:1px solid ButtonBorder; }
+        #cq-local-usage .cq-local-model-track i, #cq-local-usage .cq-group-track > i:empty, #cq-local-usage .cq-group-seg { background:Highlight; opacity:1; }
         #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) { forced-color-adjust:none; background:Highlight; color:HighlightText; }
         #cq-settings .cq-sync .cq-sync-primary { forced-color-adjust:none; }
         #cq-settings .cq-release-row button:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; }
@@ -4580,7 +4964,7 @@
   const footerSelector = '.relative.z-20.shrink-0';
   const footerControlsSelector = '.h-toolbar > .flex.items-center[class~="empty:hidden"]';
   let anchors = null;
-  const localPopoverMinWidth = 280;
+  const localPopoverMinWidth = 252;
   let profileMenuWidth = localPopoverMinWidth;
   let quotaShell = null;
   const clipsOverflow = value => /^(hidden|clip|scroll|auto)$/.test(value);
@@ -4666,6 +5050,7 @@
     const scale = cssWidth && popup.getBoundingClientRect().width/cssWidth || 1;
     const anchorScale = trigger.offsetWidth && rect.width/trigger.offsetWidth || scale;
     popup.style.maxWidth = Math.max(0,(innerWidth - 24)/scale) + "px";
+    popup.querySelector(".cq-group-usage[open]")?.cqFitLegend?.();
     const width = popup.getBoundingClientRect().width;
     const bottom = footer ? rect.top - 8 * Math.max(anchorScale, scale) : Math.min(innerHeight - 12,rect.bottom);
     const availableHeight = Math.max(0, (footer ? bottom - 12 : innerHeight - 24) / scale);

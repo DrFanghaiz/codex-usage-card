@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.17 建立跨模型周额度换算规则（含 GPT-6.3 Astra），优化应用内原位自更新进度与全控件过渡动画，收敛 Pro 参考档位并强化同步组折叠与高风险二次确认。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.18 为合用成员横条新增模型分段展示、单行自适应图例与暗色微胶囊明细提示，将卡片等比精简至 `252px` 紧凑排版，并隐藏 Pro 参考档位下拉占位项。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.17。
+以下安装命令对应 v3.2.18。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.17 建立跨模型周额度换算规则（含 GPT-6.3 Astr
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.17/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.18/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,17 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.17'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.18'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.18 成员横条模型分段、单行自适应图例与 252px 紧凑排版
+
+- **成员横条模型分段与长尾归并**：成员用量横条在保留组内占比宽度的基础上按模型拆分为 `4px` 彩色分段（浅/深色固定色板）；超过 5 个模型时保留 Top 4 主力色并将长尾归并为中性灰「其他」段，极低占比多模型条动态收紧间距与最小宽防裁切。
+- **单行自适应图例与暗色微胶囊提示**：顶部图例始终收敛在单行，超出部分收进 `+N` 胶囊支持悬停清单、全组联动高亮与原地展开/收起；悬停分段在横条正下方弹出单行暗色微胶囊（不遮挡成员名），悬停空白轨道、灰色「其他」段或键盘聚焦展示对齐明细清单。
+- **252px 紧凑排版与下拉细节**：卡片等比收紧至 `252px` 宽（`17px` 圆角、`27px` 主数字、`31px` 设置行、`28×16px` 开关），去除成员间多余分割线并优化文字对比度；Pro 档位选择器隐藏「选择 Pro 套餐」占位项。
+- 安装包校验值与升级说明见 [v3.2.18 发布记录](docs/releases/v3.2.18.md)。
 
 ## v3.2.17 跨模型额度换算、原位更新进度与交互细节打磨
 

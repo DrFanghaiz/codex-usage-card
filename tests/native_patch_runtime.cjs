@@ -104,7 +104,7 @@ test('preview grid separates the primary estimate, account readout and visible u
       sharedLeft:Math.abs(primary.getBoundingClientRect().left-label.getBoundingClientRect().left)<=2,
       inset:primary.getBoundingClientRect().left-card.getBoundingClientRect().left-parseFloat(getComputedStyle(card).borderLeftWidth)};
   });
-  assert.deepEqual(layout,{font:'31px',weight:'600',alignment:'start',sharedLeft:true,inset:16});
+  assert.deepEqual(layout,{font:'27px',weight:'600',alignment:'start',sharedLeft:true,inset:14});
   assert.equal(await page.locator('.cq-local-mix,.cq-local-foot').count(),0);
   assert.deepEqual(await page.locator('#cq-local-usage header button').evaluateAll(buttons=>buttons.map(n=>n.className)),
     ['cq-local-refresh','cq-settings-button']);
@@ -550,7 +550,7 @@ test('long dual-estimate ranges stay aligned when the viewport narrows the popup
   const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
   const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':1/2.0909}}});
   await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/106\.14.*209\.09/);
-  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'31px');
+  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'27px');
   assert.ok(Math.abs((await geometry(page)).popup.width-228)<1);
 
   const primary=await page.locator('.cq-local-primary-estimate, .cq-local-highlight-metrics strong').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect(),p=node.parentElement.getBoundingClientRect();return {text:node.textContent,width:node.clientWidth,scrollWidth:node.scrollWidth,left:r.left,right:r.right,parentLeft:p.left,parentRight:p.right}}));
@@ -730,6 +730,8 @@ test('reference selection lives in settings, preserves the selected exact range 
   assert.equal(await plan.evaluate(el=>el===document.activeElement),true);
   assert.equal(await page.locator('#cq-settings .cq-local-reference').count(),1);
   assert.deepEqual(await plan.locator('option').allTextContents(),['选择 Pro 套餐','Pro $100','Pro $200','Pro $500']);
+  assert.deepEqual(await plan.locator('option[value=""]').evaluate(el=>({disabled:el.disabled,hidden:el.hidden})),{disabled:true,hidden:true});
+  assert.deepEqual(await plan.locator('option:not([hidden]):not([disabled])').allTextContents(),['Pro $100','Pro $200','Pro $500']);
   await plan.selectOption('pro200');
   const catalog=await localUsageRequest(page);
   assert.equal(catalog.range.referencePlan,'pro200');
@@ -788,7 +790,7 @@ test('custom calendar respects theme, Escape, leap dates and viewport bounds wit
   await form.locator('[name=intervalStart]').focus();await page.keyboard.press('ArrowDown');assert.equal(await page.locator('.cq-local-calendar').isVisible(),true);await page.keyboard.press('ArrowRight');await page.keyboard.press('Enter');assert.equal(await form.locator('[name=intervalStartTime]').inputValue(),'08:13:21');assert.equal((await localUsageRequest(page)).id,r.id);
   await form.locator('[data-date-field=intervalEnd]').click();const bounds=await page.locator('.cq-local-calendar').boundingBox();const p=await page.locator('#codex-quota-popover').boundingBox();assert.ok(bounds.y>=p.y-1&&bounds.y+bounds.height<=p.y+p.height+1);
   const layout=await page.locator('.cq-local-calendar').evaluate(calendar=>{const c=calendar.getBoundingClientRect(),popup=calendar.closest('#codex-quota-popover'),p=popup.getBoundingClientRect(),s=getComputedStyle(popup);return {leftInset:c.left-p.left-parseFloat(s.borderLeftWidth),rightInset:p.right-c.right-parseFloat(s.borderRightWidth),columns:[...calendar.querySelectorAll('.cq-calendar-grid > [role=row]')].map(row=>row.children.length),cells:[...calendar.querySelectorAll('[role=gridcell]')].map(cell=>{const r=cell.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};}),overflow:calendar.scrollWidth-calendar.clientWidth};});
-  assert.ok(Math.abs(layout.leftInset-14)<=1&&Math.abs(layout.rightInset-14)<=1,JSON.stringify({dark,...layout}));assert.equal(layout.columns.length,7);assert.ok(layout.columns.every(columns=>columns===7));assert.equal(layout.cells.length,42);assert.ok(layout.overflow<=1);
+  assert.ok(Math.abs(layout.leftInset-12)<=1&&Math.abs(layout.rightInset-12)<=1,JSON.stringify({dark,...layout}));assert.equal(layout.columns.length,7);assert.ok(layout.columns.every(columns=>columns===7));assert.equal(layout.cells.length,42);assert.ok(layout.overflow<=1);
   for(const cell of layout.cells)assert.ok(cell.width>0&&cell.height>0&&cell.left>=bounds.x-1&&cell.right<=bounds.x+bounds.width+1&&cell.top>=bounds.y-1&&cell.bottom<=bounds.y+bounds.height+1,JSON.stringify({dark,cell,bounds}));
   console.log(JSON.stringify({calendarGeometry:{dark,leftInset:layout.leftInset,rightInset:layout.rightInset,rows:layout.columns.length,cells:layout.cells.length,overflow:layout.overflow}}));
 
@@ -1052,7 +1054,7 @@ test('rail popup supports keyboard, light dismissal and uninterrupted reversal w
       p.hidePopover();return result;
     });
     assert.ok(sample.animations>0);assert.ok(sample.opacity>0&&sample.opacity<1);
-    assert.equal(sample.radius,'20px');assert.doesNotMatch(sample.transform,/scale/);
+    assert.equal(sample.radius,'17px');assert.doesNotMatch(sample.transform,/scale/);
     await page.waitForTimeout(40);
     await page.locator('#codex-quota-trigger').click();await page.waitForTimeout(30);
     assert.deepEqual(await page.locator('#codex-quota-trigger').boundingBox(),origin,'entry remains stationary and clickable throughout');
@@ -1254,6 +1256,300 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
   }
 });
 
+async function showSegmentedMembers(page) {
+  await showLocalUsage(page);
+  const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+  const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+  const astra = 'gpt-6.3-astra', sol = 'gpt-6.2-sol';
+  const other = [row('unknown',1.5), row('gpt-6.2-astra',.5), row('gpt-6.1-terra',1.5), row('codex-auto-review',1.5)];
+  data.reference.models = {[astra]:1e9, [sol]:2e9};
+  data.interval.group = {enabled:true, members:[
+    {memberId:'a',nickname:'Ada',presence:'active',eventCount:2,models:[row(sol,6),row(astra,4)]},
+    {memberId:'b',nickname:'Ben',presence:'online',eventCount:1,models:[row(astra,5)]},
+    {memberId:'c',nickname:'Cam',presence:'offline',eventCount:4,models:other},
+    {memberId:'d',nickname:'Dan',eventCount:0,models:[row('gpt-6-luna',0)]},
+  ], combined:{models:[...other,row(sol,6),row(astra,9)]}};
+  await updateLocalUsage(page, data, id);
+  await page.locator('.cq-group-usage > summary').click();
+  await settle(page);
+  return {data,id};
+}
+
+test('group model segments keep member shares and use one ordered palette at compact widths', async () => {
+  const featured = ['gpt-6.3-astra','gpt-6.2-sol','codex-auto-review','gpt-6.1-terra'];
+  for (const locale of ['zh-CN','en-US']) for (const width of [228,252]) {
+    const page = await pageFor(officialPayload(), {width:width+24,height:850}, {locale});
+    try {
+      await showSegmentedMembers(page);
+      const drawer = page.locator('.cq-group-drawer'), bars = drawer.locator('.cq-group-member i');
+      const legend = drawer.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+      assert.equal((await geometry(page)).popup.width, width);
+      assert.ok((await legend.boundingBox()).height <= 28, `collapsed legend stays 1 line at ${width}px`);
+      assert.equal(await more.isVisible(), true);
+      assert.match(await more.textContent(), /^\+\d+$/);
+      assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => [n.dataset.member,n.style.width,
+        [...n.children].map(s => s.dataset.model)])), [
+        ['a','50%',featured.slice(0,2)], ['b','25%',featured.slice(0,1)], ['c','25%',[...featured.slice(2),'__other__']], ['d','0%',[]]]);
+      assert.equal(await drawer.locator('.cq-group-track[tabindex="0"]').count(),3);
+      assert.equal(await drawer.locator('.cq-group-track[title],.cq-group-track [title]').count(),0);
+      assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => getComputedStyle(n).opacity)),['1','1','0.72','1']);
+      assert.deepEqual(await bars.first().evaluate(bar => [...bar.children].map(s => [
+        Number(s.style.flexGrow), Math.round(s.getBoundingClientRect().width / (bar.getBoundingClientRect().width-1)*100)
+      ])), [[4e6,40],[6e6,60]]);
+      await more.click();
+      await settle(page);
+      assert.deepEqual(await legend.locator('button:not([hidden])').allTextContents(),
+        ['6.3-astra','6.2-sol','auto-review','6.1-terra',locale==='zh-CN'?'其他 +2':'Other +2',locale==='zh-CN'?'收起':'Less']);
+      let light;
+      for (const mode of ['light','dark','forced']) {
+        if (mode==='dark') await page.evaluate(() => document.documentElement.style.colorScheme='dark');
+        if (mode==='forced') await page.emulateMedia({forcedColors:'active'});
+        await settle(page);
+        const state = await drawer.evaluate(el => {
+          const keys = [...el.querySelectorAll('.cq-group-legend button[data-model]')];
+          const swatches = keys.map(k => getComputedStyle(k,'::before').backgroundColor);
+          const track = el.querySelector('.cq-group-track');
+          const overflow = [el.closest('.cq-local-body'),el,...el.querySelectorAll('*')]
+            .filter(n => n.clientWidth && n.scrollWidth > n.clientWidth).map(n => n.className);
+          return {swatches,overflow,height:getComputedStyle(track).height,
+            matches:[...el.querySelectorAll('.cq-group-seg')].every(s =>
+              getComputedStyle(s).backgroundColor === swatches[keys.findIndex(k => k.dataset.model===s.dataset.model)]),
+            separator:getComputedStyle(track).backgroundColor, gap:getComputedStyle(track.firstChild).gap};
+        });
+        assert.deepEqual(state.overflow,[],`${locale} ${width}px ${mode}`);
+        assert.equal(state.height,'4px');
+        assert.equal(state.gap,'1px');
+        assert.ok(state.matches);
+        assert.equal(new Set(state.swatches).size,mode==='forced'?1:5);
+        if (mode==='light') light=state.swatches;
+        if (mode==='dark') assert.ok(state.swatches.every((c,i) => c!==light[i]));
+        if (mode==='forced') assert.notEqual(state.separator,state.swatches[0]);
+      }
+    } finally { await close(page); }
+  }
+});
+
+test('group legend highlights across members and bar hints follow pointer, keyboard and panel lifetime', async () => {
+  const page = await pageFor(officialPayload(),{width:720,height:660},{locale:'en-US'});
+  try {
+    const {data,id} = await showSegmentedMembers(page);
+    const drawer = page.locator('.cq-group-drawer'), key = drawer.locator('.cq-group-legend button').first();
+    const more = drawer.locator('.cq-group-legend-more');
+    const tracks = drawer.locator('.cq-group-track'), track = tracks.first();
+    const hint = page.locator('#cq-refresh-message[role=tooltip]');
+    const tipRows = () => hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent]));
+    await key.hover();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),'gpt-6.3-astra');
+    assert.deepEqual(await drawer.locator('.cq-group-seg').evaluateAll(nodes => nodes.map(n => Number(getComputedStyle(n).opacity)<1)),
+      [false,true,false,true,true,true]);
+    await page.mouse.move(0,0);
+    assert.equal(await drawer.getAttribute('data-highlight-model'),null);
+    await more.hover();
+    assert.ok((await tipRows()).some(([label]) => label === 'Unknown'));
+    assert.ok((await tipRows()).some(([label]) => label === '6.2-astra'));
+    await page.mouse.move(0,0);
+    assert.equal(await hint.count(),0);
+    await key.focus();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),'gpt-6.3-astra');
+    await key.blur();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),null);
+    const breakdown = '6.3-astra 40% · 6.2-sol 60%';
+    await track.locator('.cq-group-seg').first().hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M · ≈ 0.4%']]);
+    const hintBox = await hint.boundingBox(), popBox = await page.locator('#codex-quota-popover').boundingBox(), trackBox = await track.boundingBox();
+    assert.ok(hintBox.x >= popBox.x - 1 && hintBox.x + hintBox.width <= popBox.x + popBox.width + 1 && hintBox.y >= trackBox.y + trackBox.height && hintBox.height <= 26, JSON.stringify({hintBox,popBox,trackBox}));
+    await track.hover({position:{x:150,y:2}});
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    await page.mouse.move(0,0);
+    assert.equal(await hint.count(),0);
+    await tracks.nth(2).locator('.cq-group-seg[data-model=__other__]').hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
+    assert.deepEqual(await tipRows(),[['Unknown','30% · 1.5M'],['6.2-astra','10% · 500K']]);
+    await page.mouse.move(0,0);
+    await tracks.nth(1).locator('.cq-group-seg').hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
+    assert.deepEqual(await tipRows(),[['6.3-astra','100% · 5M · ≈ 0.5%']]);
+    await page.mouse.move(0,0);
+    await more.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await track.getAttribute('aria-label'),'Ada · 2 models · '+breakdown);
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    await track.blur();
+    assert.equal(await hint.count(),0);
+    await track.focus();
+    await page.locator('.cq-local-body').evaluate(el => el.dispatchEvent(new Event('scroll')));
+    assert.equal(await hint.count(),0);
+    await tracks.nth(1).focus();
+    assert.equal(await hint.count(),1);
+    await page.locator('#codex-quota-popover').evaluate(el => el.hidePopover());
+    assert.equal(await track.getAttribute('aria-describedby'),null);
+    // Native focus restoration may already have opened the trigger's own summary.
+    assert.equal(await page.locator('#cq-refresh-message[data-cq-breakdown]').count(),0);
+    await open(page);
+    data.interval.group.members = data.interval.group.members.slice(-1);
+    data.interval.group.combined.models = [];
+    await updateLocalUsage(page,data,id);
+    assert.equal(await drawer.locator('.cq-group-legend,.cq-group-seg').count(),0);
+    assert.equal(await drawer.locator('.cq-group-track > i:empty').count(),1);
+  } finally { await close(page); }
+});
+
+test('group hints close on refresh and cleanup, with no quota guessed for unknown models', async () => {
+  const page = await pageFor();
+  try {
+    const {data,id} = await showSegmentedMembers(page);
+    const track = page.locator('.cq-group-track').first(), hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    await track.focus();
+    assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
+      [['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    const tiny = {model:'unknown',inputTokens:1,cachedInputTokens:0,outputTokens:0,totalTokens:1};
+    data.interval.group.members[0].models.push(tiny);
+    const unknown = data.interval.group.combined.models.find(row => row.model==='unknown');
+    unknown.inputTokens++;
+    unknown.totalTokens++;
+    await updateLocalUsage(page,data,id);
+    assert.equal(await hint.count(),0);
+    const segment = track.locator('.cq-group-seg[data-model=unknown]');
+    assert.equal((await segment.boundingBox()).width,2);
+    await segment.hover();
+    assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
+      [['未知','<0.01% · 1']]);
+    await page.evaluate(() => __codexQuotaLocalUsageCleanup());
+    assert.equal(await hint.count(),0);
+  } finally { await close(page); }
+});
+
+test('group legend stays single-line and caps expanded chips and tooltips with 12 models', async () => {
+  const page = await pageFor(officialPayload(),{width:300,height:760},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+    const twelve = [
+      row('gpt-6.3-astra', 30), row('gpt-6.2-sol', 22), row('gpt-6.2-astra', 15), row('gpt-6.1-terra', 10),
+      row('gpt-6.1-sol', 6), row('gpt-6-luna', 5), row('codex-auto-review', 4), row('gpt-5.6-terra', 3),
+      row('gpt-5.6-luna', 2), row('gpt-5.5-codex', 1.5), row('gpt-5.4-mini', 1), row('gpt-5.3-codex', 0.5),
+    ];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:6,models:twelve.slice(0,6)},
+      {memberId:'b',nickname:'Bob',presence:'online',eventCount:8,models:[twelve[0],...twelve.slice(4)]},
+    ], combined:{models:twelve}};
+    await updateLocalUsage(page, data, id);
+    await page.locator('.cq-group-usage > summary').click();
+    await settle(page);
+    const legend = page.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+    const hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    assert.ok((await legend.boundingBox()).height <= 28);
+    assert.equal(await more.isVisible(), true);
+    assert.match(await more.textContent(), /^\+(?:9|10)$/);
+    await more.hover();
+    const moreRows = await hint.locator('.cq-tip-row').count();
+    assert.equal(moreRows, 8);
+    assert.match(await hint.locator('.cq-tip-row').last().textContent(), /其余 \d+ 个模型/);
+    await more.click();
+    await settle(page);
+    assert.deepEqual(await legend.locator('button:not([hidden])').allTextContents(),
+      ['6.3-astra','6.2-sol','6.2-astra','6.1-sol','其他 +8','收起']);
+    await legend.locator('.cq-group-legend-other').hover();
+    assert.equal(await hint.locator('.cq-tip-row').count(), 8);
+    await page.locator('.cq-group-member').nth(1).locator('.cq-group-seg[data-model=__other__]').hover();
+    assert.equal(await hint.locator('.cq-tip-row').count(), 7);
+    await more.click();
+    await settle(page);
+    assert.ok((await legend.boundingBox()).height <= 28);
+  } finally { await close(page); }
+});
+
+test('group legend handles ultra-long names, keeps keyboard focus, survives focus-scroll and avoids narrow bar clipping', async () => {
+  const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+  const longModel = 'gpt-6.3-astra-super-long-enterprise-preview-snapshot-2026-12';
+  // 1. Single ultra-long model and multi-model ultra-long first name stay single-line at 228px.
+  const narrow = await pageFor(officialPayload(),{width:252,height:760},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(narrow);
+    const {range, id} = await localUsageRequest(narrow), data = localUsagePayload(range);
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:1,models:[row(longModel,10)]},
+    ], combined:{models:[row(longModel,10)]}};
+    await updateLocalUsage(narrow, data, id);
+    await narrow.locator('.cq-group-usage > summary').click();
+    await settle(narrow);
+    const legend = narrow.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+    assert.ok((await legend.boundingBox()).height <= 28, 'single ultra-long model stays 1 line');
+    assert.equal(await more.isVisible(), false, 'single ultra-long model does not collapse into +1');
+    assert.equal(await legend.locator('button[data-model]:not([hidden])').count(), 1);
+    const multi = [row(longModel, 10), row('gpt-6.2-sol', 5), row('gpt-6.1-terra', 3)];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:3,models:multi},
+    ], combined:{models:multi}};
+    await updateLocalUsage(narrow, data, id);
+    await settle(narrow);
+    assert.ok((await legend.boundingBox()).height <= 28, 'ultra-long first model + +2 stays 1 line');
+    assert.equal(await more.isVisible(), true);
+    assert.equal(await more.textContent(), '+2');
+    const firstBox = await legend.locator('button[data-model]:not([hidden])').first().boundingBox();
+    const moreBox = await more.boundingBox();
+    assert.ok(Math.abs(firstBox.y - moreBox.y) <= 2, JSON.stringify({firstBox,moreBox}));
+    assert.equal(await legend.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  } finally { await close(narrow); }
+
+  // 2. Keyboard expand/collapse and resize preserve focus; short-window Tab auto-scroll preserves tooltip; 1% 5-model bar avoids clipping.
+  const page = await pageFor(officialPayload(),{width:300,height:365},{locale:'zh-CN'});
+  try {
+    await page.evaluate(() => { document.body.style.zoom = '1.25'; document.body.style.height = (innerHeight / 1.25) + 'px'; });
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const five = [row('gpt-6.3-astra',0.2),row('gpt-6.2-sol',0.2),row('gpt-6.2-astra',0.2),row('gpt-6.1-terra',0.2),row('codex-auto-review',0.2)];
+    const heavy = [row('gpt-6.3-astra',99)];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Heavy',presence:'active',eventCount:1,models:heavy},
+      {memberId:'b',nickname:'Light',presence:'online',eventCount:5,models:five},
+      {memberId:'c',nickname:'Other',presence:'online',eventCount:1,models:[row('gpt-6.2-sol',1)]},
+    ], combined:{models:[row('gpt-6.3-astra',99.2),row('gpt-6.2-sol',1.2),...five.slice(2)]}};
+    await updateLocalUsage(page, data, id);
+    await page.locator('.cq-group-usage > summary').click();
+    await settle(page);
+    const more = page.locator('.cq-group-legend-more');
+    const hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    await more.focus();
+    assert.equal(await more.evaluate(el => document.activeElement === el), true);
+    await page.keyboard.press('Enter');
+    await settle(page);
+    assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus stays on toggle after Enter expand');
+    await page.keyboard.press('Enter');
+    await settle(page);
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus stays on toggle after Enter collapse');
+    await page.setViewportSize({width:270,height:365});
+    await settle(page);
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus survives viewport resize');
+    // Check low-share 1% member with 5 models has zero clipped segments.
+    const lightSegState = await page.locator('.cq-group-member').nth(1).locator('.cq-group-track > i').evaluate(fill => {
+      const f = fill.getBoundingClientRect();
+      const segs = [...fill.children].map(s => { const r = s.getBoundingClientRect(); return {w:r.width, inside:r.left >= f.left - 0.5 && r.right <= f.right + 0.5}; });
+      return {density:fill.dataset.density, gap:getComputedStyle(fill).gap, fillW:f.width, count:segs.length, allPositive:segs.every(s => s.w > 0), allInside:segs.every(s => s.inside)};
+    });
+    assert.equal(lightSegState.density, 'compact', JSON.stringify(lightSegState));
+    assert.equal(lightSegState.gap, '0px');
+    assert.equal(lightSegState.count, 5);
+    assert.equal(lightSegState.allPositive, true, JSON.stringify(lightSegState));
+    assert.equal(lightSegState.allInside, true, JSON.stringify(lightSegState));
+    // Check Tab-focusing an off-screen track scrolls container without killing tooltip, while later user scroll dismisses it.
+    await page.locator('.cq-local-body').evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
+    await more.focus();
+    await page.keyboard.press('Tab');
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.ok(await page.locator('.cq-local-body').evaluate(el => el.scrollTop > 0), 'Tab focus auto-scrolled body');
+    assert.equal(await hint.count(), 1, 'tooltip survives focus-induced auto-scroll');
+    assert.ok(await page.locator('.cq-group-track').first().getAttribute('aria-describedby'));
+    await page.locator('.cq-local-body').evaluate(el => { el.scrollTop += 10; el.dispatchEvent(new Event('scroll')); });
+    assert.equal(await hint.count(), 0, 'manual user scroll still dismisses tooltip');
+  } finally { await close(page); }
+});
+
 const syncOff = {ok:true, configured:false, enabled:false, role:'', members:[]};
 const syncSelf = {memberId:'self', nickname:'Owner', isLocal:true, updatedAt:new Date().toISOString()};
 const syncOn = {ok:true, configured:true, enabled:true, role:'admin', memberId:'self', nickname:'Owner', shareSamples:true,
@@ -1290,7 +1586,7 @@ test('four settings segments fit in both locales and an invited teammate can ret
       await openSync(page);
       assert.equal(await page.locator('.cq-sync-skeleton i').count(), 2);
       await syncReply(page, {action:'status'}, syncOff);
-      assert.equal((await geometry(page)).popup.width, width);
+      assert.equal((await geometry(page)).popup.width, Math.min(width, 252));
       const tabs = page.locator('.cq-settings-tabs');
       assert.deepEqual(await tabs.locator('button').evaluateAll(els => els.map(el => el.dataset.settings)), ['display','alerts','sync','tools']);
       assert.deepEqual(await tabs.locator('button').allTextContents(), locale === 'zh-CN' ? ['通用','提醒','同步','更多'] : ['General','Alerts','Sync','More']);
@@ -1320,8 +1616,8 @@ test('four settings segments fit in both locales and an invited teammate can ret
       assert.equal(await section.locator('.cq-sync-member').count(),1);
       assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
       const card = section.locator('.cq-sync-card');
-      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [36,36,36,36]);
-      assert.equal(await card.locator('[role=switch]').boundingBox().then(box => box.width), 30);
+      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [31,31,31,31]);
+      assert.equal(await card.locator('[role=switch]').boundingBox().then(box => box.width), 28);
       const nickname = card.locator('[name=sync-nickname]');
       await nickname.fill(' Teammate ');
       await nickname.press('Enter');
@@ -1842,7 +2138,7 @@ test('inline update controls fit 228px and 260px in both locales and all contras
       const id=await releaseProbe(page);
       await replyRelease(page,data,id);
       await openMaintenance(page);
-      assert.equal((await geometry(page)).popup.width,width);
+      assert.equal((await geometry(page)).popup.width,Math.min(width,252));
       const update=page.locator('.cq-self-update');
       assert.equal(await update.innerText(),locale==='zh-CN'?'立即更新':'Update now');
       assert.ok(await update.evaluate(el=>el.parentElement.scrollWidth<=el.parentElement.clientWidth));
@@ -1904,7 +2200,7 @@ test('DPR and CSS zoom preserve the native-sized popup gap, clipping and indepen
       const g=await geometry(page);
       assert.ok(g.popup.left>=12-1&&g.popup.right<=720-12+1&&g.popup.top>=12-1&&g.popup.bottom<=800-12+1,JSON.stringify({dpr,zoom,g}));
       assert.ok(Math.abs(g.popup.left-g.trigger.right-4*zoom)<1,`native gap drifted at DPR ${dpr}, zoom ${zoom}: ${JSON.stringify(g)}`);
-      assert.ok(Math.abs(g.popup.width-280*zoom)<1);
+      assert.ok(Math.abs(g.popup.width-252*zoom)<1);
       assert.ok(g.trigger.bottom<=g.help.top);
     }finally{await close(page);}
   }
@@ -1971,11 +2267,11 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     assert.equal(await page.locator('[name=thresholds]').isVisible(),true);
     assert.equal(await page.locator('[name=system]').isVisible(),true);
     for(const current of await page.locator('.cq-switch-track:visible').all()){
-      const box=await current.boundingBox();assert.equal(box.width,30);assert.equal(box.height,17);
-      assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').width),'13px');assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').height),'13px');
+      const box=await current.boundingBox();assert.equal(box.width,28);assert.equal(box.height,16);
+      assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').width),'12px');assert.equal(await current.evaluate(el=>getComputedStyle(el,'::after').height),'12px');
     }
     assert.notEqual(await track.evaluate(el=>getComputedStyle(el).backgroundColor),off);
-    assert.equal(await track.evaluate(el=>new DOMMatrixReadOnly(getComputedStyle(el,'::after').transform).m41),13);
+    assert.equal(await track.evaluate(el=>new DOMMatrixReadOnly(getComputedStyle(el,'::after').transform).m41),12);
     assert.equal(await track.evaluate(el=>getComputedStyle(el).outlineWidth),'2px');
     assert.equal(await track.evaluate(el=>getComputedStyle(el,'::after').transitionDuration),'0s');
     await page.emulateMedia({reducedMotion:'no-preference'});assert.equal(await track.evaluate(el=>getComputedStyle(el,'::after').transitionDuration),'0.16s');await page.emulateMedia({reducedMotion:'reduce'});
@@ -1993,7 +2289,7 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     await page.locator('[name=thresholds]').fill(' 20，10 ');
     await page.locator('[name=thresholds]').press('Tab');
     assert.equal(await page.locator('[name=thresholds]').inputValue(),'20,10');
-    assert.ok(await page.locator('label:has([name=thresholds])').evaluate(el=>getComputedStyle(el,'::before').height==='1px' && getComputedStyle(el,'::before').left==='12px'));
+    assert.ok(await page.locator('label:has([name=thresholds])').evaluate(el=>getComputedStyle(el,'::before').height==='1px' && getComputedStyle(el,'::before').left==='10px'));
     assert.equal(await page.locator('.cq-tools').isVisible(),false);
     await page.emulateMedia({forcedColors:'active'});assert.equal(await track.isVisible(),true);
     assert.notEqual(await track.evaluate(el=>getComputedStyle(el).backgroundColor),await page.locator('[name=system] + .cq-switch-track').evaluate(el=>getComputedStyle(el).backgroundColor));
@@ -2357,13 +2653,13 @@ test('settings body keeps a thin scroll indicator and a fixed header',async()=>{
 });
 
 
-test('popup uses a 280px minimum across host zoom and follows wider avatar menus',async()=>{
+test('popup uses a 252px minimum across host zoom and follows wider avatar menus',async()=>{
  for(const zoom of [1,1.25,1.5]){const page=await pageFor(officialPayload(),{width:720,height:800});try{
   await page.evaluate(zoom=>{document.body.style.zoom=String(zoom);document.body.style.height=(innerHeight/zoom)+'px';},zoom);await settle(page);
   await page.locator('#native-menu').evaluate(el=>el.style.width='320px');
   await page.locator('#help').click();await settle(page);
   await page.locator('#codex-quota-trigger').click();await settle(page);
-  assert.ok(Math.abs((await geometry(page)).popup.width-280*zoom)<1,'the quota menu does not supply the width');
+  assert.ok(Math.abs((await geometry(page)).popup.width-252*zoom)<1,'the quota menu does not supply the width');
   await collapse(page);
   for(const width of [228,300]){
    await page.locator('#profile-menu').evaluate((el,width)=>el.style.width=width+'px',width);
@@ -2372,7 +2668,7 @@ test('popup uses a 280px minimum across host zoom and follows wider avatar menus
    await page.locator('#codex-quota-trigger').click();await settle(page);
    assert.equal(await page.locator('#profile-menu').evaluate(el=>el.matches(':popover-open')),false);
    const popup=(await geometry(page)).popup;
-   assert.ok(Math.abs(popup.width-Math.max(280*zoom,nativeWidth))<1,JSON.stringify({zoom,width,nativeWidth,popup}));
+   assert.ok(Math.abs(popup.width-Math.max(252*zoom,nativeWidth))<1,JSON.stringify({zoom,width,nativeWidth,popup}));
    assert.ok(popup.left>=11&&popup.right<=709);
    await collapse(page);
   }
@@ -2786,7 +3082,7 @@ test('unified sidebar footer mounts circular trigger beside native usage ring, o
   });
   assert.ok(openBox.p.bottom<=openBox.t.top-4,'popover opens strictly above the sidebar footer');
   assert.ok(openBox.p.bottom<=openBox.r.top-4,'popover does not cover the native usage ring');
-  assert.ok(openBox.p.left>=10 && openBox.p.width>=280 && openBox.p.top>=10,JSON.stringify(openBox));
+  assert.ok(openBox.p.left>=10 && openBox.p.width>=252 && openBox.p.top>=10,JSON.stringify(openBox));
   await page.locator('.cq-settings-button').click();
   await finishAnimations(page);await assertMotionClean(page);
   await page.evaluate(()=>document.querySelector('[data-app-shell-frame]').setAttribute('data-app-shell-sidebar-open','false'));
@@ -2897,7 +3193,7 @@ test('footer spring and pane layout stay above the native ring across zoom and s
    }
    for(const box of [frames.start,frames.openMidpoint,frames.layoutStart,frames.layoutMidpoint,frames.paneStart,frames.paneMidpoint,frames.closeStart,frames.closeMidpoint]){
     assert.ok(box.left>=11&&box.right<=width-11&&box.top>=11&&box.bottom<=box.ringTop-1,JSON.stringify({zoom,box}));
-    assert.ok(Math.abs(box.width-Math.min(280*zoom,width-24))<1,JSON.stringify({zoom,box}));
+    assert.ok(Math.abs(box.width-Math.min(252*zoom,width-24))<1,JSON.stringify({zoom,box}));
    }
    await finishAnimations(page);await assertMotionClean(page);
    if(height<400){
