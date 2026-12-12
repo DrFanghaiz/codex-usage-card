@@ -11,15 +11,15 @@ Edit `native-patch/native_patch.source.js`, not the generated `native_patch.js`.
 
 From a source checkout, run `./scripts/sync_and_verify.ps1` to compile the Helper and refresh the Skill mirrors. Use `-Check` to compile and compare without replacing repository files. The published installer keeps its release pin during development. Run `tests/release_update_regressions.ps1 -DevelopmentBuild` for a candidate with a newer version.
 
-The initial geometry and data contracts are in `docs/quota-sidebar-v3/spec.md`; later approved appearance and motion decisions are in `docs/codex-bar-proposal-20260926.html` in the source repository. Use one collapsed-by-default trigger and one native auto popover. Keep component-local CSS, stable DOM during data updates, reduced-motion support, refresh feedback and sanitized data paths. Build both JavaScript copies; browser tests cover geometry, interactions, request deadlines and account isolation.
+The initial geometry and data contracts are archived in `docs/archive/quota-sidebar-v3/spec.md`; later approved appearance and motion decisions are archived in `docs/archive/codex-bar-proposal-20260926.html` in the source repository. Use one collapsed-by-default trigger and one native auto popover. Keep component-local CSS, stable DOM during data updates, reduced-motion support, refresh feedback and sanitized data paths. Build both JavaScript copies; browser tests cover geometry, interactions, request deadlines and account isolation.
 
 ## Local analysis entry
 
-The current development UI is local usage analytics, not a replacement official quota card. Keep one `data-cq-kind="local"` trigger immediately above the native usage meter in its actual bottom button group, independent of the list column. If the native meter has not mounted, use the same bottom stack and remount when it appears. No list footer or old quota home. Clicking opens local statistics directly to its right in one auto popover; reuse the host menu spacing, radius, surface, foreground and shadow tokens, clamp to the viewport, keep the icon stationary and every animation interruptible. Never hide native quota, change its behavior, or override Statsig. Clear old hidden markers on upgrade. Keep local token/cache/API-equivalent data primary; ModelDial projections stay in optional details. Local refresh must not force an official request. Preserve existing account history, request/cooldown/account isolation, installer/network and update semantics. Doctor accepts Local and legacy Official entries; native quota alone does not prove plugin readiness. See `docs/native-analysis-20261104.md`.
+The current development UI is local usage analytics, not a replacement official quota card. Keep one `data-cq-kind="local"` trigger immediately above the native usage meter in its actual bottom button group, independent of the list column. If the native meter has not mounted, use the same bottom stack and remount when it appears. No list footer or old quota home. Clicking opens local statistics directly to its right in one auto popover; reuse the host menu spacing, radius, surface, foreground and shadow tokens, clamp to the viewport, keep the icon stationary and every animation interruptible. Never hide native quota, change its behavior, or override Statsig. Clear old hidden markers on upgrade. Keep local token/cache/API-equivalent data primary; ModelDial projections stay in optional details. Local refresh must not force an official request. Preserve existing account history, request/cooldown/account isolation, installer/network and update semantics. Doctor accepts Local and legacy Official entries; native quota alone does not prove plugin readiness. See `docs/archive/native-analysis-20261104.md`.
 
-One usage page offers Last 10 minutes, Today, This week and Custom. Every reading and chart uses interval.local, including its precise daily buckets. Sources and tier selection live in settings. In local-only mode use recorded tokens and API estimates. Copy and export the loaded interval and its daily model counts using only the statistics fields. See docs/unified-usage-20261104.md.
+One usage page offers Last 10 minutes, Today, This week and Custom. Every reading and chart uses interval.local, including its precise daily buckets. Sources and tier selection live in settings. In local-only mode use recorded tokens and API estimates. Copy and export the loaded interval and its daily model counts using only the statistics fields. See `docs/archive/unified-usage-20261104.md`.
 
-The Helper and Doctor prefer CIM state 2 (Listen) and compatible state 0. They use a bounded netstat fallback and match loopback address, wildcard remote address, and owning Codex session. Connect to the same address and port and verify the main page route. Retain the quota-request limits and the legacy Python probe's loopback checks.
+The Helper and Doctor prefer CIM state 2 (Listen) and compatible state 0. They use a bounded netstat fallback and match loopback address, wildcard remote address, and owning Codex session. Connect to the same address and port and verify the main page route. Retain the quota-request limits and loopback checks.
 
 ## Historical Sidebar v3 maintenance
 
@@ -109,10 +109,8 @@ Inspect these relative paths before changing code:
 
 - `native-patch/CodexNativeQuotaPatch.cs`
 - `native-patch/native_patch.source.js` and its generated `native_patch.js`
-- `codex_quota/page_injector.py`
 - `scripts/register_usage_card_task.ps1`
 - `scripts/doctor_usage_card.ps1`
-- `scripts/repair_codex.ps1`
 - `tests/`
 
 The implementation must continue to use the task name `Codex Usage Card` and the deployable output `native-patch/CodexNativeQuotaPatch.next.exe`. Never overwrite the old `CodexNativeQuotaPatch.exe` when Windows has it locked.
@@ -174,8 +172,10 @@ For shortcut changes also run `tests/official_shortcut_regressions.ps1`, `tests/
 From the project directory, run:
 
 ```powershell
-python -m compileall -q codex_quota
-python -m pytest -q tests
+npm run build:check
+npm run test:mirrors
+npm run test:release-pins
+python -m unittest discover -s tests -p "test_*.py"
 node --check native-patch\native_patch.js
 ```
 

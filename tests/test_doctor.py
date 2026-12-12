@@ -6,9 +6,6 @@ import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
-from unittest.mock import MagicMock, patch
-
-from codex_quota.page_injector import card_present
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -389,11 +386,7 @@ try {
     @unittest.skipUnless(shutil.which('node'), 'Node.js required')
     def test_collapsed_entry_visibility_is_the_health_contract(self):
         expression = ROOT_DOCTOR.split("$expression = @'\n", 1)[1].split("\n'@", 1)[0]
-        connection = MagicMock()
-        with patch('codex_quota.page_injector._connect', return_value=connection), \
-             patch('codex_quota.page_injector._evaluate', return_value=True) as evaluate:
-            self.assertTrue(card_present(9222, {'webSocketDebuggerUrl': 'ws://synthetic'}))
-        probes = {'doctor': expression, 'card_present': evaluate.call_args.args[1]}
+        probes = {'doctor': expression}
         result = subprocess.run(['node', '-e', r"""
 const assert = require('node:assert/strict');
 const probes = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -505,7 +498,6 @@ for (const [name, expression] of Object.entries(probes)) {
 }
 """], input=json.dumps(probes), text=True, capture_output=True, check=False, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
-        connection.close.assert_called_once_with()
 
     @unittest.skipUnless(shutil.which('node'), 'Node.js required')
     def test_clipped_entry_visibility_in_browser(self):
@@ -513,11 +505,7 @@ for (const [name, expression] of Object.entries(probes)) {
         if available.returncode:
             self.skipTest('Existing Playwright runtime required (set NODE_PATH)')
         expression = ROOT_DOCTOR.split("$expression = @'\n", 1)[1].split("\n'@", 1)[0]
-        connection = MagicMock()
-        with patch('codex_quota.page_injector._connect', return_value=connection), \
-             patch('codex_quota.page_injector._evaluate', return_value=True) as evaluate:
-            self.assertTrue(card_present(9222, {'webSocketDebuggerUrl': 'ws://synthetic'}))
-        probes = {'doctor': expression, 'card_present': evaluate.call_args.args[1]}
+        probes = {'doctor': expression}
         result = subprocess.run(['node', '-e', r"""
 const assert = require('node:assert/strict');
 const probes = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
@@ -574,7 +562,6 @@ const {chromium} = require('playwright');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """], input=json.dumps(probes), text=True, capture_output=True, check=False, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
-        connection.close.assert_called_once_with()
 
     def test_installer_runs_doctor_after_process_verification_and_merges_result(self):
         doctor_call = "$diagnosis = & (Join-Path $PSScriptRoot 'doctor.ps1')"

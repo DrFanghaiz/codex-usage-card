@@ -15,9 +15,6 @@ $mirrors = [ordered]@{
   "$skill/scripts/configure_network.ps1" = (Join-Path $projectRoot 'scripts/configure_network.ps1')
   "$skill/scripts/official_shortcuts.ps1" = (Join-Path $projectRoot 'scripts/official_shortcuts.ps1')
 }
-if (Test-Path -LiteralPath (Join-Path $projectRoot 'scripts/doctor.ps1') -PathType Leaf) {
-  $mirrors['scripts/doctor.ps1'] = $mirrors["$skill/scripts/doctor.ps1"]
-}
 
 $binaryPaths = @("native-patch/$helperName", "$skill/assets/native-patch/$helperName")
 if (-not $Check) {
