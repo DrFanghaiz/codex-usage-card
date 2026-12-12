@@ -262,6 +262,8 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 
 ## 开发构建与验证
 
+前端源码在 [native-patch/ui/](native-patch/ui/)，入口为 `index.js` 和 `styles/index.css`。运行 `npm run build` 会同时生成项目和 Skill 中的两份 `native_patch.js`。
+
 ```powershell
 npm ci
 npm run build

@@ -1,0 +1,55 @@
+#cq-refresh-message { position: fixed; inset: auto; margin: 0; width: max-content; max-width: min(280px, calc(100vw - 24px)); box-sizing: border-box; padding: 8px 10px; border: 1px solid var(--cq-border, ButtonBorder); border-radius: 8px; background: var(--cq-solid, Canvas); color: var(--cq-ink, CanvasText); font: 12px/1.5 var(--cq-ui-font); pointer-events: none; overflow-wrap: anywhere; overflow: hidden; }
+#cq-refresh-message[data-cq-summary] {
+  padding: 6px 9px; border-radius: 9px; border-color: var(--p-rim);
+  box-shadow: var(--p-shadow);
+  font: 550 11px/1.45 var(--cq-ui-font);
+  font-variant-numeric: tabular-nums; text-align: center;
+}
+#cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > :last-child { color: var(--p-ink-2); font-size: 10.5px; font-weight: 400; }
+#cq-refresh-message[data-cq-breakdown] {
+  display: grid; gap: 2.5px; padding: 2.5px 7px; border-radius: 6px;
+  border: 1px solid rgb(255 255 255 / .09);
+  background: #202220; color: #f6f6f3;
+  box-shadow: 0 4px 12px rgb(0 0 0 / .18);
+  font: 450 9.5px/1.35 var(--cq-ui-font); text-align: start;
+}
+#cq-refresh-message[data-cq-dark][data-cq-breakdown] {
+  background: #2b2e33; border-color: rgb(255 255 255 / .12);
+  box-shadow: 0 4px 14px rgb(0 0 0 / .42);
+}
+#cq-refresh-message[data-cq-breakdown="list"] { padding: 4.5px 8px; }
+#cq-refresh-message[data-cq-breakdown] .cq-tip-row {
+  display: flex; align-items: center; gap: 5px; min-width: 0; white-space: nowrap;
+}
+#cq-refresh-message[data-cq-breakdown="list"] .cq-tip-row { justify-content: space-between; gap: 10px; }
+#cq-refresh-message[data-cq-breakdown] .cq-tip-row::before {
+  content: ""; flex: none; width: 5px; height: 5px; border-radius: 99px; background: var(--cq-model-color);
+}
+#cq-refresh-message[data-cq-breakdown] .cq-tip-name {
+  font-weight: 550; color: inherit; overflow: hidden; text-overflow: ellipsis;
+}
+#cq-refresh-message[data-cq-breakdown="list"] .cq-tip-name { margin-inline-end: auto; }
+#cq-refresh-message[data-cq-breakdown] .cq-tip-val {
+  flex: none; color: rgb(246 246 243 / .74); font-variant-numeric: tabular-nums;
+}
+@media (forced-colors: active) {
+  #cq-refresh-message[data-cq-summary] { background: Canvas; color: CanvasText; border-color: CanvasText; box-shadow: none; }
+  #cq-refresh-message[data-cq-summary]:not([data-cq-breakdown]) > :last-child { color: GrayText; }
+  #cq-refresh-message[data-cq-breakdown] .cq-tip-row::before { forced-color-adjust: none; background: Highlight; }
+  #cq-refresh-message[data-cq-breakdown] .cq-tip-val { color: GrayText; }
+}
+@media (prefers-reduced-motion: reduce) { #codex-quota-popover, #codex-quota-popover:popover-open, #codex-quota-trigger { transition: none; transform: none; } }
+@media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-trigger-plan, #codex-quota-trigger .cq-trigger-copy, #codex-quota-trigger .cq-trigger-graphics, #codex-quota-trigger .cq-trigger-graphics > *, #codex-quota-trigger .cq-trigger-chevron { transition: none !important; } }
+@media (prefers-reduced-motion: reduce) { #codex-quota-trigger .cq-gauge-needle { transition: none; } }
+#codex-quota-popover[data-cq-instant], #codex-quota-trigger[data-cq-instant], #codex-quota-trigger[data-cq-instant] .cq-trigger-plan, #codex-quota-trigger[data-cq-instant] .cq-trigger-copy, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics, #codex-quota-trigger[data-cq-instant] .cq-trigger-graphics > *, #codex-quota-trigger[data-cq-instant] .cq-trigger-chevron { transition: none !important; }
+@media (prefers-reduced-motion: reduce) { #cq-settings .cq-switch-track, #cq-settings .cq-switch-track::after { transition: none; } }
+@media (prefers-contrast: more), (forced-colors: active) { #codex-quota-trigger, #codex-quota-trigger:is(:hover,[aria-expanded="true"]) { background: var(--cq-solid); border-color: var(--cq-border); backdrop-filter: none; box-shadow: none; } }
+@media (forced-colors: active) {
+  :is(#codex-quota-trigger,#codex-quota-popover) .cq-plan-badge { background: Canvas; color: CanvasText; }
+  #codex-quota-trigger, #codex-quota-popover { --cq-solid: Canvas; --cq-ink: CanvasText; --cq-muted: CanvasText; --cq-border: ButtonBorder; --cq-track: GrayText; --cq-fill: Highlight; --cq-warning: CanvasText; box-shadow: none; }
+  #cq-settings .cq-switch-track { forced-color-adjust: none; background: Canvas; outline: 1px solid ButtonText; }
+  #cq-settings .cq-switch-track::after { background: ButtonText; }
+  #cq-settings .cq-switch input:checked + .cq-switch-track { background: Highlight; }
+  #cq-settings .cq-switch input:checked + .cq-switch-track::after { background: HighlightText; }
+}

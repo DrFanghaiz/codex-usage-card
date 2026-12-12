@@ -1,0 +1,9 @@
+#cq-settings { font-size:11px; line-height:16px; }
+#cq-settings form { display:flex; flex-direction:column; min-height:0; }
+#cq-settings .cq-settings-body { padding:12px var(--cq-grid-margin) 0; }
+#cq-quota-retry { margin:0 0 8px; color:var(--cq-muted); font-size:11px; line-height:16px; }
+#cq-settings .cq-network p { margin:0 auto 0 0; color:var(--cq-muted); font-size:10px; line-height:14px; overflow-wrap:anywhere; }
+#cq-settings .cq-network-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; padding:7px 10px; }
+#cq-settings header button { margin-inline-start:-6px; }
+#cq-settings h3 { display:flex; align-items:center; justify-content:space-between; margin:12px 0 5px; padding:0 2px; color:var(--cq-muted); font-size:10.5px; font-weight:600; }
+#cq-settings .cq-general-pane > h3:first-child { margin-top:0; }

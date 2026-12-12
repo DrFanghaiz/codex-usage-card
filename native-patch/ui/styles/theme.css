@@ -1,0 +1,123 @@
+/* Host tokens are copied to detached popovers as well as the sidebar trigger. */
+:is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger,#cq-conversation-trigger) {
+  --cq-ui-font:var(--font-ui-family,var(--default-font-family,-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable","PingFang SC","Microsoft YaHei UI",sans-serif));
+  --cq-code-font:var(--font-code-family,ui-monospace,Consolas,monospace);
+  --p-bg:var(--app-color-background-elevated-primary-opaque,var(--color-surface-elevated-secondary,var(--color-surface-card,var(--color-token-main-surface-primary,var(--p-bg-default,#ffffff)))));
+  --p-ink:var(--color-text,var(--color-token-text-primary,var(--p-ink-default,#111113)));
+  --p-ink-2:var(--color-text-secondary,var(--color-token-text-secondary,color-mix(in srgb,var(--p-ink) 56%,transparent)));
+  --p-ink-3:var(--color-text-tertiary,color-mix(in srgb,var(--p-ink) 38%,transparent));
+  --p-surface:color-mix(in srgb,var(--p-ink) var(--p-surface-strength,3.4%),transparent);
+  --p-surface-hover:var(--color-background-primary-ghost-hover,color-mix(in srgb,var(--p-ink) 5.5%,transparent));
+  --p-track:color-mix(in srgb,var(--p-ink) var(--p-track-strength,5.2%),transparent);
+  --p-thumb:var(--color-background-segmented-form-selected,var(--p-thumb-default,var(--color-surface-card,var(--p-bg))));
+  --p-line:var(--color-border,color-mix(in srgb,var(--p-ink) 7.5%,transparent));
+  --p-rim:var(--color-border-overlay,var(--color-border,color-mix(in srgb,var(--p-ink) 8%,transparent)));
+  --p-specular:transparent;
+  --p-thumb-shadow:0 1px 2.5px rgb(0 0 0 / 0.08), 0 0.5px 1px rgb(0 0 0 / 0.04);
+  --p-elevation:0 1px 2px rgb(0 0 0 / 0.04),0 10px 26px -8px rgb(0 0 0 / 0.09),0 24px 48px -18px rgb(0 0 0 / 0.08);
+  --p-shadow:var(--shadow-dropdown-overlay,var(--p-elevation));
+  --p-bar:color-mix(in srgb,var(--p-ink) 13%,transparent);
+  --p-bar-hover:color-mix(in srgb,var(--p-ink) 25%,transparent);
+  --p-bar-active:var(--p-ink);
+  --p-mix-in:color-mix(in srgb,var(--p-ink) 22%,var(--p-bg));
+  --p-mix-cache:color-mix(in srgb,var(--p-ink) 86%,var(--p-bg));
+  --p-mix-out:color-mix(in srgb,var(--p-ink) 48%,var(--p-bg));
+  --p-green:var(--color-text-success-surface,light-dark(#16a34a,#4ade80));
+  --p-green-text:var(--color-text-success-surface,light-dark(#15803d,#4ade80));
+  --p-green-bg:var(--color-background-success-surface,color-mix(in srgb,var(--p-green) 9%,transparent));
+  --p-green-rim:var(--color-border-success-outline,color-mix(in srgb,var(--p-green) 15%,transparent));
+  --p-green-glow:color-mix(in srgb,var(--p-green) 36%,transparent);
+  --p-accent:var(--p-ink);
+  --p-accent-ink:var(--p-green-text);
+  --p-accent-bg:var(--p-green-bg);
+  --p-accent-rim:var(--p-green-rim);
+  --p-accent-solid:var(--p-ink);
+  --p-accent-solid-ink:var(--p-bg);
+  --p-switch-thumb:var(--p-bg);
+  --cq-solid:var(--p-bg); --cq-ink:var(--p-ink); --cq-muted:var(--p-ink-2); --cq-track:var(--p-track);
+  --cq-border:var(--p-line); --cq-hover:var(--p-surface-hover); --cq-fill:var(--p-ink);
+  --cq-s4:var(--p-track); --cq-s5:var(--p-surface-hover); --cq-s6:var(--p-line);
+  --cq-s7:var(--p-bar); --cq-s8:var(--p-bar); --cq-s10:var(--p-ink-3); --cq-selection:var(--p-thumb);
+  --cq-warning:var(--color-text-warning-surface,light-dark(#ce2c31,#ff9592));
+  --cq-warning-bg:var(--color-background-warning-surface,light-dark(#feebec,#3b1219));
+  --cq-warning-border:var(--color-border-strong,light-dark(#f4a9aa,#8c333a));
+  --cq-danger:var(--color-text-danger-surface,var(--cq-warning));
+  --cq-danger-bg:var(--color-background-danger-surface,var(--cq-warning-bg));
+}
+:is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger)[data-cq-dark] {
+  --p-bg-default:#131315; --p-ink-default:#f5f5f7;
+  --p-surface-strength:4.5%; --p-track-strength:6.8%;
+  --p-thumb-default:color-mix(in srgb,var(--p-ink) 11%,var(--p-bg));
+  --p-thumb-shadow:inset 0 1px 0 rgb(255 255 255 / 0.085), 0 1px 3px rgb(0 0 0 / 0.45);
+  --p-specular:color-mix(in srgb,var(--p-ink) 7.5%,transparent);
+  --p-elevation:0 2px 4px rgb(0 0 0 / 0.38),0 14px 34px -8px rgb(0 0 0 / 0.68),0 28px 56px -18px rgb(0 0 0 / 0.74);
+}
+:is(#codex-quota-popover,#codex-quota-trigger)[data-cq-custom-accent] {
+  --p-accent-tint:var(--color-accent,var(--color-text-accent));
+  --p-accent:var(--p-accent-tint,var(--p-ink));
+  --p-accent-ink:var(--color-text-accent,var(--p-green-text));
+  --p-accent-tint-bg:color-mix(in srgb,var(--p-accent-tint) 12%,transparent);
+  --p-accent-tint-rim:color-mix(in srgb,var(--p-accent-tint) 25%,transparent);
+  --p-accent-bg:var(--color-background-accent-soft-alpha,var(--p-accent-tint-bg,var(--p-green-bg)));
+  --p-accent-rim:var(--p-accent-tint-rim,var(--p-green-rim));
+}
+@supports (color:contrast-color(white)) {
+  :is(#codex-quota-popover,#codex-quota-trigger)[data-cq-custom-accent] {
+    --p-accent-fill:var(--color-background-accent-solid,var(--p-accent-tint));
+    --p-accent-fill-ink:contrast-color(var(--p-accent-fill));
+    --p-accent-solid:var(--p-accent-fill,var(--p-ink));
+    --p-accent-solid-ink:var(--p-accent-fill-ink,var(--p-bg));
+    --p-switch-thumb:#fff;
+  }
+}
+:is(#codex-quota-popover,#codex-quota-trigger)[data-cq-accent-solid] {
+  --p-accent-solid:var(--color-background-accent-solid);
+  --p-accent-solid-ink:var(--color-text-accent-solid);
+  --p-switch-thumb:#fff;
+}
+#codex-quota-popover {
+  --p-ease:cubic-bezier(0.22, 1, 0.36, 1);
+  --p-material:var(--p-bg);
+  border:1px solid var(--p-rim); border-radius:17px; background:var(--p-material); color:var(--p-ink);
+  box-shadow:inset 0 1px 0 var(--p-specular), var(--p-elevation);
+  backdrop-filter:none;
+  font-size:11.5px; line-height:1.4; -webkit-font-smoothing:antialiased;
+}
+@media (prefers-reduced-transparency:no-preference) and (prefers-contrast:no-preference) and (forced-colors:none) {
+  @supports (backdrop-filter:blur(8px)) {
+    #codex-quota-popover[data-cq-blur] {
+      --p-material:color-mix(in srgb,var(--p-bg) 97%,transparent);
+      backdrop-filter:blur(8px);
+    }
+    #codex-quota-popover[data-cq-blur] select::picker(select) { backdrop-filter:blur(8px); }
+  }
+}
+#cq-conversation-total { border-color:var(--p-rim); box-shadow:var(--p-shadow); }
+:is(#cq-local-usage,#cq-settings) { padding:0; font-family:var(--cq-ui-font); font-size:11.5px; line-height:1.4; }
+:is(#cq-local-usage,#cq-settings) header {
+  box-sizing:border-box; min-height:34px; height:34px; align-items:center; gap:2px; padding:10px 10px 0 14px;
+}
+:is(#cq-local-usage,#cq-settings) h2 { margin:0; font-size:12px; font-weight:600; letter-spacing:-0.015em; line-height:1.4; }
+#cq-settings header { gap:4px; }
+#cq-local-usage header :is(.cq-local-refresh,.cq-settings-button), #cq-settings header button {
+  display:grid; place-items:center; width:24px; height:24px; min-height:24px; padding:0;
+  border-radius:7px; color:var(--p-ink-2); transition:background 140ms ease,color 140ms ease;
+}
+#cq-local-usage header .cq-local-refresh { margin-inline-start:auto; }
+#cq-local-usage header .cq-settings-button { margin-inline-start:0; }
+#cq-local-usage header :is(.cq-local-refresh,.cq-settings-button) svg, #cq-settings header button svg { width:13px; height:13px; }
+#codex-quota-popover .cq-settings-button[data-cq-update]::after {
+  top:4px; right:4px; width:4.5px; height:4.5px; background:var(--p-accent);
+  outline:0; box-shadow:0 0 0 1.5px var(--p-bg);
+}
+#cq-local-usage :is(.cq-local-periods,.cq-interval-presets), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) {
+  --cq-segment-inset:2px; margin:8px 12px 0; border-radius:9px; background:var(--p-track);
+}
+#cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button, #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button {
+  height:22px; min-height:22px; font-size:10.5px; color:var(--p-ink-2); transition:color 180ms ease;
+}
+#cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
+#cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:var(--p-ink); }
+#cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker), #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i {
+  border-radius:7px; background:var(--p-thumb); box-shadow:var(--p-thumb-shadow);
+}

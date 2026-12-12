@@ -1,0 +1,31 @@
+#codex-quota-popover { position: fixed; inset: auto; margin: 0; padding: 8px 0 8px 8px; max-width: none; max-height: calc(100dvh - 24px); overflow: auto; overscroll-behavior: contain; scrollbar-width: none; border: 0; border-radius: var(--radius-2xl, 20px); background: color-mix(in srgb,var(--cq-solid) 90%,transparent); backdrop-filter: blur(8px); box-shadow: var(--shadow-dropdown-overlay, 0 8px 16px -4px #0000001f); opacity: 0; transition: display 700ms allow-discrete, overlay 700ms allow-discrete; }
+#codex-quota-popover:not([data-cq-inplace]) { transition-duration: 180ms; }
+#codex-quota-popover[data-cq-rail-motion] { transition-duration: 700ms; }
+#codex-quota-popover[data-cq-rail-motion] > * { opacity: 1; }
+#codex-quota-popover:popover-open { opacity: 1; }
+#codex-quota-popover[data-cq-opening] { opacity: 0; }
+#codex-quota-popover:not(:popover-open) { pointer-events: none; }
+#codex-quota-popover > * { opacity: 0; }
+#codex-quota-popover:popover-open > * { opacity: 1; }
+#codex-quota-popover::backdrop { background: transparent; pointer-events: none; }
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) { #codex-quota-popover { background: var(--cq-solid); backdrop-filter: none; outline: 1px solid var(--cq-border); } }
+#codex-quota-popover [hidden], #codex-quota-footer[hidden], #codex-quota-trigger[hidden] { display: none !important; }
+#codex-quota-popover :is(button,input,select,a) { font: inherit; color: inherit; box-sizing: border-box; }
+#codex-quota-popover button { border: 0; background: transparent; cursor: pointer; }
+#codex-quota-popover button:disabled { opacity: .6; cursor: default; }
+#codex-quota-popover button:hover { background: var(--cq-hover); }
+#codex-quota-trigger:focus-visible, #codex-quota-popover :is(button,input,select,a):focus-visible { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
+#codex-quota-popover .cq-settings-button { position: relative; }
+#codex-quota-popover .cq-settings-button[data-cq-update]::after { content: ""; position: absolute; right: 1px; top: 1px; width: 4px; height: 4px; border-radius: 50%; background: var(--cq-fill); outline: 1px solid var(--cq-solid); pointer-events: none; }
+#codex-quota-popover .cq-collapse-button { position: absolute; z-index: 3; display: grid; place-items: center; width: 24px; height: 24px; padding: 6px; border-radius: 5px; color: var(--cq-muted); }
+#codex-quota-popover .cq-collapse-icon { width: 12px; height: 12px; transform: rotate(180deg); }
+#codex-quota-popover[data-cq-inplace] :is(#cq-settings,#cq-local-usage) { padding-bottom: 24px; }
+#codex-quota-popover[data-cq-pane] { overflow: clip; opacity: 1; transition-duration: 700ms; }
+#codex-quota-popover[data-cq-pane] > .cq-collapse-button { opacity: 1; }
+#codex-quota-popover[data-cq-morph] { background: transparent; border-color: transparent; box-shadow: none; backdrop-filter: none; overflow: visible; opacity: 1; pointer-events: auto; }
+#codex-quota-popover[data-cq-morph] > * { opacity: 1; }
+#codex-quota-popover .cq-shared-layer { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+#codex-quota-popover[data-cq-morph] > :is(#cq-settings,#cq-local-usage) { position: relative; z-index: 1; }
+#codex-quota-popover .cq-shared-surface { position: absolute; z-index: 0; transform-origin: 0 0; pointer-events: none; }
+#codex-quota-popover .cq-shared-actor { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; will-change: transform; }
+:is(#codex-quota-trigger,#codex-quota-popover) [data-cq-shared-hidden] { visibility: hidden !important; }

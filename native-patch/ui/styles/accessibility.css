@@ -1,0 +1,47 @@
+@media (prefers-reduced-motion:reduce) {
+  #codex-quota-popover *, #codex-quota-popover *::before, #codex-quota-popover *::after {
+    transition:none !important; animation:none !important;
+  }
+}
+@media (prefers-contrast:more) {
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger) {
+    --p-ink-2:var(--p-ink); --p-ink-3:var(--p-ink); --p-line:var(--p-ink); --p-rim:var(--p-ink);
+  }
+}
+@media (forced-colors:active) {
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger),
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger):is([data-cq-dark],[data-cq-custom-accent],[data-cq-accent-solid]) {
+    --p-bg:Canvas; --p-ink:CanvasText; --p-ink-2:CanvasText; --p-ink-3:GrayText; --p-rim:ButtonBorder;
+    --p-line:ButtonBorder; --p-surface:Canvas; --p-surface-hover:ButtonFace; --p-track:Canvas;
+    --p-thumb:Highlight; --p-thumb-shadow:none; --p-bar:GrayText; --p-bar-hover:CanvasText; --p-bar-active:Highlight;
+    --p-green-text:CanvasText; --p-green-bg:Canvas; --p-green-rim:ButtonBorder;
+    --p-accent:Highlight; --p-accent-ink:CanvasText; --p-accent-bg:Canvas; --p-accent-rim:ButtonBorder;
+    --p-accent-solid:Highlight; --p-accent-solid-ink:HighlightText;
+    --cq-warning:CanvasText; --cq-warning-bg:Canvas; --cq-warning-border:ButtonBorder;
+    --cq-danger:CanvasText; --cq-danger-bg:Canvas;
+    --p-mix-in:CanvasText; --p-mix-cache:Highlight; --p-mix-out:GrayText;
+    box-shadow:none;
+  }
+  #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker,.cq-local-day-bar,.cq-local-composition-track i),
+  #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { forced-color-adjust:none; }
+  #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker),
+  #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { background:Highlight; }
+  #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
+  #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; }
+  #cq-local-usage .inset-group, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
+  #cq-local-usage .cq-group-track { forced-color-adjust:none; background:Canvas; outline:1px solid ButtonBorder; }
+  #cq-local-usage .cq-group-member:has(.cq-presence-dot[data-presence=offline]) .cq-group-track > i { opacity:1; }
+  #cq-local-usage .cq-group-legend button::before { forced-color-adjust:none; background:Highlight; }
+  #cq-local-usage .cq-group-legend .cq-group-legend-more { outline:1px solid ButtonBorder; }
+  #cq-local-usage .cq-local-model-track i, #cq-local-usage .cq-group-track > i:empty, #cq-local-usage .cq-group-seg { background:Highlight; opacity:1; }
+  #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) { forced-color-adjust:none; background:Highlight; color:HighlightText; }
+  #cq-settings .cq-sync .cq-sync-primary { forced-color-adjust:none; }
+  #cq-settings .cq-release-row button:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; }
+  #cq-settings .cq-switch-track { background:Canvas; }
+  #cq-settings .cq-switch-track::after { background:ButtonText; }
+  #cq-settings .cq-switch input:checked + .cq-switch-track { background:Highlight; }
+  #cq-settings .cq-switch input:checked + .cq-switch-track::after { background:HighlightText; box-shadow:none; }
+  #codex-quota-trigger .cq-trigger-update { forced-color-adjust:none; }
+  #codex-quota-popover .cq-settings-button[data-cq-update]::after { background:Highlight; outline:1px solid Canvas; }
+  #cq-local-usage .cq-interval-controls input[type=text]:focus-visible { outline:2px solid Highlight; outline-offset:-2px; box-shadow:none; }
+}

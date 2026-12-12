@@ -7,7 +7,7 @@ description: Install, build, deploy, repair, and verify Codex Usage Card for Win
 
 ## UI source and build
 
-Edit `native-patch/native_patch.source.js`, not the generated `native_patch.js`. Run `npm ci`, `npm run build`, and `npm run build:check`; the build bundles Motion's native mini API, Lucide icons, and component-prefixed Tailwind utilities into both deployed JavaScript copies. No CDN, React runtime, or Node.js service is required on the target computer. Keep Tailwind Preflight and global selectors out of the injected CSS. Dependency licenses remain embedded in the bundle.
+Edit the JavaScript modules and styles in `native-patch/ui/`. The build generates `native_patch.js`. Run `npm ci`, `npm run build`, and `npm run build:check`; the build bundles Motion's native mini API, Lucide icons, and component-prefixed Tailwind utilities into both deployed JavaScript copies. No CDN, React runtime, or Node.js service is required on the target computer. Keep Tailwind Preflight and global selectors out of the injected CSS. Dependency licenses remain embedded in the bundle.
 
 From a source checkout, run `./scripts/sync_and_verify.ps1` to compile the Helper and refresh the Skill mirrors. Use `-Check` to compile and compare without replacing repository files. The published installer keeps its release pin during development. Run `tests/release_update_regressions.ps1 -DevelopmentBuild` for a candidate with a newer version.
 
@@ -108,7 +108,7 @@ Run `scripts/doctor.ps1` to inspect the exact task action, exact helper process,
 Inspect these relative paths before changing code:
 
 - `native-patch/CodexNativeQuotaPatch.cs`
-- `native-patch/native_patch.source.js` and its generated `native_patch.js`
+- `native-patch/ui/` and its generated `native_patch.js`
 - `scripts/register_usage_card_task.ps1`
 - `scripts/doctor_usage_card.ps1`
 - `tests/`

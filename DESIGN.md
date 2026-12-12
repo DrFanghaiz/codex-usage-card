@@ -220,4 +220,4 @@ Sand 1 用于宿主背景语境，2 为宿主背景色不可用时的浮层底�
 - **Don't** 把未来日期生成为可聚焦或可点击的按钮。
 - **Don't** 恢复四个内容页签、旧 footer 额度卡、独立窗口或居中大 Modal。
 
-设计依据与实现见 [产品事实](PRODUCT.md) 和 [渲染源码](native-patch/native_patch.source.js)。
+设计依据与实现见 [产品事实](PRODUCT.md) 和 [渲染源码](native-patch/ui/)。

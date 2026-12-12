@@ -1,0 +1,42 @@
+#cq-settings { padding: 0; }
+#cq-settings header { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 24px; margin: 0 0 16px; padding: 0 var(--cq-control-right, 6px) 0 8px; }
+#cq-settings h2 { font-size: 14px; line-height: 20px; font-weight: 600; letter-spacing: -.01em; margin: 0; }
+#cq-settings header button { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 4px; border-radius: 6px; color: var(--cq-muted); }
+#cq-settings header svg { width: 16px; height: 16px; }
+#cq-settings :is(button,a):active { background: var(--cq-hover); color: var(--cq-ink); }
+#cq-settings .cq-settings-feedback { margin: 8px 16px 0 8px; color: var(--cq-muted); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
+#cq-settings .cq-settings-feedback:empty { display: none; }
+#cq-settings h3 { margin: 0 0 8px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--cq-muted); }
+#cq-settings .cq-setting-row { display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; min-height: 32px; padding: 8px 0; gap: 8px; font-size: 12px; line-height: 16px; cursor: pointer; }
+#cq-settings :is(input,select) { min-width: 0; accent-color: var(--cq-ink); }
+#cq-settings .cq-threshold-field { position: relative; display: flex; align-items: center; flex: none; width: 72px; }
+#cq-settings .cq-threshold-field > span { position: absolute; right: 8px; pointer-events: none; font-size: 11px; }
+#cq-settings input:not([type=checkbox]) { width: 100%; height: 24px; padding: 0 20px 0 8px; border: 1px solid var(--cq-border); border-radius: 4px; background: color-mix(in srgb, var(--cq-ink) 3%, transparent); color: var(--cq-ink); font-size: 11px; font-variant-numeric: tabular-nums; }
+#cq-settings .cq-switch { position: relative; display: inline-flex; flex: none; width: 32px; height: 18px; }
+#cq-settings .cq-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+#cq-settings .cq-switch-track { width:100%; height:100%; border-radius:99px; background:var(--cq-s7); pointer-events:none; transition:background 130ms ease; }
+#cq-settings .cq-switch-track::after { content:""; position:absolute; top:2px; left:2px; width:14px; height:14px; border-radius:99px; background:var(--cq-solid); box-shadow:0 1px 2px #0003; transition:transform 130ms ease; }
+#cq-settings .cq-switch input:checked + .cq-switch-track { background:var(--p-accent-solid); }
+#cq-settings .cq-switch input:checked + .cq-switch-track::after { transform:translateX(14px); background:var(--p-switch-thumb); }
+#cq-settings .cq-switch input:focus-visible + .cq-switch-track { outline: 2px solid var(--cq-ink); outline-offset: 2px; }
+#cq-local-usage .cq-local-recent { padding-top:0; }
+#cq-local-usage .cq-local-recent-row { column-gap:12px; padding:4px 0 12px; }
+#cq-local-usage .cq-local-recent-row strong { font-size:24px; line-height:32px; font-weight:650; letter-spacing:-.025em; white-space:nowrap; }
+#cq-local-usage .cq-local-highlights { padding:12px 0; border-top:1px solid var(--cq-border); margin:0; gap:12px; }
+#cq-local-usage .cq-local-highlights strong { line-height:24px; }
+#cq-local-usage .cq-local-metric-label { font-size:11px; }
+#cq-local-usage .cq-choose-reference { padding:0; min-height:20px; font-size:10px; color:var(--cq-muted); text-decoration:underline; text-underline-offset:3px; }
+#cq-local-usage .cq-local-usage-group { padding:0 0 12px; margin:0; background:transparent; }
+#cq-local-usage .cq-local-daily { margin:0 0 12px; }
+#cq-local-usage .cq-local-usage-details, #cq-local-usage .cq-local-models { border-top:1px solid var(--cq-border); }
+#cq-settings .cq-local-reference { margin:12px 16px 0 8px; }
+#cq-settings .cq-local-reference summary { display:flex; align-items:center; gap:8px; min-height:36px; list-style:none; cursor:pointer; font-size:12px; color:var(--cq-ink); }
+#cq-settings .cq-local-reference summary::-webkit-details-marker { display:none; }
+#cq-settings .cq-local-detail-arrow { margin-left:auto; width:12px; height:12px; color:var(--cq-muted); transform:rotate(270deg); }
+#cq-settings .cq-tools { display: flex; flex-wrap: wrap; align-items: center; column-gap: 16px; row-gap: 0; margin: 8px 16px 0 8px; padding-top: 8px; border-top: 1px solid var(--cq-border); font-size: 11px; line-height: 16px; color: var(--cq-muted); }
+#cq-settings .cq-tools :is(button,a) { display: inline-flex; align-items: center; min-height: 24px; padding: 0; border-radius: 4px; text-decoration: none; }
+#cq-settings .cq-release-link span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#cq-settings .cq-release-link span:last-child { flex: none; }
+@media (forced-colors: active) { #codex-quota-popover .cq-settings-button[data-cq-update]::after { forced-color-adjust: none; background: Highlight; outline-color: Canvas; } #codex-quota-trigger .cq-trigger-update { forced-color-adjust: none; background: Highlight; color: HighlightText; outline-color: Canvas; } }
+#cq-settings pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 11px/1.5 var(--cq-code-font); margin: 8px 16px 0 8px; user-select: text; }
+#cq-settings pre:empty { display: none; }

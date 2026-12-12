@@ -1,0 +1,14 @@
+#cq-conversation-trigger { anchor-name:--cq-conversation; -webkit-app-region:no-drag; display:inline-flex; align-items:center; gap:4px; flex:0 1 auto; min-width:0; max-width:30vw; min-height:24px; margin-inline-start:4px; border:0; border-radius:var(--radius-full,9999px); padding:0 6px; background:transparent; color:var(--color-text-secondary, CanvasText); font:inherit; font-family:var(--cq-ui-font); font-size:11px; line-height:16px; font-variant-numeric:tabular-nums; cursor:pointer; }
+#cq-conversation-trigger svg { flex:none; width:11px; height:11px; }
+#cq-conversation-trigger span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#cq-conversation-trigger:hover, #cq-conversation-trigger[aria-expanded="true"] { background:var(--color-background-primary-ghost-hover, ButtonFace); }
+#cq-conversation-trigger:focus-visible { outline:2px solid currentColor; outline-offset:1px; }
+#cq-conversation-total { --cq-conversation-width:240px; position:fixed; position-anchor:--cq-conversation; inset:auto; top:anchor(bottom); left:clamp(12px,anchor(left),calc(100% - var(--cq-conversation-width) - 12px)); box-sizing:border-box; width:min(var(--cq-conversation-width),calc(100vw - 24px)); margin:6px 0 0; padding:12px; border:1px solid var(--cq-border); border-radius:16px; background:var(--cq-solid); color:var(--cq-ink); box-shadow:0 1px 1px #0000000a,0 12px 32px -18px #00000040; font:11px/16px var(--cq-ui-font); font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+#cq-conversation-total dl, #cq-conversation-total dd { margin:0; }
+#cq-conversation-total dl > div { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px; align-items:baseline; }
+#cq-conversation-total dl > div + div { margin-top:4px; }
+#cq-conversation-total dt, #cq-conversation-total p { color:var(--cq-muted); }
+#cq-conversation-total dd { text-align:right; }
+#cq-conversation-total .cq-conversation-estimate dd { font-size:14px; font-weight:700; }
+#cq-conversation-total p { margin:6px 0 0; font-size:10.5px; }
+#cq-conversation-total dl + p { padding-top:6px; border-top:1px solid var(--cq-s6); }
