@@ -7,6 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $helperSource = Join-Path $projectRoot 'native-patch/CodexNativeQuotaPatch.cs'
+$assembler = Join-Path $projectRoot 'scripts/assemble_helper.mjs'
 $helperName = 'CodexNativeQuotaPatch.next.exe'
 $skill = 'skills/codex-usage-card'
 $mirrors = [ordered]@{
@@ -22,7 +23,11 @@ if (-not $Check) {
   $active = Get-Process -Name 'CodexNativeQuotaPatch.next' -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -in $targets }
   if ($active) { throw 'A Helper uses this checkout. Build in a separate worktree.' }
+  & node $assembler
+  if ($LASTEXITCODE -ne 0) { throw 'Helper source assembly failed.' }
 }
+& node $assembler --check
+if ($LASTEXITCODE -ne 0) { throw 'Generated Helper sources do not match the modules.' }
 
 if (-not $CompilerPath) {
   $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
@@ -40,10 +45,17 @@ $references = 'System.dll', 'System.Core.dll', 'System.Management.dll', 'System.
 
 $staging = Join-Path ([IO.Path]::GetTempPath()) ('codex-usage-card-build-' + [Guid]::NewGuid().ToString('N'))
 $candidate = Join-Path $staging $helperName
+$modular = Join-Path $staging 'modular.exe'
 New-Item -ItemType Directory -Path $staging | Out-Null
 Push-Location -LiteralPath $projectRoot
 try {
-  & $CompilerPath /nologo /noconfig /deterministic+ /codepage:65001 /target:winexe /optimize+ $references "/out:$candidate" $helperSource
+  $options = '/nologo', '/noconfig', '/deterministic+', '/codepage:65001', '/target:winexe', '/optimize+', '/warnaserror+'
+  $modules = @(Get-ChildItem -LiteralPath 'native-patch/helper' -Filter '*.cs' -File -Force | Sort-Object Name | ForEach-Object { $_.FullName })
+  & $CompilerPath $options $references "/out:$modular" $modules
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $modular -PathType Leaf)) { throw 'Modular Helper compilation failed.' }
+
+  # The distributed executable must be reproducible from the single source in the Skill.
+  & $CompilerPath $options $references "/out:$candidate" $helperSource
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) { throw 'Helper compilation failed.' }
 
   $bytes = [IO.File]::ReadAllBytes($candidate)
@@ -72,6 +84,7 @@ try {
   Write-Output ('Verified Helper and bundle mirrors. Helper SHA-256 ' + (Get-FileHash -LiteralPath $candidate).Hash)
 } finally {
   Pop-Location
+  if (Test-Path -LiteralPath $modular) { Remove-Item -LiteralPath $modular }
   if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate }
   Remove-Item -LiteralPath $staging
 }

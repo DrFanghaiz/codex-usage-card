@@ -1,16 +1,10 @@
 # Windows PowerShell 5.1. Loopback HTTP, a disposable runtime and mocked scheduled-task operations.
 $ErrorActionPreference = 'Stop'
-$source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs'))
-function Section([string]$begin, [string]$end) {
-  $first = $source.IndexOf($begin, [StringComparison]::Ordinal)
-  if ($first -lt 0) { throw "Missing production section $begin" }
-  $last = $source.IndexOf($end, $first + $begin.Length, [StringComparison]::Ordinal)
-  if ($last -lt 0) { throw "Missing production section end $end" }
-  $source.Substring($first, $last - $first)
-}
-$release = (Section '    private static class ReleaseUpdates' '    private static void PublishLocalUsage(').Replace('WebRequest.Create(Endpoint)', 'WebRequest.Create(testEndpoint)')
-$engine = (Section '    private static class SelfUpdates' '    private static bool IsRequestFromMainPage(').Replace('CodexUsageCard.SelfUpdateInstaller', ('CodexUsageCard.SelfUpdateFixture-' + [guid]::NewGuid()))
-$console = Section '    private sealed class ConsoleRequest' '    private static Dictionary<string, object> HttpErrorPayload('
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
+$release = (Get-HelperModuleBody ReleaseUpdates).Replace('WebRequest.Create(Endpoint)', 'WebRequest.Create(testEndpoint)')
+$engine = (Get-HelperModuleBody SelfUpdates).Replace('CodexUsageCard.SelfUpdateInstaller', ('CodexUsageCard.SelfUpdateFixture-' + [guid]::NewGuid()))
+$console = Get-HelperModuleSection PageSessions 'Console requests'
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $parts = $version.Split('.') | ForEach-Object { [int]$_ }
 $nextVersion = '{0}.{1}.{2}' -f $parts[0], $parts[1], ($parts[2] + 1)

@@ -1,13 +1,15 @@
 ﻿# Disposable public-HTML fixtures; no credentials, production HTTP or real state are accessed.
-param([string]$ImplementationPath = (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs'), [string]$PublicFixtureRoot)
+param([string]$ImplementationPath, [string]$PublicFixtureRoot)
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -Encoding UTF8 -LiteralPath $ImplementationPath
-$start = $source.IndexOf('    private static class ModelDialReferences')
-if ($start -lt 0) { throw 'ModelDialReferences implementation missing' }
-$next = [regex]::Match($source.Substring($start + 45), '(?m)^    private static ')
-$end = if ($next.Success) { $start + 45 + $next.Index } else { -1 }
-# The next top-level member ends the nested class, retaining all class-local members.
-$methods = if ($end -lt 0) { $source.Substring($start) } else { $source.Substring($start, $end - $start) }
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+if ($ImplementationPath) {
+    # Preserve support for explicitly supplied historical single-file implementations.
+    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath $ImplementationPath
+    $methods = [regex]::Match($source, '(?ms)^(?<indent>[ \t]*)private static class ModelDialReferences\s*\{.*?^\k<indent>\}').Value
+} else {
+    $methods = Get-HelperModuleBody ModelDialReferences
+}
+if ($methods -cnotmatch 'private static class ModelDialReferences\b') { throw 'ModelDialReferences implementation missing' }
 $harness = @'
 using System;
 using System.Collections.Generic;

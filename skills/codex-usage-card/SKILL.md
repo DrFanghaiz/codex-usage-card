@@ -9,6 +9,8 @@ description: Install, build, deploy, repair, and verify Codex Usage Card for Win
 
 Edit the JavaScript modules and styles in `native-patch/ui/`. The build generates `native_patch.js`. Run `npm ci`, `npm run build`, and `npm run build:check`; the build bundles Motion's native mini API, Lucide icons, and component-prefixed Tailwind utilities into both deployed JavaScript copies. No CDN, React runtime, or Node.js service is required on the target computer. Keep Tailwind Preflight and global selectors out of the injected CSS. Dependency licenses remain embedded in the bundle.
 
+Edit the C# Helper modules in `native-patch/helper/*.cs` in the source checkout. Run `npm run build:helper-source` to regenerate both copies of `CodexNativeQuotaPatch.cs`. The build compiles the modules for verification and builds the shipped executable from the generated single file.
+
 From a source checkout, run `./scripts/sync_and_verify.ps1` to compile the Helper and refresh the Skill mirrors. Use `-Check` to compile and compare without replacing repository files. The published installer keeps its release pin during development. Run `tests/release_update_regressions.ps1 -DevelopmentBuild` for a candidate with a newer version.
 
 The initial geometry and data contracts are archived in `docs/archive/quota-sidebar-v3/spec.md`; later approved appearance and motion decisions are archived in `docs/archive/codex-bar-proposal-20260926.html` in the source repository. Use one collapsed-by-default trigger and one native auto popover. Keep component-local CSS, stable DOM during data updates, reduced-motion support, refresh feedback and sanitized data paths. Build both JavaScript copies; browser tests cover geometry, interactions, request deadlines and account isolation.

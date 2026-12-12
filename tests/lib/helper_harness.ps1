@@ -1,0 +1,40 @@
+# Load production C# as UTF-8 even in Windows PowerShell 5.1. Keep assembly
+# attributes and the outer partial class out of the synthetic test classes.
+function Get-HelperModuleBody {
+    param([Parameter(Mandatory)][string[]]$Name)
+
+    $bodies = foreach ($module in $Name) {
+        $path = Join-Path $PSScriptRoot "../../native-patch/helper/$module.cs"
+        $source = [IO.File]::ReadAllText($path)
+        $wrapper = [regex]::Match($source, '(?ms)^internal static partial class CodexNativeQuotaPatch\s*\{\r?\n(?<body>.+)^\}\s*\z')
+        if (-not $wrapper.Success) { throw "Missing Helper module wrapper in $path" }
+        $wrapper.Groups['body'].Value
+    }
+    $bodies -join [Environment]::NewLine
+}
+
+# Use named, non-nested C# regions only when the fixture substitutes siblings.
+function Get-HelperModuleSection {
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string[]]$Region)
+
+    $body = Get-HelperModuleBody -Name $Name
+    $sections = foreach ($title in $Region) {
+        $pattern = '(?ms)^[ \t]*#region ' + [regex]::Escape($title) + '\r?\n(.+?)^[ \t]*#endregion\r?$'
+        $found = [regex]::Matches($body, $pattern)
+        if ($found.Count -ne 1) { throw "Expected one '$title' region in $Name.cs" }
+        $found[0].Groups[1].Value
+    }
+    $sections -join [Environment]::NewLine
+}
+
+function Get-HelperUsings {
+    $directory = Join-Path $PSScriptRoot '../../native-patch/helper'
+    $imports = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($path in [IO.Directory]::GetFiles($directory, '*.cs')) {
+        foreach ($line in [IO.File]::ReadLines($path)) {
+            if (-not $line.StartsWith('using ')) { break }
+            [void]$imports.Add($line)
+        }
+    }
+    ($imports -join [Environment]::NewLine) + [Environment]::NewLine
+}

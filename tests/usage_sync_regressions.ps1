@@ -1,24 +1,14 @@
 # Windows PowerShell 5.1. Only synthetic logs, group credentials and quota samples.
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
-$source = [IO.File]::ReadAllText((Join-Path $project 'native-patch/CodexNativeQuotaPatch.cs'))
-function Section([string]$begin, [string]$end) {
-    $first = $source.IndexOf($begin, [StringComparison]::Ordinal)
-    if ($first -lt 0) { throw "Missing production section $begin" }
-    $last = $source.IndexOf($end, $first + $begin.Length, [StringComparison]::Ordinal)
-    if ($last -lt 0) { throw "Missing production section end $end" }
-    $source.Substring($first, $last - $first)
-}
-$code = (Section 'using System;' '[assembly:') + "internal static class UsageSyncRegressions {" +
-    (Section '    private static bool IsRequestFromMainPage(' '    private static async Task MainAsync()') +
-    (Section '    private sealed class ConsoleRequest' '    private static Dictionary<string, object> HttpErrorPayload(') +
-    (Section '    private static bool IsCodexPageUrl(' '    private static bool IsLocalCdpWebSocket(') +
-    (Section '    private static class RecentUsage' '    private static Dictionary<string, object> ReadQuotaResponse') +
-    (Section '    private static bool NumberValue(' '    private static bool BooleanValue(') +
-    (Section '    private static string StringValue(' '    private static CdpTarget TargetFromEvent(') +
-    (Section '    private static IWebProxy SettingsProxy(' '    private static Dictionary<string, object> ChangeNetworkSettings(')
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
+    (Get-HelperModuleBody UsageSync,LocalUsage,LocalUsageIndex,LocalUsageScanner,JsonHelpers) +
+    (Get-HelperModuleSection PageSessions 'Sync requests','Console requests') +
+    (Get-HelperModuleSection CdpClient 'Page URL') +
+    (Get-HelperModuleSection RecentUsage 'Account history') +
+    (Get-HelperModuleSection Network 'Network settings')
 $code += @'
-    static JavaScriptSerializer Json { get { return new JavaScriptSerializer { MaxJsonLength = 16777216 }; } }
     const int IoDeadlineMilliseconds = 15000;
     static Map MigrateNetworkSettings() { throw new Exception("Test network settings missing"); }
     static int backgroundErrors;

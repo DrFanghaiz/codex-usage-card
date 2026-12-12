@@ -1,11 +1,7 @@
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static class LocalUsage')
-$end = $source.IndexOf('    private static async Task MainAsync()', $start)
-$methods = $source.Substring($start, $end - $start).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory')
-$start = $source.IndexOf('    private static string StringValue(')
-$end = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $start)
-$strings = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$methods = (Get-HelperModuleBody LocalUsage,LocalUsageIndex,LocalUsageScanner).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory')
+$values = Get-HelperModuleSection JsonHelpers 'Value readers'
 $harness = @'
 using System;
 using System.Collections.Generic;
@@ -680,10 +676,10 @@ public static class LocalUsageRegressions
         Console.WriteLine("Synthetic conversation: 48 files, 3320 turns, 500 owned; cold {0:F0} ms, median warm {1:F0} ms",cold,samples[2]);
     }
 __LOCAL_USAGE__
-__STRING_VALUE__
+__VALUES__
 }
 '@
-$harness = $harness.Replace('__LOCAL_USAGE__', $methods).Replace('__STRING_VALUE__', $strings)
+$harness = $harness.Replace('__LOCAL_USAGE__', $methods).Replace('__VALUES__', $values)
 Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll
 $root=Join-Path ([IO.Path]::GetTempPath()) ('codex-local-usage-test-'+[Guid]::NewGuid().ToString('N'))
 try {

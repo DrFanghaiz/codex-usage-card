@@ -1,10 +1,7 @@
 # Synthetic CIM records only; no production processes or network requests.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static HashSet<string> FindUnreportedPorts(')
-$end = $source.IndexOf('    private static Dictionary<string, object> SendCommand(', $start)
-if ($start -lt 0 -or $end -lt 0) { throw 'Could not find production port fallback' }
-$method = $source.Substring($start, $end - $start).Replace('ManagementObjectSearcher', 'FixtureSearcher').Replace('ManagementObject row', 'FixtureRow row')
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$method = (Get-HelperModuleSection CdpClient 'Port fallback').Replace('ManagementObjectSearcher', 'FixtureSearcher').Replace('ManagementObject row', 'FixtureRow row')
 $harness = @'
 using System;
 using System.Collections;

@@ -1,10 +1,9 @@
 # Isolated .NET Framework tests; production GitHub and login data are never accessed.
 param([switch]$DevelopmentBuild)
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static class ReleaseUpdates')
-$end = $source.IndexOf('    private static void PublishLocalUsage(', $start)
-$methods = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
+$methods = Get-HelperModuleBody ReleaseUpdates
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $installer = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\install.ps1')
 $installVersion = [regex]::Match($installer, '\$releaseTag = ''v([^'']+)''').Groups[1].Value

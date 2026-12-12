@@ -262,10 +262,13 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 
 ## 开发构建与验证
 
+Helper 的可编辑 C# 源码在 [native-patch/helper/](native-patch/helper/)。运行 `npm run build:helper-source` 会生成项目及 Skill 中的两份 `CodexNativeQuotaPatch.cs`，请勿直接编辑生成文件。Windows 下运行 `.\scripts\sync_and_verify.ps1` 会先生成源码，再用 .NET Framework 4.x 和 Roslyn 分别编译模块与单文件。发布用的 `CodexNativeQuotaPatch.next.exe` 由单文件编译，便于使用同一工具链从 Skill 源码复现。加 `-Check` 只校验，不替换仓库文件。
+
 前端源码在 [native-patch/ui/](native-patch/ui/)，入口为 `index.js` 和 `styles/index.css`。运行 `npm run build` 会同时生成项目和 Skill 中的两份 `native_patch.js`。
 
 ```powershell
 npm ci
+npm run build:helper-source:check
 npm run build
 npm run build:check
 npm run test:mirrors

@@ -1,15 +1,8 @@
 # Synthetic durable-history fixtures only; no login data, real accounts or production HTTP.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static class RecentUsage')
-$end = $source.IndexOf('    private static Dictionary<string, object> ReadQuotaResponse', $start)
-$recent = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static string StringValue(')
-$end = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $start)
-$strings = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static bool NumberValue(')
-$end = $source.IndexOf('    private static bool BooleanValue(', $start)
-$numbers = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$recent = Get-HelperModuleSection RecentUsage 'Account history'
+$values = Get-HelperModuleSection JsonHelpers 'Value readers'
 $harness = @'
 using System;
 using System.Collections.Generic;
@@ -198,11 +191,10 @@ public static class RecentUsageRegressions
         Console.WriteLine("Durable account history regressions: "+Groups+" groups passed.");
     }
 __RECENT__
-__STRINGS__
-__NUMBERS__
+__VALUES__
 }
 '@
-$harness = $harness.Replace('__RECENT__',$recent).Replace('__STRINGS__',$strings).Replace('__NUMBERS__',$numbers)
+$harness = $harness.Replace('__RECENT__',$recent).Replace('__VALUES__',$values)
 $root = Join-Path (Join-Path $PSScriptRoot '..\.runtime-test') ('account-history-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 $code = Join-Path $root 'history.cs'

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+execFileSync(process.execPath, ["scripts/assemble_helper.mjs", "--check"], { cwd: root, stdio: "inherit" });
 
 /** Project paths that must stay byte-identical to Skill-packaged copies. */
 const mirrors = [

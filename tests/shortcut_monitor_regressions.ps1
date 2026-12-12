@@ -1,17 +1,12 @@
 # Run with Windows PowerShell 5.1; only disposable workspace files are watched.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private sealed class OfficialShortcutMonitor : IDisposable')
-$end = $source.IndexOf('    private static bool RepairOfficialShortcuts()', $start)
-if ($start -lt 0 -or $end -le $start) { throw 'Production shortcut monitor boundary changed.' }
-$monitor = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$monitor = Get-HelperModuleSection OfficialShortcutMonitor 'Shortcut monitor'
 $locations = [regex]::Match($monitor, '(?s)            var locations = new\[\] \{.*?            \};').Value
 if (-not $locations -or -not $monitor.Contains('RetryDelays = { 2000, 10000, 30000 }') -or -not $monitor.Contains('timer.Change(1000, Timeout.Infinite)')) { throw 'Review changed production monitor locations or timing before updating the fixture.' }
 # Preserve production event/scheduling logic, replacing only paths, repair I/O and elapsed time.
 $monitor = $monitor.Replace($locations, '            var locations = TestLocations;').Replace('RetryDelays = { 2000, 10000, 30000 }', 'RetryDelays = { 60, 100, 160 }').Replace('timer.Change(1000, Timeout.Infinite)', 'timer.Change(80, Timeout.Infinite)')
-$workerEnd = $source.IndexOf('    private static string ConfigurationRoot()', $end)
-if ($workerEnd -le $end) { throw 'Production shortcut worker boundary changed.' }
-$worker = $source.Substring($end, $workerEnd - $end).Replace('RepairOfficialShortcuts()', 'RepairOfficialShortcutsReal()')
+$worker = (Get-HelperModuleSection OfficialShortcutMonitor 'Shortcut repair').Replace('RepairOfficialShortcuts()', 'RepairOfficialShortcutsReal()')
 $workerRoot = 'var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));'
 if (-not $worker.Contains($workerRoot)) { throw 'Production shortcut worker root boundary changed.' }
 $worker = $worker.Replace($workerRoot, 'var root = TestWorkerRoot;')

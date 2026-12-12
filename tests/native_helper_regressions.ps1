@@ -1,68 +1,29 @@
 # Run with Windows PowerShell 5.1 to test the helper's .NET Framework runtime.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private sealed class LoginSession')
-$end = $source.IndexOf('    private static int CachedPayloadGeneration', $start)
-$loginState = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
 
-# Keep production method bodies; replace only discovery and login test boundaries.
-$start = $source.IndexOf('    private static async Task<List<CdpTarget>> FindTargetsAsync()')
-$end = $source.IndexOf('    private static async Task<HashSet<string>> FindListeningPortsAsync', $start)
-$discovery = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static string ConfigurationRoot()')
-$end = $source.IndexOf('    private static async Task WaitForLoginConfigurationChangeAsync()', $start)
-$configRoot = $source.Substring($start, $end - $start).Replace(
-    'Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)', 'TestUserProfile'
-)
-$start = $source.IndexOf('    private static OfficialConfiguration LoadOfficialConfiguration()')
-$end = $source.IndexOf('    private static Dictionary<string, object> FetchOfficialPayload(', $start)
-$configLoaders = $source.Substring($start, $end - $start).Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()')
-$start = $source.IndexOf('    private static bool TryLoadLoginConfiguration(')
-$end = $source.IndexOf('    private static FileSystemWatcher WatchLoginConfiguration(', $start)
-$loginSelector = $source.Substring($start, $end - $start).Replace('TryLoadLoginConfiguration(', 'TryLoadLoginConfigurationReal(').Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()')
-$start = $source.IndexOf('    private static async Task WaitForLoginConfigurationChangeAsync()')
-$end = $source.IndexOf('    private static bool TryLoadLoginConfiguration(', $start)
-$loginWait = $source.Substring($start, $end - $start).Replace(
-    'ConfigurationRoot()', 'TestRoot'
-)
-$accountFingerprintStart = $source.IndexOf('    private static string AccountFingerprint(')
-$accountFingerprintEnd = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $accountFingerprintStart)
-$loginSelector += $source.Substring($accountFingerprintStart, $accountFingerprintEnd - $accountFingerprintStart)
-$start = $source.IndexOf('    private static FileSystemWatcher WatchLoginConfiguration(')
-$end = $source.IndexOf('    private static void KeepSessionOpen(', $start)
-$watcher = $source.Substring($start, $end - $start).Replace(
-    'ConfigurationRoot()', 'TestRoot'
-).Replace('new FileSystemWatcher(watchPath)', 'LastWatcher = new FileSystemWatcher(watchPath)')
-$start = $source.IndexOf('    private static void QueuePageReply(')
-$end = $source.IndexOf('    private static void PublishDiagnosis(', $start)
-$payloadMethods = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static CdpTarget TargetFromEvent(')
-$end = $source.IndexOf('    private sealed class PageSessions', $start)
-$targetEvents = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static Dictionary<string, object> SharedPayload(')
-$end = $source.IndexOf('    private static OfficialConfiguration LoadOfficialConfiguration()', $start)
-$sharedPayload = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private sealed class PageSessions')
-$end = $source.IndexOf('    private sealed class CodexProcessInfo', $start)
-$pageSessions = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static Dictionary<string, object> SendCommand(')
-$end = $source.IndexOf('    private static Dictionary<string, object> Evaluate(', $start)
-$sendCommand = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static bool PageDataRequested(')
-$end = $source.IndexOf('    private static Dictionary<string, object> SharedPayload(', $start)
-$publishMethods = $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static Dictionary<string, object> FetchOfficialPayload(')
-$end = $source.IndexOf('    private static IWebProxy QuotaProxy()', $start)
-$httpMethods = $source.Substring($start, $end - $start).Replace('FetchOfficialPayload(', 'FetchOfficialPayloadReal(').Replace('AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId)', 'TestRoot, AccountFingerprint(official.AccountId)')
-$start = $source.IndexOf('    private static bool NumberValue(')
-$end = $source.IndexOf('    private static void LaunchCodex()', $start)
-$httpMethods += $source.Substring($start, $end - $start)
-$start = $source.IndexOf('    private static IWebProxy QuotaProxy()')
-$end = $source.IndexOf('    private static bool NumberValue(', $start)
-$networkMethods = $source.Substring($start, $end - $start).Replace('QuotaProxy()', 'QuotaProxyReal()').Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
-$start = $source.IndexOf('    private static FileSystemWatcher WatchNetworkConfiguration(')
-$end = $source.IndexOf('    private static void InstallForCurrentAndFuturePages(', $start)
-$networkWatcher = $source.Substring($start, $end - $start).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
+# Keep real credential parsing separate from the synthetic login used by the watchers.
+$login = (Get-HelperModuleBody LoginSession).
+    Replace('Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)', 'TestUserProfile').
+    Replace('LoadOfficialConfiguration()', 'LoadOfficialConfigurationReal()').
+    Replace('bool TryLoadLoginConfiguration(', 'bool TryLoadLoginConfigurationReal(').
+    Replace('var root = ConfigurationRoot();', 'var root = TestRoot;').
+    Replace('new FileSystemWatcher(watchPath)', 'LastWatcher = new FileSystemWatcher(watchPath)')
+
+# Exercise real HTTP against loopback, but let the cache tests supply a fake fetch.
+$network = (Get-HelperModuleBody Network).
+    Replace('FetchOfficialPayload(OfficialConfiguration', 'FetchOfficialPayloadReal(OfficialConfiguration').
+    Replace('IWebProxy QuotaProxy()', 'IWebProxy QuotaProxyReal()').
+    Replace('AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId)', 'TestRoot, AccountFingerprint(official.AccountId)').
+    Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
+$logging = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Startup logging').
+    Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'TestRoot')
+$production = $login + $network + $logging +
+    (Get-HelperModuleSection JsonHelpers 'Value readers') +
+    (Get-HelperModuleSection CdpClient 'Target discovery','Page URL','Command transport') +
+    (Get-HelperModuleSection PageSessions 'Page sessions','Reply queue','Console requests','Quota and network replies','Diagnosis payload') +
+    (Get-HelperModuleBody RecentUsage)
 if ($source -notmatch 'private const int IoDeadlineMilliseconds = 15000;') { throw 'Production I/O deadline changed; review test timing.' }
 $backoff = [regex]::Match($source, 'retrySeconds = Math\.Min\(retrySeconds \* 2, \d+\);').Value
 if (-not $backoff -or $source -notmatch 'if \(await sessions\.Ready\.Task\) retrySeconds = 1;') {
@@ -100,7 +61,6 @@ public static class NativeHelperRegressions
     private static bool ThrowLoginError = true, LoginAvailable;
     private static int TestPort;
     private static bool TestUseFallback;
-__LOGIN_STATE__
     private static string SessionScope
     {
         get { return CurrentLogin.Scope; }
@@ -115,17 +75,6 @@ __LOGIN_STATE__
         get { return CurrentLogin.Generation; }
         set { CurrentLogin = new LoginSession(CurrentLogin.Scope, CurrentLogin.AccountKey, value); }
     }
-    private static int CachedPayloadGeneration;
-    private sealed class OfficialConfiguration { public string Url, AccessToken, AccountId; }
-    private static readonly object PayloadGate = new object();
-    private static string CachedPayloadScope;
-    private static Dictionary<string, object> CachedPayload;
-    private static bool CachedServerCooldown;
-    private static int ConsecutivePayloadFailures;
-    private static string CachedNetworkStamp;
-    private static int NetworkGeneration;
-    private static volatile Dictionary<string, string> LastPlan;
-    private static DateTimeOffset CachedPayloadExpiresAt;
     private static int FetchCount;
     private static bool FetchLimited;
     private static string FetchError;
@@ -190,18 +139,13 @@ __LOGIN_STATE__
         string requestId;
         return TryConsoleRequest(message, name, out requestId);
     }
-__SEND_COMMAND__
     private static void InstallForCurrentAndFuturePages(CdpSocket socket) { }
-__PUBLISH_METHODS__
     private static Dictionary<string, object> Evaluate(CdpSocket socket, string expression)
     {
         socket.LastExpression = expression;
         return new Dictionary<string, object> { { "result", new Dictionary<string, object> { { "value", socket.PageState } } } };
     }
     private static IWebProxy QuotaProxy() { return null; }
-__NETWORK_METHODS__
-__NETWORK_WATCHER__
-__HTTP_METHODS__
     private static void CheckSlowBody()
     {
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -280,10 +224,6 @@ __HTTP_METHODS__
     }
     private sealed class CdpTarget { public string Type, Title, Url, WebSocketDebuggerUrl; }
     private static class ModelDialReferences { public static void Wake() { } }
-    private static string StringValue(Dictionary<string, object> value, string key)
-    {
-        return value.ContainsKey(key) && value[key] != null ? Convert.ToString(value[key]) : "";
-    }
     private sealed class CodexProcessInfo { public int ProcessId; }
     private static CodexProcessInfo[] FindCodexRootProcesses() { return new[] { new CodexProcessInfo { ProcessId = 42 } }; }
     private static string TestListener { get { return (TestIPv6 ? "[::1]:" : "127.0.0.1:") + TestPort; } }
@@ -940,19 +880,10 @@ __HTTP_METHODS__
         Console.WriteLine("PASS 503 seconds/date Retry-After, minimum delay and generation-preserved server cutoff");
         FetchStatus = 0; FetchRetryAfter = null; CachedPayload = null;
     }
-__DISCOVERY__
-__WATCHER__
-__LOGIN_WAIT__
-__CONFIG_ROOT__
-__CONFIG_LOADERS__
-__LOGIN_SELECTOR__
-__PAYLOAD_METHODS__
-__TARGET_EVENTS__
-__SHARED_PAYLOAD__
-__PAGE_SESSIONS__
+__PRODUCTION__
 }
 '@
-$harness = $harness.Replace('__LOGIN_STATE__', $loginState).Replace('__BACKOFF__', $backoff).Replace('__DISCOVERY__', $discovery).Replace('__WATCHER__', $watcher).Replace('__LOGIN_WAIT__', $loginWait).Replace('__CONFIG_ROOT__', $configRoot).Replace('__CONFIG_LOADERS__', $configLoaders).Replace('__LOGIN_SELECTOR__', $loginSelector).Replace('__PAYLOAD_METHODS__', $payloadMethods).Replace('__TARGET_EVENTS__', $targetEvents).Replace('__SHARED_PAYLOAD__', $sharedPayload).Replace('__PAGE_SESSIONS__', $pageSessions).Replace('__SEND_COMMAND__', $sendCommand).Replace('__PUBLISH_METHODS__', $publishMethods).Replace('__HTTP_METHODS__', $httpMethods).Replace('__NETWORK_METHODS__', $networkMethods).Replace('__NETWORK_WATCHER__', $networkWatcher)
+$harness = $harness.Replace('__BACKOFF__', $backoff).Replace('__PRODUCTION__', $production)
 Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll, System.Core.dll, System.Management.dll, System.Security.dll, System.Web.Extensions.dll, System.Runtime.Serialization.dll, System.Xml.dll
 [NativeHelperRegressions]::Run()
 'Native helper regressions: 30 groups passed, 0 failed (bounded shared failure backoff, absolute deadlines, credential recovery, 429/503 server cooldown, watcher cleanup, login rename boundaries, CODEX_HOME isolation and directory events, official-only login and obsolete API markers, 6 discovery cases and loopback WebSocket validation, HTTP errors, console requests, diagnosis sanitization, invalid diagnosis, new window events, shared fetch/cache/cooldown, account change race and in-flight invalidation, strict quota number/window types, page session scheduling, console history replay, request IDs, bootstrap and reply correlation, CDP deadline, HTTP whole-body deadlines)'

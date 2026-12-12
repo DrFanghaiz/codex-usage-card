@@ -1,0 +1,233 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+
+internal static partial class CodexNativeQuotaPatch
+{
+    private static partial class LocalUsage
+    {
+        private static readonly string IndexPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local-usage-index.v1.bin");
+        private static readonly Timer IndexTimer = new Timer(_ => SaveIndex(), null, Timeout.Infinite, Timeout.Infinite);
+
+        // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
+        private sealed class IndexCodec
+        {
+            private readonly BinaryReader reader;
+            private readonly BinaryWriter writer;
+            private readonly Dictionary<string, int> ids = new Dictionary<string, int>(StringComparer.Ordinal);
+            private readonly List<string> strings = new List<string>();
+            public IndexCodec(BinaryReader input) { reader = input; }
+            public IndexCodec(BinaryWriter output) { writer = output; }
+            private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
+            private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
+            private void Field(ref bool v) { if (reader == null) writer.Write(v); else v = reader.ReadBoolean(); }
+            private void Field(ref double v) { if (reader == null) writer.Write(v); else v = reader.ReadDouble(); }
+            private void Field(ref string v)
+            {
+                if (reader != null)
+                {
+                    int id = reader.ReadInt32();
+                    if (id == strings.Count) strings.Add(reader.ReadString());
+                    if (id < -1 || id >= strings.Count) throw new InvalidDataException();
+                    v = id == -1 ? null : strings[id];
+                    return;
+                }
+                if (v == null) { writer.Write(-1); return; }
+                int existing;
+                if (ids.TryGetValue(v, out existing)) { writer.Write(existing); return; }
+                writer.Write(ids.Count);
+                ids.Add(v, ids.Count);
+                writer.Write(v);
+            }
+            private void Field(ref DateTimeOffset v)
+            {
+                var ticks = v.UtcTicks; Field(ref ticks);
+                if (reader != null) v = new DateTimeOffset(ticks, TimeSpan.Zero);
+            }
+            private void Field(ref DateTime v)
+            {
+                var ticks = v.Ticks; Field(ref ticks);
+                if (reader != null) v = new DateTime(ticks, DateTimeKind.Utc);
+            }
+            private void Field(ref DateTimeOffset? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private void Field(ref DateTime? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private void Field(ref long? v)
+            {
+                var value = v.GetValueOrDefault(); var has = v.HasValue; Field(ref has);
+                if (has) { Field(ref value); v = value; }
+            }
+            private delegate void Item<T>(ref T value);
+            private void Items<T>(ICollection<T> list, Item<T> scan)
+            {
+                var count = list.Count; Field(ref count);
+                if (reader != null)
+                {
+                    if (count < 0 || count > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException();
+                    for (int i = 0; i < count; i++) { T row = default(T); scan(ref row); list.Add(row); }
+                }
+                else foreach (var item in list) { var row = item; scan(ref row); }
+            }
+            private void Field(ref Counts v)
+            {
+                var has = v != null; Field(ref has);
+                if (!has) return;
+                if (reader != null) v = new Counts();
+                Field(ref v.Input); Field(ref v.Cached); Field(ref v.Written); Field(ref v.Output); Field(ref v.WriteKnown);
+            }
+            private void Field(ref Issue v)
+            {
+                if (reader != null) v = new Issue();
+                Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
+                Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
+                Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
+            }
+            private void Field(ref Entry v)
+            {
+                if (reader != null) v = new Entry();
+                Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
+                Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
+            }
+            private void Field(ref Snapshot v)
+            {
+                if (reader != null) v = new Snapshot();
+                Field(ref v.Session); Field(ref v.Thread); Field(ref v.Parent); Field(ref v.Key); Field(ref v.EventKey);
+                Field(ref v.HistoryKey); Field(ref v.Fingerprint); Field(ref v.At); Field(ref v.Startup); Field(ref v.ConfirmedConsumption);
+            }
+            private void Field(ref TurnRecord v)
+            {
+                if (reader != null) v = new TurnRecord();
+                Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
+            }
+            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); }
+            public void FileSummary(Log log)
+            {
+                Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
+                // The last 64 bytes can contain chat or a secret. Persist their digest and validate the same bytes after restart.
+                if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
+                else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
+                Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
+                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
+                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.MetadataAt); Field(ref log.Previous);
+                var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
+                Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
+                Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
+                var weekly = log.WeeklySamples != null; Field(ref weekly);
+                if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field); }
+                var n = log.TurnActivities.Count; Field(ref n);
+                if (reader != null)
+                {
+                    if (n < 0) throw new InvalidDataException();
+                    for (int i = 0; i < n; i++) {
+                        string key = null; var v = new TurnActivity();
+                        Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At); log.TurnActivities.Add(key, v);
+                    }
+                }
+                else foreach (var pair in log.TurnActivities) {
+                    var key = pair.Key; var v = pair.Value;
+                    Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At);
+                }
+            }
+        }
+
+        private static string PathId(string path)
+        {
+            return Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(path.ToUpperInvariant())));
+        }
+        private static void LoadIndex(Dictionary<string, Log> indexed)
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(IndexPath);
+                using (var stream = new MemoryStream(bytes, false))
+                using (var r = new BinaryReader(stream))
+                {
+                    if (r.ReadInt32() != 0x32555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    var frames = new List<ArraySegment<byte>>();
+                    while (stream.Position < stream.Length)
+                    {
+                        var length = r.ReadInt32();
+                        if (length <= 0 || length > stream.Length-stream.Position-32) throw new InvalidDataException();
+                        stream.Position += 32;
+                        frames.Add(new ArraySegment<byte>(bytes, (int)stream.Position, length));
+                        stream.Position += length;
+                    }
+                    frames.Sort((a,b) => b.Count.CompareTo(a.Count));
+                    var hydrated = new Log[frames.Count];
+                    System.Threading.Tasks.Parallel.For(0, frames.Count, ScanOptions, i => {
+                        var frame = frames[i];
+                        var checksum = Hasher.ComputeHash(bytes, frame.Offset, frame.Count);
+                        for (int n = 0; n < checksum.Length; n++)
+                            if (checksum[n] != bytes[frame.Offset - checksum.Length + n]) throw new InvalidDataException();
+                        using (var part = new MemoryStream(frame.Array, frame.Offset, frame.Count, false))
+                        using (var input = new BinaryReader(part))
+                        {
+                            var log = new Log(); new IndexCodec(input).FileSummary(log);
+                            if (part.Position != part.Length || log.Offset < 0 || log.Offset > log.Length) throw new InvalidDataException();
+                            hydrated[i] = log;
+                        }
+                    });
+                    foreach (var log in hydrated) indexed.Add(log.FileId, log);
+                }
+            }
+            catch (AggregateException error)
+            {
+                error.Handle(e => e is IOException || e is ArgumentException || e is InvalidDataException || e is FormatException);
+                indexed.Clear();
+            }
+            catch (IOException) { indexed.Clear(); }
+            catch (InvalidDataException) { indexed.Clear(); }
+            catch (ArgumentException) { indexed.Clear(); }
+            catch (FormatException) { indexed.Clear(); }
+            catch (UnauthorizedAccessException) { indexed.Clear(); }
+        }
+
+        private static readonly object IndexWriteGate = new object();
+        private static void SaveIndex()
+        {
+            lock (IndexWriteGate)
+            {
+                var tmp = IndexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    string root; bool mode; long version; Log[] logs;
+                    lock (Gate) { root = Root; mode = LocalOnly; version = ScanVersion; logs = Logs.Values.ToArray(); }
+                    using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    using (var w = new BinaryWriter(stream))
+                    {
+                        w.Write(0x32555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        using (var frame = new MemoryStream())
+                        using (var output = new BinaryWriter(frame))
+                        foreach (var log in logs)
+                        {
+                            lock (Gate)
+                            {
+                                if (version != ScanVersion || root != Root || mode != LocalOnly) return;
+                                if (log.Anchor == null) continue;
+                                frame.SetLength(0); new IndexCodec(output).FileSummary(log); output.Flush();
+                            }
+                            w.Write((int)frame.Length);
+                            w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));
+                            w.Write(frame.GetBuffer(), 0, (int)frame.Length);
+                        }
+                    }
+                    if (File.Exists(IndexPath)) File.Replace(tmp, IndexPath, null);
+                    else File.Move(tmp, IndexPath);
+                }
+                catch (IOException) { /* An optional index may live in a read-only or busy installation. */ }
+                catch (UnauthorizedAccessException) { }
+                finally { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+            }
+        }
+    }
+}

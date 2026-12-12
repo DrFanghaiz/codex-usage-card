@@ -1,0 +1,644 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using Map = System.Collections.Generic.Dictionary<string, object>;
+
+internal static partial class CodexNativeQuotaPatch
+{
+    #region Page sessions
+    private sealed class PageSessions : IDisposable
+    {
+        private readonly object gate = new object();
+        private readonly Dictionary<string, CdpSocket> sockets = new Dictionary<string, CdpSocket>();
+        private bool closed;
+        private int notifiedNetworkGeneration;
+        public readonly TaskCompletionSource<bool> Ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly TaskCompletionSource<bool> Completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Start(CdpTarget target, bool retryOnFailure = true)
+        {
+            lock (gate)
+            {
+                if (closed || sockets.ContainsKey(target.WebSocketDebuggerUrl)) return;
+                var socket = new CdpSocket(target.WebSocketDebuggerUrl);
+                sockets.Add(target.WebSocketDebuggerUrl, socket);
+                socket.OnEvent = message => {
+                    var created = TargetFromEvent(message, target.WebSocketDebuggerUrl);
+                    if (created != null) Start(created);
+                };
+                Task.Run(async () => {
+                    try
+                    {
+                        using (socket)
+                        {
+                            socket.Connect();
+                            lock (gate) { if (closed) return; }
+                            ResetPageSession(socket);
+                            SendCommand(socket, "Target.setDiscoverTargets", new Dictionary<string, object> { { "discover", true } });
+                            InstallForCurrentAndFuturePages(socket);
+                            string requestId;
+                            if (PageDataRequested(socket, out requestId))
+                                QueuePageReply(socket, reply => PublishOfficialPayload(reply, requestId));
+                            Ready.TrySetResult(true);
+                            KeepSessionOpen(socket);
+                        }
+                        return;
+                    }
+                    catch
+                    {
+                        lock (gate)
+                        {
+                            if (closed) return;
+                            sockets.Remove(target.WebSocketDebuggerUrl);
+                            if (sockets.Count == 0) { Close(); return; }
+                        }
+                    }
+                    if (!retryOnFailure) return;
+                    await Task.Delay(1000);
+                    lock (gate) { if (closed) return; }
+                    try
+                    {
+                        foreach (var candidate in await FindTargetsAsync())
+                            if (candidate.WebSocketDebuggerUrl == target.WebSocketDebuggerUrl) Start(candidate, false);
+                    }
+                    catch (Exception error) { LogStartup("page-rediscovery-failed", 0, error); }
+                });
+            }
+        }
+
+        public void NetworkChanged(int generation)
+        {
+            lock (gate)
+            {
+                if (closed || generation <= notifiedNetworkGeneration) return;
+                notifiedNetworkGeneration = generation;
+                foreach (var socket in sockets.Values)
+                    QueuePageReply(socket, reply => Evaluate(reply, "globalThis.__codexQuotaNetworkChanged?.(" + generation.ToString(CultureInfo.InvariantCulture) + ")"));
+            }
+        }
+
+        public void Close()
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                closed = true;
+                foreach (var socket in sockets.Values) socket.Close();
+                // Restart discovery when all renderers are gone or the login changes.
+                Ready.TrySetResult(false);
+                Completion.TrySetException(new IOException("Codex page session ended"));
+            }
+        }
+
+        public void Dispose() { Close(); }
+    }
+    #endregion
+
+    private static void InstallForCurrentAndFuturePages(CdpSocket socket)
+    {
+        // Renderer caches survive Helper upgrades; only the installed version changes here.
+        var initialization = "globalThis.__codexQuotaSessionScope=" + Json.Serialize(socket.Scope) +
+            ";globalThis.__codexQuotaReferencePlan=" + Json.Serialize(ReferencePlans.Read(AppDomain.CurrentDomain.BaseDirectory, socket.Login.AccountKey)) +
+            ";globalThis.__codexQuotaMode=" + Json.Serialize(socket.Login.AccountKey == null ? "local" : "account") +
+            ";globalThis.__codexQuotaNetworkGeneration=" + Volatile.Read(ref NetworkGeneration).ToString(CultureInfo.InvariantCulture) +
+            ";globalThis.__codexQuotaInstalledVersion=" + Json.Serialize(ProductVersion) +
+            ";globalThis.__codexQuotaSelfUpdateStatus=" + Json.Serialize(SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory)) +
+            ";if(globalThis.__codexQuotaReleasePayload&&typeof globalThis.__codexQuotaReleasePayload==='object')" +
+            "globalThis.__codexQuotaReleasePayload.currentVersion=" + Json.Serialize(ProductVersion) + ";";
+        SendCommand(socket, "Page.enable", new Dictionary<string, object>());
+        SendCommand(socket, "Runtime.enable", new Dictionary<string, object>());
+        // Chromium removes these registrations when the owning CDP session detaches.
+        SendCommand(socket, "Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
+        {
+            { "source", initialization }
+        });
+        SendCommand(socket, "Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
+        {
+            { "source", NativeScript }
+        });
+        Evaluate(socket, initialization);
+        Evaluate(socket, NativeScript);
+    }
+
+    private static void ResetPageSession(CdpSocket socket)
+    {
+        Evaluate(socket, @"if (typeof globalThis.__codexQuotaResetSession === 'function') {
+            globalThis.__codexQuotaResetSession();
+        } else {
+            for (const mode of ['Api', 'Official']) {
+                for (const suffix of ['Payload', 'Error', 'ErrorCode', 'LastSuccessAt', 'NextAutoAttemptAt',
+                    'CooldownUntil', 'UsageFingerprint', 'NeedsData', 'Loaded']) {
+                    delete globalThis['__codexQuota' + mode + suffix];
+                }
+            }
+            document.getElementById('codex-api-usage-host')?.remove();
+            document.getElementById('codex-official-usage-host')?.remove();
+        }");
+    }
+
+    private static void KeepSessionOpen(CdpSocket socket)
+    {
+        while (true)
+        {
+            // Page events are consumed so they cannot build up in the local socket buffer.
+            ConsoleRequest request;
+            if (socket.PendingEvents.Count > 0) request = socket.PendingEvents.Dequeue();
+            else
+            {
+                var message = socket.ReceiveText();
+                if (socket.OnEvent != null) socket.OnEvent(message);
+                if (message.IndexOf("__codexQuota", StringComparison.Ordinal) < 0) continue;
+                request = ReadConsoleRequest(Json.DeserializeObject(message) as Dictionary<string, object>);
+            }
+            if (request == null) continue;
+            switch (request.Name)
+            {
+                case "__codexQuotaDoctorRequest__":
+                    QueuePageReply(socket, reply => PublishDiagnosis(reply, request.Id)); break;
+                case "__codexQuotaOfficialRequest__":
+                    QueuePageReply(socket, reply => PublishOfficialPayload(reply, request.Id)); break;
+                case "__codexQuotaLocalUsageRequest__":
+                    PublishLocalUsage(socket, request.Id, request.Query); break;
+                case "__codexQuotaSparkbarRequest__":
+                    PublishLocalUsage(socket, request.Id, request.Query, sparkbar: true); break;
+                case "__codexQuotaTurnUsageRequest__":
+                    PublishTurnUsage(socket, request.Id, request.Query); break;
+                case "__codexQuotaReleaseRequest__":
+                    PublishRelease(socket, request.Id, request.Argument == "force"); break;
+                case "__codexQuotaSelfUpdateRequest__":
+                    if (IsRequestFromMainPage(socket, request.ContextId))
+                        PublishSelfUpdate(socket, request.Id, request.Argument);
+                    break;
+                case "__codexQuotaNetworkRequest__":
+                    QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
+                case "__codexQuotaSyncRequest__":
+                    if (ReadSyncQuery(socket, request))
+                        QueuePageReply(socket, reply => PublishSyncSettings(reply, request));
+                    break;
+            }
+        }
+    }
+
+    #region Reply queue
+    private static void QueuePageReply(CdpSocket socket, Action<CdpSocket> send)
+    {
+        Task.Run(() => {
+            using (var reply = new CdpSocket(socket.Endpoint))
+            {
+                if (reply.Login != socket.Login) return;
+                try { reply.Connect(); send(reply); }
+                catch (Exception error) { LogStartup("page-reply-failed", 0, error); }
+            }
+        });
+    }
+    #endregion
+
+    #region Console requests
+    private sealed class ConsoleRequest
+    {
+        public string Name, Id, Argument;
+        public int ContextId;
+        public Dictionary<string, object> Query;
+    }
+
+    private static bool ValidRequestId(string value)
+    {
+        return value != null && value.Length <= 80 && Regex.IsMatch(value, "\\A[A-Za-z0-9-]+\\z");
+    }
+
+    private static ConsoleRequest ReadConsoleRequest(Dictionary<string, object> root)
+    {
+        if (root == null || StringValue(root, "method") != "Runtime.consoleAPICalled") return null;
+        var parameters = root.ContainsKey("params") ? root["params"] as Dictionary<string, object> : null;
+        var args = parameters != null && parameters.ContainsKey("args") ? parameters["args"] as object[] : null;
+        var argument = args != null && args.Length >= 1 && args.Length <= 3 ? args[0] as Dictionary<string, object> : null;
+        if (argument == null || StringValue(argument, "type") != "string") return null;
+        var name = StringValue(argument, "value");
+        var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
+            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
+        var legacy = name == "__codexQuotaOfficialRequest__" || name == "__codexQuotaDoctorRequest__";
+        var release = name == "__codexQuotaReleaseRequest__";
+        var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
+        if (!usageQuery && !legacy && !release && !selfUpdate && name != "__codexQuotaSyncRequest__") return null;
+        if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
+        if (args.Length == 2 ? usageQuery || selfUpdate : !(usageQuery || selfUpdate || release)) return null;
+        var id = args[1] as Dictionary<string, object>;
+        var requestId = id == null ? null : StringValue(id, "value");
+        if (id == null || StringValue(id, "type") != "string" || !ValidRequestId(requestId)) return null;
+        var request = new ConsoleRequest { Name = name, Id = requestId };
+        if (selfUpdate || release && args.Length == 3)
+        {
+            var option = args[2] as Dictionary<string, object>;
+            if (option == null || StringValue(option, "type") != "string") return null;
+            request.Argument = StringValue(option, "value");
+            if (release && request.Argument != "force" && request.Argument != "") return null;
+        }
+        if (selfUpdate || name == "__codexQuotaSyncRequest__")
+        {
+            object context;
+            if (!parameters.TryGetValue("executionContextId", out context) || !(context is int) || (int)context <= 0) return null;
+            request.ContextId = (int)context;
+        }
+        if (usageQuery)
+        {
+            var query = args[2] as Dictionary<string, object>;
+            var text = query == null ? null : StringValue(query, "value");
+            if (query == null || StringValue(query, "type") != "string" || text == null || text.Length > 512 * 1024) return null;
+            try { request.Query = Json.DeserializeObject(text) as Dictionary<string, object>; }
+            catch (ArgumentException) { return null; }
+            if (request.Query == null) return null;
+        }
+        return request;
+    }
+    #endregion
+
+    #region Quota and network replies
+    private static bool PageDataRequested(CdpSocket socket, out string requestId)
+    {
+        requestId = null;
+        const string prefix = "__codexQuotaOfficial";
+        var result = Evaluate(socket, "({needsData:globalThis[" + Json.Serialize(prefix + "NeedsData") + "]===true,id:globalThis[" +
+            Json.Serialize(prefix + "RequestId") + "]??null})");
+        var remote = result.ContainsKey("result") ? result["result"] as Dictionary<string, object> : null;
+        var value = remote != null && remote.ContainsKey("value") ? remote["value"] as Dictionary<string, object> : null;
+        if (value == null || !value.ContainsKey("needsData") || !(value["needsData"] is bool) || !(bool)value["needsData"]) return false;
+        object id;
+        if (value.TryGetValue("id", out id) && id != null)
+        {
+            if (!(id is string) || !ValidRequestId((string)id)) return false;
+            requestId = (string)id;
+        }
+        return true;
+    }
+
+    private static void PublishOfficialPayload(CdpSocket socket, string requestId = null)
+    {
+        if (socket.Login.AccountKey == null) return;
+        Evaluate(socket, "globalThis.__codexQuotaUpdateOfficial(" + Json.Serialize(SharedPayload(socket.Scope, socket.Generation)) + "," + Json.Serialize(requestId) + ")");
+    }
+
+    private static void PublishNetworkSettings(CdpSocket socket, string requestId, Dictionary<string, object> query)
+    {
+        Dictionary<string, object> result;
+        lock (PayloadGate)
+        {
+            if (CurrentLogin != socket.Login) return;
+            try { result = ChangeNetworkSettings(query); }
+            catch (Exception error)
+            {
+                if (!(error is NetworkConfigurationException || error is ArgumentException || error is FormatException ||
+                    error is InvalidOperationException || error is CryptographicException || error is IOException ||
+                    error is UnauthorizedAccessException || error is System.Security.SecurityException)) throw;
+                result = new Dictionary<string, object> { { "errorCode", "NETWORK_CONFIG_UNAVAILABLE" } };
+            }
+        }
+        if (CurrentLogin == socket.Login)
+            Evaluate(socket, "globalThis.__codexQuotaUpdateNetwork?.(" + Json.Serialize(result) + "," + Json.Serialize(requestId) + ")");
+    }
+    #endregion
+
+    private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range, bool sparkbar = false)
+    {
+        var start = range == null ? null : StringValue(range, "start");
+        var end = range == null ? null : StringValue(range, "end");
+        if (sparkbar)
+        {
+            DateTime first, last;
+            if (!DateTime.TryParseExact(start, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out first) ||
+                !DateTime.TryParseExact(end, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) ||
+                (last - first).Days != 4) return;
+        }
+        var intervalStart = !sparkbar && range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
+        var intervalEnd = !sparkbar && range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
+        var timeZone = range != null && range.ContainsKey("timeZone") ? StringValue(range, "timeZone") : null;
+        var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
+        var proTier = ReferencePlans.Tier(referencePlan);
+        var target = socket.Endpoint;
+        var scope = socket.Scope;
+        var accountKey = socket.Login.AccountKey;
+        object saveFlag, refreshFlag;
+        var savePlan = !sparkbar && range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
+        var refreshRef = !sparkbar && range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
+        var saveFailed = false;
+        if (savePlan)
+        {
+            try
+            {
+                if (CurrentLogin != socket.Login || accountKey == null) throw new IOException("Login session changed");
+                ReferencePlans.Write(AppDomain.CurrentDomain.BaseDirectory, accountKey, referencePlan);
+            }
+            catch { saveFailed = true; }
+        }
+        Task.Run(() => {
+            Dictionary<string, object> payload;
+            try
+            {
+                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(AppDomain.CurrentDomain.BaseDirectory);
+                payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
+                    localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey);
+                var official = LastPlan;
+                var planName = official != null && official["scope"] == scope ? official["plan"] : "";
+                if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
+                if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
+                {
+                    var interval = (Dictionary<string, object>)payload["interval"];
+                    var root = AppDomain.CurrentDomain.BaseDirectory;
+                    var from = DateTimeOffset.Parse(intervalStart, CultureInfo.InvariantCulture);
+                    var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
+                    interval["account"] = RecentUsage.Read(root, accountKey, from, to);
+                    if (CurrentLogin == socket.Login)
+                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, () => CurrentLogin == socket.Login);
+                }
+            }
+            catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
+            catch { payload = new Dictionary<string, object> { { "errorCode", "LOCAL_USAGE_UNAVAILABLE" } }; }
+            if (savePlan) payload["referencePlanSaved"] = !saveFailed;
+            if (saveFailed) payload["referencePlanSaveError"] = true;
+            if (CurrentLogin != socket.Login) return;
+            try
+            {
+                // The disk scan and its reply use a separate CDP connection, leaving official requests responsive.
+                using (var reply = new CdpSocket(target))
+                {
+                    reply.Connect();
+                    Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                        " && typeof globalThis.__codexQuotaUpdateLocalUsage==='function') globalThis.__codexQuotaUpdateLocalUsage(" +
+                        Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                }
+            }
+            catch { /* The requesting page may have closed; no disk data or error detail leaves the helper. */ }
+        });
+    }
+
+    private static void PublishTurnUsage(CdpSocket socket, string requestId, Dictionary<string, object> query)
+    {
+        object raw;
+        var values = query != null && query.TryGetValue("turnIds", out raw) ? raw as object[] : null;
+        var ids = values == null ? null : values.Select(value => value as string).ToArray();
+        var anchors = query != null && query.TryGetValue("conversationTurnIds", out raw) ? raw as object[] : null;
+        var conversationIds = anchors == null ? null : anchors.Select(value => value as string).ToArray();
+        var plan = query == null ? "" : StringValue(query, "referencePlan");
+        var tier = ReferencePlans.Tier(plan);
+        var target = socket.Endpoint; var scope = socket.Scope;
+        var localOnly = socket.Login.AccountKey == null;
+        Task.Run(() => {
+            Dictionary<string, object> payload;
+            try
+            {
+                if ((ids == null) == (conversationIds == null)) throw new ArgumentException("Expected one usage scope");
+                payload = LocalUsage.Read(ConfigurationRoot(), "2022-01-01", null, DateTimeOffset.UtcNow, null, null, ids, conversationIds, localOnly);
+                var official = LastPlan;
+                var planName = official != null && official["scope"] == scope ? official["plan"] : "";
+                if (!localOnly) payload["reference"] = ModelDialReferences.Snapshot(planName, tier);
+            }
+            catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
+            catch { payload = new Dictionary<string, object> { { "errorCode", "LOCAL_USAGE_UNAVAILABLE" } }; }
+            if (CurrentLogin != socket.Login) return;
+            try
+            {
+                using (var reply = new CdpSocket(target))
+                {
+                    reply.Connect();
+                    Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                        " && typeof globalThis.__codexQuotaUpdateTurnUsage==='function') globalThis.__codexQuotaUpdateTurnUsage(" +
+                        Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                }
+            }
+            catch { /* The requesting page may have closed. */ }
+        });
+    }
+
+    #region Sync requests
+    private static bool IsRequestFromMainPage(CdpSocket socket, int contextId)
+    {
+        try
+        {
+            // The console also receives messages from embedded previews.
+            var origin = SendCommand(socket, "Runtime.evaluate", new Map { { "contextId", contextId },
+                { "expression", "this===this.top?this.location.href:null" }, { "returnByValue", true } });
+            object remote;
+            return origin.TryGetValue("result", out remote) && remote is Map && IsCodexPageUrl(StringValue((Map)remote, "value"));
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private static bool ReadSyncQuery(CdpSocket socket, ConsoleRequest request)
+    {
+        try
+        {
+            if (!IsRequestFromMainPage(socket, request.ContextId)) return false;
+            object remote;
+            var read = SendCommand(socket, "Runtime.evaluate", new Map { { "contextId", request.ContextId },
+                { "expression", "globalThis.__codexQuotaTakeSyncRequest?.(" + Json.Serialize(request.Id) + ")" }, { "returnByValue", true } });
+            var text = read.TryGetValue("result", out remote) && remote is Map ? StringValue((Map)remote, "value") : null;
+            if (text == null || text.Length > 512 * 1024) return false;
+            request.Query = Json.DeserializeObject(text) as Map;
+            return request.Query != null;
+        }
+        catch (InvalidOperationException) { return false; }
+        catch (ArgumentException) { return false; }
+    }
+
+    private static void PublishSyncSettings(CdpSocket socket, ConsoleRequest request)
+    {
+        var login = socket.Login;
+        if (CurrentLogin != login) return;
+        var result = UsageSync.Handle(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, request.Query, () => CurrentLogin == login);
+        if (CurrentLogin == login)
+            Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(login.Scope) +
+                ")globalThis.__codexQuotaUpdateSync?.(" + Json.Serialize(result) + "," + Json.Serialize(request.Id) + ")");
+    }
+    #endregion
+
+    private static void PublishRelease(CdpSocket socket, string requestId, bool force)
+    {
+        if (!ValidRequestId(requestId)) return;
+        var target = socket.Endpoint;
+        var scope = socket.Scope;
+        Task.Run(() => {
+            var root = AppDomain.CurrentDomain.BaseDirectory;
+            var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force);
+            payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
+            if (CurrentLogin != socket.Login) return;
+            try
+            {
+                using (var reply = new CdpSocket(target))
+                {
+                    reply.Connect();
+                    Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                        " && typeof globalThis.__codexQuotaUpdateRelease==='function') globalThis.__codexQuotaUpdateRelease(" +
+                        Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                }
+            }
+            catch { /* A page may close while the independent release check is running. */ }
+        });
+    }
+
+    private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version)
+    {
+        if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version)) return;
+        void Send(Map payload)
+        {
+            if (CurrentLogin != socket.Login) return;
+            try
+            {
+                using (var reply = new CdpSocket(socket.Endpoint))
+                {
+                    reply.Connect();
+                    Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        " && typeof globalThis.__codexQuotaUpdateSelfUpdate==='function') globalThis.__codexQuotaUpdateSelfUpdate(" +
+                        Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                }
+            }
+            catch { /* The update continues if the requesting page closes. */ }
+        }
+
+        // SelfUpdates emits on a single worker. Queue in order without waiting on CDP in the download loop.
+        Task sent = Task.CompletedTask;
+        Task.Run(() => SelfUpdates.Run(AppDomain.CurrentDomain.BaseDirectory, version,
+            payload => sent = sent.ContinueWith(_ => Send(payload), TaskScheduler.Default),
+            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch));
+    }
+
+    #region Diagnosis payload
+    private static Dictionary<string, object> SanitizeDiagnosis(Dictionary<string, object> raw)
+    {
+        if (raw == null) throw new InvalidOperationException("Invalid diagnosis");
+        var result = new Dictionary<string, object>();
+        foreach (var key in new[] { "Installed", "TaskFound", "TaskActionMatches", "HelperFilePresent", "HelperWindowless",
+            "CodexRunning", "CdpEndpointFound", "MainPageFound", "CardVisible" })
+        {
+            object value;
+            if (!raw.TryGetValue(key, out value) || (value != null && !(value is bool)))
+                throw new InvalidOperationException("Invalid diagnosis status");
+            result[key] = value;
+        }
+        foreach (var key in new[] { "HelperProcessCount", "WindowCount", "VisibleCardCount", "UninspectedWindowCount" })
+        {
+            object count;
+            if (raw.TryGetValue(key, out count) && (count == null || (count is int && (int)count >= 0)))
+                result[key] = count;
+        }
+        object startupPrompt;
+        if (raw.TryGetValue("StartupPromptVisible", out startupPrompt))
+        {
+            if (!(startupPrompt is bool)) throw new InvalidOperationException("Invalid startup prompt status");
+            result["StartupPromptVisible"] = startupPrompt;
+        }
+        foreach (var entry in new[] {
+            new[] { "ActivationState", "InspectionFailed", "NotInstalled", "TaskActionMismatch", "HelperMissing", "TaskNotRunning",
+                "HelperNotRunning", "HelperMultipleProcesses", "HelperWindowVisible", "InstalledWaitingForCodex",
+                "InstalledWaitingForDebugPort", "InstalledWaitingForMainPage", "AwaitingStartupDecision", "Active", "InstalledCardMissing" },
+            new[] { "TaskState", "Unknown", "Disabled", "Queued", "Ready", "Running" },
+            new[] { "CardKind", "Api", "Official", "Local", "Mixed" }
+        })
+        {
+            var value = StringValue(raw, entry[0]);
+            result[entry[0]] = Array.IndexOf(entry, value, 1) >= 1 ? value : null;
+        }
+        var allowedCodes = new HashSet<string>(new[] { "TASK_INSPECTION_FAILED", "TASK_NOT_FOUND", "TASK_ACTION_MISMATCH",
+            "TASK_NOT_RUNNING", "HELPER_FILE_NOT_FOUND", "HELPER_INSPECTION_FAILED", "HELPER_NOT_RUNNING",
+            "HELPER_MULTIPLE_PROCESSES", "HELPER_WINDOW_VISIBLE", "CODEX_INSPECTION_FAILED", "CODEX_NOT_RUNNING",
+            "CDP_PORT_UNAVAILABLE", "CDP_ENDPOINT_UNAVAILABLE", "CDP_MAIN_PAGE_UNAVAILABLE", "CDP_MAIN_PAGE_AMBIGUOUS",
+            "CARD_NOT_VISIBLE", "CARD_INSPECTION_FAILED", "CDP_INSPECTION_FAILED", "STARTUP_CONFIRMATION_PENDING" });
+        var codes = raw.ContainsKey("StageCodes") ? raw["StageCodes"] as object[] : null;
+        var safeCodes = new List<string>();
+        if (codes != null) foreach (var code in codes)
+            if (code is string && allowedCodes.Contains((string)code)) safeCodes.Add((string)code);
+        result["StageCodes"] = safeCodes;
+        foreach (var entry in SanitizeNetworkDiagnosis(raw)) result[entry.Key] = entry.Value;
+        return result;
+    }
+
+    private static void DescribeUiBuild(Dictionary<string, object> payload, string bundle, Dictionary<string, object> active, string helperVersion)
+    {
+        var expected = Regex.Match(bundle ?? "", @"(?m)^// UI build: (?<version>[0-9]+(?:\.[0-9]+){2}) (?<hash>[a-f0-9]{64})\r?$");
+        var uiVersion = active == null ? null : StringValue(active, "version");
+        var uiHash = active == null ? null : StringValue(active, "hash");
+        var versionKnown = Regex.IsMatch(uiVersion ?? "", @"\A[0-9]{1,9}(?:\.[0-9]{1,9}){2}\z");
+        var hashKnown = Regex.IsMatch(uiHash ?? "", @"\A[a-f0-9]{64}\z");
+        bool? matches = null;
+        if (versionKnown && uiVersion != helperVersion) matches = false;
+        else if (expected.Success && versionKnown && hashKnown)
+            matches = expected.Groups["version"].Value == helperVersion && expected.Groups["hash"].Value == uiHash;
+        payload["HelperVersion"] = helperVersion;
+        payload["UiVersion"] = versionKnown ? uiVersion : null;
+        payload["UiBuildMatches"] = matches;
+        if (matches != true)
+        {
+            object raw;
+            var codes = payload.TryGetValue("StageCodes", out raw) ? raw as List<string> : null;
+            if (codes == null) { codes = new List<string>(); payload["StageCodes"] = codes; }
+            codes.Add(matches == false ? "UI_BUILD_MISMATCH" : "UI_BUILD_UNVERIFIED");
+        }
+    }
+    #endregion
+
+    private static void PublishDiagnosis(CdpSocket socket, string requestId)
+    {
+        Dictionary<string, object> payload;
+        try
+        {
+            var root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
+            var script = Path.Combine(root, "scripts", "doctor.ps1");
+            if (!File.Exists(script)) script = Path.Combine(root, "scripts", "doctor_usage_card.ps1");
+            if (!File.Exists(script)) throw new FileNotFoundException();
+            var command = "if ($PSVersionTable.PSVersion.Major -lt 7) { exit 7 }; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; & '" +
+                script.Replace("'", "''") + "' -InstallRoot '" + root.Replace("'", "''") + "' | ConvertTo-Json -Compress -Depth 4";
+            var pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
+            if (!File.Exists(pwsh))
+            {
+                foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
+                {
+                    var directory = entry.Trim().Trim('"');
+                    if (!Path.IsPathRooted(directory)) continue;
+                    var candidate = Path.Combine(directory, "pwsh.exe");
+                    if (File.Exists(candidate)) { pwsh = candidate; break; }
+                }
+            }
+            if (!File.Exists(pwsh)) pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Microsoft\WindowsApps\pwsh.exe");
+            if (!File.Exists(pwsh)) payload = new Dictionary<string, object> { { "errorCode", "PWSH7_NOT_FOUND" } };
+            else using (var process = Process.Start(new ProcessStartInfo {
+                FileName = pwsh,
+                Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
+                UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
+                RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8
+            }))
+            {
+                if (process == null) throw new InvalidOperationException();
+                var output = process.StandardOutput.ReadToEndAsync();
+                process.ErrorDataReceived += (sender, line) => { }; // Drain, never log raw diagnostic errors.
+                process.BeginErrorReadLine();
+                if (!process.WaitForExit(15000))
+                {
+                    process.Kill();
+                    payload = new Dictionary<string, object> { { "errorCode", "DIAGNOSIS_TIMEOUT" } };
+                }
+                else if (process.ExitCode == 7) payload = new Dictionary<string, object> { { "errorCode", "PWSH7_NOT_FOUND" } };
+                else
+                {
+                    if (process.ExitCode != 0) throw new InvalidOperationException();
+                    payload = SanitizeDiagnosis(Json.DeserializeObject(output.GetAwaiter().GetResult()) as Dictionary<string, object>);
+                }
+            }
+        }
+        catch
+        {
+            // Never publish process output, exception messages, file paths, or account data.
+            payload = new Dictionary<string, object> { { "errorCode", "DIAGNOSIS_UNAVAILABLE" } };
+        }
+        var response = Evaluate(socket, "globalThis.__codexQuotaUiBuild ?? null");
+        var remote = response.ContainsKey("result") ? response["result"] as Dictionary<string, object> : null;
+        var active = remote != null && remote.ContainsKey("value") ? remote["value"] as Dictionary<string, object> : null;
+        DescribeUiBuild(payload, NativeScript, active, ProductVersion);
+        Evaluate(socket, "globalThis.__codexQuotaUpdateDiagnosis(" + Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+    }
+}

@@ -1,20 +1,11 @@
 # Windows PowerShell 5.1. Execute production startup decisions with fake OS boundaries.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-function MethodBlock($Start, $End) {
-    $from = $source.IndexOf($Start)
-    if ($from -lt 0) { throw "Missing launcher boundary: $Start" }
-    $to = $source.IndexOf($End, $from)
-    if ($to -le $from) { throw "Missing launcher boundary: $End" }
-    $source.Substring($from, $to - $from)
-}
-$main = (MethodBlock '    private static void Main(' '    private static void PublishRelease(').Replace('private static void Main(', 'private static void RunMain(')
-$initialize = (MethodBlock '    private static async Task MainAsync()' '        var retrySeconds = 1;').Replace('private static async Task MainAsync()', 'private static void RememberExistingRoots()') + "    }`r`n"
-$launch = MethodBlock '    private static void LaunchCodex()' '    private static string FindInstalledCodexAppId()'
-$filter = MethodBlock '    private static bool IsCodexRootProcess(' '    private static uint LaunchRegisteredApp('
-$port = MethodBlock '    private static int FindAvailableLoopbackPort()' '    private static Task WaitForCodexStartAsync()'
-$inspect = MethodBlock '    private static bool InspectCodexStartup()' '    private static async Task<List<CdpTarget>> FindTargetsAsync()'
-$identity = MethodBlock '    private sealed class CodexProcessInfo' '    private sealed class OfficialConfiguration'
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$main = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Entry point').Replace('private static void Main(', 'private static void RunMain(')
+$roots = Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Existing clients'
+$initialize = "private static void RememberExistingRoots() { $roots }"
+$launch = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Launcher mutex') +
+    (Get-HelperModuleSection Launcher 'Launch decisions')
 $harness = @'
 using System;
 using System.Collections.Generic;
@@ -214,13 +205,9 @@ public static class LauncherRegressions
 __MAIN__
 __INITIALIZE__
 __LAUNCH__
-__FILTER__
-__PORT__
-__INSPECT__
-__IDENTITY__
 }
 '@
-$harness = $harness.Replace('__MAIN__', $main).Replace('__INITIALIZE__', $initialize).Replace('__LAUNCH__', $launch).Replace('__FILTER__', $filter).Replace('__PORT__', $port).Replace('__INSPECT__', $inspect).Replace('__IDENTITY__', $identity)
+$harness = $harness.Replace('__MAIN__', $main).Replace('__INITIALIZE__', $initialize).Replace('__LAUNCH__', $launch)
 $harness = $harness.Replace('Local\CodexUsageCard.', ('Local\CodexUsageCard.Test.' + [Guid]::NewGuid().ToString('N') + '.'))
 Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll,System.Core.dll,System.Management.dll -WarningAction SilentlyContinue
 $passed = [LauncherRegressions]::Test()

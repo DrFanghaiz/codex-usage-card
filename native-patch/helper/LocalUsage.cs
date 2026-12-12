@@ -1,0 +1,816 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+internal static partial class CodexNativeQuotaPatch
+{
+    private static partial class LocalUsage
+    {
+        private sealed class Counts
+        {
+            public long Input, Cached, Written, Output;
+            public bool WriteKnown = true;
+            public long Total { get { return checked(Input + Output); } }
+            public static Counts Parse(object raw)
+            {
+                var value = raw as Dictionary<string, object>;
+                if (value == null) return null;
+                var result = new Counts();
+                if (!Counter(value, "input_tokens", out result.Input) || !Counter(value, "cached_input_tokens", out result.Cached) ||
+                    !Counter(value, "output_tokens", out result.Output) || result.Cached > result.Input ||
+                    result.Input > 9007199254740991L - result.Output) return null;
+                result.WriteKnown = value.ContainsKey("cache_write_input_tokens");
+                if (result.WriteKnown && (!Counter(value, "cache_write_input_tokens", out result.Written) || result.Written > result.Input - result.Cached)) return null;
+                return result;
+            }
+            private static bool Counter(Dictionary<string, object> value, string key, out long number)
+            {
+                number = 0;
+                object raw;
+                if (!value.TryGetValue(key, out raw) || !(raw is int || raw is long || raw is decimal || raw is double)) return false;
+                if (raw is int) { number = (int)raw; return number >= 0; }
+                if (raw is long) { number = (long)raw; return number >= 0 && number <= 9007199254740991L; }
+                return Int64.TryParse(Convert.ToString(raw, CultureInfo.InvariantCulture), NumberStyles.None, CultureInfo.InvariantCulture, out number) &&
+                    number >= 0 && number <= 9007199254740991L;
+            }
+            public static string Fingerprint(object raw, Counts parsed)
+            {
+                if (parsed == null) return null;
+                var data = (Dictionary<string, object>)raw;
+                long reported, reasoning;
+                if (!Counter(data, "total_tokens", out reported) || reported != parsed.Total ||
+                    !Counter(data, "reasoning_output_tokens", out reasoning) || reasoning > parsed.Output) return null;
+                return parsed.Key + "/" + (parsed.WriteKnown ? parsed.Written.ToString(CultureInfo.InvariantCulture) : "-") +
+                    "/" + reasoning.ToString(CultureInfo.InvariantCulture) + "/" + reported.ToString(CultureInfo.InvariantCulture) + "/";
+            }
+            public string Key { get { return Input + "/" + Cached + "/" + Output; } }
+        }
+        private sealed class Entry
+        {
+            public DateTimeOffset At;
+            public string Model, Key, RootTurn, Thread, LastKey;
+            public Counts Usage;
+            public bool HasBaseline;
+
+            public Entry WithDetailsFrom(Entry other)
+            {
+                if (Usage.Key != other.Usage.Key) return this;
+                var model = Model == "unknown" ? other.Model : Model;
+                var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
+                if (model == Model && usage == Usage) return this;
+                var copy = (Entry)MemberwiseClone();
+                copy.Model = model;
+                copy.Usage = usage;
+                return copy;
+            }
+        }
+        private sealed class Snapshot
+        {
+            public string Session, Thread, Parent, Key, EventKey, HistoryKey, Fingerprint;
+            public DateTimeOffset At;
+            public bool Startup, ConfirmedConsumption;
+        }
+        private sealed class Issue
+        {
+            public DateTime? Day;
+            public string Code, Key, Session, BaselineKey, RootTurn;
+            public DateTimeOffset At;
+            public long? Missing;
+            public bool Before, AffectsTotals = true, NeedsBaseline;
+            public int Line;
+        }
+        private sealed class Log
+        {
+            public long Offset, Length;
+            public bool AnchorHashed, Updating;
+            public byte[] Anchor;
+            public DateTime Written, Created;
+            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey;
+            public int HistoryStart;
+            public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail;
+            public DateTimeOffset? MetadataAt;
+            public Counts Previous;
+            public int Line;
+            public Issue Tail;
+            public List<WeeklyLogSample> WeeklySamples;
+            public readonly List<Entry> Entries = new List<Entry>();
+            public readonly List<Issue> Issues = new List<Issue>();
+            public readonly List<Snapshot> Snapshots = new List<Snapshot>();
+            public readonly List<TurnRecord> TurnRecords = new List<TurnRecord>();
+            public readonly List<Issue> TurnIssues = new List<Issue>();
+            public readonly HashSet<string> StartedTurns = new HashSet<string>();
+            public readonly HashSet<string> CompletedTurns = new HashSet<string>();
+            public readonly HashSet<string> AbortedTurns = new HashSet<string>();
+            public readonly Dictionary<string, TurnActivity> TurnActivities = new Dictionary<string, TurnActivity>();
+        }
+        private struct WeeklyLogSample { public long UtcTicks; public double Used; }
+        private sealed class TurnRecord { public string Root, Thread, Response, Key; }
+        private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
+        private sealed class Bucket
+        {
+            private readonly SortedDictionary<string, Counts> models = new SortedDictionary<string, Counts>(StringComparer.Ordinal);
+            private readonly SortedDictionary<string, Dictionary<string, object>> issues = new SortedDictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            private int events;
+            private bool partial;
+            public void Add(Entry entry)
+            {
+                Counts sum;
+                if (!models.TryGetValue(entry.Model, out sum)) { sum = new Counts(); models[entry.Model] = sum; }
+                checked { sum.Input += entry.Usage.Input; sum.Cached += entry.Usage.Cached; sum.Written += entry.Usage.Written; sum.Output += entry.Usage.Output; }
+                sum.WriteKnown &= entry.Usage.WriteKnown;
+                events++;
+            }
+            public void Add(Issue issue)
+            {
+                Dictionary<string, object> row;
+                if (!issues.TryGetValue(issue.Code, out row))
+                {
+                    row = new Dictionary<string, object> { { "code", issue.Code }, { "count", 0 }, { "missingTokens", 0L },
+                        { "affectsTotals", issue.AffectsTotals }, { "dateUnknown", false } };
+                    issues.Add(issue.Code, row);
+                }
+                row["count"] = (int)row["count"] + 1;
+                if (!issue.Missing.HasValue || issue.Before || !issue.Day.HasValue) row["missingTokens"] = null;
+                else if (row["missingTokens"] != null) row["missingTokens"] = checked((long)row["missingTokens"] + issue.Missing.Value);
+                row["dateUnknown"] = (bool)row["dateUnknown"] || !issue.Day.HasValue || issue.Before;
+                partial |= issue.AffectsTotals;
+            }
+            public Dictionary<string, object> Payload()
+            {
+                var rows = new List<Dictionary<string, object>>();
+                long grandTotal = 0;
+                foreach (var model in models)
+                {
+                    var count = model.Value;
+                    checked { grandTotal += count.Total; }
+                    if (grandTotal > 9007199254740991L) throw new InvalidDataException("Usage exceeds safe numeric range");
+                    rows.Add(new Dictionary<string, object> { { "model", model.Key }, { "inputTokens", count.Input },
+                        { "cachedInputTokens", count.Cached }, { "cacheWriteInputTokens", count.Written }, { "cacheWriteKnown", count.WriteKnown },
+                        { "outputTokens", count.Output }, { "totalTokens", count.Total } });
+                }
+                return new Dictionary<string, object> { { "models", rows }, { "eventCount", events }, { "partial", partial },
+                    { "issues", new List<Dictionary<string, object>>(issues.Values) } };
+            }
+        }
+        private static Bucket DayBucket(SortedDictionary<DateTime, Bucket> days, DateTime date)
+        {
+            Bucket bucket;
+            if (!days.TryGetValue(date, out bucket)) { bucket = new Bucket(); days[date] = bucket; }
+            return bucket;
+        }
+        private static readonly object Gate = new object();
+        private static string Root;
+        private static bool LocalOnly;
+        private static TimeZoneInfo LocalZone;
+        private static readonly Dictionary<string, string> WindowsTimeZones = new Dictionary<string, string>(StringComparer.Ordinal) {
+            { "UTC", "UTC" },
+            { "Asia/Shanghai", "China Standard Time" },
+            { "Asia/Tokyo", "Tokyo Standard Time" },
+            { "Asia/Singapore", "Singapore Standard Time" },
+            { "Asia/Kolkata", "India Standard Time" },
+            { "Europe/London", "GMT Standard Time" },
+            { "Europe/Paris", "Romance Standard Time" },
+            { "America/New_York", "Eastern Standard Time" },
+            { "America/Chicago", "Central Standard Time" },
+            { "America/Denver", "Mountain Standard Time" },
+            { "America/Phoenix", "US Mountain Standard Time" },
+            { "America/Los_Angeles", "Pacific Standard Time" },
+            { "Australia/Sydney", "AUS Eastern Standard Time" },
+            { "Pacific/Auckland", "New Zealand Standard Time" },
+        };
+        private static readonly Dictionary<string, Log> Logs = new Dictionary<string, Log>(StringComparer.OrdinalIgnoreCase);
+        [ThreadStatic] private static JavaScriptSerializer parser;
+        private static JavaScriptSerializer Parser { get { return parser ?? (parser = new JavaScriptSerializer { MaxJsonLength = 16777216 }); } }
+        private static readonly System.Threading.Tasks.ParallelOptions ScanOptions = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
+        private static long ScanVersion, MergedVersion = -1;
+        private static string MergedAccountKey;
+        private static Dictionary<string, Entry> Selected;
+        private static Dictionary<string, string> History;
+        private static HashSet<string> Inherited;
+        private static Dictionary<string, DateTimeOffset> Snapshots;
+        private static List<Issue> Issues;
+        private static Entry[] Timeline;
+        private static int BucketStart, BucketEnd;
+        private static Dictionary<string, object> BucketRows;
+
+        public static void Prewarm(string root)
+        {
+            var thread = Thread.CurrentThread;
+            var priority = thread.Priority;
+            try
+            {
+                thread.Priority = ThreadPriority.BelowNormal;
+                if (Directory.Exists(root)) ReadSyncBuckets(root, DateTimeOffset.UtcNow);
+            }
+            finally { thread.Priority = priority; }
+        }
+
+        private static string OriginalEventKey(Dictionary<string, string> history, string key)
+        {
+            string parent;
+            if (!history.TryGetValue(key, out parent)) return key;
+            var visited = new HashSet<string> { key };
+            var original = key;
+            while (history.TryGetValue(original, out parent))
+            {
+                if (!visited.Add(parent)) return key;
+                original = parent;
+            }
+            return original;
+        }
+        private static DateTime Date(string value)
+        {
+            DateTime result;
+            if (value == null || !Regex.IsMatch(value, @"\A\d{4}-\d{2}-\d{2}\z") ||
+                !DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out result))
+                throw new ArgumentException("Invalid usage date");
+            return result;
+        }
+        public static Dictionary<string, object> Read(string root, string start, string end)
+        {
+            return Read(root, start, end, DateTimeOffset.UtcNow);
+        }
+        public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
+            string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null,
+            bool syncBuckets = false, string accountKey = null)
+        {
+            TimeZoneInfo.ClearCachedData();
+            var zone = syncBuckets && LocalZone != null ? LocalZone : TimeZoneInfo.Local;
+            if (timeZone != null)
+            {
+                string windowsId;
+                if (!WindowsTimeZones.TryGetValue(timeZone, out windowsId)) throw new ArgumentException("Unknown statistics time zone");
+                zone = TimeZoneInfo.FindSystemTimeZoneById(windowsId);
+            }
+            var requestedIds = turnIds ?? conversationTurnIds;
+            if ((turnIds != null && conversationTurnIds != null) || (requestedIds != null &&
+                (requestedIds.Length == 0 || requestedIds.Length > 50 || requestedIds.Any(id => !ValidTurnId(id)) || requestedIds.Distinct().Count() != requestedIds.Length)))
+                throw new ArgumentException("Invalid turn identifiers");
+            var first = Date(start);
+            var today = TimeZoneInfo.ConvertTime(now, zone).Date;
+            var last = end == null && requestedIds != null ? today : Date(end);
+            if (last < first || last > today || first.Year < 2022) throw new ArgumentException("Invalid usage range");
+            var hasInterval = intervalStart != null || intervalEnd != null;
+            var selectedStart = default(DateTimeOffset);
+            var selectedEnd = default(DateTimeOffset);
+            var intervalFirst = default(DateTime);
+            var intervalLast = default(DateTime);
+            if (hasInterval)
+            {
+                var formats = new[] { "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:sszzz" };
+                if (!DateTimeOffset.TryParseExact(intervalStart, formats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out selectedStart) ||
+                    !DateTimeOffset.TryParseExact(intervalEnd, formats, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out selectedEnd) ||
+                    selectedStart >= selectedEnd || selectedEnd > now)
+                    throw new ArgumentException("Invalid usage interval");
+                intervalFirst = TimeZoneInfo.ConvertTime(selectedStart, zone).Date;
+                intervalLast = TimeZoneInfo.ConvertTime(selectedEnd, zone).Date;
+                if (intervalFirst.Year < 2022) throw new ArgumentException("Invalid usage interval");
+            }
+            lock (Gate)
+            {
+                root = Path.GetFullPath(root);
+                if (!localOnly && !Directory.Exists(root)) throw new DirectoryNotFoundException();
+                var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
+                if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
+                LocalZone = zone;
+                var files = new List<FileInfo>();
+                var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
+                var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
+                if (reload)
+                    System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
+                else ListFiles(root, files, readErrors);
+                var changed = 0;
+                var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                files.RemoveAll(file => !present.Add(file.FullName));
+                foreach (var file in files)
+                {
+                    if (Logs.ContainsKey(file.FullName)) continue;
+                    var id = PathId(file.FullName);
+                    Log log;
+                    if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
+                    else { log = new Log { FileId = id }; changed = 1; }
+                    log.FileKey = file.FullName;
+                    Logs.Add(file.FullName, log);
+                }
+                if (indexed != null && indexed.Count != 0) changed = 1;
+                foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
+                { Logs.Remove(removed); changed = 1; }
+                System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
+                    var log = Logs[file.FullName];
+                    try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
+                    catch (IOException) { readErrors.Add(file.FullName); }
+                    catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
+                });
+                foreach (var path in readErrors)
+                {
+                    Log failed;
+                    if (Logs.TryGetValue(path, out failed) && failed.Updating)
+                    { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
+                }
+                if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+                if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
+                    Merge(present, syncBuckets ? now.AddMinutes(-5) : now, accountKey);
+                var selected = Selected;
+                var history = History;
+                var inherited = Inherited;
+                var snapshots = Snapshots;
+                var queryIssues = new List<Issue>(Issues);
+                foreach (var path in readErrors.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+                    queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = path });
+                var firstObserved = Int64.MaxValue;
+                var lastObserved = Int64.MinValue;
+                double? lastObservedUsed = null;
+                var startTicks = selectedStart.UtcTicks;
+                var endTicks = selectedEnd.UtcTicks;
+                if (hasInterval) foreach (var log in Logs.Values)
+                {
+                    if ((accountKey == null || log.AccountKey == accountKey) && log.WeeklySamples != null)
+                    {
+                        foreach (var sample in log.WeeklySamples)
+                        {
+                            if (sample.UtcTicks < startTicks || sample.UtcTicks > endTicks) continue;
+                            firstObserved = Math.Min(firstObserved, sample.UtcTicks);
+                            if (sample.UtcTicks > lastObserved)
+                            {
+                                lastObserved = sample.UtcTicks;
+                                lastObservedUsed = sample.Used;
+                            }
+                            else if (sample.UtcTicks == lastObserved && lastObservedUsed != sample.Used) lastObservedUsed = null;
+                        }
+                    }
+                }
+                if (turnIds != null) return TurnPayload(turnIds, selected, present, queryIssues, history, inherited, snapshots);
+                if (conversationTurnIds != null) return ConversationPayload(conversationTurnIds, selected, present, queryIssues, history, inherited, snapshots);
+                var overall = new Bucket();
+                var intervalBucket = hasInterval ? new Bucket() : null;
+                var intervalDays = hasInterval ? new SortedDictionary<DateTime, Bucket>() : null;
+                var days = new SortedDictionary<DateTime, Bucket>();
+                var earliestDay = first.AddDays(-1).Ticks;
+                var latestDay = last.AddDays(2).Ticks;
+                var left = hasInterval ? Math.Min(earliestDay, selectedStart.UtcTicks) : earliestDay;
+                var right = hasInterval ? Math.Max(latestDay, selectedEnd.UtcTicks + 1) : latestDay;
+                if (!syncBuckets) for (int i = LowerBound(left), endIndex = LowerBound(right); i < endIndex; i++)
+                {
+                    var entry = Timeline[i];
+                    var inInterval = hasInterval && entry.At > selectedStart && entry.At <= selectedEnd;
+                    var entryDay = TimeZoneInfo.ConvertTime(entry.At, zone).Date;
+                    if (inInterval) { intervalBucket.Add(entry); DayBucket(intervalDays, entryDay).Add(entry); }
+                    if (!entry.Usage.WriteKnown && (inInterval || (entryDay >= first && entryDay <= last)))
+                        queryIssues.Add(new Issue { Code = "CACHE_WRITE_UNRECORDED", Key = entry.Key,
+                        Day = entryDay, At = entry.At, Missing = 0, AffectsTotals = false });
+                    if (entryDay < first || entryDay > last) continue;
+                    overall.Add(entry);
+                    DayBucket(days, entryDay).Add(entry);
+                }
+                var issueKeys = new HashSet<string>();
+                var syncPartial = syncBuckets ? new SortedSet<DateTime>() : null;
+                foreach (var issue in queryIssues)
+                {
+                    var issueDay = issue.At != default(DateTimeOffset) ? TimeZoneInfo.ConvertTime(issue.At, zone).Date : issue.Day;
+                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last)) &&
+                        !(hasInterval && (issue.Before ? issue.At >= selectedStart : issue.At > selectedStart && issue.At <= selectedEnd))) continue;
+                    var key = OriginalEventKey(history, issue.Key);
+                    if (inherited.Contains(issue.Key) || inherited.Contains(key)) continue;
+                    Entry entry;
+                    DateTimeOffset predecessor;
+                    if (issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
+                        snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At) continue;
+                    if (issue.NeedsBaseline && selected.TryGetValue(key, out entry) && entry.HasBaseline) continue;
+                    if (issue.Code == "SOURCE_UNCONFIRMED" && selected.ContainsKey(key)) continue;
+                    if (!issueKeys.Add(issue.Code + "/" + key)) continue;
+                    if (syncBuckets)
+                    {
+                        if (issue.AffectsTotals)
+                        {
+                            var earliest = now.UtcDateTime.AddMinutes(-5).AddDays(-90).Date;
+                            var latest = now.UtcDateTime.Date;
+                            var lower = !issueDay.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date;
+                            var upper = issueDay.HasValue && issue.At.UtcDateTime.Date < latest ? issue.At.UtcDateTime.Date : latest;
+                            for (var day = lower < earliest ? earliest : lower; day <= upper; day = day.AddDays(1)) syncPartial.Add(day);
+                        }
+                        continue;
+                    }
+                    if (hasInterval && (!issueDay.HasValue || (issue.Before ? issue.At >= selectedStart :
+                        issue.At > selectedStart && issue.At <= selectedEnd)))
+                    {
+                        intervalBucket.Add(issue);
+                        var affectedFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : intervalFirst;
+                        var affectedLast = issueDay.HasValue && issueDay.Value < intervalLast ? issueDay.Value : intervalLast;
+                        for (var day = affectedFirst; day <= affectedLast; day = day.AddDays(1)) DayBucket(intervalDays, day).Add(issue);
+                    }
+                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last))) continue;
+                    overall.Add(issue);
+                    var issueFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : first;
+                    var issueLast = issueDay.HasValue ? (issueDay.Value < last ? issueDay.Value : last) : last;
+                    // Unknown dates affect every possibly covered day; issue-only days are never represented as confirmed zeroes.
+                    for (var day = issueFirst; day <= issueLast; day = day.AddDays(1)) DayBucket(days, day).Add(issue);
+                }
+                if (syncBuckets)
+                {
+                    PrepareBuckets(now.AddMinutes(-5));
+                    var result = new Dictionary<string, object>(BucketRows);
+                    result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
+                    return result;
+                }
+                var daily = new List<Dictionary<string, object>>();
+                foreach (var day in days)
+                {
+                    var bucket = day.Value.Payload();
+                    bucket["date"] = day.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    daily.Add(bucket);
+                }
+                var payload = overall.Payload();
+                payload["start"] = start;
+                payload["end"] = end;
+                payload["daily"] = daily;
+                payload["hasLogs"] = present.Count > 0;
+                payload["scannedAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+                if (hasInterval)
+                {
+                    var local = intervalBucket.Payload();
+                    local["start"] = intervalFirst.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    local["end"] = intervalLast.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    var intervalDaily = new List<Dictionary<string, object>>();
+                    foreach (var day in intervalDays)
+                    {
+                        var bucket = day.Value.Payload();
+                        bucket["date"] = day.Key.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                        intervalDaily.Add(bucket);
+                    }
+                    local["daily"] = intervalDaily;
+                    local["hasLogs"] = present.Count > 0;
+                    var interval = new Dictionary<string, object> { { "start", intervalStart }, { "end", intervalEnd }, { "local", local } };
+                    if (lastObserved != Int64.MinValue)
+                    {
+                        interval["logQuota"] = new Dictionary<string, object> {
+                            { "firstAt", new DateTimeOffset(firstObserved, TimeSpan.Zero).ToString("o", CultureInfo.InvariantCulture) },
+                            { "lastAt", new DateTimeOffset(lastObserved, TimeSpan.Zero).ToString("o", CultureInfo.InvariantCulture) },
+                            { "latestUsedPercent", lastObservedUsed }
+                        };
+                    }
+                    payload["interval"] = interval;
+                }
+                return payload;
+            }
+        }
+        private static string[] ScanDirectories = new string[0];
+        private static void ListFiles(string root, List<FileInfo> files, System.Collections.Concurrent.ConcurrentBag<string> errors)
+        {
+            var contents = new Dictionary<string, FileSystemInfo[]>(StringComparer.OrdinalIgnoreCase);
+            var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+            var first = new[] { Path.Combine(root, "sessions"), Path.Combine(root, "archived_sessions") };
+            var pending = ScanDirectories.Length == 0 ? first : ScanDirectories;
+            var visited = new List<string>();
+            var level = new[] { new List<string> { first[0] }, new List<string> { first[1] } };
+            var archived = new List<FileInfo>();
+            // Both trees are enumerated afresh. Last scan's directory names let independent directories start together.
+            while (level[0].Count + level[1].Count != 0)
+            {
+                var found = new FileSystemInfo[pending.Length][];
+                System.Threading.Tasks.Parallel.For(0, pending.Length, ScanOptions, i => {
+                    try { found[i] = new DirectoryInfo(pending[i]).GetFileSystemInfos(); }
+                    catch (DirectoryNotFoundException) { }
+                    catch (IOException) { failures[pending[i]] = true; }
+                    catch (UnauthorizedAccessException) { failures[pending[i]] = true; }
+                });
+                for (int i = 0; i < pending.Length; i++) contents[pending[i]] = found[i];
+                var missing = new List<string>();
+                for (int tree = 0; tree < level.Length; tree++)
+                {
+                    var next = new List<string>();
+                    foreach (var path in level[tree])
+                    {
+                        visited.Add(path);
+                        var children = contents[path];
+                        if (children == null) { if (failures.ContainsKey(path)) errors.Add(path); continue; }
+                        foreach (var child in children)
+                        {
+                            if (child is DirectoryInfo)
+                            {
+                                next.Add(child.FullName);
+                                if (!contents.ContainsKey(child.FullName)) missing.Add(child.FullName);
+                            }
+                            else if (child.Extension.Equals(".jsonl", StringComparison.OrdinalIgnoreCase))
+                                (tree == 0 ? files : archived).Add((FileInfo)child);
+                        }
+                    }
+                    level[tree] = next;
+                }
+                pending = missing.ToArray();
+            }
+            ScanDirectories = visited.ToArray();
+            files.AddRange(archived);
+        }
+        private static void Merge(HashSet<string> present, DateTimeOffset now, string accountKey)
+        {
+            var queryIssues = new List<Issue>();
+            var selected = new Dictionary<string, Entry>();
+            var entries = new List<Entry>();
+            var snapshots = new Dictionary<string, DateTimeOffset>();
+            var allSnapshots = new List<Snapshot>();
+            foreach (var file in present)
+            {
+                Log log;
+                if (!Logs.TryGetValue(file, out log)) continue;
+                allSnapshots.AddRange(log.Snapshots);
+                if (accountKey != null && log.AccountKey != accountKey)
+                {
+                    if (log.AccountKey == null)
+                        foreach (var entry in log.Entries)
+                            queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
+                    continue;
+                }
+                queryIssues.AddRange(log.Issues);
+                if (log.Tail != null) queryIssues.Add(log.Tail);
+                entries.AddRange(log.Entries);
+            }
+            var history = new Dictionary<string, string>();
+            var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
+                .GroupBy(issue => issue.Session).ToDictionary(group => group.Key, group => new HashSet<string>(group.Select(issue => issue.BaselineKey)));
+            foreach (var snapshot in allSnapshots)
+            {
+                if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
+                HashSet<string> keys;
+                if (snapshot.Session == null || !baselines.TryGetValue(snapshot.Session, out keys) || !keys.Contains(snapshot.Key)) continue;
+                var key = snapshot.Session + "/" + snapshot.Key;
+                DateTimeOffset earliest;
+                if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
+            }
+            var starts = allSnapshots.Where(snapshot => snapshot.Startup && snapshot.HistoryKey == null && snapshot.Fingerprint != null)
+                .ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
+            var inherited = new HashSet<string>();
+            if (starts.Count != 0) foreach (var prior in allSnapshots)
+            {
+                if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
+                foreach (var startup in starts[prior.Fingerprint])
+                    if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
+                        inherited.Add(startup.EventKey);
+            }
+            foreach (var entry in entries)
+            {
+                var key = OriginalEventKey(history, entry.Key);
+                if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
+                Entry existing;
+                if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
+                else selected[key] = !existing.HasBaseline && entry.HasBaseline
+                    ? entry.WithDetailsFrom(existing) : existing.WithDetailsFrom(entry);
+            }
+            Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
+            Timeline = selected.Values.ToArray();
+            Array.Sort(Timeline, (left, right) => left.At.UtcTicks.CompareTo(right.At.UtcTicks));
+            BucketRows = null;
+            // A narrow local query may fit even when the shared 90-day totals overflow.
+            // A sync read repeats the checked aggregation and surfaces that error to its caller.
+            try { PrepareBuckets(now); }
+            catch (OverflowException) { BucketRows = null; }
+            MergedVersion = ScanVersion;
+            MergedAccountKey = accountKey;
+        }
+        public static bool IsRecentlyActive(string root, DateTimeOffset now, string accountKey)
+        {
+            if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
+            var cutoffUtc = now.ToUniversalTime().AddMinutes(-3);
+            var upperUtc = now.ToUniversalTime().AddMinutes(5);
+            lock (Gate)
+            {
+                if (accountKey != null)
+                    return String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) && Logs.Values.Any(log =>
+                        log.AccountKey == accountKey && log.Entries.Count != 0 &&
+                        log.Entries[log.Entries.Count - 1].At >= cutoffUtc && log.Entries[log.Entries.Count - 1].At <= upperUtc);
+            }
+            return false;
+        }
+
+        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now, string accountKey = null)
+        {
+            var through = now.ToUniversalTime().AddMinutes(5);
+            lock (Gate)
+            {
+                if (!Directory.Exists(root)) return new Dictionary<string, object> {
+                    { "models", new List<string>() }, { "buckets", new List<long[]>() }, { "partialDays", new string[0] } };
+                var zone = LocalZone ?? TimeZoneInfo.Local;
+                return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                    TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: accountKey == null && String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly,
+                    syncBuckets: true, accountKey: accountKey);
+            }
+        }
+
+        private static int LowerBound(long utcTicks)
+        {
+            int low = 0, high = Timeline.Length;
+            while (low < high)
+            {
+                int mid = low + (high-low)/2;
+                if (Timeline[mid].At.UtcTicks < utcTicks) low = mid+1; else high = mid;
+            }
+            return low;
+        }
+        private static void PrepareBuckets(DateTimeOffset now)
+        {
+            int first = LowerBound(now.AddDays(-90).UtcTicks), end = LowerBound(now.AddMinutes(5).UtcTicks + 1);
+            if (BucketRows != null && first == BucketStart && end == BucketEnd) return;
+            var grouped = new SortedDictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
+            var byModel = new Dictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
+            for (int i = first; i < end; i++)
+            {
+                var entry = Timeline[i];
+                var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
+                Dictionary<long, long[]> buckets;
+                if (!byModel.TryGetValue(entry.Model, out buckets))
+                {
+                    // Different private model paths all contribute to the same anonymous model.
+                    var model = Regex.IsMatch(entry.Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? entry.Model : "unknown";
+                    if (!grouped.TryGetValue(model, out buckets)) grouped.Add(model, buckets = new Dictionary<long, long[]>());
+                    byModel.Add(entry.Model, buckets);
+                }
+                long[] row;
+                if (!buckets.TryGetValue(at, out row)) buckets.Add(at, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 });
+                checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
+                    row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
+            }
+            var models = new List<string>();
+            var rows = new List<long[]>();
+            foreach (var model in grouped)
+            {
+                foreach (var row in model.Value.Values) { row[1] = models.Count; rows.Add(row); }
+                models.Add(model.Key);
+            }
+            rows.Sort((left, right) => left[0] == right[0] ? left[1].CompareTo(right[1]) : left[0].CompareTo(right[0]));
+            BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
+            BucketStart = first; BucketEnd = end;
+        }
+
+        private static bool ValidTurnId(string id)
+        {
+            return !String.IsNullOrEmpty(id) && Regex.IsMatch(id, @"\A[A-Za-z0-9-]{1,80}\z");
+        }
+        private static void SetTurnActivity(Log log, string root, string operation, string timestamp, bool active)
+        {
+            var at = default(DateTimeOffset);
+            var timed = Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase) &&
+                DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at);
+            log.TurnActivities[root + "/" + operation] = new TurnActivity { Root = root, Active = active,
+                At = timed ? (DateTimeOffset?)at : null };
+        }
+        private static Dictionary<string, object> ConversationPayload(string[] anchors, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited, Dictionary<string, DateTimeOffset> snapshots)
+        {
+            var result = new Dictionary<string, object> { { "conversation", null } };
+            var owners = new Dictionary<string, string>();
+            var ambiguous = new HashSet<string>();
+            var logs = present.Select(file => Logs[file]).ToArray();
+            foreach (var log in logs)
+            {
+                if (log.Subagent || log.Thread == null) continue;
+                foreach (var turn in log.StartedTurns)
+                {
+                    string existing;
+                    if (!owners.TryGetValue(turn, out existing)) owners.Add(turn, log.Thread);
+                    else if (existing != log.Thread) ambiguous.Add(turn);
+                }
+            }
+            string owner;
+            if (!owners.TryGetValue(anchors[0], out owner) || anchors.Any(anchor => ambiguous.Contains(anchor) ||
+                !owners.ContainsKey(anchor) || owners[anchor] != owner) || logs.Any(log => log.Thread == owner && log.Subagent)) return result;
+            var roots = owners.Where(pair => pair.Value == owner && !ambiguous.Contains(pair.Key)).Select(pair => pair.Key).ToArray();
+            var wanted = new HashSet<string>(roots);
+            // Child work must share an owned root and an explicit, unambiguous parent chain.
+            var children = logs.Where(log => log.Thread != null).GroupBy(log => log.Thread)
+                .Where(group => group.First().Parent != null && group.All(log => log.Subagent && log.Parent == group.First().Parent))
+                .ToLookup(group => group.First().Parent, group => group.Key);
+            var related = new HashSet<string> { owner };
+            var pending = new Queue<string>(); pending.Enqueue(owner);
+            while (pending.Count > 0)
+                foreach (var child in children[pending.Dequeue()]) if (related.Add(child)) pending.Enqueue(child);
+            var files = new HashSet<string>(logs.Where(log => related.Contains(log.Thread) &&
+                (log.Thread != owner || !log.Subagent)).Select(log => log.FileKey), StringComparer.OrdinalIgnoreCase);
+            var incomplete = ambiguous.Overlaps(logs.Where(log => log.Thread == owner && !log.Subagent).SelectMany(log => log.StartedTurns));
+            var tracked = new Dictionary<string, Entry>();
+            foreach (var pair in selected)
+            {
+                var entry = pair.Value;
+                if (entry.RootTurn == null || !wanted.Contains(entry.RootTurn)) continue;
+                if (related.Contains(entry.Thread)) tracked.Add(pair.Key, entry);
+                else incomplete = true;
+            }
+            if (tracked.Count == 0) return result;
+            var total = TurnPayload(roots, tracked, files, issues, history, inherited, snapshots, true, incomplete);
+            result["conversation"] = total;
+            return result;
+        }
+        private static Dictionary<string, object> TurnPayload(string[] ids, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited, Dictionary<string, DateTimeOffset> snapshots, bool summarize = false, bool incomplete = false)
+        {
+            var wanted = new HashSet<string>(ids);
+            var summary = summarize ? new Bucket() : null;
+            var counted = summarize ? new HashSet<string>() : null;
+            var buckets = summarize ? null : ids.ToDictionary(id => id, id => new Bucket());
+            var started = new HashSet<string>();
+            var completed = new HashSet<string>();
+            var aborted = new HashSet<string>();
+            var partial = new HashSet<string>();
+            var active = new HashSet<string>();
+            var activeOperations = new Dictionary<string, TurnActivity>();
+            var endedOperations = new Dictionary<string, DateTimeOffset>();
+            var records = new Dictionary<string, int>();
+            var responses = new Dictionary<string, string>();
+            foreach (var file in present)
+            {
+                Log log;
+                if (!Logs.TryGetValue(file, out log)) continue;
+                started.UnionWith(log.StartedTurns.Where(wanted.Contains));
+                completed.UnionWith(log.CompletedTurns.Where(wanted.Contains));
+                aborted.UnionWith(log.AbortedTurns.Where(wanted.Contains));
+                foreach (var pair in log.TurnActivities)
+                {
+                    var activity = pair.Value;
+                    if (!wanted.Contains(activity.Root)) continue;
+                    var key = (log.Thread ?? log.FileKey) + "/" + pair.Key;
+                    if (activity.Active)
+                    {
+                        TurnActivity existing;
+                        if (!activeOperations.TryGetValue(key, out existing) ||
+                            (existing.At.HasValue && (!activity.At.HasValue || activity.At.Value > existing.At.Value)))
+                            activeOperations[key] = activity;
+                    }
+                    else if (activity.At.HasValue)
+                    {
+                        DateTimeOffset endedAt;
+                        if (!endedOperations.TryGetValue(key, out endedAt) || activity.At.Value > endedAt)
+                            endedOperations[key] = activity.At.Value;
+                    }
+                }
+                foreach (var record in log.TurnRecords)
+                {
+                    if (!wanted.Contains(record.Root)) continue;
+                    var key = record.Root + "/" + record.Thread + "/" + record.Key;
+                    string existing;
+                    if (responses.TryGetValue(record.Response, out existing))
+                    {
+                        if (existing != key) { partial.Add(record.Root); partial.Add(existing.Split('/')[0]); }
+                        continue;
+                    }
+                    responses.Add(record.Response, key);
+                    int count; records.TryGetValue(key, out count); records[key] = count + 1;
+                }
+            }
+            // A conflicting active copy is resolved only by a strictly later, timestamped end.
+            foreach (var pair in activeOperations)
+            {
+                DateTimeOffset endedAt;
+                if (!pair.Value.At.HasValue || !endedOperations.TryGetValue(pair.Key, out endedAt) || pair.Value.At.Value >= endedAt)
+                    active.Add(pair.Value.Root);
+            }
+            var issueKeys = new HashSet<string>();
+            foreach (var issue in issues.Concat(present.SelectMany(file => Logs[file].TurnIssues)))
+            {
+                var issueKey = OriginalEventKey(history, issue.Key);
+                if (inherited.Contains(issue.Key) || inherited.Contains(issueKey)) continue;
+                Entry resolved; DateTimeOffset predecessor;
+                if (issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
+                    snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At) continue;
+                if (issue.NeedsBaseline && selected.TryGetValue(issueKey, out resolved) && resolved.HasBaseline) continue;
+                if (issue.Code == "SOURCE_UNCONFIRMED" && selected.ContainsKey(issueKey)) continue;
+                if (!issueKeys.Add(issue.Code + "/" + issueKey)) continue;
+                if (issue.Code == "FILE_UNREADABLE") { partial.UnionWith(ids); continue; }
+                if (issue.RootTurn != null && wanted.Contains(issue.RootTurn) && issue.AffectsTotals)
+                { (summary ?? buckets[issue.RootTurn]).Add(issue); partial.Add(issue.RootTurn); }
+            }
+            foreach (var entry in selected.Values)
+            {
+                if (entry.RootTurn == null || !wanted.Contains(entry.RootTurn)) continue;
+                (summary ?? buckets[entry.RootTurn]).Add(entry);
+                if (counted != null) counted.Add(entry.RootTurn);
+                var key = entry.RootTurn + "/" + entry.Thread + "/" + entry.LastKey;
+                int count;
+                if (entry.LastKey == null || entry.Usage.Key != entry.LastKey || entry.Thread == null || !records.TryGetValue(key, out count) || count == 0)
+                    partial.Add(entry.RootTurn);
+                else records[key] = count - 1;
+            }
+            foreach (var pair in records) if (pair.Value > 0) partial.Add(pair.Key.Split('/')[0]);
+            if (summary != null)
+            {
+                var total = summary.Payload();
+                total["partial"] = incomplete || (bool)total["partial"] || partial.Count > 0 || aborted.Count > 0 ||
+                    active.Count > 0 || counted.Count != wanted.Count || !wanted.IsSubsetOf(completed);
+                return total;
+            }
+            var turns = new List<Dictionary<string, object>>();
+            foreach (var id in ids)
+            {
+                var row = buckets[id].Payload();
+                row["turnId"] = id;
+                row["partial"] = (bool)row["partial"] || partial.Contains(id) || aborted.Contains(id);
+                var running = active.Contains(id) || (started.Contains(id) && !completed.Contains(id) && !aborted.Contains(id));
+                row["status"] = running ? "running" : (int)row["eventCount"] == 0 ? "unavailable" :
+                    completed.Contains(id) || aborted.Contains(id) ? "complete" : "running";
+                if ((started.Contains(id) && !completed.Contains(id)) || active.Contains(id)) row["partial"] = true;
+                turns.Add(row);
+            }
+            return new Dictionary<string, object> { { "turns", turns } };
+        }
+    }
+}

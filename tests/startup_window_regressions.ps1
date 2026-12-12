@@ -3,19 +3,8 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $testRoot = Join-Path $root ('.runtime-test\startup-window-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $testRoot | Out-Null
-$source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $root 'native-patch\CodexNativeQuotaPatch.cs')
-function SourceBlock($Start, $End) {
-    $from = $source.IndexOf($Start)
-    if ($from -lt 0) { throw "Missing production boundary: $Start" }
-    $to = $source.IndexOf($End, $from)
-    if ($to -le $from) { throw "Missing production boundary: $End" }
-    $source.Substring($from, $to - $from)
-}
-$waiter = (SourceBlock '    private static void WaitForCodexWindow()' '    private static bool InspectCodexStartup()').Replace('"ChatGPT"', '"QuotaWindowProbe"')
-$nativeStart = $source.LastIndexOf('    [StructLayout(LayoutKind.Sequential)]', $source.IndexOf('    private struct NativeMessage'))
-$nativeEnd = $source.LastIndexOf('    [DllImport("user32.dll")]', $source.IndexOf('    private static extern bool IsIconic('))
-if ($nativeStart -lt 0 -or $nativeEnd -le $nativeStart) { throw 'Missing production user32 boundaries.' }
-$native = $source.Substring($nativeStart, $nativeEnd - $nativeStart)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$waiter = (Get-HelperModuleBody StartupWindow).Replace('"ChatGPT"', '"QuotaWindowProbe"')
 if ($waiter -notmatch '(?s)finally\s*\{\s*if \(shownHook != IntPtr.Zero\) UnhookWinEvent\(shownHook\);\s*if \(foregroundHook != IntPtr.Zero\) UnhookWinEvent\(foregroundHook\);\s*callbackHandle.Free\(\);') {
     throw 'Both hooks and the callback handle must be released in finally.'
 }
@@ -26,6 +15,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 internal static class StartupWindowHarness
 {
     private static string Root, Mode;
@@ -77,7 +67,6 @@ internal static class StartupWindowHarness
         return Mode == "initial" || (Mode != "quit" && Calls == 2);
     }
 __WAITER__
-__NATIVE__
 }
 '@
 $probe = @'
@@ -128,7 +117,7 @@ internal sealed class QuotaWindowProbe : Form
 $encoding = New-Object Text.UTF8Encoding($false)
 $harnessFile = Join-Path $testRoot 'StartupWindowHarness.cs'
 $probeFile = Join-Path $testRoot 'QuotaWindowProbe.cs'
-[IO.File]::WriteAllText($harnessFile, $harness.Replace('__WAITER__', $waiter).Replace('__NATIVE__', $native), $encoding)
+[IO.File]::WriteAllText($harnessFile, $harness.Replace('__WAITER__', $waiter), $encoding)
 [IO.File]::WriteAllText($probeFile, $probe, $encoding)
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $harnessExe = Join-Path $testRoot 'StartupWindowHarness.exe'

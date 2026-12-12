@@ -1,15 +1,11 @@
 # Run under Windows PowerShell 5.1: production .NET Framework methods, synthetic settings only.
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static IWebProxy QuotaProxy()')
-$end = $source.IndexOf('    private static bool NumberValue(', $start)
-$methods = $source.Substring($start, $end - $start).
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$methods = (Get-HelperModuleSection Network 'Proxy selection','Network settings','Settings changes and diagnosis').
     Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestRoot').
     Replace('Environment.GetEnvironmentVariable(variable, target)', 'TestEnvironment(variable, target)').
     Replace('WebRequest.DefaultWebProxy', 'TestSystemProxy')
-$start = $source.IndexOf('    private static Dictionary<string, object> HttpErrorPayload(')
-$end = $source.IndexOf('    private static Dictionary<string, object> SanitizeDiagnosis(', $start)
-$errors = $source.Substring($start, $end - $start)
+$errors = Get-HelperModuleSection Network 'HTTP errors'
 $harness = @'
 using System;
 using System.Collections.Generic;

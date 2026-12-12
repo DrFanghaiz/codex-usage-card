@@ -8,7 +8,10 @@ const helper = await readFile(resolve(root, "native-patch/CodexNativeQuotaPatch.
 const installer = await readFile(resolve(root, "install.ps1"), "utf8");
 const readme = await readFile(resolve(root, "README.md"), "utf8");
 
-const product = helper.match(/\bconst string ProductVersion = "(\d+\.\d+\.\d+)";/)?.[1];
+const core = await readFile(resolve(root, "native-patch/helper/CodexNativeQuotaPatch.Core.cs"), "utf8");
+const productVersion = /\bconst string ProductVersion = "(\d+\.\d+\.\d+)";/;
+const product = helper.match(productVersion)?.[1];
+const coreProduct = core.match(productVersion)?.[1];
 const releaseTag = installer.match(/\$releaseTag = 'v(\d+\.\d+\.\d+(?:-dev)?)'/)?.[1];
 const expectedSha = installer.match(/\$expectedSha256 = '([0-9A-F]{64})'/)?.[1];
 const readmeInstall = readme.match(
@@ -17,6 +20,7 @@ const readmeInstall = readme.match(
 const readmeBanner = readme.match(/以下安装命令对应 v(\d+\.\d+\.\d+)/)?.[1];
 
 const failures = [];
+if (!coreProduct || coreProduct !== product) failures.push("Core ProductVersion must match the generated Helper source");
 if (!product) failures.push("Missing ProductVersion in native-patch/CodexNativeQuotaPatch.cs");
 if (!releaseTag) failures.push("Missing $releaseTag in install.ps1");
 if (!expectedSha) failures.push("Missing $expectedSha256 in install.ps1");

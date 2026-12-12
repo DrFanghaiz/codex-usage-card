@@ -1,9 +1,7 @@
 param([string]$TestRoot = '', [switch]$VerifyAfterRestart)
 $ErrorActionPreference = 'Stop'
-$source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\native-patch\CodexNativeQuotaPatch.cs')
-$start = $source.IndexOf('    private static class ReferencePlans')
-$end = $source.IndexOf('    private static class RecentUsage', $start)
-$implementation = $source.Substring($start, $end - $start)
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$implementation = Get-HelperModuleSection RecentUsage 'Reference plans'
 $harness = @'
 using System;
 using System.IO;

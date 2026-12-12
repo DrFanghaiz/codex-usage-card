@@ -2,13 +2,15 @@
   "name": "codex-usage-card-ui",
   "private": true,
   "scripts": {
+    "build:helper-source": "node scripts/assemble_helper.mjs",
+    "build:helper-source:check": "node scripts/assemble_helper.mjs --check",
     "build": "node scripts/build_ui.mjs",
     "build:check": "node scripts/build_ui.mjs --check",
     "test:mirrors": "node tests/mirror_sync_check.mjs",
     "test:release-pins": "node tests/release_pin_check.mjs",
     "test:sync-relay": "node --test tests/sync_relay.test.mjs",
     "test:runtime": "node --test tests/native_patch_runtime.cjs",
-    "test:ci": "npm run build:check && npm run test:mirrors && npm run test:release-pins && npm run test:sync-relay"
+    "test:ci": "npm run build:helper-source:check && npm run build:check && npm run test:mirrors && npm run test:release-pins && npm run test:sync-relay"
   },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.3",

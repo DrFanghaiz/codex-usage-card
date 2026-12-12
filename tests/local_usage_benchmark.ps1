@@ -2,13 +2,10 @@
 param([string]$LogRoot = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }))
 
 $ErrorActionPreference = 'Stop'
-$source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../native-patch/CodexNativeQuotaPatch.cs'))
-$first = $source.IndexOf('    private static class LocalUsage')
-$last = $source.IndexOf('    private static async Task MainAsync()', $first)
-$strings = $source.IndexOf('    private static string StringValue(')
-$endStrings = $source.IndexOf('    private static CdpTarget TargetFromEvent(', $strings)
-$code = $source.Substring(0, $source.IndexOf('[assembly:')) + 'public static class Bench { private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };' +
-    $source.Substring($first, $last-$first) + $source.Substring($strings,$endStrings-$strings) + @"
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$code = (Get-HelperUsings) + 'public static class Bench { private static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = Int32.MaxValue };' +
+    (Get-HelperModuleBody LocalUsage,LocalUsageIndex,LocalUsageScanner) +
+    (Get-HelperModuleSection JsonHelpers 'Value readers') + @"
     public static void Main(string[] args) {
         var root = args[0];
         var now = DateTimeOffset.UtcNow;

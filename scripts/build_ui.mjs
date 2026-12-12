@@ -25,7 +25,10 @@ for (const file of sources.sort()) {
 }
 const sourceHash = digest.digest("hex");
 const helper = await readFile(resolve(root, "native-patch/CodexNativeQuotaPatch.cs"), "utf8");
-const version = helper.match(/\bconst string ProductVersion = "(\d+\.\d+\.\d+)";/)?.[1];
+const core = await readFile(resolve(root, "native-patch/helper/CodexNativeQuotaPatch.Core.cs"), "utf8");
+const productVersion = /\bconst string ProductVersion = "(\d+\.\d+\.\d+)";/;
+const version = core.match(productVersion)?.[1];
+assert.equal(helper.match(productVersion)?.[1], version, "Helper version drift. Run npm run build:helper-source.");
 assert(version, "Missing Helper release version.");
 const entry = await build({
   absWorkingDir: root,
