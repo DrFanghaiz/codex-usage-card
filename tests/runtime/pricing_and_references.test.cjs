@@ -1,0 +1,356 @@
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const {createRuntimeFixture} = require('./_fixture.cjs');
+
+const {
+  source, shell, officialPayload, settle, open, close, geometry, finishAnimations,
+  assertMotionClean, localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage,
+  openReferences, sparkbarModel, pageFor,
+} = createRuntimeFixture();
+
+test('dual Token and API reference estimates preserve same-model envelopes, partial coverage and actual zero',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',lastSuccessAt:null,referenceSnapshotAt:'2026-10-30',models:{'gpt-6-astra':849560154},apiModels:{'gpt-6-astra':1313.419998084}};
+  const astra={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
+  const set=async(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:1,reference:ref}),id);
+  await set([astra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.08.*0.12/);
+  await set([{...astra,cachedInputTokens:0}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.12.*0.76/);
+  await set([astra,{...astra,model:'unknown-model'}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.08.*0.12/);assert.match(await page.locator('.cq-local-primary-estimate').getAttribute('title'),/1 \/ 2 个模型可估算/);assert.equal(await page.locator('.cq-local-primary-estimate .cq-local-partial').allTextContents().then(a=>a.some(x=>x.includes('部分统计'))),false);
+  await set([{...astra,inputTokens:0,cachedInputTokens:0,totalTokens:0}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0/);
+  await set([{...astra,model:'unknown-model'}]);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);
+ }finally{await close(page);}
+});
+
+test('priced models prefer calibrated siblings and only unruled models use both fallback anchors',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000},apiModels:{'gpt-6-astra':100,'gpt-6.1-sol':200}};
+  const terra={model:'gpt-6.1-terra',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
+  const astra={...terra,model:'gpt-6-astra',cachedInputTokens:1000000};
+  const set=async(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:1,reference:ref}),id);
+  await set([terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.5%$/);
+  assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/间接估算/);
+  assert.match(await page.locator('.cq-local-method-note').textContent(),/官方额度比例与 API 等值间接换算/);
+  await set([astra,terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 1\.5–10\.5%$/);
+  const hero=page.locator('.cq-local-primary-estimate');
+  for(const [model,anchor,value] of [['gpt-6-luna','gpt-6-sol','0.1'],['gpt-5.6-terra','gpt-5.6-sol','2'],['gpt-5.6-luna','gpt-5.6-sol','0.2']]) {
+    await set([{...terra,model}],{...reference,apiModels:{...reference.apiModels,[anchor]:100}});
+    assert.equal(await hero.textContent(),'≈ '+value+'%');
+  }
+  await set([{...terra,model:'gpt-6-luna'}]);assert.equal(await hero.textContent(),'≈ 0.05%');
+  await set([{...terra,model:'gpt-6-sol'}]);assert.equal(await hero.textContent(),'≈ 1–2%');
+  await set([{...terra,model:'gpt-5.6-luna'}]);assert.equal(await hero.textContent(),'—部分');
+  const review={...terra,model:'codex-auto-review'};
+  await set([terra,review]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.5%$/);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/个模型可估算/);
+  assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'2,000,000 token');
+  await set([review]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);assert.match(await page.locator('.cq-local-primary-estimate').getAttribute('title'),/审核不占周额度/);
+  assert.match(await page.locator('.cq-local-cost').innerText(),/未计价/);
+  await set([review,{...terra,model:'unknown-model'}]);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);
+  await set([terra],{...reference,apiModels:{'gpt-6-astra':100}});assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);
+ }finally{await close(page)}
+});
+
+test('6.2 uses Standard API prices and the matching predecessor until a direct reference is available',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000},apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200}};
+  const astra={model:'gpt-6.2-astra',inputTokens:3000000,cachedInputTokens:1000000,cacheWriteInputTokens:1000000,cacheWriteKnown:true,outputTokens:1000000,totalTokens:4000000};
+  const sol={model:'gpt-6.2-sol',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
+  const set=(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:models.length,reference:ref}),id);
+  const estimate=page.locator('.cq-local-primary-estimate');
+  await set([astra,sol]);
+  assert.equal(await estimate.textContent(),'≈ 6.84–7.84%');
+  assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/60\.40.*70\.40/);
+  assert.match(await page.locator('.cq-local-method-note').textContent(),/官方额度比例与 API 等值间接换算/);
+  await set([sol],{...reference,apiModels:{'gpt-6.1-sol':200}});
+  assert.equal(await estimate.textContent(),'≈ 1%','a matching reference is enough');
+  await set([astra],{...reference,apiModels:{'gpt-6.1-sol':200}});
+  assert.equal(await estimate.textContent(),'—部分','the Sol reference cannot replace the Astra reference');
+  await set([astra],{...reference,models:{...reference.models,[astra.model]:20000000},apiModels:{...reference.apiModels,[astra.model]:500}});
+  assert.equal(await estimate.textContent(),'≈ 11.68–20%');
+  assert.equal(await page.locator('.cq-local-method-note').count(),0);
+ }finally{await close(page);}
+});
+
+test('6.3 Astra prefers direct then 3x weekly references, with an older Astra USD bracket',async()=>{
+ const page=await pageFor(officialPayload(),{width:252,height:760});try{
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const astra={model:'gpt-6.3-astra',inputTokens:3000000,cachedInputTokens:1000000,cacheWriteInputTokens:1000000,cacheWriteKnown:true,outputTokens:1000000,totalTokens:4000000};
+  const sol=sparkbarModel(1000000);
+  const reference={planName:'plus',selectedPlan:'plus',status:'ok',
+    models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000,[sol.model]:50000000},
+    apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200,[sol.model]:100}};
+  const render=async(models,ref=reference)=>{
+    const data=localUsagePayload(range,{models,eventCount:models.length,reference:ref});
+    data.interval.account={status:'ok',usedPercent:2.75,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    data.interval.group={enabled:true,members:[{nickname:'Peer',memberId:'peer',models,eventCount:models.length}],combined:{models,partial:false,staleMembers:0}};
+    await updateLocalUsage(page,data,id);
+  };
+  const hero=page.locator('.cq-local-primary-estimate'),badge=hero.locator('.cq-mini-tag');
+  const group=page.locator('.cq-group-usage > summary .cq-mini-tag');
+  for(const [models,expected,total,cost,credits] of [
+    [[astra],'≈ 2.03–3.2%','4,000,000','≈ $58.40 – $68.40','1,410'],
+    [[astra,sol],'≈ 4.03–5.2%','5,000,000','≈ $60.40 – $70.40','1,460'],
+  ]){
+    await render(models);
+    assert.equal(await hero.textContent(),expected);
+    assert.equal(await badge.count(),0);
+    assert.equal(await group.count(),0);
+    assert.equal(await page.locator('.cq-local-weekly-reference .cq-local-excluded').count(),0);
+    assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),total+' token');
+    assert.equal(await page.locator('.cq-local-cost').textContent(),cost);
+    assert.equal(await page.locator('.cq-local-credit-row a').textContent(),'折算 ≈ '+credits+' Credits');
+  }
+  const calibrated={...reference,models:{...reference.models,'gpt-6.2-astra':100000000},apiModels:{...reference.apiModels,'gpt-6.2-astra':500}};
+  await render([astra],calibrated);
+  assert.equal(await hero.textContent(),'≈ 1.33–4.56%');
+  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 1.33%','≈ 3.89–4.56%']);
+  await render([astra],{...calibrated,apiModels:reference.apiModels});
+  assert.equal(await hero.textContent(),'≈ 1.33%');
+  await render([astra],{...calibrated,models:{}});
+  assert.equal(await hero.textContent(),'≈ 3.89–4.56%');
+  await render([{...astra,cacheWriteKnown:false}],calibrated);
+  assert.equal(await badge.innerText(),'部分');
+  await render([astra,{...sol,model:'unknown-model'}],calibrated);
+  assert.equal(await badge.getAttribute('title'),'1 / 2 个模型可估算');
+  assert.equal(await group.innerText(),'部分');
+  await render([astra],{...calibrated,models:{...calibrated.models,[astra.model]:400000000}});
+  assert.equal(await page.locator('.cq-local-method-note').count(),0);
+  assert.equal(await hero.textContent(),'≈ 1%');
+  assert.equal(await badge.count(),0);
+  assert.equal(await group.count(),0);
+  await render([astra],null);
+  assert.equal(await hero.textContent(),'—');
+  assert.equal(await group.count(),0);
+ }finally{await close(page);}
+});
+
+test('6.3 Astra with a chosen Pro tier never prompts again and partial conversation totals use tokens',async()=>{
+ const page=await pageFor({...officialPayload(),planName:'pro'});try{
+  await page.evaluate(()=>{
+    __codexQuotaReferencePlan='pro100';
+    const info=console.info; globalThis.requests=[];
+    console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')requests.push(args[1]);info(...args);};
+    document.querySelector('#chat').innerHTML=`<div data-app-shell-header-toolbar="true"><button class="text-conversation-title">当前对话</button></div>
+      <div data-thread-find-target><div data-content-search-turn-key="astra"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div></div>`;
+  });
+  await page.evaluate(source);
+  await page.waitForFunction(()=>requests.length===1);
+  const reference={status:'ok',planName:'pro',selectedPlan:'pro100',models:{'gpt-6.2-sol':100000000}};
+  const astra=sparkbarModel(1000000,'gpt-6.3-astra');
+  assert.equal(await page.evaluate(()=>__codexQuotaTurnUsageQuery.referencePlan),'pro100');
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[0]),
+    {reference,turns:[{turnId:'astra',models:[astra],eventCount:1,partial:false,issues:[],status:'complete'}]});
+  assert.equal(await page.locator('span.cq-turn-usage').innerText(),'周估算缺少基准');
+  const trigger=page.locator('#cq-conversation-trigger');
+  await trigger.click();
+  await page.waitForFunction(()=>requests.length===2);
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[1]),
+    {reference,conversation:{eventCount:2,models:[astra,sparkbarModel(1000000)],partial:false,issues:[]}});
+  assert.match(await trigger.innerText(),/200万 token/);
+  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dd').innerText(),'≈ 1%');
+  assert.equal(await page.locator('#cq-conversation-total p').innerText(),'估算不完整');
+  await page.keyboard.press('Escape');
+  await trigger.click();
+  await page.waitForFunction(()=>requests.length===3);
+  await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[2]),{
+    reference:{...reference,models:{'gpt-6.2-astra':100000000},apiModels:{'gpt-6.2-astra':1000}},
+    conversation:{eventCount:1,models:[astra],partial:false,issues:[]}
+  });
+  assert.match(await trigger.innerText(),/0\.27–0\.33%/);
+  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dt').innerText(),'周额度间接估算');
+  assert.equal(await page.locator('#cq-conversation-total p').count(),0);
+ }finally{await close(page);}
+});
+
+test('long dual-estimate ranges stay aligned when the viewport narrows the popup',async()=>{
+ const page=await pageFor(officialPayload(),{width:252,height:800});try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
+  const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':1/2.0909}}});
+  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/106\.14.*209\.09/);
+  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'27px');
+  assert.ok(Math.abs((await geometry(page)).popup.width-228)<1);
+
+  const primary=await page.locator('.cq-local-primary-estimate, .cq-local-highlight-metrics strong').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect(),p=node.parentElement.getBoundingClientRect();return {text:node.textContent,width:node.clientWidth,scrollWidth:node.scrollWidth,left:r.left,right:r.right,parentLeft:p.left,parentRight:p.right}}));
+  for(const metric of primary)assert.ok(metric.scrollWidth<=metric.width+1&&metric.left>=metric.parentLeft-1&&metric.right<=metric.parentRight+1,JSON.stringify(metric));
+  data.reference={...data.reference,models:{'gpt-6-astra':1000000/11.844},apiModels:{'gpt-6-astra':1/12.765}};
+  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/1,184\.4.*1,276\.5/);
+  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(node=>node.scrollWidth<=node.clientWidth+1),true,'four-digit ranges wrap at the bound without horizontal overflow');
+
+ }finally{await close(page);}
+});
+
+test('reference selection lives in settings, preserves the selected exact range and stays singular through replies',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{const info=console.info;globalThis.__officialTests=[];console.info=(...args)=>{if(args[0]==='__codexQuotaOfficialRequest__')__officialTests.push(args[1]);info.apply(console,args);};});
+  await showLocalUsage(page);let {range,id}=await localUsageRequest(page);const ref={planName:'pro',selectedPlan:null,status:'needs_plan',models:null,apiModels:null};
+  await updateLocalUsage(page,localUsagePayload(range,{reference:ref}),id);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/0%/);
+  await page.locator('.cq-choose-reference').click();
+  const plan=page.locator('.cq-local-reference-plan');
+  assert.equal(await plan.evaluate(el=>el===document.activeElement),true);
+  assert.equal(await page.locator('#cq-settings .cq-local-reference').count(),1);
+  assert.deepEqual(await plan.locator('option').allTextContents(),['选择 Pro 套餐','Pro $100','Pro $200','Pro $500']);
+  assert.deepEqual(await plan.locator('option[value=""]').evaluate(el=>({disabled:el.disabled,hidden:el.hidden})),{disabled:true,hidden:true});
+  assert.deepEqual(await plan.locator('option:not([hidden]):not([disabled])').allTextContents(),['Pro $100','Pro $200','Pro $500']);
+  await plan.selectOption('pro200');
+  const catalog=await localUsageRequest(page);
+  assert.equal(catalog.range.referencePlan,'pro200');
+  assert.equal(catalog.range.saveReferencePlan,true);
+  const model='gpt-6.2-astra';
+  const sample={model,inputTokens:1000000,cachedInputTokens:1000000,outputTokens:0,totalTokens:1000000,cacheWriteKnown:true};
+  const directReference={...ref,selectedPlan:'pro200',referenceKind:'current',status:'ok',models:{[model]:100000000},apiModels:{[model]:100}};
+  await updateLocalUsage(page,localUsagePayload(catalog.range,{models:[sample],eventCount:1,reference:directReference}),catalog.id);
+  assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0\.4–1%/);
+  assert.equal(await page.locator('.cq-local-method-note').count(),0);
+  const next=catalog;assert.equal(next.range.intervalStart,range.intervalStart);
+  for(let i=0;i<3;i++)await updateLocalUsage(page,localUsagePayload(next.range),next.id);assert.equal(await page.locator('.cq-local-estimate-methods').count(),1);
+  const changed=localUsagePayload(next.range,{models:[{model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000}],eventCount:1});
+  await updateLocalUsage(page,changed,next.id);
+  const assertInside=frames=>{for(const frame of frames)assert.ok(frame.left>=11&&frame.top>=11&&frame.right<=1013&&frame.bottom<=709,JSON.stringify(frame));};
+  assertInside([(await geometry(page)).popup]);await page.emulateMedia({reducedMotion:'no-preference'});await finishAnimations(page);
+  const toggle=async(selector,rapid=false)=>{
+   const sample=await page.locator(selector).evaluate(async(summary,rapid)=>{
+    const popup=document.getElementById('codex-quota-popover'),frames=[];
+    for(let i=0;i<20;i++){
+     if(i===0||rapid&&(i===2||i===4))summary.click();
+     const r=popup.getBoundingClientRect();frames.push({left:r.left,right:r.right,top:r.top,bottom:r.bottom,animations:popup.getAnimations({subtree:true}).length});
+     await new Promise(requestAnimationFrame);
+    }
+    return frames;
+   },rapid);
+   assert.ok(sample[0].animations>0,'settings disclosures must animate');assertInside(sample);await finishAnimations(page);await assertMotionClean(page);
+  };
+  await page.locator('[data-settings=tools]').click();await finishAnimations(page);
+  await page.locator('.cq-local-reference > summary').click();await finishAnimations(page);
+  const referenceSummary='#cq-settings .cq-local-reference > summary',methodsSummary='#cq-settings .cq-local-estimate-methods > summary';
+  await toggle(referenceSummary);assert.equal(await page.locator('.cq-local-reference').evaluate(el=>el.open),false);
+  await toggle(referenceSummary);await toggle(methodsSummary);await toggle(methodsSummary,true);assert.equal(await page.locator('.cq-local-estimate-methods').evaluate(el=>el.open),false);
+  await toggle(referenceSummary,true);assert.equal(await page.locator('.cq-local-reference').evaluate(el=>el.open),false);
+  assert.equal(await page.locator('#cq-settings .cq-local-detail-body[aria-hidden=true]').count(),0);
+  await page.locator('#cq-settings header button').click();await finishAnimations(page);assert.equal(await page.locator('.cq-local-reference').isVisible(),false);
+  assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0\.23/);
+  assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'1,000,000 token');assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/1\.00/);
+  assert.equal(await page.locator('.cq-local-reference').count(),1);assert.equal(await page.evaluate(()=>__officialTests.length),0);
+  await page.locator('.cq-settings-button').click();await finishAnimations(page);assert.equal(await page.locator('#cq-settings .cq-local-reference').count(),1);
+  await page.evaluate(()=>document.getElementById('codex-quota-popover').hidePopover());await finishAnimations(page);await open(page);await finishAnimations(page);
+  assert.equal(await page.locator('.cq-local-reference').count(),1);assert.equal(await page.locator('#cq-local-usage .cq-local-reference').count(),1);assert.equal(await page.locator('.cq-local-reference').isVisible(),false);
+  await page.locator('.cq-local-refresh').click();const reopened=await localUsageRequest(page);
+  const afterClose=localUsagePayload(reopened.range,{models:[{model:'gpt-6-astra',inputTokens:2000000,cachedInputTokens:2000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:2000000}],eventCount:1});
+  await updateLocalUsage(page,afterClose,reopened.id);await finishAnimations(page);
+  assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0\.46/);
+  assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'2,000,000 token');assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/2\.00/);assert.equal(await page.locator('.cq-local-reference').count(),1);assert.equal(await page.evaluate(()=>__officialTests.length),0);
+ }finally{await close(page);}
+});
+
+test('API equivalent retains cache-read/write ranges, rejects inconsistent counts and explains unpriced models',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const row={model:'gpt-6.1-sol',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
+  await updateLocalUsage(page,localUsagePayload(range,{models:[row],partial:true,issues:[{code:'SOURCE_UNCONFIRMED',count:2,missingTokens:12345,affectsTotals:true,dateUnknown:false}]}),id);
+  assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/\$3\.35.*\$4\.60/);assert.equal(await page.locator('.cq-local-status').innerText(),'统计不完整');assert.match(await page.locator('.cq-local-status').getAttribute('title'),/来源未确认 2/);
+  assert.equal(await page.locator('.cq-local-primary-estimate').getAttribute('title'),'统计不完整');
+  assert.equal(await page.locator('.cq-local-status[data-cq-quiet]').count(),1);
+  await page.locator('.cq-local-highlights').click();
+  await page.locator('.cq-local-issues summary').click();assert.match(await page.locator('.cq-local-issues').innerText(),/12,345 token/);
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteKnown:false}]}),id);await openReferences(page);assert.match(await page.locator('.cq-local-api-reference').innerText(),/写缓存计数不完整/);await page.locator('#cq-settings header button').click();
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteInputTokens:1500000}]}),id);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,model:'unknown-model'}]}),id);assert.match(await page.locator('.cq-local-cost').innerText(),/未计价/);assert.equal(await page.locator('.cq-local-models .cq-local-excluded').count(),0);
+  await openReferences(page);assert.match(await page.locator('.cq-local-weekly-reference .cq-local-excluded').textContent(),/无周参考/);assert.match(await page.locator('.cq-local-api-reference .cq-local-excluded').textContent(),/未计价/);
+ }finally{await close(page);}
+});
+
+test('local Standard credit equivalents stay separate from account charges and weekly sampling',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const astra={model:'gpt-6.2-astra',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
+  const sol={...astra,model:'gpt-6.2-sol',cacheWriteInputTokens:0,cacheWriteKnown:false};
+  const review={...astra,model:'codex-auto-review'};
+  const unpriced={...astra,model:'unknown-model'};
+  const rows=page.locator('.cq-local-credit-row');
+  const render=async(models,partial=false)=>{
+    const data=localUsagePayload(range,{models,partial,eventCount:models.length});
+    data.interval.account={status:'ok',usedPercent:2,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    await updateLocalUsage(page,data,id);
+  };
+  for(const [models,partial,expected] of [
+    [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
+    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'],
+  ]){
+    await render(models,partial);
+    const details=page.locator('.cq-local-highlights');
+    if (!await rows.first().isVisible()) await details.click();
+    assert.equal(await rows.locator('a').innerText(), '折算 '+expected+' Credits');
+    assert.match(await rows.locator('a').getAttribute('title'),/查看账号实扣明细/);
+    assert.equal(await page.locator('.cq-local-recent-account').innerText(),'实测 +2%');
+  }
+  const link=rows.locator('.cq-official-usage-link');
+  const officialUsage='https://chatgpt.com/codex/settings/usage';
+  assert.equal(await link.getAttribute('href'),officialUsage);
+  assert.equal(await link.getAttribute('rel'),'noopener noreferrer');
+  await page.context().route(officialUsage,route=>route.fulfill({body:'Official usage fixture'}));
+  const [destination]=await Promise.all([page.context().waitForEvent('page'),link.click()]);
+  await destination.waitForURL(officialUsage);
+  await destination.close();
+  await page.locator('.cq-local-highlights').click();
+  assert.equal(await rows.first().isVisible(),false);
+  await render([]);
+  assert.equal(await rows.count(),0);
+ }finally{await close(page);}
+});
+
+test('stale reference checks retain the confirmed tier and never fall back to an unmatched Pro baseline',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro100',status:'stale',lastSuccessAt:'2026-10-28T00:00:00Z',lastAttemptAt:'2026-10-29T00:00:00Z',nextCheckAt:'2026-10-30T00:00:00Z',models:{'gpt-6-astra':438000000,'gpt-6.1-sol':2354000000}};
+  await updateLocalUsage(page,localUsagePayload(range,{reference}),id);await openReferences(page);assert.equal(await page.locator('.cq-local-reference-status').textContent(),'');
+  const link=page.locator('.cq-modeldial-link'), stamp=page.locator('.cq-modeldial-status');
+  assert.match(await stamp.innerText(),/^更新失败 · 上次核对 /);
+  assert.match(await stamp.getAttribute('title'),/上次成功.*上次尝试.*下次检查/);
+  assert.equal(await link.getAttribute('href'),'https://modeldial.com/subscriptions?period=week&view=insights');
+  await updateLocalUsage(page,localUsagePayload(range,{reference:{...reference,status:'ok'}}),id);assert.match(await stamp.innerText(),/已核对/);
+  for(const ref of [{...reference,models:{'gpt-6-astra':0}},undefined]){await updateLocalUsage(page,localUsagePayload(range,{reference:ref}),id);assert.equal(await page.locator('.cq-local-estimate-methods').evaluate(el=>el.hidden),true);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);}
+ }finally{await close(page);}
+});
+
+test('a new Pro account can choose a reference tier before it has usage', async () => {
+ const page = await pageFor({...officialPayload(), planName:'pro'});
+ try {
+  await showLocalUsage(page);
+  let {range, id} = await localUsageRequest(page);
+  const reference = {status:'needs_plan', planName:'pro', selectedPlan:null, models:null};
+  await updateLocalUsage(page, {...localUsagePayload(range, {models:[], eventCount:0}), reference}, id);
+  const choose = page.getByRole('button', {name:'选择 Pro 参考档位以开启估算'});
+  await choose.click();
+  const plan = page.getByRole('combobox', {name:'Pro 参考套餐'});
+  assert.equal(await plan.inputValue(), '');
+  await plan.selectOption('pro100');
+  ({range} = await localUsageRequest(page));
+  assert.equal(range.referencePlan, 'pro100');
+  assert.equal(range.saveReferencePlan, true);
+ } finally { await close(page); }
+});
+
+test('account tier survives helper reinjection and stays isolated between accounts',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{__codexQuotaSessionScope='account-a-first';__codexQuotaReferencePlan='pro200-current'});
+  await page.evaluate(source);await settle(page);await showLocalUsage(page);
+  let {range,id}=await localUsageRequest(page);assert.equal(range.referencePlan,'pro200');
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  await page.locator('.cq-settings-button').click();
+  assert.equal(await page.locator('[data-settings=display]').getAttribute('aria-pressed'),'true');
+  assert.equal(await page.locator('.cq-local-reference-plan').inputValue(),'pro200');
+  await page.locator('.cq-local-reference-plan').selectOption('pro100');
+  ({range,id}=await localUsageRequest(page));assert.equal(range.referencePlan,'pro100');assert.equal(range.saveReferencePlan,true);
+  await updateLocalUsage(page,{...localUsagePayload(range),referencePlanSaveError:true},id);
+  assert.match(await page.locator('.cq-local-reference-status').textContent(),/保存失败/);
+  await page.evaluate(()=>{__codexQuotaSessionScope='account-a-restarted';__codexQuotaReferencePlan='pro100'});
+  await page.evaluate(source);await settle(page);await showLocalUsage(page);
+  ({range}=await localUsageRequest(page));assert.equal(range.referencePlan,'pro100');
+  await page.evaluate(()=>{__codexQuotaSessionScope='account-b';__codexQuotaReferencePlan=''});
+  await page.evaluate(source);await settle(page);await showLocalUsage(page);
+  ({range}=await localUsageRequest(page));assert.equal(range.referencePlan,'');
+ }finally{await close(page)}
+});

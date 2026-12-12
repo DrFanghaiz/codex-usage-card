@@ -1,0 +1,547 @@
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const {readFileSync} = require('node:fs');
+const {createRuntimeFixture} = require('./_fixture.cjs');
+
+const {
+  source, officialPayload, settle, cssColors, open, collapse, close, geometry, assertMotionClean,
+  localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage, fillInterval, applyCustom,
+  customDailyRange, dailyChartPayload, pageFor, sharedPages,
+} = createRuntimeFixture();
+
+test('preview grid separates the primary estimate, account readout and visible usage groups',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);const data=localUsagePayload(range);
+  await updateLocalUsage(page,data,id);
+  assert.equal(await page.locator('.cq-local-tabs,[role=tablist],.cq-local-page,.cq-local-dates').count(),0);
+  assert.equal(await page.locator('[data-period]').count(),4);assert.match(await page.locator('.cq-range-dates').innerText(),/^今日 · /);
+  assert.doesNotMatch(await page.locator('.cq-range-dates').innerText(),/周额度估算/);
+  assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/2/);
+  assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'27,921,500 token');
+  assert.match(await page.locator('.cq-local-cost > span:first-child').textContent(),/41\.60/);
+  assert.equal(await page.locator('.cq-reading-mark').count(),0,'static reading marks are removed');
+  const layout=await page.locator('.cq-local-result').evaluate(result=>{
+    const primary=result.querySelector('.cq-local-primary-estimate'), label=result.querySelector('.cq-range-dates'), card=result.closest('#codex-quota-popover');
+    return {font:getComputedStyle(primary).fontSize,weight:getComputedStyle(primary).fontWeight,alignment:getComputedStyle(primary).textAlign,
+      sharedLeft:Math.abs(primary.getBoundingClientRect().left-label.getBoundingClientRect().left)<=2,
+      inset:primary.getBoundingClientRect().left-card.getBoundingClientRect().left-parseFloat(getComputedStyle(card).borderLeftWidth)};
+  });
+  assert.deepEqual(layout,{font:'27px',weight:'600',alignment:'start',sharedLeft:true,inset:14});
+  assert.equal(await page.locator('.cq-local-mix,.cq-local-foot').count(),0);
+  assert.deepEqual(await page.locator('#cq-local-usage header button').evaluateAll(buttons=>buttons.map(n=>n.className)),
+    ['cq-local-refresh','cq-settings-button']);
+  assert.match(await page.locator('.cq-local-refresh').getAttribute('title'),/刚刚更新 · 点击刷新/);
+  assert.equal(await page.locator('.cq-local-models').isVisible(),false);
+  assert.equal(await page.locator('.cq-local-usage-details').evaluate(el=>el.open),false);
+  assert.equal(await page.locator('.cq-local-highlights').isVisible(),true);
+  assert.equal(await page.locator('.cq-local-reference').isVisible(),false);
+  assert.equal(await page.locator('.cq-interval-controls').isVisible(),false);
+ }finally{await close(page);}
+});
+
+test('today and week produce one exact local-time range and refresh advances only that range',async()=>{
+ const page=await pageFor(officialPayload(),{width:1024,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});await showLocalUsage(page);let r=await localUsageRequest(page);
+  assert.equal(r.range.start,'2026-11-04');assert.equal(r.range.end,'2026-11-04');assert.equal(r.range.intervalStart,'2026-11-03T16:00:00.000Z');
+  assert.ok(Math.abs(Date.parse(r.range.intervalEnd)-Date.parse('2026-11-04T04:30:00Z'))<1000);
+  await updateLocalUsage(page,localUsagePayload(r.range),r.id);await page.locator('[data-period=week]').click();r=await localUsageRequest(page);
+  assert.equal(r.range.start,'2026-11-02');assert.equal(r.range.intervalStart,'2026-11-01T16:00:00.000Z');assert.equal(r.range.end,'2026-11-04');
+  await updateLocalUsage(page,localUsagePayload(r.range),r.id);await page.clock.runFor(2000);await page.locator('.cq-local-refresh').click();const next=await localUsageRequest(page);
+  assert.equal(next.range.intervalStart,r.range.intervalStart);assert.ok(Date.parse(next.range.intervalEnd)>Date.parse(r.range.intervalEnd));
+ }finally{await close(page);}
+});
+
+test('local-only pages show the interval and turn tokens and keep account requests disabled',async()=>{
+ const page=await pageFor(null);try{
+  await page.evaluate(()=>{
+   __codexQuotaResetSession();
+   __codexQuotaMode='local';
+   __codexQuotaSessionScope='synthetic-guest';
+   globalThis.modeRequests=[];
+   const info=console.info;
+   console.info=(...args)=>{modeRequests.push(args);info(...args);};
+  });
+  await page.evaluate(source);
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const payload=localUsagePayload(range,{reference:null});
+  await updateLocalUsage(page,payload,id);
+  assert.equal(await page.locator('#cq-local-title').innerText(),'仅本机统计');
+  assert.equal(await page.locator('.cq-local-recent-account').count(),0);
+  assert.match(await page.locator('.cq-local-cost').innerText(),/\$/);
+  await page.evaluate(()=>{
+   window.dispatchEvent(new Event('focus'));
+   document.querySelector('#chat').innerHTML='<div data-content-search-turn-key="local-turn"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>';
+  });
+  await page.waitForFunction(()=>modeRequests.some(args=>args[0]==='__codexQuotaTurnUsageRequest__'));
+  await page.evaluate(models=>{
+   const [,id]=modeRequests.find(args=>args[0]==='__codexQuotaTurnUsageRequest__');
+   __codexQuotaUpdateTurnUsage({turns:[{turnId:'local-turn',models,eventCount:1,partial:false,issues:[],status:'complete'}]},id);
+  },payload.models);
+  assert.match(await page.locator('.cq-turn-usage').innerText(),/token.*\$/);
+  assert.equal(await page.evaluate(()=>modeRequests.filter(args=>args[0]==='__codexQuotaOfficialRequest__').length),0);
+ }finally{await close(page);}
+});
+
+test('reopening retains the applied period, refreshes stale data and discards unfinished edits',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
+  await showLocalUsage(page);const first=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(first.range),first.id);
+  await page.locator('[data-period=week]').click();const week=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(week.range),week.id);
+  assert.equal(await page.locator('.cq-local-daily').isVisible(),true);
+  assert.equal(await page.locator('.cq-local-chart-legend').count(),0);
+  await collapse(page);await open(page);
+  assert.equal((await localUsageRequest(page)).id,week.id);
+  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'week');
+  await collapse(page);
+  await page.clock.fastForward(31000);
+  await open(page);
+  const refreshed=await localUsageRequest(page);
+  assert.notEqual(refreshed.id,week.id);
+  assert.equal(refreshed.range.intervalStart,week.range.intervalStart);
+  assert.equal(await page.locator('.cq-local-daily').isVisible(),true);
+  await updateLocalUsage(page,localUsagePayload(week.range),week.id);
+  assert.equal(await page.locator('.cq-local-result').getAttribute('aria-busy'),'true');
+  await updateLocalUsage(page,localUsagePayload(refreshed.range),refreshed.id);
+  await page.locator('[data-period=custom]').click();
+  await page.locator('[data-date-field=intervalEnd]').click();
+  await collapse(page);await open(page);
+  assert.equal(await page.locator('.cq-interval-controls').isVisible(),false);
+  assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);
+  assert.equal((await localUsageRequest(page)).id,refreshed.id);
+  const custom=await applyCustom(page,'2026-10-01 9:30','2026-10-14 9:30:5');
+  assert.equal(custom.range.intervalStart,'2026-10-01T01:30:00.000Z');
+  assert.equal(custom.range.intervalEnd,'2026-10-14T01:30:05.000Z');
+  await updateLocalUsage(page,localUsagePayload(custom.range),custom.id);
+  await collapse(page);await open(page);
+  assert.equal(await page.locator('[data-period][aria-pressed=true]').getAttribute('data-period'),'custom');
+  assert.equal((await localUsageRequest(page)).id,custom.id);
+  await page.locator('.cq-settings-button').click();
+  await page.keyboard.press('Escape');await settle(page);
+  assert.equal(await page.locator('#cq-settings').count(),0);
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),true);
+  await page.keyboard.press('Escape');await settle(page);
+  assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),false);
+ }finally{await close(page);}
+});
+
+test('the last ten minutes roll across midnight and the displayed result opens its own editable draft',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai',locale:'en-US'});
+ try {
+  await page.clock.install({time:new Date('2026-11-04T00:05:00+08:00')});
+  await showLocalUsage(page);
+  const form=page.locator('.cq-interval-controls'),edit=page.locator('.cq-range-dates');
+  await page.locator('[data-period=hour]').press('Enter');
+  const first=await localUsageRequest(page);
+  assert.equal(await form.isVisible(),false);
+  assert.deepEqual([first.range.start,first.range.end],['2026-11-03','2026-11-04']);
+  assert.equal(Date.parse(first.range.intervalEnd)-Date.parse(first.range.intervalStart),600000);
+  await updateLocalUsage(page,localUsagePayload(first.range),first.id);
+  await page.clock.runFor(2000);
+  await page.locator('.cq-local-refresh').click();
+  const refreshed=await localUsageRequest(page);
+  assert.ok(Date.parse(refreshed.range.intervalStart)>Date.parse(first.range.intervalStart));
+  assert.equal(Date.parse(refreshed.range.intervalEnd)-Date.parse(refreshed.range.intervalStart),600000);
+  await updateLocalUsage(page,localUsagePayload(refreshed.range),refreshed.id);
+  await page.locator('[data-period=week]').click();
+  const loading=await localUsageRequest(page);
+  await edit.press('Enter');
+  assert.equal((await localUsageRequest(page)).id,loading.id);
+  assert.equal(await edit.getAttribute('aria-expanded'),'true');
+  assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'false');
+  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
+  assert.equal(await form.locator('[name=intervalStart]').inputValue(),'2026-11-03');
+  assert.equal(await form.locator('[name=intervalEnd]').inputValue(),'2026-11-04');
+  assert.equal(await form.locator('[name=intervalStart]').evaluate(el=>el===document.activeElement),true);
+  await page.locator('[data-period=custom]').click();
+  assert.equal(await edit.getAttribute('aria-expanded'),'false');
+  assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'true');
+  assert.equal((await localUsageRequest(page)).id,loading.id);
+  await edit.click();
+  await form.locator('[type=submit]').click();
+  const applied=await localUsageRequest(page);
+  assert.equal(await form.isVisible(),false);
+  assert.equal(await edit.getAttribute('aria-expanded'),'false');
+  assert.equal(await page.locator('[data-period=custom]').evaluate(el=>el===document.activeElement),true);
+  for(const name of ['intervalStart','intervalEnd']) {
+    assert.equal(Date.parse(applied.range[name]),Math.floor(Date.parse(refreshed.range[name])/1000)*1000);
+  }
+  const marker=await page.locator('.cq-local-period-marker').boundingBox();
+  const active=await page.locator('[data-period=custom]').boundingBox();
+  assert.ok(Math.abs(marker.x-active.x)<1 && Math.abs(marker.width-active.width)<1);
+  assert.equal(await page.locator('.cq-local-periods button').evaluateAll(nodes=>nodes.every(node=>node.scrollWidth<=node.clientWidth)),true);
+ } finally {await close(page);}
+});
+
+test('custom editor hides results until Apply and Escape restores the applied range',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
+  await showLocalUsage(page);let request=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+  const original=await page.locator('.cq-local-interval-range').getAttribute('title');
+  const custom=page.locator('[data-period=custom]'), form=page.locator('.cq-interval-controls');
+  const result=page.locator('.cq-local-result'), refresh=page.locator('.cq-local-refresh');
+  await custom.click();
+  assert.equal(await form.isVisible(),true);assert.equal((await localUsageRequest(page)).id,request.id);
+  assert.equal(await custom.getAttribute('aria-pressed'),'true');
+  assert.equal(await custom.getAttribute('aria-expanded'),'true');
+  assert.equal(await result.isVisible(),false);
+  assert.equal(await refresh.isDisabled(),true);
+  for(const minutes of [30,60,180,300,1440,10080,43200]){await form.locator(`[data-interval-minutes="${minutes}"]`).click();assert.equal((await localUsageRequest(page)).id,request.id);const range=await page.evaluate(()=>document.getElementById('cq-local-usage').cqGetInterval(false));assert.equal(Date.parse(range.intervalEnd)-Date.parse(range.intervalStart),minutes*60000);}
+  await form.locator('[data-interval-preset=yesterday]').click();
+  assert.deepEqual(await page.evaluate(()=>document.getElementById('cq-local-usage').cqGetInterval(false)),{
+   intervalStart:'2026-11-02T16:00:00.000Z',intervalEnd:'2026-11-03T15:59:59.000Z',
+  });
+  await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+  assert.equal(await result.isVisible(),false,'a reply cannot show usage while editing');
+  assert.equal(await refresh.isDisabled(),true);
+  await page.keyboard.press('Escape');
+  assert.equal(await form.isVisible(),false);
+  assert.equal(await result.isVisible(),true);
+  assert.equal(await refresh.isDisabled(),false);
+  assert.equal(await page.locator('.cq-local-interval-range').getAttribute('title'),original);
+  assert.equal((await localUsageRequest(page)).id,request.id);
+  await custom.click();
+  await fillInterval(form,'2026-10-01 08:13:21','2026-10-05 17:18:19');await form.locator('[data-date-field=intervalStart]').click();assert.equal(await page.locator('.cq-local-calendar').isVisible(),true);await page.keyboard.press('Escape');assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);assert.equal(await form.locator('[name=intervalStartTime]').inputValue(),'08:13:21');
+  await form.locator('[type=submit]').click();request=await localUsageRequest(page);assert.equal(await form.isVisible(),false);assert.equal(request.range.start,'2026-10-01');assert.equal(request.range.end,'2026-10-05');assert.equal(request.range.intervalStart,'2026-10-01T00:13:21.000Z');
+  assert.equal(await custom.getAttribute('aria-pressed'),'true');
+  assert.equal(await result.isVisible(),false,'the previous range stays hidden during a different custom query');
+  await updateLocalUsage(page,localUsagePayload(request.range),request.id);assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/2026-10-01/);
+  assert.equal(await result.isVisible(),true);
+  assert.equal(await page.locator('.cq-local-chart-scale').isVisible(),true);
+ }finally{await close(page);}
+});
+
+test('invalid drafts and stale or mismatched precise replies cannot replace applied results',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const old=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(old.range),old.id);const value=await page.locator('.cq-local-total strong').textContent();
+  await page.locator('[data-period=custom]').click();const form=page.locator('.cq-interval-controls');
+  for(const [start,end]of[['2026-10-05 00:00:00','2026-10-01 00:00:00'],['2026-02-30 00:00:00','2026-10-01 00:00:00'],['2030-01-01 00:00:00','2030-01-02 00:00:00']]){await fillInterval(form,start,end);await form.locator('[type=submit]').click();assert.equal((await localUsageRequest(page)).id,old.id);}
+  await fillInterval(form,'2026-10-01 08:00:00','2026-10-02 09:00:00');await form.locator('[type=submit]').click();const current=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(old.range),old.id);assert.equal(await page.locator('.cq-local-result').getAttribute('aria-busy'),'true');assert.equal(await page.locator('.cq-local-total strong').textContent(),value);
+  const bad=localUsagePayload(current.range);bad.interval.end=old.range.intervalEnd;await updateLocalUsage(page,bad,current.id);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+ }finally{await close(page);}
+});
+
+test('primary estimates, totals and daily bars use the exact interval rather than outer full-day summaries',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);let {range,id}=await applyCustom(page);const data=dailyChartPayload(range);
+  data.models=[{model:'gpt-6.1-sol',inputTokens:990000000,cachedInputTokens:0,outputTokens:10000000,totalTokens:1000000000}];data.daily=[{date:range.end,models:data.models,eventCount:2,partial:true,issues:data.issues}];
+  await updateLocalUsage(page,data,id);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'3,300,000 token');await page.locator('.cq-local-chart-nav button').first().click();assert.equal(await page.locator('.cq-local-day[data-date="2026-10-02"]').count(),1);
+  const current=await page.locator('.cq-local-total strong').textContent();const broken=dailyChartPayload(range);broken.interval.local.daily[0].models=[{...broken.interval.local.daily[0].models[0],outputTokens:1,totalTokens:1000001}];
+  await updateLocalUsage(page,broken,id);assert.equal(await page.locator('.cq-local-total strong').textContent(),current);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+ }finally{await close(page);}
+});
+
+test('first read shows a skeleton, retry is explicit and later loading retains the prior applied range',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);let r=await localUsageRequest(page);assert.equal(await page.locator('.cq-local-skeleton').isVisible(),true);
+  await updateLocalUsage(page,{errorCode:'TIMEOUT'},r.id);assert.equal(await page.locator('.cq-local-skeleton').count(),0);assert.match(await page.locator('.cq-local-placeholder').innerText(),/暂不可用/);
+  await page.locator('.cq-local-placeholder').getByRole('button',{name:'重试',exact:true}).click();r=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(r.range),r.id);
+  const label=await page.locator('.cq-local-interval-range').getAttribute('title');await page.locator('[data-period=week]').click();const next=await localUsageRequest(page);assert.notEqual(next.id,r.id);assert.equal(await page.locator('.cq-local-interval-range').getAttribute('title'),label);assert.equal(await page.locator('.cq-local-skeleton').count(),0);
+ }finally{await close(page);}
+});
+
+test('daily selection and keyboard navigation do not replace whole-range totals or issue another request',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await applyCustom(page);await updateLocalUsage(page,dailyChartPayload(range),id);const before=await page.locator('.cq-local-total strong').getAttribute('title');
+  await page.locator('.cq-local-chart-nav button').first().click();await page.locator('.cq-local-day[data-date="2026-10-01"]').click();assert.match(await page.locator('.cq-local-day-detail').innerText(),/1\.1M/);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),before);
+  const labels=await page.locator('.cq-local-day-values > div > span').evaluateAll(nodes=>nodes.map(node=>({text:node.textContent,width:node.getBoundingClientRect().width})));
+  assert.deepEqual(labels.map(label=>label.text),['当日 token','API 等值']);
+  assert.ok(labels.every(label=>label.width>0),'daily metric labels remain in the accessibility tree');
+  await page.keyboard.press('ArrowRight');assert.equal(await page.locator('.cq-local-day[data-date="2026-10-02"]').getAttribute('aria-pressed'),'true');assert.equal((await localUsageRequest(page)).id,id);
+  await page.locator('.cq-local-day[data-date="2026-10-04"]').click();assert.match(await page.locator('.cq-local-day-detail').innerText(),/暂不可用/);
+ }finally{await close(page);}
+});
+
+test('daily models and report downloads use the applied interval data without another query',async()=>{
+ const page=await pageFor();try{
+  const {range,id}=await customDailyRange(page);
+  const payload=dailyChartPayload(range);
+  payload.interval.local.models[0].sessionBody='private fixture';
+  await updateLocalUsage(page,payload,id);
+  await page.locator('.cq-local-chart-nav button').first().click();
+  await page.locator('.cq-local-day[data-date="2026-10-01"]').click();
+  const dailyModels=page.locator('.cq-local-day-models');
+  await dailyModels.locator('summary').click();
+  assert.match(await dailyModels.innerText(),/GPT-6\.1-sol/);
+  assert.match(await dailyModels.locator('.cq-local-model').getAttribute('title'),/缓存.*API 等值/);
+  await page.locator('.cq-local-highlights').click();
+  const reports=page.locator('.cq-local-reports');
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText(text){globalThis.copiedUsage=text;return Promise.resolve();}
+  }}));
+  await reports.getByRole('button',{name:'复制摘要'}).click();
+  assert.match(await page.evaluate(()=>copiedUsage),/Token: 3,300,000/);
+  const downloads={};
+  for(const format of ['JSON','CSV']){
+    const pending=page.waitForEvent('download');
+    await reports.getByRole('button',{name:format,exact:true}).click();
+    const file=await pending;
+    downloads[format]=readFileSync(await file.path(),'utf8');
+    assert.doesNotMatch(downloads[format],/private fixture|sessionBody/);
+  }
+  const report=JSON.parse(downloads.JSON);
+  assert.equal(report.intervalStart,range.intervalStart);
+  assert.equal(report.models[0].totalTokens,3300000);
+  assert.deepEqual(report.daily.map(day=>day.date),['2026-10-01','2026-10-02','2026-10-04']);
+  assert.match(downloads.CSV,/"2026-10-01","gpt-6\.1-sol"/);
+  assert.equal((await localUsageRequest(page)).id,id);
+ }finally{await close(page);}
+});
+
+test('composition and model folds preserve precise quantities and semantic shares without duplicate primary values',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
+  await page.locator('.cq-local-usage-details > summary').click();
+  assert.equal(await page.locator('.cq-local-usage-group .cq-local-composition-values > div').count(),3);assert.equal(await page.locator('.cq-local-day').count(),0);
+  const legend=page.locator('.cq-local-usage-group .cq-local-composition-values dd');
+  assert.deepEqual(await legend.allTextContents(),['7%','90%','3%']);
+  assert.deepEqual(await legend.evaluateAll(nodes=>nodes.map(node=>node.title.match(/[0-9,]+ token/)[0])),
+    ['2,000,200 token','25,001,000 token','920,300 token']);
+  assert.equal(await legend.evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size),1);
+  assert.deepEqual(await page.locator('.cq-local-composition-track i').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).backgroundColor)),
+    await cssColors(page,[22,86,48].map(percent=>'color-mix(in srgb, #202522 '+percent+'%, #f5f3eb)')));
+  assert.equal(await page.locator('.cq-local-composition-track:visible').count(),1);
+  assert.match(await page.locator('.cq-local-composition-track').getAttribute('aria-description'),/缓存命中 .*25,001,000/);
+  assert.equal(await page.locator('.cq-local-model').count(),3);assert.equal(await page.locator('.cq-local-model-share').count(),0);assert.equal(await page.locator('.cq-local-model-track[role=meter]').count(),3);
+  await page.locator('.cq-local-usage-details > summary').click();await updateLocalUsage(page,localUsagePayload(range),id);
+  assert.equal(await page.locator('.cq-local-usage-details').evaluate(el=>el.open),false);assert.equal(await page.locator('.cq-local-models').isVisible(),false);
+  assert.equal((await localUsageRequest(page)).id,id);
+ }finally{await close(page);}
+});
+
+test('custom calendar respects theme, Escape, leap dates and viewport bounds without submitting',async()=>{
+ for(const dark of [false,true]){const page=await pageFor(officialPayload(),{width:320,height:600},{deviceScaleFactor:1.25});try{
+  if(dark)await page.addStyleTag({content:':root{color-scheme:dark;--color-surface-elevated-secondary:#262724;--color-text:#f1f1eb;--color-text-secondary:#b0b2a8;--color-border:#494b43}'});
+  await showLocalUsage(page);const r=await localUsageRequest(page);await page.locator('[data-period=custom]').click();const form=page.locator('.cq-interval-controls');await fillInterval(form,'2024-02-29 08:13:21','2024-03-01 09:14:22');
+  const dateTarget=await form.locator('[data-date-field=intervalStart]').boundingBox();assert.ok(dateTarget.width>=28&&dateTarget.height>=28);
+  await form.locator('[name=intervalStart]').focus();await page.keyboard.press('ArrowDown');assert.equal(await page.locator('.cq-local-calendar').isVisible(),true);await page.keyboard.press('ArrowRight');await page.keyboard.press('Enter');assert.equal(await form.locator('[name=intervalStartTime]').inputValue(),'08:13:21');assert.equal((await localUsageRequest(page)).id,r.id);
+  await form.locator('[data-date-field=intervalEnd]').click();const bounds=await page.locator('.cq-local-calendar').boundingBox();const p=await page.locator('#codex-quota-popover').boundingBox();assert.ok(bounds.y>=p.y-1&&bounds.y+bounds.height<=p.y+p.height+1);
+  const layout=await page.locator('.cq-local-calendar').evaluate(calendar=>{const c=calendar.getBoundingClientRect(),popup=calendar.closest('#codex-quota-popover'),p=popup.getBoundingClientRect(),s=getComputedStyle(popup);return {leftInset:c.left-p.left-parseFloat(s.borderLeftWidth),rightInset:p.right-c.right-parseFloat(s.borderRightWidth),columns:[...calendar.querySelectorAll('.cq-calendar-grid > [role=row]')].map(row=>row.children.length),cells:[...calendar.querySelectorAll('[role=gridcell]')].map(cell=>{const r=cell.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height};}),overflow:calendar.scrollWidth-calendar.clientWidth};});
+  assert.ok(Math.abs(layout.leftInset-12)<=1&&Math.abs(layout.rightInset-12)<=1,JSON.stringify({dark,...layout}));assert.equal(layout.columns.length,7);assert.ok(layout.columns.every(columns=>columns===7));assert.equal(layout.cells.length,42);assert.ok(layout.overflow<=1);
+  for(const cell of layout.cells)assert.ok(cell.width>0&&cell.height>0&&cell.left>=bounds.x-1&&cell.right<=bounds.x+bounds.width+1&&cell.top>=bounds.y-1&&cell.bottom<=bounds.y+bounds.height+1,JSON.stringify({dark,cell,bounds}));
+  console.log(JSON.stringify({calendarGeometry:{dark,leftInset:layout.leftInset,rightInset:layout.rightInset,rows:layout.columns.length,cells:layout.cells.length,overflow:layout.overflow}}));
+
+  await page.keyboard.press('Escape');assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);assert.equal(await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')),true);
+ }finally{await close(page);}}
+});
+
+test('empty, partial and tiny local usage remain distinct and session reset rejects old replies',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  const empty=localUsagePayload(range,{models:[],eventCount:0});
+  await updateLocalUsage(page,empty,id);
+  assert.equal(await page.locator('.cq-local-primary-estimate').innerText(),'暂无记录');
+  assert.equal(await page.locator('.cq-local-summary-details').count(),0);
+  assert.doesNotMatch(await page.locator('.cq-local-result').innerText(),/未计价|总 token/);
+  await updateLocalUsage(page,localUsagePayload(range,{partial:true}),id);assert.match(await page.locator('.cq-local-status').innerText(),/统计不完整/);
+  await updateLocalUsage(page,{errorCode:'LOCAL_USAGE_UNAVAILABLE'},id);assert.equal(await page.locator('.cq-local-status').innerText(),'读取失败，显示上次结果');assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/2/);
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{model:'gpt-6-astra',inputTokens:1,cachedInputTokens:0,outputTokens:0,totalTokens:1}]}),id);assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/<0\.01/);
+  await page.evaluate(()=>__codexQuotaResetSession());assert.equal(await page.locator('#cq-local-usage').count(),0);await updateLocalUsage(page,localUsagePayload(range),id);assert.equal(await page.locator('#cq-local-usage').count(),0);
+ }finally{await close(page);}
+});
+
+test('model breakdown keeps exact accessible shares, aligned numbers and host-compatible themes',async()=>{
+ for(const dark of [false,true]){const page=await pageFor(officialPayload(),{width:390,height:800},{deviceScaleFactor:1.25});try{
+  if(dark)await page.addStyleTag({content:':root{color-scheme:dark;--color-surface-elevated-secondary:#262724;--color-text:#f1f1eb;--color-text-secondary:#b0b2a8;--color-border:#494b43}'});
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);const models=[{model:'codex-auto-review',inputTokens:40000,cachedInputTokens:20000,outputTokens:10000,totalTokens:50000},{model:'gpt-6-astra',inputTokens:140000,cachedInputTokens:100000,outputTokens:10000,totalTokens:150000},{model:'gpt-6.1-sol',inputTokens:700000,cachedInputTokens:600000,outputTokens:100000,totalTokens:800000}];
+  await updateLocalUsage(page,localUsagePayload(range,{models}),id);await page.locator('.cq-local-highlights').click();
+  assert.deepEqual(await page.locator('.cq-local-model-value').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('aria-label'))),['800,000 token','150,000 token','50,000 token']);assert.deepEqual(await page.locator('.cq-local-model-track').evaluateAll(nodes=>nodes.map(n=>Number(n.getAttribute('aria-valuenow')))),[80,15,5]);
+  const rows=await page.locator('.cq-local-model').evaluateAll(nodes=>nodes.map(el=>{const rect=n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,width:r.width}};return {name:rect(el.querySelector('.cq-local-model-name')),value:rect(el.querySelector('strong')),track:rect(el.querySelector('.cq-local-model-track')),fill:rect(el.querySelector('i'))}}));
+  for(const row of rows)for(const [part,edge]of [['name','left'],['value','right'],['track','left'],['track','right']])assert.ok(Math.abs(row[part][edge]-rows[0][part][edge])<.5);
+  rows.forEach((row,i)=>assert.ok(Math.abs(row.fill.width/row.track.width*100-[80,15,5][i])<.5));assert.equal(await page.locator('#cq-local-usage').evaluate(el=>el.scrollWidth-el.clientWidth),0);
+  assert.equal(await page.locator('.cq-local-model-track i').evaluateAll(nodes=>new Set(nodes.map(n=>getComputedStyle(n).backgroundColor)).size),1);
+  const palette=await page.locator('#cq-local-usage').evaluate(el=>{const local=getComputedStyle(el),popup=getComputedStyle(el.closest('#codex-quota-popover'));return {ink:local.color,localSurface:local.getPropertyValue('--cq-solid').trim().toLowerCase(),popupSurface:popup.getPropertyValue('--cq-solid').trim().toLowerCase(),popupInk:popup.getPropertyValue('--cq-ink').trim().toLowerCase()};});
+  assert.deepEqual(palette,dark?{ink:'rgb(241, 241, 235)',localSurface:'#262724',popupSurface:'#262724',popupInk:'#f1f1eb'}:{ink:'rgb(32, 37, 34)',localSurface:'#f5f3eb',popupSurface:'#f5f3eb',popupInk:'#202522'});
+
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{...models[0],inputTokens:0,cachedInputTokens:0,outputTokens:0,totalTokens:0}]}),id);assert.equal(await page.locator('.cq-local-model-track').getAttribute('role'),'img');assert.equal(await page.locator('.cq-local-model-track').getAttribute('aria-valuenow'),null);assert.equal(await page.locator('.cq-local-model-track i').getAttribute('hidden'),'');
+ }finally{await close(page);}}
+});
+
+test('statistics inner motion retargets selection immediately and preserves exact values and requests',async()=>{
+  const page=await pageFor(officialPayload(),{width:1024,height:1000});
+  try {
+    const {range,id}=await customDailyRange(page);await updateLocalUsage(page,dailyChartPayload(range),id);
+
+    while(!await page.locator('.cq-local-day[data-date="2026-10-01"]').count())await page.getByRole('button',{name:'查看更早日期'}).click();
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    const sample=await page.evaluate(()=>{
+      const plot=document.querySelector('.cq-local-chart-plot'),detail=document.querySelector('.cq-local-day-detail');
+      plot.querySelector('[data-date="2026-10-01"]').click();
+      const animation=detail.getAnimations()[0];
+      animation.pause();animation.currentTime=60;
+      const before=Number(getComputedStyle(detail).opacity);
+      plot.querySelector('[data-date="2026-10-02"]').click();
+      const replacement=detail.getAnimations()[0];
+      replacement.pause();replacement.currentTime=0;
+      const selected=plot.querySelector('[aria-pressed=true]');
+      const bar=selected.querySelector('.cq-local-day-bar');
+      return {before,after:Number(getComputedStyle(detail).opacity),pressed:selected.dataset.date,
+        value:detail.querySelector('strong').title, cost:detail.querySelectorAll('strong')[1].textContent,
+        duration:replacement.effect.getTiming().duration, outline:getComputedStyle(bar).outlineWidth,
+        barTransition:getComputedStyle(bar).transitionDuration, legacy:plot.querySelector('.cq-local-day-selection')!==null};
+    });
+    assert.ok(Math.abs(sample.before-sample.after)<.1,'day text retargets from its visible opacity');
+    assert.equal(sample.pressed,'2026-10-02');assert.equal(sample.value,'2,200,000 token');assert.equal(sample.cost,'$4.10');
+    assert.equal(sample.duration,140);assert.equal(sample.outline,'0px');assert.equal(sample.barTransition,'0.16s');
+    assert.equal(sample.legacy,false);
+    assert.equal((await localUsageRequest(page)).id,id);
+    await page.emulateMedia({reducedMotion:'reduce'});await settle(page);
+    const animations=await page.locator('#cq-local-usage').evaluate(el=>el.getAnimations({subtree:true}).map(animation=>({
+      type:animation.constructor.name, property:animation.transitionProperty, target:animation.effect.target.className,
+      state:animation.playState, time:animation.currentTime, frames:animation.effect.getKeyframes()
+    })));
+    assert.deepEqual(animations,[]);
+    await page.keyboard.press('ArrowLeft');
+  } finally {await close(page);}
+});
+
+test('statistics chart range transitions use current bar heights and shrink empty slots without new requests',async()=>{
+  const page=await pageFor(officialPayload(),{width:1024,height:1000});
+  try {
+    const {range,id}=await customDailyRange(page);await updateLocalUsage(page,dailyChartPayload(range),id);
+
+    while(!await page.locator('.cq-local-day[data-date="2026-10-01"]').count())await page.getByRole('button',{name:'查看更早日期'}).click();
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    const shrinking=await page.evaluate(()=>{
+      const plot=document.querySelector('.cq-local-chart-plot');
+      const later=document.querySelector('[aria-label="查看更晚日期"]');
+      const earlier=document.querySelector('[aria-label="查看更早日期"]');
+      const bar=()=>plot.querySelector('.cq-local-day-bar');
+      later.click();
+      const animation=bar().getAnimations()[0];
+      const frames=animation.effect.getKeyframes();
+      animation.pause();animation.currentTime=80;
+      const before=bar().getBoundingClientRect().height;
+      earlier.click();
+      const reversal=bar().getAnimations()[0];
+      reversal.pause();reversal.currentTime=0;
+      const after=bar().getBoundingClientRect().height;
+      return {before,after,frames,duration:animation.effect.getTiming().duration};
+    });
+    assert.ok(parseFloat(shrinking.frames[0].height)>2);
+    assert.equal(shrinking.frames.at(-1).height,'2px');
+    assert.equal(shrinking.duration,220);
+    assert.ok(Math.abs(shrinking.before-shrinking.after)<.1,JSON.stringify(shrinking));
+    assert.equal((await localUsageRequest(page)).id,id);
+    await page.emulateMedia({reducedMotion:'reduce'});await settle(page);
+    assert.equal(await page.locator('.cq-local-day-bar').evaluateAll(bars=>bars.every(bar=>!bar.getAnimations().length)),true);
+    await page.emulateMedia({reducedMotion:'no-preference'});
+    const refreshed=await page.evaluate(({range,id,payload})=>{
+      __codexQuotaUpdateLocalUsage(payload,id);
+      const popup=document.getElementById('codex-quota-popover');
+      return {animations:popup.getAnimations({subtree:true}).length,overflow:popup.scrollWidth-popup.clientWidth};
+    },{range,id,payload:dailyChartPayload(range)});
+    assert.ok(refreshed.animations>0);assert.equal(refreshed.overflow,0);
+    await page.keyboard.press('Escape');await page.waitForTimeout(800);await assertMotionClean(page);
+  } finally {await close(page);}
+});
+
+test('local refresh keeps prior results and never emits an extra official quota request',async()=>{
+  const page=await pageFor();
+  try {
+    await page.evaluate(()=>{const info=console.info;globalThis.__officialTests=[];console.info=(...args)=>{if(args[0]==='__codexQuotaOfficialRequest__')__officialTests.push(args[1]);info.apply(console,args);};});
+    await showLocalUsage(page);let request=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(request.range),request.id);
+    const value=await page.locator('.cq-local-total strong').textContent();
+    await page.locator('.cq-local-refresh').click();const refresh=await localUsageRequest(page);
+    assert.notEqual(refresh.id,request.id);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);
+    assert.equal(await page.locator('.cq-local-refresh').isDisabled(),true);
+    await updateLocalUsage(page,{errorCode:'TIMEOUT'},refresh.id);
+    assert.equal(await page.locator('.cq-local-refresh').isDisabled(),false);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);
+    assert.equal(await page.locator('.cq-local-status').innerText(),'读取失败，显示上次结果');
+    assert.equal(await page.evaluate(()=>__officialTests.length),0);
+  }finally{await close(page);}
+});
+
+test('week chart keeps seven local-day slots, distinguishes missing logs and excludes future days from interaction',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});await showLocalUsage(page);
+  await page.locator('[data-period=week]').click();const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
+  assert.equal(await page.locator('.cq-local-daily').isVisible(),true);
+  const slots=page.locator('.cq-local-chart-plot > .cq-local-day[data-date]');
+  assert.deepEqual(await slots.evaluateAll(nodes=>nodes.map(n=>n.dataset.date)),['2026-11-02','2026-11-03','2026-11-04','2026-11-05','2026-11-06','2026-11-07','2026-11-08']);
+  assert.equal(await slots.locator('button').count(),0,'slot elements themselves represent past/current buttons; no nested future actions');
+  for(const date of ['2026-11-02','2026-11-03']){
+   const slot=page.locator(`.cq-local-day[data-date="${date}"]`);assert.equal(await slot.evaluate(el=>el.tagName),'BUTTON');assert.match(await slot.getAttribute('aria-label'),/无记录/);
+   await slot.click();assert.match(await page.locator('.cq-local-day-detail').innerText(),/无记录/);assert.doesNotMatch(await page.locator('.cq-local-day-detail strong').first().innerText(),/^0(?:\D|$)/);
+  }
+  const selected=await page.locator('.cq-local-day[aria-pressed=true]').getAttribute('data-date');
+  const future=page.locator('.cq-local-day[data-date]');
+  const states=await future.evaluateAll(nodes=>nodes.filter(n=>n.dataset.date>'2026-11-04').map(n=>({date:n.dataset.date,tag:n.tagName,role:n.getAttribute('role'),tab:n.tabIndex,pointer:getComputedStyle(n).pointerEvents})));
+  assert.equal(states.length,4);for(const state of states){assert.notEqual(state.tag,'BUTTON');assert.notEqual(state.role,'button');assert.ok(state.tab<0);assert.equal(state.pointer,'none');}
+  await future.evaluateAll(nodes=>nodes.filter(n=>n.dataset.date>'2026-11-04').forEach(n=>n.dispatchEvent(new MouseEvent('click',{bubbles:true}))));
+  assert.equal(await page.locator('.cq-local-day[aria-pressed=true]').getAttribute('data-date'),selected);assert.equal((await localUsageRequest(page)).id,id);
+  const zero={model:'gpt-6-astra',inputTokens:0,cachedInputTokens:0,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:0};
+  const withZero=localUsagePayload(range,{eventCount:4});withZero.interval.local.daily=[{date:'2026-11-02',models:[zero],eventCount:1,partial:false,issues:[]},{...withZero.interval.local.daily[0],eventCount:3}];
+  await updateLocalUsage(page,withZero,id);await page.locator('.cq-local-day[data-date="2026-11-02"]').click();assert.match(await page.locator('.cq-local-day-detail strong').first().innerText(),/^0/);assert.doesNotMatch(await page.locator('.cq-local-day-detail').innerText(),/无记录/);assert.equal((await localUsageRequest(page)).id,id);
+
+ }finally{await close(page);}
+});
+
+test('statistics time zone sets day and week boundaries and handles DST in custom time',async()=>{
+ const {context,pages:[page]}=await sharedPages(1,{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.setFixedTime(new Date('2026-03-09T02:00:00Z'));
+  await showLocalUsage(page);
+  const system=await localUsageRequest(page);
+  assert.equal(system.range.start,'2026-03-09');
+  await updateLocalUsage(page,localUsagePayload(system.range),system.id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  await page.getByRole('combobox',{name:'统计时区'}).selectOption('America/New_York');
+  const eastern=await localUsageRequest(page);
+  assert.notEqual(eastern.id,system.id);
+  assert.equal(eastern.range.timeZone,'America/New_York');
+  assert.equal(eastern.range.start,'2026-03-08');
+  assert.equal(eastern.range.intervalStart,'2026-03-08T05:00:00.000Z');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')).timeZone),'America/New_York');
+  await page.keyboard.press('Escape');
+  await page.locator('[data-period=week]').click();
+  const weekly=await localUsageRequest(page);
+  assert.equal(weekly.range.intervalStart,'2026-03-02T05:00:00.000Z');
+  await updateLocalUsage(page,localUsagePayload(weekly.range),weekly.id);
+  assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/America\/New_York/);
+  await page.locator('[data-period=custom]').click();
+  const form=page.locator('.cq-interval-controls');
+  await fillInterval(form,'2026-03-08 02:30:00','2026-03-08 03:00:01');
+  await form.getByRole('button',{name:'应用'}).click();
+  assert.equal((await localUsageRequest(page)).id,weekly.id,'the spring gap is invalid');
+  await fillInterval(form,'2026-03-08 01:59:59','2026-03-08 03:00:01');
+  await form.getByRole('button',{name:'应用'}).click();
+  const spring=await localUsageRequest(page);
+  assert.equal(spring.range.intervalStart,'2026-03-08T06:59:59.000Z');
+  assert.equal(spring.range.intervalEnd,'2026-03-08T07:00:01.000Z');
+  await updateLocalUsage(page,localUsagePayload(spring.range),spring.id);
+  await page.clock.setFixedTime(new Date('2026-11-01T07:30:00Z'));
+  await page.locator('[data-period=custom]').click();
+  await form.locator('[data-interval-minutes="60"]').click();
+  await form.getByRole('button',{name:'应用'}).click();
+  const fall=await localUsageRequest(page);
+  assert.equal(fall.range.intervalStart,'2026-11-01T06:30:00.000Z','a preset retains the second occurrence of 01:30');
+  await updateLocalUsage(page,localUsagePayload(fall.range),fall.id);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=display]').click();
+  await page.getByRole('combobox',{name:'统计时区'}).selectOption('UTC');
+  const rebucketed=await localUsageRequest(page);
+  assert.equal(rebucketed.range.timeZone,'UTC');
+  assert.equal(rebucketed.range.intervalStart,fall.range.intervalStart);
+  assert.equal(rebucketed.range.intervalEnd,fall.range.intervalEnd);
+ }finally{await context.close();}
+});
+
+test('first-read skeleton provides content at a comparable height before the result arrives',async()=>{
+ for(const period of ['today','week']){const page=await pageFor(officialPayload(),{width:390,height:1000},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});await showLocalUsage(page);
+  if(period==='week')await page.locator('[data-period=week]').click();const {range,id}=await localUsageRequest(page);
+  assert.equal(await page.locator('.cq-local-skeleton').isVisible(),true);const before=(await geometry(page)).popup.height;
+
+  const row={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:500000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:100000,totalTokens:1100000};
+  const payload=localUsagePayload(range,{models:[row],eventCount:1});
+  await updateLocalUsage(page,payload,id);const after=(await geometry(page)).popup.height;
+  console.log(JSON.stringify({skeletonGeometry:{period,before,after,delta:after-before}}));
+  assert.ok(before>180&&Math.abs(after-before)<=60,`${period}: skeleton height ${before}, data height ${after}`);
+  assert.equal(await page.locator('.cq-local-skeleton').count(),0);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'1,100,000 token');
+ }finally{await close(page);}}
+});

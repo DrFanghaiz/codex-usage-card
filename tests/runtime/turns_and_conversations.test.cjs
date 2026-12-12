@@ -1,0 +1,253 @@
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const {createRuntimeFixture} = require('./_fixture.cjs');
+
+const {
+  shell, officialPayload, close, pageFor,
+} = createRuntimeFixture();
+
+test('conversation totals are on demand, anchored to the title and discard stale views',async()=>{
+ const page=await pageFor(officialPayload(),{width:1024,height:720},{deviceScaleFactor:1.25});try{
+  await page.evaluate(()=>{
+   const info=console.info;globalThis.conversationRequests=[];globalThis.officialRequests=0;
+   console.info=(...args)=>{
+    if(args[0]==='__codexQuotaTurnUsageRequest__')conversationRequests.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});
+    if(args[0]==='__codexQuotaOfficialRequest__')officialRequests++;
+    info.apply(console,args);
+   };
+   document.querySelector('#chat').innerHTML=`<div data-app-shell-header-toolbar="true" class="flex items-center">
+    <button type="button" class="text-conversation-title" style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">当前对话</button>
+   </div><div data-content-search-turn-key="other-panel"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>
+   <div data-thread-find-target style="position:absolute;top:1200px"><div data-content-search-turn-key="root-two" style="display:contents">历史轮次</div></div>`;
+  });
+  await page.waitForFunction(()=>conversationRequests.length===1);
+  const first=await page.evaluate(()=>conversationRequests[0]);
+  assert.deepEqual(first.query.turnIds,['other-panel']);
+  await page.evaluate(id=>__codexQuotaUpdateTurnUsage({turns:[]},id),first.id);
+  const trigger=page.locator('.text-conversation-title + #cq-conversation-trigger'),output=page.locator('#cq-conversation-total');
+  assert.equal(await trigger.innerText(),'累计用量');
+  assert.equal(await output.isVisible(),false);
+  assert.equal(await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length),0);
+  await trigger.press('Enter');
+  await page.waitForFunction(()=>conversationRequests.some(x=>x.query.conversationTurnIds));
+  const request=await page.evaluate(()=>conversationRequests.find(x=>x.query.conversationTurnIds));
+  assert.deepEqual(request.query.conversationTurnIds,['root-two']);
+  const model={model:'gpt-6.2-sol',inputTokens:1000000,cachedInputTokens:0,outputTokens:100000,totalTokens:1100000};
+  const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.2-sol':100000000},apiModels:{'gpt-6.2-sol':200}};
+  const result={reference,conversation:{eventCount:3,partial:true,models:[model],issues:[]}};
+  await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
+  assert.deepEqual(await output.locator('dt').allTextContents(),['周额度估算','Token','API 等值']);
+  assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.1–1.5%','110万','≈ $3.00']);
+  assert.equal(await output.locator('dl').evaluate(el=>getComputedStyle(el).borderRadius),'10px');
+  assert.equal(await output.locator('p').textContent(),'统计不完整');
+  const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
+  assert.ok(Math.abs(details[0]-details[1])<1,'detail values share a right edge');
+  assert.match(await trigger.innerText(),/1\.1.*1\.5%/);
+  const anchor=await trigger.boundingBox(), popup=await output.boundingBox();
+  assert.ok(Math.abs(popup.x-anchor.x)<1 && popup.y>=anchor.y+anchor.height);
+  await page.setViewportSize({width:390,height:600});
+  const narrow=await output.boundingBox();
+  assert.ok(narrow.x>=11 && narrow.x+narrow.width<=379 && narrow.y+narrow.height<=600);
+  assert.equal(await page.evaluate(()=>officialRequests),0);
+  await page.keyboard.press('Escape');
+  assert.equal(await output.isVisible(),false);
+  assert.match(await trigger.innerText(),/%/);
+  assert.equal(await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length),1);
+  await trigger.click();
+  await page.waitForFunction(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length===2);
+  const stale=await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds)[1].id);
+  await page.evaluate(({result,id})=>{
+   document.querySelector('.text-conversation-title').firstChild.data='另一个对话';
+   __codexQuotaUpdateTurnUsage(result,id);
+  },{result,id:stale});
+  await page.waitForFunction(()=>document.querySelector('#cq-conversation-trigger').textContent==='累计用量');
+  assert.equal(await output.isVisible(),false);
+  assert.equal(await output.textContent(),'');
+  assert.equal(await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length),2);
+  await page.evaluate(()=>{
+   document.querySelector('[data-thread-find-target]').innerHTML=Array.from({length:51},(_,i)=>
+    `<div data-content-search-turn-key="history-${i}">历史轮次</div>`).join('');
+  });
+  await trigger.click();
+  await page.waitForFunction(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length===3);
+  const long=await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).at(-1));
+  assert.deepEqual(long.query.conversationTurnIds,Array.from({length:50},(_,i)=>`history-${i+1}`));
+  const complete={reference,conversation:{...result.conversation,eventCount:51,partial:false,models:[
+   {...model,inputTokens:5000000,outputTokens:500000,totalTokens:5500000},
+  ]}};
+  await page.evaluate(({complete,id})=>__codexQuotaUpdateTurnUsage(complete,id),{complete,id:long.id});
+  assert.equal(await output.locator('dd').nth(1).textContent(),'550万');
+  assert.equal(await output.locator('p').count(),0,'the anchors identify the conversation; the helper supplies its total');
+ }finally{await close(page);}
+});
+
+test('previous-message summaries use the same single-turn quota lookup',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{
+   const info=console.info;globalThis.turnRequests=[];
+   console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')turnRequests.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});info.apply(console,args)};
+   document.querySelector('#chat').innerHTML=`<div data-content-search-turn-key="turn-zh"><div class="text-size-chat text-secondary"><span><button data-turn-disclosure-button>上 1,089 条消息</button></span></div></div><div data-content-search-turn-key="turn-en"><div class="text-size-chat text-secondary"><button>1 previous message</button></div></div><div data-content-search-turn-key="turn-en-many"><div class="text-size-chat text-secondary"><button>23 previous messages</button></div></div><div data-content-search-turn-key="turn-worked"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div><div data-content-search-turn-key="unrelated"><div class="text-size-chat text-secondary"><button>上 89 条消息记录</button></div></div>`;
+  });
+  await page.waitForFunction(()=>turnRequests.length===1);const req=await page.evaluate(()=>turnRequests[0]);
+  assert.deepEqual(req.query.turnIds,['turn-zh','turn-en','turn-en-many','turn-worked']);
+  const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}};
+  const row=id=>({turnId:id,models:[{model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000}],eventCount:1,partial:false,issues:[],status:'complete'});
+  await page.evaluate(({req,reference,rows})=>__codexQuotaUpdateTurnUsage({reference,turns:rows},req.id),{req,reference,rows:[row('turn-zh'),{...row('turn-en'),models:[],eventCount:0,status:'unavailable'},row('turn-en-many'),row('turn-worked')]});
+  assert.match(await page.locator('[data-content-search-turn-key="turn-zh"] .cq-turn-usage').innerText(),/估算.*%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-en"] .cq-turn-usage').innerText(),/暂不可用/);
+  assert.equal(await page.locator('[data-content-search-turn-key="unrelated"] .cq-turn-usage').count(),0);
+  await page.locator('[data-content-search-turn-key="unrelated"] button').evaluate(button=>{button.firstChild.data='上89条消息'});
+  await page.waitForFunction(()=>turnRequests.length===2);const changed=await page.evaluate(()=>turnRequests[1]);
+  assert.deepEqual(changed.query.turnIds,['unrelated']);
+  await page.evaluate(({changed,reference,row})=>__codexQuotaUpdateTurnUsage({reference,turns:[row]},changed.id),{changed,reference,row:{...row('unrelated'),models:[],eventCount:0,status:'unavailable'}});
+  assert.match(await page.locator('[data-content-search-turn-key="unrelated"] .cq-turn-usage').innerText(),/暂不可用/);
+  await page.locator('[data-content-search-turn-key="turn-worked"] button').evaluate(button=>{button.textContent='上3条消息'});
+  await page.waitForTimeout(300);assert.equal(await page.locator('[data-content-search-turn-key="turn-worked"] .cq-turn-usage').count(),1);
+  assert.equal(await page.evaluate(()=>turnRequests.length),2);
+ }finally{await close(page)}
+});
+
+test('running turns in different replies keep independent refresh deadlines and missing turns retry once',async()=>{
+ const page=await pageFor();try{
+  await page.clock.install();
+  await page.evaluate(()=>{
+   globalThis.observedTurns=[];
+   const info=console.info;
+   console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')observedTurns.push({id:args[1],ids:JSON.parse(args[2]).turnIds});info(...args);};
+  });
+  const add=(ids)=>page.evaluate(ids=>{for(const id of ids)document.querySelector('#chat').insertAdjacentHTML('beforeend',
+    `<div data-content-search-turn-key="${id}"><div class="text-size-chat text-secondary"><button>用时 1m</button><button>上 2 条消息</button></div></div>`);},ids);
+  const reply=(index,statuses)=>page.evaluate(({index,statuses})=>{
+   const {id,ids}=observedTurns[index];
+   const turns=ids.map((turnId,i)=>({turnId,models:[],eventCount:0,partial:false,issues:[],status:statuses[i]}));
+   __codexQuotaUpdateTurnUsage({turns},id);
+   return ids;
+  },{index,statuses});
+  await add(['turn-a']);await page.clock.runFor(300);
+  assert.deepEqual(await reply(0,['running']),['turn-a']);
+  await page.clock.fastForward(2000);
+  await add(['turn-b','turn-c']);await page.clock.runFor(300);
+  assert.deepEqual(await reply(1,['running','unavailable']),['turn-b','turn-c']);
+  assert.equal(await page.locator('.cq-turn-usage').count(),3);
+  await page.clock.runFor(8000);
+  assert.deepEqual(await reply(2,['complete']),['turn-a']);
+  await page.clock.runFor(2500);
+  assert.deepEqual(await reply(3,['complete']),['turn-b']);
+  await page.clock.runFor(21000);
+  assert.deepEqual(await reply(4,['unavailable']),['turn-c']);
+  await page.clock.fastForward(31000);
+  assert.equal(await page.evaluate(()=>observedTurns.length),5);
+ }finally{await close(page);}
+});
+
+test('scrolling unchanged turns does not rewrite quota labels',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{
+   const info=console.info;globalThis.turnRequests=[];
+   console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')turnRequests.push(args[1]);info.apply(console,args)};
+   document.querySelector('#chat').innerHTML='<div data-content-search-turn-key="stable-turn"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>';
+  });
+  await page.waitForFunction(()=>turnRequests.length===1);
+  await page.evaluate(()=>__codexQuotaUpdateTurnUsage({reference:{status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}},turns:[{turnId:'stable-turn',models:[{model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000}],eventCount:1,partial:false,issues:[],status:'complete'}]},turnRequests[0]));
+  await page.waitForFunction(()=>document.querySelector('.cq-turn-usage')?.textContent.includes('%'));
+  await page.waitForTimeout(300);
+  await page.evaluate(()=>{globalThis.labelChanges=0;const label=document.querySelector('.cq-turn-usage');globalThis.labelChangeObserver=new MutationObserver(records=>labelChanges+=records.length);labelChangeObserver.observe(label,{attributes:true,childList:true,subtree:true,characterData:true})});
+  for(let i=0;i<3;i++){await page.evaluate(()=>document.dispatchEvent(new Event('scroll')));await page.waitForTimeout(260)}
+  assert.equal(await page.evaluate(()=>labelChanges),0,'unchanged scroll must not rewrite label text or attributes');
+  assert.equal(await page.evaluate(()=>turnRequests.length),1,'unchanged scroll must not query logs again');
+ }finally{await close(page)}
+});
+
+test('a Pro reply without a reference opens reference settings by keyboard',async()=>{
+  const page=await pageFor({...officialPayload(),planName:'pro'});
+  try {
+    await page.evaluate(()=>{
+      const info=console.info;
+      console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')globalThis.missingReferenceRequest=args[1];info.apply(console,args);};
+      document.getElementById('chat').innerHTML='<div data-content-search-turn-key="turn-pro"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>';
+    });
+    await page.waitForFunction(()=>globalThis.missingReferenceRequest);
+    await page.evaluate(()=>__codexQuotaUpdateTurnUsage({turns:[{turnId:'turn-pro',status:'complete',eventCount:1,partial:false,issues:[],
+      models:[{model:'gpt-6-astra',inputTokens:20,cachedInputTokens:0,outputTokens:4,totalTokens:24}]}]},missingReferenceRequest));
+    const badge=page.getByRole('button',{name:/缺少基准/});
+    await badge.press('Enter');
+    await page.locator('#cq-settings .cq-local-reference-plan').waitFor();
+    assert.equal(await page.locator('[data-settings=display]').getAttribute('aria-pressed'),'true');
+    assert.equal(await page.locator('.cq-local-reference-plan').evaluate(el=>el===document.activeElement),true);
+  } finally {await close(page);}
+});
+
+test('turn estimates follow native duration controls and reject stale or incomplete replies',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{
+   const info=console.info;globalThis.turnRequests=[];
+   console.info=(...args)=>{if(args[0]==='__codexQuotaTurnUsageRequest__')turnRequests.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});info.apply(console,args);};
+   const chat=document.querySelector('#chat');chat.innerHTML=`<style>
+     #chat .text-size-chat {font:430 14px/21px sans-serif}
+     #chat .text-size-chat button {display:inline-flex;align-items:center;vertical-align:middle;border:0;padding:0;font:inherit;color:rgba(42,39,35,.494)}
+     #chat .tabular-nums {font-variant-numeric:tabular-nums}
+     </style>
+     <div data-content-search-turn-key="turn-1"><div class="text-size-chat text-secondary"><button><span class="text-inherit tabular-nums">用时 8m 56s</span><svg width="12" height="12" aria-hidden="true"></svg></button></div></div>
+     <div data-content-search-turn-key="turn-2"><div class="text-size-chat text-secondary"><button><span><span class="text-inherit tabular-nums">上 23 条消息</span></span><svg width="12" height="12" aria-hidden="true"></svg></button></div></div>`;
+  });
+  await page.waitForFunction(()=>turnRequests.length===1);const req=await page.evaluate(()=>turnRequests[0]);
+  assert.deepEqual(req.query.turnIds,['turn-1','turn-2']);
+  const model={model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000};
+  const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}};
+  const row=(turnId,other={})=>({turnId,models:[model],eventCount:1,partial:false,issues:[],status:'complete',...other});
+  await page.evaluate(({req,reference,row1,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1,row2]},req.id),{req,reference,row1:row('turn-1'),row2:row('turn-2',{partial:true})});
+  const badge=page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage');
+  assert.match(await badge.innerText(),/周估算/);
+  assert.match(await badge.getAttribute('title'),/11万 token · 缓存命中 50% · API 等值 ≈ \$/);
+  await page.waitForTimeout(300);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage').innerText(),/估算.*%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/不完整/);
+  assert.equal(await page.locator('.cq-turn-usage').count(),2);
+  for(const zoom of [1,1.25,1.5]){
+   await page.locator('#chat').evaluate((chat,zoom)=>{chat.style.zoom=zoom},zoom);
+   const rows=await page.locator('.cq-turn-usage').evaluateAll(labels=>labels.map(label=>{
+    const text=label.previousElementSibling.querySelector('.text-inherit');
+    const metrics=node=>{
+     const range=document.createRange();range.selectNodeContents(node);
+     const rect=range.getBoundingClientRect(),s=getComputedStyle(node);
+     return {top:rect.top,bottom:rect.bottom,typography:[s.fontFamily,s.fontSize,s.fontWeight,s.lineHeight,s.fontVariantNumeric,s.color]};
+    };
+    return [metrics(label),metrics(text)];
+   }));
+   for(const [label,native] of rows){
+    assert.deepEqual(label.typography,native.typography);
+    assert.ok(Math.abs(label.top-native.top)<.5 && Math.abs(label.bottom-native.bottom)<.5,JSON.stringify({zoom,label,native}));
+   }
+  }
+  assert.equal(await page.evaluate(()=>turnRequests.length),1);
+  await page.evaluate(()=>{document.querySelector('[data-content-search-turn-key="turn-1"]').remove();const e=document.createElement('div');e.dataset.contentSearchTurnKey='turn-3';e.innerHTML='<div class="text-size-chat text-secondary"><button>用时 1m</button></div>';document.querySelector('#chat').append(e);});
+  await page.waitForFunction(()=>turnRequests.length===2);const next=await page.evaluate(()=>turnRequests[1]);
+  assert.deepEqual(next.query.turnIds,['turn-3']);
+  await page.evaluate(({req,reference,row1})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1]},req.id),{req,reference,row1:row('turn-3')});
+  assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-3"] .cq-turn-usage').innerText(),/%/);
+  await page.evaluate(({next,reference,row3})=>__codexQuotaUpdateTurnUsage({reference,turns:[row3]},next.id),{next,reference,row3:row('turn-3',{models:[{...model,model:'unknown-model'}]})});
+  assert.match(await page.locator('[data-content-search-turn-key="turn-3"] .cq-turn-usage').innerText(),/缺少基准/);
+  await page.evaluate(()=>{document.querySelector('[data-content-search-turn-key="turn-3"]').dataset.contentSearchTurnKey='turn-4';});
+  await page.waitForFunction(()=>turnRequests.length===3);const recycled=await page.evaluate(()=>turnRequests[2]);
+  assert.deepEqual(recycled.query.turnIds,['turn-4']);
+  assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/%/);
+  const proxyReference={...reference,models:{...reference.models,'gpt-6.1-sol':20000000},apiModels:{...reference.apiModels,'gpt-6.1-sol':200}};
+  const sol={...model,model:'gpt-6.2-sol'};
+  await page.evaluate(({recycled,reference,row4})=>__codexQuotaUpdateTurnUsage({reference,turns:[row4]},recycled.id),{recycled,reference:proxyReference,row4:row('turn-4',{models:[sol,{...sol,model:'codex-auto-review'}]})});
+  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/间接估算.*0\.1%/);
+  assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/不完整/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/官方额度比例与 API 等值间接换算/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/审核不占周额度/);
+  await page.evaluate(()=>{document.querySelector('[data-content-search-turn-key="turn-4"]').dataset.contentSearchTurnKey='turn-5'});
+  await page.waitForFunction(()=>turnRequests.length===4);const exempt=await page.evaluate(()=>turnRequests[3]);
+  await page.evaluate(({exempt,reference,row5})=>__codexQuotaUpdateTurnUsage({reference,turns:[row5]},exempt.id),{exempt,reference:proxyReference,row5:row('turn-5',{models:[{...sol,model:'codex-auto-review'}]})});
+  assert.match(await page.locator('[data-content-search-turn-key="turn-5"] .cq-turn-usage').innerText(),/估算.*0%/);
+  assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-5"] .cq-turn-usage').innerText(),/不完整/);
+  await page.evaluate(()=>{__codexQuotaSessionScope='another-account';__codexQuotaResetSession();});
+  await page.waitForFunction(()=>turnRequests.length===5);const third=await page.evaluate(()=>turnRequests[4]);
+  await page.evaluate(({next,reference,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row2]},next.id),{next,reference,row2:row('turn-2')});
+  assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/%/);
+  await page.evaluate(id=>__codexQuotaUpdateTurnUsage({errorCode:'LOCAL_USAGE_UNAVAILABLE'},id),third.id);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/暂不可用/);
+ }finally{await close(page);}
+});

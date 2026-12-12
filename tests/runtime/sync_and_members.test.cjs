@@ -1,0 +1,777 @@
+const assert = require('node:assert/strict');
+const {test} = require('node:test');
+const {createRuntimeFixture} = require('./_fixture.cjs');
+
+const {
+  source, officialPayload, settle, open, collapse, close, geometry, localUsagePayload,
+  localUsageRequest, showLocalUsage, updateLocalUsage, pageFor, sharedPages,
+} = createRuntimeFixture();
+
+test('group-free and disabled replies keep the original statistics and geometry', async () => {
+  const page = await pageFor();
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    await updateLocalUsage(page, data, id);
+    const layout = () => page.locator('.cq-local-result').evaluate(result => [...result.children].map(el => {
+      const {width, height, x, y} = el.getBoundingClientRect();
+      return [el.className, el.textContent, width, height, x, y];
+    }));
+    const original = await layout();
+    assert.equal(await page.locator('.cq-group-usage').count(), 0);
+    for (const enabled of [false, 'true', undefined, true]) {
+      data.interval.group = {enabled, members:enabled === true ? [] : [{models:data.models}], combined:{models:data.models}};
+      await updateLocalUsage(page, data, id);
+      assert.deepEqual(await layout(), original);
+    }
+  } finally { await close(page); }
+});
+
+test('shared members reconcile real estimates, shares, freshness and sample bounds at native widths', async () => {
+  for (const locale of ['zh-CN', 'en-US']) for (const dark of [false, true]) for (const width of [228, 260]) {
+    const page = await pageFor(officialPayload(), {width:width + 24, height:850}, {locale});
+    try {
+      if (dark) await page.addStyleTag({content:':root{color-scheme:dark;--color-surface-elevated-secondary:#262724;--color-text:#eeeeec}'});
+      await page.locator('#profile-menu').evaluate((el, w) => el.style.width = w + 'px', width);
+      await page.locator('#profile').click();
+      await settle(page);
+      await showLocalUsage(page);
+      assert.equal((await geometry(page)).popup.width, width);
+      assert.equal(await page.locator('#codex-quota-popover').evaluate(el => el.hasAttribute('data-cq-dark')), dark);
+      const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+      const models = factor => [{model:'gpt-6-astra', inputTokens:1e6 * factor, cachedInputTokens:1e6 * factor,
+        cacheWriteInputTokens:0, cacheWriteKnown:true, outputTokens:0, totalTokens:1e6 * factor}];
+      data.reference.models = {'gpt-6-astra':1e8};
+      data.reference.apiModels = {'gpt-6-astra':50};
+      data.interval.account = {status:'ok', usedPercent:2.75, sampledStartAt:range.intervalStart,
+        sampledEndAt:range.intervalEnd, mergedFromSync:true};
+      const other = {nickname:'Peer', memberId:'other', models:models(1), eventCount:1, updatedAt:new Date(Date.now()-360000).toISOString(), stale:true};
+      const self = {...other, memberId:'self', nickname:'Me', isLocal:true, stale:false, updatedAt:new Date().toISOString()};
+      data.interval.group = {enabled:true, members:[other, self, {...other, nickname:'LargestMemberWithoutSpaces'.repeat(2), models:models(2)},
+        {...other, nickname:'Empty', models:[], eventCount:0, updatedAt:null, stale:false}], combined:{models:models(4), eventCount:3, partial:true, staleMembers:2}};
+      await updateLocalUsage(page, data, id);
+      const fold = page.locator('.inset-group > .cq-group-usage:last-child'), zh = locale === 'zh-CN';
+      assert.equal(await fold.evaluate(el => el.open), false);
+      assert.equal(await fold.locator(':scope > .cq-local-detail-body').count(), 1);
+      await fold.locator('summary').click();
+      assert.match(await fold.locator('summary').innerText(), zh ? /合计 ≈ 4–8%/ : /Total ≈ 4–8%/);
+      assert.equal(await fold.locator('summary small').innerText(), zh ? '部分' : 'Partial');
+      const entries = fold.locator('.cq-local-detail-body > .cq-group-drawer > .cq-group-member');
+      assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 2–4%', '≈ 1–2%', '≈ 1–2%', zh ? '无记录' : 'No records']);
+      assert.equal(await entries.nth(1).locator('.cq-mini-tag').innerText(), zh ? '本机' : 'You');
+      assert.deepEqual(await entries.nth(2).locator('.cq-group-meta > span').allTextContents(),
+        zh ? ['25% · 1M','6分钟前'] : ['25% · 1M','6 min ago']);
+      assert.equal(await entries.nth(2).locator('[title]').first().getAttribute('title'), '1,000,000 token');
+      assert.equal(await entries.nth(2).locator('[title]').nth(1).getAttribute('title'), other.updatedAt);
+      assert.equal(await entries.nth(2).locator('[data-cq-warning]').count(), 1);
+      assert.match(await entries.last().innerText(), zh ? /待同步/ : /Pending sync/);
+      assert.deepEqual(await entries.locator('i').evaluateAll(bars => bars.map(bar =>
+        Math.round(100 * bar.getBoundingClientRect().width / bar.parentElement.getBoundingClientRect().width))), [50, 25, 25, 0]);
+      assert.match(await fold.locator('p').getAttribute('title'), /5/);
+      assert.match(await fold.locator('p').innerText(), zh ? /^账号实测 \+2.75 pp · 2 人滞后$/ :
+        /^Account measured \+2.75 pp · 2 stale members/);
+      await page.locator('.cq-account-sampling > summary').click();
+      assert.match(await page.locator('.cq-account-coverage').innerText(), zh ? /含成员合并采样/ : /Includes merged member samples/);
+      for (const disclosure of ['.cq-account-sampling','.cq-local-usage-details']) {
+        assert.ok(await page.locator(disclosure).evaluate(el => el.scrollWidth <= el.clientWidth));
+      }
+      assert.equal(await fold.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => n.clientWidth).every(n => n.scrollWidth <= n.clientWidth)), true);
+      await fold.locator('summary').click();
+      await updateLocalUsage(page, data, id);
+      assert.equal(await fold.evaluate(el => el.open), false);
+      delete data.interval.group;
+      await updateLocalUsage(page, data, id);
+      data.interval.account = {status:'insufficient_history'};
+      data.interval.group = {enabled:true, members:[self], combined:{models:self.models}};
+      await updateLocalUsage(page, data, id);
+      assert.equal(await fold.evaluate(el => el.open), false);
+      assert.equal(await fold.locator('.cq-group-reconciliation').count(), 0);
+      for (const period of ['hour','today','week','custom']) {
+        await page.locator(`[data-period=${period}]`).click();
+        if (period === 'custom') {
+          await page.locator('[data-date-field=intervalStart]').click();
+          assert.equal(await page.locator('.cq-local-calendar + .cq-interval-endpoint').evaluate(el => getComputedStyle(el).borderTopWidth),'1px');
+        } else {
+          const request = await localUsageRequest(page);
+          await updateLocalUsage(page, localUsagePayload(request.range), request.id);
+        }
+        for (const pane of ['#cq-local-usage','.cq-local-body']) {
+          assert.ok(await page.locator(pane).evaluate(el => el.scrollWidth <= el.clientWidth), `${locale} ${width}px ${period}`);
+        }
+      }
+    } finally { await close(page); }
+  }
+});
+
+async function showSegmentedMembers(page) {
+  await showLocalUsage(page);
+  const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+  const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+  const astra = 'gpt-6.3-astra', sol = 'gpt-6.2-sol';
+  const other = [row('unknown',1.5), row('gpt-6.2-astra',.5), row('gpt-6.1-terra',1.5), row('codex-auto-review',1.5)];
+  data.reference.models = {[astra]:1e9, [sol]:2e9};
+  data.interval.group = {enabled:true, members:[
+    {memberId:'a',nickname:'Ada',presence:'active',eventCount:2,models:[row(sol,6),row(astra,4)]},
+    {memberId:'b',nickname:'Ben',presence:'online',eventCount:1,models:[row(astra,5)]},
+    {memberId:'c',nickname:'Cam',presence:'offline',eventCount:4,models:other},
+    {memberId:'d',nickname:'Dan',eventCount:0,models:[row('gpt-6-luna',0)]},
+  ], combined:{models:[...other,row(sol,6),row(astra,9)]}};
+  await updateLocalUsage(page, data, id);
+  await page.locator('.cq-group-usage > summary').click();
+  await settle(page);
+  return {data,id};
+}
+
+test('group model segments keep member shares and use one ordered palette at compact widths', async () => {
+  const featured = ['gpt-6.3-astra','gpt-6.2-sol','codex-auto-review','gpt-6.1-terra'];
+  for (const locale of ['zh-CN','en-US']) for (const width of [228,252]) {
+    const page = await pageFor(officialPayload(), {width:width+24,height:850}, {locale});
+    try {
+      await showSegmentedMembers(page);
+      const drawer = page.locator('.cq-group-drawer'), bars = drawer.locator('.cq-group-member i');
+      const legend = drawer.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+      assert.equal((await geometry(page)).popup.width, width);
+      assert.ok((await legend.boundingBox()).height <= 28, `collapsed legend stays 1 line at ${width}px`);
+      assert.equal(await more.isVisible(), true);
+      assert.match(await more.textContent(), /^\+\d+$/);
+      assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => [n.dataset.member,n.style.width,
+        [...n.children].map(s => s.dataset.model)])), [
+        ['a','50%',featured.slice(0,2)], ['b','25%',featured.slice(0,1)], ['c','25%',[...featured.slice(2),'__other__']], ['d','0%',[]]]);
+      assert.equal(await drawer.locator('.cq-group-track[tabindex="0"]').count(),3);
+      assert.equal(await drawer.locator('.cq-group-track[title],.cq-group-track [title]').count(),0);
+      assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => getComputedStyle(n).opacity)),['1','1','0.72','1']);
+      assert.deepEqual(await bars.first().evaluate(bar => [...bar.children].map(s => [
+        Number(s.style.flexGrow), Math.round(s.getBoundingClientRect().width / (bar.getBoundingClientRect().width-1)*100)
+      ])), [[4e6,40],[6e6,60]]);
+      await more.click();
+      await settle(page);
+      assert.deepEqual(await legend.locator('button:not([hidden])').allTextContents(),
+        ['6.3-astra','6.2-sol','auto-review','6.1-terra',locale==='zh-CN'?'其他 +2':'Other +2',locale==='zh-CN'?'收起':'Less']);
+      let light;
+      for (const mode of ['light','dark','forced']) {
+        if (mode==='dark') await page.evaluate(() => document.documentElement.style.colorScheme='dark');
+        if (mode==='forced') await page.emulateMedia({forcedColors:'active'});
+        await settle(page);
+        const state = await drawer.evaluate(el => {
+          const keys = [...el.querySelectorAll('.cq-group-legend button[data-model]')];
+          const swatches = keys.map(k => getComputedStyle(k,'::before').backgroundColor);
+          const track = el.querySelector('.cq-group-track');
+          const overflow = [el.closest('.cq-local-body'),el,...el.querySelectorAll('*')]
+            .filter(n => n.clientWidth && n.scrollWidth > n.clientWidth).map(n => n.className);
+          return {swatches,overflow,height:getComputedStyle(track).height,
+            matches:[...el.querySelectorAll('.cq-group-seg')].every(s =>
+              getComputedStyle(s).backgroundColor === swatches[keys.findIndex(k => k.dataset.model===s.dataset.model)]),
+            separator:getComputedStyle(track).backgroundColor, gap:getComputedStyle(track.firstChild).gap};
+        });
+        assert.deepEqual(state.overflow,[],`${locale} ${width}px ${mode}`);
+        assert.equal(state.height,'4px');
+        assert.equal(state.gap,'1px');
+        assert.ok(state.matches);
+        assert.equal(new Set(state.swatches).size,mode==='forced'?1:5);
+        if (mode==='light') light=state.swatches;
+        if (mode==='dark') assert.ok(state.swatches.every((c,i) => c!==light[i]));
+        if (mode==='forced') assert.notEqual(state.separator,state.swatches[0]);
+      }
+    } finally { await close(page); }
+  }
+});
+
+test('group legend highlights across members and bar hints follow pointer, keyboard and panel lifetime', async () => {
+  const page = await pageFor(officialPayload(),{width:720,height:660},{locale:'en-US'});
+  try {
+    const {data,id} = await showSegmentedMembers(page);
+    const drawer = page.locator('.cq-group-drawer'), key = drawer.locator('.cq-group-legend button').first();
+    const more = drawer.locator('.cq-group-legend-more');
+    const tracks = drawer.locator('.cq-group-track'), track = tracks.first();
+    const hint = page.locator('#cq-refresh-message[role=tooltip]');
+    const tipRows = () => hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent]));
+    await key.hover();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),'gpt-6.3-astra');
+    assert.deepEqual(await drawer.locator('.cq-group-seg').evaluateAll(nodes => nodes.map(n => Number(getComputedStyle(n).opacity)<1)),
+      [false,true,false,true,true,true]);
+    await page.mouse.move(0,0);
+    assert.equal(await drawer.getAttribute('data-highlight-model'),null);
+    await more.hover();
+    assert.ok((await tipRows()).some(([label]) => label === 'Unknown'));
+    assert.ok((await tipRows()).some(([label]) => label === '6.2-astra'));
+    await page.mouse.move(0,0);
+    assert.equal(await hint.count(),0);
+    await key.focus();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),'gpt-6.3-astra');
+    await key.blur();
+    assert.equal(await drawer.getAttribute('data-highlight-model'),null);
+    const breakdown = '6.3-astra 40% · 6.2-sol 60%';
+    await track.locator('.cq-group-seg').first().hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M · ≈ 0.4%']]);
+    const hintBox = await hint.boundingBox(), popBox = await page.locator('#codex-quota-popover').boundingBox(), trackBox = await track.boundingBox();
+    assert.ok(hintBox.x >= popBox.x - 1 && hintBox.x + hintBox.width <= popBox.x + popBox.width + 1 && hintBox.y >= trackBox.y + trackBox.height && hintBox.height <= 26, JSON.stringify({hintBox,popBox,trackBox}));
+    await track.hover({position:{x:150,y:2}});
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    await page.mouse.move(0,0);
+    assert.equal(await hint.count(),0);
+    await tracks.nth(2).locator('.cq-group-seg[data-model=__other__]').hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
+    assert.deepEqual(await tipRows(),[['Unknown','30% · 1.5M'],['6.2-astra','10% · 500K']]);
+    await page.mouse.move(0,0);
+    await tracks.nth(1).locator('.cq-group-seg').hover();
+    assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
+    assert.deepEqual(await tipRows(),[['6.3-astra','100% · 5M · ≈ 0.5%']]);
+    await page.mouse.move(0,0);
+    await more.focus();
+    await page.keyboard.press('Tab');
+    assert.equal(await track.getAttribute('aria-label'),'Ada · 2 models · '+breakdown);
+    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    await track.blur();
+    assert.equal(await hint.count(),0);
+    await track.focus();
+    await page.locator('.cq-local-body').evaluate(el => el.dispatchEvent(new Event('scroll')));
+    assert.equal(await hint.count(),0);
+    await tracks.nth(1).focus();
+    assert.equal(await hint.count(),1);
+    await page.locator('#codex-quota-popover').evaluate(el => el.hidePopover());
+    assert.equal(await track.getAttribute('aria-describedby'),null);
+    // Native focus restoration may already have opened the trigger's own summary.
+    assert.equal(await page.locator('#cq-refresh-message[data-cq-breakdown]').count(),0);
+    await open(page);
+    data.interval.group.members = data.interval.group.members.slice(-1);
+    data.interval.group.combined.models = [];
+    await updateLocalUsage(page,data,id);
+    assert.equal(await drawer.locator('.cq-group-legend,.cq-group-seg').count(),0);
+    assert.equal(await drawer.locator('.cq-group-track > i:empty').count(),1);
+  } finally { await close(page); }
+});
+
+test('group hints close on refresh and cleanup, with no quota guessed for unknown models', async () => {
+  const page = await pageFor();
+  try {
+    const {data,id} = await showSegmentedMembers(page);
+    const track = page.locator('.cq-group-track').first(), hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    await track.focus();
+    assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
+      [['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    const tiny = {model:'unknown',inputTokens:1,cachedInputTokens:0,outputTokens:0,totalTokens:1};
+    data.interval.group.members[0].models.push(tiny);
+    const unknown = data.interval.group.combined.models.find(row => row.model==='unknown');
+    unknown.inputTokens++;
+    unknown.totalTokens++;
+    await updateLocalUsage(page,data,id);
+    assert.equal(await hint.count(),0);
+    const segment = track.locator('.cq-group-seg[data-model=unknown]');
+    assert.equal((await segment.boundingBox()).width,2);
+    await segment.hover();
+    assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
+      [['未知','<0.01% · 1']]);
+    await page.evaluate(() => __codexQuotaLocalUsageCleanup());
+    assert.equal(await hint.count(),0);
+  } finally { await close(page); }
+});
+
+test('group legend stays single-line and caps expanded chips and tooltips with 12 models', async () => {
+  const page = await pageFor(officialPayload(),{width:300,height:760},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+    const twelve = [
+      row('gpt-6.3-astra', 30), row('gpt-6.2-sol', 22), row('gpt-6.2-astra', 15), row('gpt-6.1-terra', 10),
+      row('gpt-6.1-sol', 6), row('gpt-6-luna', 5), row('codex-auto-review', 4), row('gpt-5.6-terra', 3),
+      row('gpt-5.6-luna', 2), row('gpt-5.5-codex', 1.5), row('gpt-5.4-mini', 1), row('gpt-5.3-codex', 0.5),
+    ];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:6,models:twelve.slice(0,6)},
+      {memberId:'b',nickname:'Bob',presence:'online',eventCount:8,models:[twelve[0],...twelve.slice(4)]},
+    ], combined:{models:twelve}};
+    await updateLocalUsage(page, data, id);
+    await page.locator('.cq-group-usage > summary').click();
+    await settle(page);
+    const legend = page.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+    const hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    assert.ok((await legend.boundingBox()).height <= 28);
+    assert.equal(await more.isVisible(), true);
+    assert.match(await more.textContent(), /^\+(?:9|10)$/);
+    await more.hover();
+    const moreRows = await hint.locator('.cq-tip-row').count();
+    assert.equal(moreRows, 8);
+    assert.match(await hint.locator('.cq-tip-row').last().textContent(), /其余 \d+ 个模型/);
+    await more.click();
+    await settle(page);
+    assert.deepEqual(await legend.locator('button:not([hidden])').allTextContents(),
+      ['6.3-astra','6.2-sol','6.2-astra','6.1-sol','其他 +8','收起']);
+    await legend.locator('.cq-group-legend-other').hover();
+    assert.equal(await hint.locator('.cq-tip-row').count(), 8);
+    await page.locator('.cq-group-member').nth(1).locator('.cq-group-seg[data-model=__other__]').hover();
+    assert.equal(await hint.locator('.cq-tip-row').count(), 7);
+    await more.click();
+    await settle(page);
+    assert.ok((await legend.boundingBox()).height <= 28);
+  } finally { await close(page); }
+});
+
+test('group legend handles ultra-long names, keeps keyboard focus, survives focus-scroll and avoids narrow bar clipping', async () => {
+  const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
+  const longModel = 'gpt-6.3-astra-super-long-enterprise-preview-snapshot-2026-12';
+  // 1. Single ultra-long model and multi-model ultra-long first name stay single-line at 228px.
+  const narrow = await pageFor(officialPayload(),{width:252,height:760},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(narrow);
+    const {range, id} = await localUsageRequest(narrow), data = localUsagePayload(range);
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:1,models:[row(longModel,10)]},
+    ], combined:{models:[row(longModel,10)]}};
+    await updateLocalUsage(narrow, data, id);
+    await narrow.locator('.cq-group-usage > summary').click();
+    await settle(narrow);
+    const legend = narrow.locator('.cq-group-legend'), more = legend.locator('.cq-group-legend-more');
+    assert.ok((await legend.boundingBox()).height <= 28, 'single ultra-long model stays 1 line');
+    assert.equal(await more.isVisible(), false, 'single ultra-long model does not collapse into +1');
+    assert.equal(await legend.locator('button[data-model]:not([hidden])').count(), 1);
+    const multi = [row(longModel, 10), row('gpt-6.2-sol', 5), row('gpt-6.1-terra', 3)];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Alice',presence:'active',eventCount:3,models:multi},
+    ], combined:{models:multi}};
+    await updateLocalUsage(narrow, data, id);
+    await settle(narrow);
+    assert.ok((await legend.boundingBox()).height <= 28, 'ultra-long first model + +2 stays 1 line');
+    assert.equal(await more.isVisible(), true);
+    assert.equal(await more.textContent(), '+2');
+    const firstBox = await legend.locator('button[data-model]:not([hidden])').first().boundingBox();
+    const moreBox = await more.boundingBox();
+    assert.ok(Math.abs(firstBox.y - moreBox.y) <= 2, JSON.stringify({firstBox,moreBox}));
+    assert.equal(await legend.evaluate(el => el.scrollWidth <= el.clientWidth + 1), true);
+  } finally { await close(narrow); }
+
+  // 2. Keyboard expand/collapse and resize preserve focus; short-window Tab auto-scroll preserves tooltip; 1% 5-model bar avoids clipping.
+  const page = await pageFor(officialPayload(),{width:300,height:365},{locale:'zh-CN'});
+  try {
+    await page.evaluate(() => { document.body.style.zoom = '1.25'; document.body.style.height = (innerHeight / 1.25) + 'px'; });
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const five = [row('gpt-6.3-astra',0.2),row('gpt-6.2-sol',0.2),row('gpt-6.2-astra',0.2),row('gpt-6.1-terra',0.2),row('codex-auto-review',0.2)];
+    const heavy = [row('gpt-6.3-astra',99)];
+    data.interval.group = {enabled:true, members:[
+      {memberId:'a',nickname:'Heavy',presence:'active',eventCount:1,models:heavy},
+      {memberId:'b',nickname:'Light',presence:'online',eventCount:5,models:five},
+      {memberId:'c',nickname:'Other',presence:'online',eventCount:1,models:[row('gpt-6.2-sol',1)]},
+    ], combined:{models:[row('gpt-6.3-astra',99.2),row('gpt-6.2-sol',1.2),...five.slice(2)]}};
+    await updateLocalUsage(page, data, id);
+    await page.locator('.cq-group-usage > summary').click();
+    await settle(page);
+    const more = page.locator('.cq-group-legend-more');
+    const hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
+    await more.focus();
+    assert.equal(await more.evaluate(el => document.activeElement === el), true);
+    await page.keyboard.press('Enter');
+    await settle(page);
+    assert.equal(await more.getAttribute('aria-expanded'), 'true');
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus stays on toggle after Enter expand');
+    await page.keyboard.press('Enter');
+    await settle(page);
+    assert.equal(await more.getAttribute('aria-expanded'), 'false');
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus stays on toggle after Enter collapse');
+    await page.setViewportSize({width:270,height:365});
+    await settle(page);
+    assert.equal(await more.evaluate(el => document.activeElement === el), true, 'focus survives viewport resize');
+    // Check low-share 1% member with 5 models has zero clipped segments.
+    const lightSegState = await page.locator('.cq-group-member').nth(1).locator('.cq-group-track > i').evaluate(fill => {
+      const f = fill.getBoundingClientRect();
+      const segs = [...fill.children].map(s => { const r = s.getBoundingClientRect(); return {w:r.width, inside:r.left >= f.left - 0.5 && r.right <= f.right + 0.5}; });
+      return {density:fill.dataset.density, gap:getComputedStyle(fill).gap, fillW:f.width, count:segs.length, allPositive:segs.every(s => s.w > 0), allInside:segs.every(s => s.inside)};
+    });
+    assert.equal(lightSegState.density, 'compact', JSON.stringify(lightSegState));
+    assert.equal(lightSegState.gap, '0px');
+    assert.equal(lightSegState.count, 5);
+    assert.equal(lightSegState.allPositive, true, JSON.stringify(lightSegState));
+    assert.equal(lightSegState.allInside, true, JSON.stringify(lightSegState));
+    // Check Tab-focusing an off-screen track scrolls container without killing tooltip, while later user scroll dismisses it.
+    await page.locator('.cq-local-body').evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
+    await more.focus();
+    await page.keyboard.press('Tab');
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+    assert.ok(await page.locator('.cq-local-body').evaluate(el => el.scrollTop > 0), 'Tab focus auto-scrolled body');
+    assert.equal(await hint.count(), 1, 'tooltip survives focus-induced auto-scroll');
+    assert.ok(await page.locator('.cq-group-track').first().getAttribute('aria-describedby'));
+    await page.locator('.cq-local-body').evaluate(el => { el.scrollTop += 10; el.dispatchEvent(new Event('scroll')); });
+    assert.equal(await hint.count(), 0, 'manual user scroll still dismisses tooltip');
+  } finally { await close(page); }
+});
+
+const syncOff = {ok:true, configured:false, enabled:false, role:'', members:[]};
+const syncSelf = {memberId:'self', nickname:'Owner', isLocal:true, updatedAt:new Date().toISOString()};
+const syncOn = {ok:true, configured:true, enabled:true, role:'admin', memberId:'self', nickname:'Owner', shareSamples:true,
+  lastSyncAt:new Date().toISOString(), members:[syncSelf]};
+async function openSync(page) {
+  await page.evaluate(() => {
+    window.syncCalls = [];
+    const debug = console.debug;
+    console.debug = (...args) => {
+      if (args[0] === '__codexQuotaSyncRequest__') {
+        if (args.length !== 2) throw new Error('Sync query leaked into console arguments');
+        const take = window.__codexQuotaTakeSyncRequest;
+        if (take('wrong-id') !== null) throw new Error('Uncorrelated sync query');
+        syncCalls.push({id:args[1], query:JSON.parse(take(args[1]))});
+        if (window.__codexQuotaTakeSyncRequest || take(args[1]) !== null) throw new Error('Sync query retained after read');
+      }
+      else debug(...args);
+    };
+  });
+  await open(page);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[data-settings=sync]').click();
+}
+async function syncReply(page, query, response) {
+  const call = await page.evaluate(() => syncCalls.shift());
+  assert.deepEqual(call?.query, query);
+  await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
+}
+
+test('four settings segments fit in both locales and an invited teammate can retry and join', async () => {
+  for (const locale of ['zh-CN', 'en-US']) for (const width of [228, 260]) {
+    const page = await pageFor(officialPayload(), {width:width+24, height:720}, {locale});
+    try {
+      await openSync(page);
+      assert.equal(await page.locator('.cq-sync-skeleton i').count(), 2);
+      await syncReply(page, {action:'status'}, syncOff);
+      assert.equal((await geometry(page)).popup.width, Math.min(width, 252));
+      const tabs = page.locator('.cq-settings-tabs');
+      assert.deepEqual(await tabs.locator('button').evaluateAll(els => els.map(el => el.dataset.settings)), ['display','alerts','sync','tools']);
+      assert.deepEqual(await tabs.locator('button').allTextContents(), locale === 'zh-CN' ? ['通用','提醒','同步','更多'] : ['General','Alerts','Sync','More']);
+      const markerError = await tabs.evaluate(el => {
+        const rect = selector => el.querySelector(selector).getBoundingClientRect();
+        return Math.max(...['left','right'].map(edge => Math.abs(rect('i')[edge] - rect('[aria-pressed=true]')[edge])));
+      });
+      assert.ok(markerError < 0.2);
+      assert.equal(await tabs.locator('button').evaluateAll(els => els.every(el => el.scrollWidth === el.clientWidth)), true);
+      const section = page.locator('.cq-sync'), modes = section.locator('.cq-sync-modes');
+      assert.equal(await section.locator('input').count(), 1);
+      for (const index of [1,0]) {
+        await modes.locator('button').nth(index).click();
+        assert.ok(await modes.evaluate(el => Math.abs(el.querySelector('i').getBoundingClientRect().left -
+          el.querySelector('[aria-pressed=true]').getBoundingClientRect().left) < 0.2));
+        assert.equal(await section.locator('input').count(), index ? 3 : 1);
+        assert.equal(await section.evaluate(el => [el, ...el.querySelectorAll('*')].filter(n => n.clientWidth).every(n => n.scrollWidth <= n.clientWidth)), true);
+      }
+      const invite = 'codexbar-sync://v1/test-invite', join = section.locator('.cq-sync-primary');
+      await section.locator('[name=sync-invite]').fill(invite);
+      await join.click();
+      await syncReply(page, {action:'join_invite',inviteCode:invite}, {ok:false,errorCode:'SYNC_ACCOUNT_MISMATCH'});
+      assert.equal(await section.getByRole('status').innerText(), locale === 'zh-CN' ? '与当前账号不匹配' : 'Wrong ChatGPT account');
+      await section.locator('[name=sync-invite]').press('Enter');
+      await syncReply(page, {action:'join_invite',inviteCode:invite}, {...syncOn,role:'member',nickname:'Teammate'});
+      assert.equal(await section.locator('.cq-sync-composer,[name=sync-invite],[data-action=list_members]').count(),0);
+      assert.equal(await section.locator('.cq-sync-member').count(),1);
+      assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
+      const card = section.locator('.cq-sync-card');
+      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [31,31,31,31]);
+      assert.equal(await card.locator('[role=switch]').boundingBox().then(box => box.width), 28);
+      const nickname = card.locator('[name=sync-nickname]');
+      await nickname.fill(' Teammate ');
+      await nickname.press('Enter');
+      assert.equal(await page.evaluate(() => syncCalls.length),0);
+      for (const tab of ['sync','display','alerts','tools']) {
+        await tabs.locator(`[data-settings=${tab}]`).click();
+        const detail = {sync:'.cq-sync-more',alerts:'.cq-budget',tools:'.cq-local-reference'}[tab];
+        if (detail) {
+          const summary = page.locator(detail + ' > summary');
+          const rotation = () => summary.locator('.cq-local-detail-arrow').evaluate(el => new DOMMatrix(getComputedStyle(el).transform).b);
+          assert.equal(await rotation(),0);
+          await summary.click();
+          assert.equal(await rotation(), 1);
+        }
+        const overflow = await page.locator('#cq-settings .cq-settings-body').evaluate(el =>
+          [el,...el.querySelectorAll('section,details,summary,label,div,button,a')].filter(n => n.clientWidth && n.scrollWidth > n.clientWidth)
+            .map(n => [n.className || n.tagName,n.scrollWidth,n.clientWidth]));
+        assert.deepEqual(overflow, [], `${locale} ${width}px ${tab}: ${JSON.stringify(overflow)}`);
+      }
+      await tabs.locator('[data-settings=sync]').click();
+      await syncReply(page, {action:'status'}, {...syncOn,members:[syncSelf,{memberId:'peer',nickname:'LongMemberName'.repeat(5)}]});
+      assert.equal(await section.locator('.cq-sync-admin-card > .cq-sync-member').count(), 2);
+      assert.ok(await section.locator('.cq-sync-admin-card').evaluate(el =>
+        [el,...el.querySelectorAll('div,button')].every(n => n.scrollWidth <= n.clientWidth)));
+    } finally { await close(page); }
+  }
+});
+
+test('admin sync actions use correlated IPC, ephemeral invites and inline confirmations', async () => {
+  const {context, pages:[page]} = await sharedPages(1, {locale:'en-US'});
+  try {
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {value:{writeText:async value => window.testClipboard = value}}));
+    await openSync(page);
+    await page.evaluate(() => __codexQuotaUpdateSync({ok:true,configured:true,members:[]}, 'wrong-id'));
+    await syncReply(page, {action:'status'}, syncOff);
+    const section = page.locator('.cq-sync'), click = name => section.getByRole('button',{name,exact:true}).click();
+    await section.locator('.cq-sync-modes button').nth(1).click();
+    const relay = 'https://example.test', secret = 'synthetic-admin-secret', invite = 'codexbar-sync://v1/synthetic-member-secret';
+    await section.locator('[name=sync-relay-url]').fill(relay);
+    assert.equal(await section.locator('[name=sync-admin-secret]').getAttribute('type'), 'password');
+    await section.locator('[name=sync-admin-secret]').fill(secret);
+    await section.locator('[name=sync-owner-nickname]').fill('Owner');
+    await section.locator('.cq-sync-primary').click();
+    await syncReply(page, {action:'create_group',relayUrl:relay,adminSecret:secret,nickname:'Owner'}, syncOn);
+    const more = section.locator('.cq-sync-more');
+    assert.equal(await more.evaluate(el => el.open), false);
+    await more.locator('summary').click();
+    await section.getByRole('switch',{name:'Merge official samples'}).uncheck();
+    const saved = {...syncOn,shareSamples:false,syncIntervalMinutes:5};
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Owner',syncIntervalMinutes:5}, saved);
+    assert.equal(await section.locator('[name=sync-interval]').inputValue(), '5');
+    await section.locator('[name=sync-interval]').selectOption('15');
+    saved.syncIntervalMinutes = 15;
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Owner',syncIntervalMinutes:15}, saved);
+    assert.equal(await section.locator('[name=sync-interval]').inputValue(), '15');
+    await section.locator('[name=sync-nickname]').fill('Host');
+    await section.locator('[name=sync-nickname]').press('Enter');
+    saved.nickname = 'Host';
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Host',syncIntervalMinutes:15}, saved);
+    await click('Sync');
+    await syncReply(page, {action:'sync_now'}, {...saved,lastError:'SYNC_DISABLED'});
+    assert.match(await section.innerText(), /Sync is off/);
+    await click('Sync');
+    await syncReply(page, {action:'sync_now'}, {...saved,lastError:'private server detail'});
+    assert.match(await section.innerText(), /Sync failed/);
+    assert.doesNotMatch(await section.innerText(), /private server detail/);
+    await section.locator('[name=sync-nickname]').fill('Host Two');
+    await section.locator('[name=sync-nickname]').blur();
+    saved.nickname = 'Host Two';
+    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Host Two',syncIntervalMinutes:15}, saved);
+    await section.locator('[name=sync-new-member]').fill('Peer');
+    await click('Invite');
+    const peer = {memberId:'peer',nickname:'Peer',isLocal:false,updatedAt:null};
+    const members = {...saved,members:[syncSelf,peer]};
+    await syncReply(page, {action:'create_invite',label:'Peer'}, {...members,memberId:'self',invitedMemberId:'peer',inviteCode:invite});
+    const output = section.locator('[name=sync-created-invite]');
+    assert.equal(await output.inputValue(), invite);
+    assert.equal(await output.evaluate(el => el.readOnly), true);
+    assert.equal(await page.evaluate(() => testClipboard), invite);
+    assert.equal(await section.locator('.cq-sync-invite-bar [role=status]').innerText(), 'Invite copied');
+    await click('Copy');
+    assert.equal(await page.evaluate(() => testClipboard), invite);
+    assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 1);
+    assert.equal(await section.locator('.cq-sync-card label:first-child small').innerText(), '2 members');
+    assert.equal(await section.locator('.cq-sync-admin-card .cq-mini-tag').innerText(), 'You');
+    assert.equal(await section.evaluate(el => [el,...el.querySelectorAll('*')].filter(n => n.clientWidth && n.tagName !== 'INPUT')
+      .every(n => n.scrollWidth <= n.clientWidth)), true);
+    const fold=section.locator('.cq-sync-admin-fold');
+    assert.equal(await fold.evaluate(el=>el.open),true);
+    await fold.locator('summary').click();
+    assert.equal(await section.locator('.cq-sync-admin-card').isVisible(),false);
+    await click('Refresh members');
+    assert.equal(await fold.evaluate(el=>el.open),false);
+    await syncReply(page, {action:'list_members'}, members);
+    assert.equal(await fold.evaluate(el=>el.open),false);
+    await fold.locator('summary').click();
+    await section.getByRole('button',{name:'Remove',exact:true}).dblclick();
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    if(await section.locator('.cq-sync-confirm').count())await click('Cancel');
+    await click('Remove');
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+    await click('Cancel');
+    await click('Remove');
+    await click('Confirm removal');
+    await syncReply(page, {action:'revoke_member',memberId:'peer'}, {...saved,members:[syncSelf,{...peer,revokedAt:new Date().toISOString()}]});
+    assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 0);
+    assert.equal(await output.count(), 0);
+    await section.locator('[name=sync-new-member]').fill('Peer');
+    await click('Invite');
+    await syncReply(page, {action:'create_invite',label:'Peer'}, {...members,memberId:'self',invitedMemberId:'peer',inviteCode:invite});
+    await page.evaluate(() => {
+      window.localRefreshes = 0;
+      const info = console.info;
+      console.info = (...args) => { if (args[0] === '__codexQuotaLocalUsageRequest__') window.localRefreshes++; info(...args); };
+    });
+    await click('Sync');
+    const stale = await page.evaluate(() => syncCalls.shift().id);
+    await page.locator('#cq-settings header button').click();
+    assert.equal(await page.evaluate(() => window.localRefreshes), 1);
+    assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+    assert.equal(await page.locator('[name=sync-created-invite]').count(), 0);
+    await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=sync]').click();
+    await page.evaluate(({id,data}) => __codexQuotaUpdateSync(data,id), {id:stale,data:{...members,action:'create_invite',inviteCode:invite}});
+    await syncReply(page, {action:'status'}, members);
+    assert.equal(await output.count(), 0);
+    await more.locator('summary').click();
+    await click('Leave group');
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+    assert.match(await more.innerText(),/new invite code/);
+    await click('Cancel');
+    await click('Leave group');
+    await click('Leave group');
+    await syncReply(page, {action:'leave_group'}, syncOff);
+    assert.equal(await section.locator('[name=sync-invite]').inputValue(), '');
+    const storage = await page.evaluate(() => JSON.stringify([localStorage,sessionStorage]));
+    for (const sensitive of [secret,invite]) assert.ok(!storage.includes(sensitive));
+    await page.evaluate(source);
+    assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+  } finally { await context.close(); }
+});
+
+test('sync motion, clipboard denial and forced colors work in the narrow popover', async () => {
+  const page = await pageFor(officialPayload(), {width:252,height:780}, {locale:'en-US',reducedMotion:'no-preference',forcedColors:'active'});
+  try {
+    await page.evaluate(() => Object.defineProperty(navigator,'clipboard',{value:{writeText:async () => { throw new Error('denied'); }}}));
+    await openSync(page);
+    await syncReply(page,{action:'status'},{...syncOn,members:[
+      {...syncSelf,presence:'active'},
+      {memberId:'peer-online',nickname:'Peer Online',isLocal:false,updatedAt:new Date().toISOString(),presence:'online'},
+      {memberId:'peer-offline',nickname:'Peer Offline',isLocal:false,updatedAt:new Date(Date.now()-3600000).toISOString(),presence:'offline'}
+    ]});
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=active]').count(),1);
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=online]').count(),1);
+    assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=offline]').count(),1);
+    assert.ok(await page.locator('.cq-sync').evaluate(el => el.scrollWidth <= el.clientWidth));
+    const section = page.locator('.cq-sync'), more = section.locator('.cq-sync-more');
+    await more.locator('summary').click();
+    assert.equal(await more.locator(':scope > .cq-local-detail-body').isVisible(), true);
+    await section.locator('[name=sync-new-member]').fill('Peer');
+    await section.locator('[name=sync-new-member]').press('Enter');
+    const invite = 'codexbar-sync://v1/synthetic-fallback';
+    await syncReply(page,{action:'create_invite',label:'Peer'},{...syncOn,inviteCode:invite,invitedMemberId:'peer'});
+    assert.equal(await section.locator('.cq-sync-invite-bar [role=status]').innerText(),'Select and copy');
+    assert.equal(await section.locator('.cq-sync-invite-bar input').inputValue(),invite);
+    assert.ok(await section.evaluate(el => el.scrollWidth <= el.clientWidth));
+    for (const [action,label] of [['sync_now','Sync'],['list_members','Refresh members']]) {
+      const btn = section.getByRole('button',{name:label,exact:true});
+      assert.equal(await btn.evaluate(el => el.scrollHeight <= el.clientHeight && el.getBoundingClientRect().height <= 26), true);
+      await btn.click();
+      assert.equal(await btn.locator('svg').evaluate(svg => getComputedStyle(svg).animationName),'cq-sync-spin');
+      await syncReply(page,{action},syncOn);
+      assert.equal(await btn.locator('svg').evaluate(svg => getComputedStyle(svg).animationName),'none');
+    }
+    await page.emulateMedia({reducedMotion:'reduce'});
+    await section.getByRole('button',{name:'Refresh members'}).click();
+    assert.equal(await section.locator('[data-action=list_members] svg').evaluate(svg => getComputedStyle(svg).animationName),'none');
+    await page.locator('#cq-settings header button').click();
+    assert.equal(await page.locator('.cq-sync-invite-bar').count(),0);
+  } finally { await close(page); }
+});
+
+test('more than four members collapse by default in both usage drawer and admin sync card', async () => {
+  const page = await pageFor(officialPayload(), {width:284,height:780}, {locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page);
+    const models = count => [{model:'gpt-6-astra', inputTokens:count, cachedInputTokens:0, outputTokens:0, totalTokens:count}];
+    const now = new Date().toISOString();
+    const tenMembers = Array.from({length:10}, (_, i) => ({
+      memberId: `m${i}`,
+      nickname: i === 7 ? 'Me-PC' : `Peer-${i + 1}`,
+      isLocal: i === 7,
+      eventCount: 1,
+      updatedAt: now,
+      stale: false,
+      presence: i === 7 ? 'active' : (i === 0 ? 'online' : (i === 1 ? 'offline' : 'online')),
+      models: models((10 - i) * 100000),
+    }));
+    const data = localUsagePayload(range);
+    data.interval.group = {enabled:true, members:tenMembers, combined:{models:models(5500000), eventCount:10, partial:false, staleMembers:0}};
+    await updateLocalUsage(page, data, id);
+    const fold = page.locator('.cq-group-usage');
+    await fold.locator('summary').click();
+    const visibleDrawerMembers = fold.locator('.cq-group-member:not([hidden])');
+    assert.equal(await visibleDrawerMembers.count(), 4);
+    assert.equal(await visibleDrawerMembers.locator('.cq-mini-tag').innerText(), '本机');
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=active]').count(), 1);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=online]').count(), 2);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=offline]').count(), 1);
+    assert.match(await fold.innerText(), /运行中/);
+    assert.match(await fold.innerText(), /在线/);
+    assert.equal(await visibleDrawerMembers.locator('.cq-presence-dot[data-presence=offline]').getAttribute('title'), '离线');
+    const drawerMore = fold.locator('.cq-group-more');
+    assert.equal(await drawerMore.innerText(), '展开其余 6 人');
+    await drawerMore.click();
+    assert.equal(await visibleDrawerMembers.count(), 10);
+    assert.equal(await drawerMore.innerText(), '收起成员');
+    await drawerMore.click();
+    assert.equal(await visibleDrawerMembers.count(), 4);
+
+    await page.locator('.cq-settings-button').click();
+    await page.evaluate(() => {
+      globalThis.syncCalls = [];
+      const debug = console.debug;
+      console.debug = (...args) => {
+        if (args[0] === '__codexQuotaSyncRequest__') syncCalls.push({id:args[1], query:JSON.parse(__codexQuotaTakeSyncRequest(args[1]))});
+        debug.apply(console, args);
+      };
+    });
+    await page.locator('[data-settings=sync]').click();
+    await syncReply(page, {action:'status'}, {...syncOn, members:tenMembers});
+    const adminCard = page.locator('.cq-sync-admin-card');
+    assert.equal(await adminCard.locator(':scope > :first-child').evaluate(el => el.className), 'cq-sync-composer');
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 4);
+    assert.equal(await adminCard.locator('.cq-sync-member').first().locator('.cq-mini-tag').innerText(), '本机');
+    const adminMore = adminCard.locator('.cq-sync-members-toggle');
+    assert.equal(await adminMore.innerText(), '展开其余 6 人');
+    await adminMore.click();
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 10);
+    assert.equal(await adminMore.innerText(), '收起成员');
+    await adminMore.click();
+    assert.equal(await adminCard.locator('.cq-sync-member').count(), 4);
+    assert.ok(await adminCard.evaluate(el => el.scrollWidth <= el.clientWidth));
+  } finally { await close(page); }
+});
+
+test('local-only sync requires a signed-in account and issues no sync request', async () => {
+  const page = await pageFor(null);
+  try {
+    await page.evaluate(() => { __codexQuotaResetSession(); __codexQuotaMode = 'local'; });
+    await page.evaluate(source);
+    await openSync(page);
+    assert.match(await page.locator('.cq-sync').innerText(), /请先登录 ChatGPT 账号/);
+    assert.equal(await page.locator('.cq-sync input,.cq-sync button').count(), 0);
+    assert.equal(await page.evaluate(() => syncCalls.length), 0);
+  } finally { await close(page); }
+});
+
+test('sync timeouts restore confirmed switches and late replies cannot cross panel or session boundaries', async () => {
+  const page = await pageFor(officialPayload(), {width:500, height:720}, {locale:'en-US'});
+  try {
+    await page.clock.install();
+    await openSync(page);
+    await syncReply(page, {action:'status'}, syncOn);
+    const enabled = page.locator('[name=sync-enabled]');
+    const cadence = page.locator('[name=sync-interval]');
+    assert.equal(await cadence.inputValue(), '5');
+    await cadence.selectOption('30');
+    const cadenceTimedOut = await page.evaluate(() => syncCalls.shift());
+    assert.deepEqual(cadenceTimedOut.query, {action:'update_settings', enabled:true, nickname:'Owner', shareSamples:true, syncIntervalMinutes:30});
+    await page.clock.fastForward(20001);
+    assert.equal(await cadence.inputValue(), '5');
+    await enabled.click();
+    assert.equal(await enabled.isChecked(),true);
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    const warning=page.locator('.cq-sync-card .cq-sync-confirm');
+    assert.match(await warning.innerText(),/Pausing stops uploads/);
+    await warning.getByText('Cancel').click();
+    assert.equal(await warning.count(),0);
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    await enabled.click();
+    await warning.getByText('Turn off').click();
+    const timedOut = await page.evaluate(() => syncCalls.shift());
+    assert.deepEqual(timedOut.query, {action:'update_settings', enabled:false, nickname:'Owner', shareSamples:true, syncIntervalMinutes:5});
+    await page.clock.fastForward(20001);
+    assert.equal(await page.locator('.cq-sync [role=status]').innerText(), 'Connection failed; check network');
+    assert.equal(await enabled.isChecked(), true);
+    await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:syncOff,id:timedOut.id});
+    assert.equal(await enabled.isChecked(), true);
+    for (const cleanup of ['dismiss', 'reinject', 'reset']) {
+      await page.locator('.cq-sync').getByRole('button', {name:'Sync'}).click();
+      await page.evaluate(({reason,data}) => {
+        const callback = __codexQuotaUpdateSync, {id} = syncCalls.shift();
+        if (reason === 'dismiss') document.querySelector('#codex-quota-popover').hidePopover();
+        if (reason === 'reset') __codexQuotaResetSession();
+        window.lateSync = () => callback(data, id);
+      }, {reason:cleanup,data:{...syncOn,action:'create_invite',inviteCode:'late-invite'}});
+      if (cleanup === 'reinject') await page.evaluate(source);
+      await page.evaluate(() => lateSync());
+      assert.equal(await page.evaluate(() => typeof __codexQuotaUpdateSync), 'undefined');
+      assert.equal(await page.locator('[name=sync-created-invite]').count(), 0);
+      if (cleanup === 'reset') break;
+      if (cleanup === 'dismiss') await open(page);
+      await page.locator('.cq-settings-button').click();
+      await page.locator('[data-settings=sync]').click();
+      await syncReply(page, {action:'status'}, syncOn);
+    }
+  } finally { await close(page); }
+});
