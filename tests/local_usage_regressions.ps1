@@ -637,8 +637,60 @@ public static class LocalUsageRegressions
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Json.Serialize(TurnRead(turnRoot,"root-7","root-8"))==beforeRestart &&
             Json.Serialize(ConversationRead(turnRoot,"root-8"))==beforeConversation,"Index preserves turn records, activity and ownership across restart");
+        TestLeafPairSupplementalProfiles(Dir(root,"leafpair-home"),localType,flags);
         BenchmarkConversation(Dir(root,"conversation-benchmark"));
         Console.WriteLine("Local usage regressions: {0} checks passed.",checks);
+    }
+    private static void TestLeafPairSupplementalProfiles(string home, Type localType, System.Reflection.BindingFlags flags)
+    {
+        var overrideField = localType.GetField("SupplementalProfileHomeOverride", flags);
+        var defaultCodex = Dir(home, ".codex");
+        var codexSessions = Dir(defaultCodex, "sessions");
+        var customCodex = Dir(home, "custom-codex-home");
+        var customSessions = Dir(customCodex, "sessions");
+        var profileOneSessions = Dir(Path.Combine(home, ".ageaf", "codex", "profiles", "profile-alpha"), "sessions");
+        var profileOneArchived = Dir(Path.Combine(home, ".ageaf", "codex", "profiles", "profile-alpha"), "archived_sessions");
+        var accountA = AccountFingerprint("acct-leafpair-a");
+        var accountB = AccountFingerprint("acct-leafpair-b");
+        var metaA1 = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", originator="Codex Desktop", id="lp-t1", account_scoped=true, creator_account_id="acct-leafpair-a" } }) + "\n";
+        var metaA2 = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", originator="leafpair", id="lp-t2", account_scoped=true, creator_account_id="acct-leafpair-a" } }) + "\n";
+        var metaA3 = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", originator="leafpair", id="lp-t3", account_scoped=true, creator_account_id="acct-leafpair-a" } }) + "\n";
+        var metaB = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", originator="leafpair", id="lp-tb", account_scoped=true, creator_account_id="acct-leafpair-b" } }) + "\n";
+        var dupContent = metaA1 + Model("gpt-6.3-astra") + E(1, 5, C(100, 20, 10), C(100, 20, 10), "pro");
+        File.WriteAllText(Path.Combine(codexSessions, "desktop.jsonl"), dupContent, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(customSessions, "custom.jsonl"), dupContent, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(profileOneSessions, "leafpair-a.jsonl"), metaA2 + Model("gpt-6.3-astra") + E(1, 10, C(200, 40, 20), C(200, 40, 20), "pro"), new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(profileOneSessions, "leafpair-dup.jsonl"), dupContent, new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(profileOneSessions, "leafpair-b.jsonl"), metaB + Model("gpt-6.3-astra") + E(1, 12, C(900, 0, 90), C(900, 0, 90), "pro"), new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(profileOneArchived, "leafpair-arch.jsonl"), metaA3 + Model("gpt-6.2-sol") + E(1, 15, C(300, 50, 30), C(300, 50, 30), "pro"), new UTF8Encoding(false));
+        try
+        {
+            overrideField.SetValue(null, home);
+            var merged = LocalUsage.Read(defaultCodex, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero), accountKey: accountA);
+            Check(Total(merged) == 110 + 220 + 330 && (int)merged["eventCount"] == 3 && !(bool)merged["partial"],
+                "Default .codex discovers LeafPair active + archived sessions, enforces account isolation, and deduplicates cross-root copies");
+            var otherAccount = LocalUsage.Read(defaultCodex, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero), accountKey: accountB);
+            Check(Total(otherAccount) == 990 && (int)otherAccount["eventCount"] == 1,
+                "Other account sees only its own LeafPair profile session");
+            var profileTwoRoot = Path.Combine(home, ".ageaf", "codex", "profiles", "profile-beta");
+            var profileTwoSessions = Dir(profileTwoRoot, "sessions");
+            var metaA4 = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", originator="leafpair", id="lp-t4", account_scoped=true, creator_account_id="acct-leafpair-a" } }) + "\n";
+            File.WriteAllText(Path.Combine(profileTwoSessions, "leafpair-new.jsonl"), metaA4 + Model("gpt-6.3-astra") + E(1, 20, C(400, 0, 40), C(400, 0, 40), "pro"), new UTF8Encoding(false));
+            var afterNewProfile = LocalUsage.Read(defaultCodex, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero), accountKey: accountA);
+            Check(Total(afterNewProfile) == 110 + 220 + 330 + 440 && (int)afterNewProfile["eventCount"] == 4,
+                "Warm scan discovers newly created LeafPair profiles dynamically");
+            Directory.Delete(profileTwoRoot, true);
+            var afterDeleteProfile = LocalUsage.Read(defaultCodex, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero), accountKey: accountA);
+            Check(Total(afterDeleteProfile) == 110 + 220 + 330 && (int)afterDeleteProfile["eventCount"] == 3,
+                "Deleted LeafPair profile cleanly evicts its logs");
+            var isolated = LocalUsage.Read(customCodex, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 12, 0, 0, TimeSpan.Zero), accountKey: accountA);
+            Check(Total(isolated) == 110 && (int)isolated["eventCount"] == 1,
+                "Custom CODEX_HOME root does not pull supplemental .ageaf profiles");
+        }
+        finally
+        {
+            overrideField.SetValue(null, null);
+        }
     }
     private static void BenchmarkConversation(string root)
     {

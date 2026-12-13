@@ -459,21 +459,90 @@ internal static partial class CodexNativeQuotaPatch
             }
         }
         private static string[] ScanDirectories = new string[0];
+        private static string SupplementalProfileHomeOverride = null;
+        private static bool IsReparsePoint(FileSystemInfo info)
+        {
+            return info != null && (info.Attributes & FileAttributes.ReparsePoint) != 0;
+        }
+        private static string NormalizeDirectoryPath(string path)
+        {
+            var full = Path.GetFullPath(path);
+            return full.Length > Path.GetPathRoot(full).Length
+                ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : full;
+        }
+        private static List<string> SupplementalSessionRoots(string root)
+        {
+            var extra = new List<string>();
+            var home = SupplementalProfileHomeOverride;
+            if (home == null)
+            {
+                if (!String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CODEX_HOME"))) return extra;
+                home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            }
+            if (String.IsNullOrWhiteSpace(home)) return extra;
+            var defaultCodex = NormalizeDirectoryPath(Path.Combine(home, ".codex"));
+            if (!String.Equals(NormalizeDirectoryPath(root), defaultCodex, StringComparison.OrdinalIgnoreCase)) return extra;
+            var ageafRoot = Path.Combine(home, ".ageaf");
+            var ageafCodex = Path.Combine(ageafRoot, "codex");
+            var profiles = Path.Combine(ageafCodex, "profiles");
+            try
+            {
+                foreach (var dirPath in new[] { ageafRoot, ageafCodex, profiles })
+                {
+                    var info = new DirectoryInfo(dirPath);
+                    if (!info.Exists || IsReparsePoint(info)) return extra;
+                }
+                foreach (var profile in new DirectoryInfo(profiles).EnumerateDirectories())
+                {
+                    if (IsReparsePoint(profile)) continue;
+                    extra.Add(profile.FullName);
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return extra;
+        }
+        private static bool IsUnderSupplemental(string path, List<string> supplementalRoots)
+        {
+            foreach (var r in supplementalRoots)
+                if (path.Equals(r, StringComparison.OrdinalIgnoreCase) ||
+                    (path.Length > r.Length && path.StartsWith(r, StringComparison.OrdinalIgnoreCase) &&
+                     (path[r.Length] == Path.DirectorySeparatorChar || path[r.Length] == Path.AltDirectorySeparatorChar)))
+                    return true;
+            return false;
+        }
         private static void ListFiles(string root, List<FileInfo> files, System.Collections.Concurrent.ConcurrentBag<string> errors)
         {
             var contents = new Dictionary<string, FileSystemInfo[]>(StringComparer.OrdinalIgnoreCase);
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var first = new[] { Path.Combine(root, "sessions"), Path.Combine(root, "archived_sessions") };
-            var pending = ScanDirectories.Length == 0 ? first : ScanDirectories;
+            var supplementalRoots = SupplementalSessionRoots(root);
+            var activeSeeds = new List<string> { Path.Combine(root, "sessions") };
+            var archivedSeeds = new List<string> { Path.Combine(root, "archived_sessions") };
+            foreach (var profileRoot in supplementalRoots)
+            {
+                activeSeeds.Add(Path.Combine(profileRoot, "sessions"));
+                archivedSeeds.Add(Path.Combine(profileRoot, "archived_sessions"));
+            }
+            var pendingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pendingList = new List<string>();
+            foreach (var dir in ScanDirectories) if (pendingSet.Add(dir)) pendingList.Add(dir);
+            foreach (var dir in activeSeeds) if (pendingSet.Add(dir)) pendingList.Add(dir);
+            foreach (var dir in archivedSeeds) if (pendingSet.Add(dir)) pendingList.Add(dir);
+            var pending = pendingList.ToArray();
             var visited = new List<string>();
-            var level = new[] { new List<string> { first[0] }, new List<string> { first[1] } };
+            var level = new[] { activeSeeds, archivedSeeds };
             var archived = new List<FileInfo>();
             // Both trees are enumerated afresh. Last scan's directory names let independent directories start together.
             while (level[0].Count + level[1].Count != 0)
             {
                 var found = new FileSystemInfo[pending.Length][];
                 System.Threading.Tasks.Parallel.For(0, pending.Length, ScanOptions, i => {
-                    try { found[i] = new DirectoryInfo(pending[i]).GetFileSystemInfos(); }
+                    try
+                    {
+                        var dirInfo = new DirectoryInfo(pending[i]);
+                        if (IsUnderSupplemental(pending[i], supplementalRoots) && (!dirInfo.Exists || IsReparsePoint(dirInfo))) return;
+                        found[i] = dirInfo.GetFileSystemInfos();
+                    }
                     catch (DirectoryNotFoundException) { }
                     catch (IOException) { failures[pending[i]] = true; }
                     catch (UnauthorizedAccessException) { failures[pending[i]] = true; }
@@ -486,10 +555,12 @@ internal static partial class CodexNativeQuotaPatch
                     foreach (var path in level[tree])
                     {
                         visited.Add(path);
+                        var isSupplemental = IsUnderSupplemental(path, supplementalRoots);
                         var children = contents[path];
                         if (children == null) { if (failures.ContainsKey(path)) errors.Add(path); continue; }
                         foreach (var child in children)
                         {
+                            if (isSupplemental && IsReparsePoint(child)) continue;
                             if (child is DirectoryInfo)
                             {
                                 next.Add(child.FullName);
