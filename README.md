@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.19 完整补齐周自动重置、官方提前重置与用户重置卡（周期内重置）的分段实测计算、合用同步防冲突保护以及提醒恢复与阈值复位机制。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.20 新增 LeafPair 隔离 Codex CLI 用量零配置自动发现，修复新版 Codex 顶栏「累计用量」掉行错位，并完成前后端与测试套件的全面模块化架构升级。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.19。
+以下安装命令对应 v3.2.20。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.19 完整补齐周自动重置、官方提前重置与用�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.19/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.20/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,17 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.19'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.20'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.20 LeafPair 用量自动发现、顶栏「累计用量」对齐修复与模块化架构升级
+
+- **LeafPair 隔离 Codex CLI 用量自动发现**：默认 `%USERPROFILE%\.codex` 模式下零配置自动扫描 `%USERPROFILE%\.ageaf\codex\profiles\*` 下的 `sessions` 与 `archived_sessions`，严格遵守当前账号隔离、跨目录去重、动态新增/删除 profile 感知与重解析点安全防护，同时自动计入本机统计、近 5 日微柱状图与合用同步。
+- **顶栏「累计用量」同排对齐修复**：适配 Codex `26.1209+` 标题外层块级包装，上溯至横向 `flex` 标题行同排居中挂载并保留 `pointer-events: auto`，修复掉到第二行与撑高顶栏的问题。
+- **全栈模块化架构与 3 路 CI**：前端拆分为 `native-patch/ui/`（15 ES 模块 + 18 CSS），C# Helper 拆分为 `native-patch/helper/`（17 模块 + 单文件可复现构建），运行时测试拆分为 8 路并行套件并接入 Linux + Windows（含 99 项 Edge Playwright 与 PowerShell 回归）全栈 CI。
+- 安装包校验值与升级说明见 [v3.2.20 发布记录](docs/releases/v3.2.20.md)。
 
 ## v3.2.19 完整三类重置识别、分段实测计算与提醒加固
 
