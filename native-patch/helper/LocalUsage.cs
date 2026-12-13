@@ -11,6 +11,28 @@ internal static partial class CodexNativeQuotaPatch
 {
     private static partial class LocalUsage
     {
+        private const byte TierDefault = 0;
+        private const byte TierFast = 1;
+        private const byte TierUltrafast = 2;
+        private static byte ParseTier(string raw)
+        {
+            if (String.IsNullOrEmpty(raw)) return TierDefault;
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "fast":
+                case "priority":
+                    return TierFast;
+                case "ultrafast":
+                    return TierUltrafast;
+                default:
+                    return TierDefault;
+            }
+        }
+        private static string TierName(byte tier)
+        {
+            return tier == TierFast ? "fast" : tier == TierUltrafast ? "ultrafast" : "default";
+        }
+        private struct TierChange { public long UtcTicks; public byte Tier; }
         private sealed class Counts
         {
             public long Input, Cached, Written, Output;
@@ -56,16 +78,30 @@ internal static partial class CodexNativeQuotaPatch
             public string Model, Key, RootTurn, Thread, LastKey;
             public Counts Usage;
             public bool HasBaseline;
+            public byte ServiceTier;
+            public long TierAtTicks;
 
             public Entry WithDetailsFrom(Entry other)
             {
                 if (Usage.Key != other.Usage.Key) return this;
                 var model = Model == "unknown" ? other.Model : Model;
                 var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
-                if (model == Model && usage == Usage) return this;
+                var tier = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.ServiceTier : ServiceTier;
+                var tierAt = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.TierAtTicks : TierAtTicks;
+                if (model == Model && usage == Usage && tier == ServiceTier && tierAt == TierAtTicks) return this;
                 var copy = (Entry)MemberwiseClone();
                 copy.Model = model;
                 copy.Usage = usage;
+                copy.ServiceTier = tier;
+                copy.TierAtTicks = tierAt;
+                return copy;
+            }
+            public Entry WithTier(byte tier, long tierAtTicks)
+            {
+                if (ServiceTier == tier && TierAtTicks == tierAtTicks) return this;
+                var copy = (Entry)MemberwiseClone();
+                copy.ServiceTier = tier;
+                copy.TierAtTicks = tierAtTicks;
                 return copy;
             }
         }
@@ -90,14 +126,17 @@ internal static partial class CodexNativeQuotaPatch
             public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
-            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey;
+            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
             public int HistoryStart;
-            public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail;
+            public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail, InTurn, TurnSawToken;
+            public byte PendingTier, ActiveTier;
+            public long PendingTierTicks, ActiveTierTicks;
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
             public int Line;
             public Issue Tail;
             public List<WeeklyLogSample> WeeklySamples;
+            public List<TierChange> TierChanges;
             public readonly List<Entry> Entries = new List<Entry>();
             public readonly List<Issue> Issues = new List<Issue>();
             public readonly List<Snapshot> Snapshots = new List<Snapshot>();
@@ -111,18 +150,33 @@ internal static partial class CodexNativeQuotaPatch
         private struct WeeklyLogSample { public long UtcTicks; public double Used; }
         private sealed class TurnRecord { public string Root, Thread, Response, Key; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
+        private sealed class ModelCounts
+        {
+            public readonly Counts Total = new Counts();
+            public Counts[] ByTier;
+            public void Add(Counts usage, byte tier)
+            {
+                checked { Total.Input += usage.Input; Total.Cached += usage.Cached; Total.Written += usage.Written; Total.Output += usage.Output; }
+                Total.WriteKnown &= usage.WriteKnown;
+                if (tier > TierUltrafast) tier = TierDefault;
+                if (ByTier == null) ByTier = new Counts[3];
+                var bucket = ByTier[tier];
+                if (bucket == null) ByTier[tier] = bucket = new Counts();
+                checked { bucket.Input += usage.Input; bucket.Cached += usage.Cached; bucket.Written += usage.Written; bucket.Output += usage.Output; }
+                bucket.WriteKnown &= usage.WriteKnown;
+            }
+        }
         private sealed class Bucket
         {
-            private readonly SortedDictionary<string, Counts> models = new SortedDictionary<string, Counts>(StringComparer.Ordinal);
+            private readonly SortedDictionary<string, ModelCounts> models = new SortedDictionary<string, ModelCounts>(StringComparer.Ordinal);
             private readonly SortedDictionary<string, Dictionary<string, object>> issues = new SortedDictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
             private int events;
             private bool partial;
             public void Add(Entry entry)
             {
-                Counts sum;
-                if (!models.TryGetValue(entry.Model, out sum)) { sum = new Counts(); models[entry.Model] = sum; }
-                checked { sum.Input += entry.Usage.Input; sum.Cached += entry.Usage.Cached; sum.Written += entry.Usage.Written; sum.Output += entry.Usage.Output; }
-                sum.WriteKnown &= entry.Usage.WriteKnown;
+                ModelCounts sum;
+                if (!models.TryGetValue(entry.Model, out sum)) { sum = new ModelCounts(); models[entry.Model] = sum; }
+                sum.Add(entry.Usage, entry.ServiceTier);
                 events++;
             }
             public void Add(Issue issue)
@@ -140,18 +194,32 @@ internal static partial class CodexNativeQuotaPatch
                 row["dateUnknown"] = (bool)row["dateUnknown"] || !issue.Day.HasValue || issue.Before;
                 partial |= issue.AffectsTotals;
             }
+            private static Dictionary<string, object> CountsRow(Counts count)
+            {
+                return new Dictionary<string, object> { { "inputTokens", count.Input },
+                    { "cachedInputTokens", count.Cached }, { "cacheWriteInputTokens", count.Written }, { "cacheWriteKnown", count.WriteKnown },
+                    { "outputTokens", count.Output }, { "totalTokens", count.Total } };
+            }
             public Dictionary<string, object> Payload()
             {
                 var rows = new List<Dictionary<string, object>>();
                 long grandTotal = 0;
                 foreach (var model in models)
                 {
-                    var count = model.Value;
+                    var acc = model.Value;
+                    var count = acc.Total;
                     checked { grandTotal += count.Total; }
                     if (grandTotal > 9007199254740991L) throw new InvalidDataException("Usage exceeds safe numeric range");
-                    rows.Add(new Dictionary<string, object> { { "model", model.Key }, { "inputTokens", count.Input },
-                        { "cachedInputTokens", count.Cached }, { "cacheWriteInputTokens", count.Written }, { "cacheWriteKnown", count.WriteKnown },
-                        { "outputTokens", count.Output }, { "totalTokens", count.Total } });
+                    var row = CountsRow(count);
+                    row["model"] = model.Key;
+                    if (acc.ByTier != null && (acc.ByTier[TierFast] != null || acc.ByTier[TierUltrafast] != null))
+                    {
+                        var tiers = new Dictionary<string, object>();
+                        for (byte t = 0; t < acc.ByTier.Length; t++)
+                            if (acc.ByTier[t] != null) tiers[TierName(t)] = CountsRow(acc.ByTier[t]);
+                        row["tiers"] = tiers;
+                    }
+                    rows.Add(row);
                 }
                 return new Dictionary<string, object> { { "models", rows }, { "eventCount", events }, { "partial", partial },
                     { "issues", new List<Dictionary<string, object>>(issues.Values) } };
@@ -584,6 +652,8 @@ internal static partial class CodexNativeQuotaPatch
             var entries = new List<Entry>();
             var snapshots = new Dictionary<string, DateTimeOffset>();
             var allSnapshots = new List<Snapshot>();
+            var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
+            var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in present)
             {
                 Log log;
@@ -596,9 +666,24 @@ internal static partial class CodexNativeQuotaPatch
                             queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
                     continue;
                 }
+                if (log.Thread != null)
+                {
+                    if (log.Subagent && log.Parent != null && log.Thread != log.Parent && !threadParents.ContainsKey(log.Thread))
+                        threadParents[log.Thread] = log.Parent;
+                    if (log.TierChanges != null && log.TierChanges.Count > 0)
+                    {
+                        List<TierChange> list;
+                        if (!threadTiers.TryGetValue(log.Thread, out list)) threadTiers[log.Thread] = list = new List<TierChange>();
+                        list.AddRange(log.TierChanges);
+                    }
+                }
                 queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
                 entries.AddRange(log.Entries);
+            }
+            foreach (var list in threadTiers.Values)
+            {
+                if (list.Count > 1) list.Sort((left, right) => left.UtcTicks.CompareTo(right.UtcTicks));
             }
             var history = new Dictionary<string, string>();
             var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
@@ -626,10 +711,11 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var key = OriginalEventKey(history, entry.Key);
                 if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
+                var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
                 Entry existing;
-                if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
-                else selected[key] = !existing.HasBaseline && entry.HasBaseline
-                    ? entry.WithDetailsFrom(existing) : existing.WithDetailsFrom(entry);
+                if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
+                else selected[key] = !existing.HasBaseline && resolved.HasBaseline
+                    ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
             }
             Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
@@ -641,6 +727,37 @@ internal static partial class CodexNativeQuotaPatch
             catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
+        }
+        private static Entry ResolveInheritedTier(Entry entry, Dictionary<string, string> threadParents, Dictionary<string, List<TierChange>> threadTiers)
+        {
+            if (entry.Thread == null || threadParents.Count == 0 || threadTiers.Count == 0 || !threadParents.ContainsKey(entry.Thread)) return entry;
+            var atTicks = entry.At.UtcTicks;
+            var bestTicks = entry.TierAtTicks;
+            var bestTier = entry.ServiceTier;
+            string current = entry.Thread;
+            var visited = new HashSet<string>(StringComparer.Ordinal) { current };
+            for (int depth = 0; depth < 8; depth++)
+            {
+                string parent;
+                if (!threadParents.TryGetValue(current, out parent) || !visited.Add(parent)) break;
+                List<TierChange> changes;
+                if (threadTiers.TryGetValue(parent, out changes) && changes.Count > 0)
+                {
+                    int low = 0, high = changes.Count;
+                    while (low < high)
+                    {
+                        int mid = low + (high - low) / 2;
+                        if (changes[mid].UtcTicks <= atTicks) low = mid + 1; else high = mid;
+                    }
+                    if (low > 0)
+                    {
+                        var candidate = changes[low - 1];
+                        if (candidate.UtcTicks > bestTicks) { bestTicks = candidate.UtcTicks; bestTier = candidate.Tier; }
+                    }
+                }
+                current = parent;
+            }
+            return entry.WithTier(bestTier, bestTicks);
         }
         public static bool IsRecentlyActive(string root, DateTimeOffset now, string accountKey)
         {
@@ -691,6 +808,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var entry = Timeline[i];
                 var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
+                var tier = entry.ServiceTier <= TierUltrafast ? (long)entry.ServiceTier : TierDefault;
                 Dictionary<long, long[]> buckets;
                 if (!byModel.TryGetValue(entry.Model, out buckets))
                 {
@@ -699,8 +817,9 @@ internal static partial class CodexNativeQuotaPatch
                     if (!grouped.TryGetValue(model, out buckets)) grouped.Add(model, buckets = new Dictionary<long, long[]>());
                     byModel.Add(entry.Model, buckets);
                 }
+                var slotKey = checked(at * 4 + tier);
                 long[] row;
-                if (!buckets.TryGetValue(at, out row)) buckets.Add(at, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 });
+                if (!buckets.TryGetValue(slotKey, out row)) buckets.Add(slotKey, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0, tier });
                 checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
                     row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
             }
@@ -711,7 +830,7 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var row in model.Value.Values) { row[1] = models.Count; rows.Add(row); }
                 models.Add(model.Key);
             }
-            rows.Sort((left, right) => left[0] == right[0] ? left[1].CompareTo(right[1]) : left[0].CompareTo(right[0]));
+            rows.Sort((left, right) => left[0] != right[0] ? left[0].CompareTo(right[0]) : left[1] != right[1] ? left[1].CompareTo(right[1]) : left[8].CompareTo(right[8]));
             BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
             BucketStart = first; BucketEnd = end;
         }

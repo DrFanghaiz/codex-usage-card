@@ -61,9 +61,17 @@ $code += @'
         catch(InvalidDataException e) { Check(e.Message=="Sync response too large","Bounded gunzip"); }
         foreach(var row in new object[][] { new object[]{600,1,2,1,0,1,0,1},new object[]{601,0,2,1,0,1,0,1},
             new object[]{600,0,2,3,0,1,0,1},new object[]{600,0,2,1,2,1,0,1},new object[]{600,0,2,1,0,2,0,1},
-            new object[]{600,0,-1,0,0,1,0,1},new object[]{600,0,9007199254740992L,0,0,1,0,1},new object[]{600,0,"2",0,0,1,0,1} }) {
+            new object[]{600,0,-1,0,0,1,0,1},new object[]{600,0,9007199254740992L,0,0,1,0,1},new object[]{600,0,"2",0,0,1,0,1},
+            new object[]{600,0,2,1,0,1,0,1,0} }) {
             bad=new Map(sample); bad["buckets"]=new[]{row};
-            Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Invalid numeric bucket accepted");
+            Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Invalid numeric or column-count bucket accepted for v1");
+        }
+        var sampleV3=new Map(sample); sampleV3["v"]=3; sampleV3["buckets"]=new[]{new long[]{600,0,23,4,1,1,10,1,2}};
+        var v3Json=Json.Serialize(sampleV3);
+        Check(Json.Serialize(UsageSync.Decrypt(UsageSync.Encrypt(v3Json,key,"G","M"),key,"G","M",account))==v3Json,"v3 tier-aware E2EE round trip");
+        foreach(var row in new object[][] { new object[]{600,0,2,1,0,1,0,1}, new object[]{600,0,2,1,0,1,0,1,3}, new object[]{600,0,2,1,0,1,0,1,-1} }) {
+            bad=new Map(sampleV3); bad["buckets"]=new[]{row};
+            Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Invalid v3 bucket column count or tier code accepted");
         }
         bad=new Map(sample); bad["prompt"]="PRIVATE-CONTENT";
         Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Unexpected plaintext field accepted");
@@ -139,7 +147,7 @@ $code += @'
         LocalUsage.Read(root,day,day);
         Check(before.Equals(version.GetValue(null)),"Sync and UI retain the same parsed log cache");
         var rows=(List<long[]>)stats["buckets"];
-        Check(rows.Count==1 && rows[0].SequenceEqual(new long[]{(long)(bucket-Epoch).TotalSeconds,0,2*units,4,2,1,6,2}),"UTC buckets, archive dedup, retention");
+        Check(rows.Count==1 && rows[0].SequenceEqual(new long[]{(long)(bucket-Epoch).TotalSeconds,0,2*units,4,2,1,6,2,0}),"UTC buckets, archive dedup, retention");
         var boundary=bucket.AddDays(90).AddSeconds(11);
         Check(((List<long[]>)LocalUsage.ReadSyncBuckets(root,boundary)["buckets"]).Single()[7]==2 &&
             ((List<long[]>)LocalUsage.ReadSyncBuckets(root,boundary.AddTicks(1))["buckets"]).Single()[7]==1,
@@ -217,6 +225,25 @@ $code += @'
             Convert.ToInt64(((Map)legacy["combined"])["eventCount"])==0 &&
             (bool)((Map)legacy["combined"])["partial"],"Legacy peer is visible but contributes no unscoped usage");
         peer["v"]=scopedVersion;
+        // v2 legacy 8-column peer remains readable alongside v3 tier-aware local/peer rows, and v3 tiers merge into combined totals.
+        var v2Peer=new Map(peer); v2Peer["v"]=2;
+        v2Peer["buckets"]=new object[]{new object[]{(long)(from-Epoch).TotalSeconds,0L,100L,50L,0L,1L,10L,1L}};
+        var v2Cache=new Map(cache); v2Cache["peers"]=new object[]{v2Peer};
+        var v2Group=UsageSync.BuildGroupPayload(cfg,v2Cache,local,from,to);
+        var v2Combined=((IEnumerable<Map>)((Map)v2Group["combined"])["models"]).Single();
+        Check(Convert.ToInt64(v2Combined["totalTokens"])==110 && !v2Combined.ContainsKey("tiers"),"v2 8-column peer integrates cleanly as default tier");
+        var v3Peer=new Map(peer); v3Peer["v"]=3;
+        v3Peer["models"]=new object[]{"gpt-6.2-sol"};
+        v3Peer["buckets"]=new object[]{new object[]{(long)(from-Epoch).TotalSeconds,0L,200L,100L,0L,1L,20L,1L,2L}};
+        var v3Local=new Map{{"models",new[]{new Map{{"model","gpt-6.2-sol"},{"inputTokens",100L},{"cachedInputTokens",50L},{"cacheWriteInputTokens",0L},{"cacheWriteKnown",true},{"outputTokens",10L},{"totalTokens",110L},
+            {"tiers",new Map{{"fast",new Map{{"inputTokens",100L},{"cachedInputTokens",50L},{"cacheWriteInputTokens",0L},{"cacheWriteKnown",true},{"outputTokens",10L},{"totalTokens",110L}}}}}}}},{"eventCount",1L},{"partial",false}};
+        var v3Cache=new Map(cache); v3Cache["peers"]=new object[]{v3Peer};
+        var v3Group=UsageSync.BuildGroupPayload(cfg,v3Cache,v3Local,from,to);
+        var v3Combined=((IEnumerable<Map>)((Map)v3Group["combined"])["models"]).Single();
+        var v3Tiers=(Map)v3Combined["tiers"];
+        Check(Convert.ToInt64(v3Combined["totalTokens"])==330 &&
+            Convert.ToInt64(((Map)v3Tiers["fast"])["totalTokens"])==110 &&
+            Convert.ToInt64(((Map)v3Tiers["ultrafast"])["totalTokens"])==220,"v3 tier-aware peer and local models merge per-tier into combined totals");
         Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Cached group immediately restored");
         Func<Map> status=()=>UsageSync.Handle(root,"",keyA,new Map{{"action","status"}},()=>true);
         Check(SpinWait.SpinUntil(()=>(string)status()["lastSyncAt"]!=old,5000) && status()["lastError"]==null,"Due pull with upload still in cooldown skips log scan");

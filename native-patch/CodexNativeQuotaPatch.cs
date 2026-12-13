@@ -499,7 +499,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.20";
+    internal const string ProductVersion = "3.2.21";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -946,6 +946,28 @@ internal static class CodexNativeQuotaPatch
     // ===== BEGIN LocalUsage.cs =====
     private static partial class LocalUsage
     {
+        private const byte TierDefault = 0;
+        private const byte TierFast = 1;
+        private const byte TierUltrafast = 2;
+        private static byte ParseTier(string raw)
+        {
+            if (String.IsNullOrEmpty(raw)) return TierDefault;
+            switch (raw.Trim().ToLowerInvariant())
+            {
+                case "fast":
+                case "priority":
+                    return TierFast;
+                case "ultrafast":
+                    return TierUltrafast;
+                default:
+                    return TierDefault;
+            }
+        }
+        private static string TierName(byte tier)
+        {
+            return tier == TierFast ? "fast" : tier == TierUltrafast ? "ultrafast" : "default";
+        }
+        private struct TierChange { public long UtcTicks; public byte Tier; }
         private sealed class Counts
         {
             public long Input, Cached, Written, Output;
@@ -991,16 +1013,30 @@ internal static class CodexNativeQuotaPatch
             public string Model, Key, RootTurn, Thread, LastKey;
             public Counts Usage;
             public bool HasBaseline;
+            public byte ServiceTier;
+            public long TierAtTicks;
 
             public Entry WithDetailsFrom(Entry other)
             {
                 if (Usage.Key != other.Usage.Key) return this;
                 var model = Model == "unknown" ? other.Model : Model;
                 var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
-                if (model == Model && usage == Usage) return this;
+                var tier = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.ServiceTier : ServiceTier;
+                var tierAt = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.TierAtTicks : TierAtTicks;
+                if (model == Model && usage == Usage && tier == ServiceTier && tierAt == TierAtTicks) return this;
                 var copy = (Entry)MemberwiseClone();
                 copy.Model = model;
                 copy.Usage = usage;
+                copy.ServiceTier = tier;
+                copy.TierAtTicks = tierAt;
+                return copy;
+            }
+            public Entry WithTier(byte tier, long tierAtTicks)
+            {
+                if (ServiceTier == tier && TierAtTicks == tierAtTicks) return this;
+                var copy = (Entry)MemberwiseClone();
+                copy.ServiceTier = tier;
+                copy.TierAtTicks = tierAtTicks;
                 return copy;
             }
         }
@@ -1025,14 +1061,17 @@ internal static class CodexNativeQuotaPatch
             public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
-            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey;
+            public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
             public int HistoryStart;
-            public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail;
+            public bool Subagent, SeenCounts, NewRequestSeen, CompleteTokenTail, InTurn, TurnSawToken;
+            public byte PendingTier, ActiveTier;
+            public long PendingTierTicks, ActiveTierTicks;
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
             public int Line;
             public Issue Tail;
             public List<WeeklyLogSample> WeeklySamples;
+            public List<TierChange> TierChanges;
             public readonly List<Entry> Entries = new List<Entry>();
             public readonly List<Issue> Issues = new List<Issue>();
             public readonly List<Snapshot> Snapshots = new List<Snapshot>();
@@ -1046,18 +1085,33 @@ internal static class CodexNativeQuotaPatch
         private struct WeeklyLogSample { public long UtcTicks; public double Used; }
         private sealed class TurnRecord { public string Root, Thread, Response, Key; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
+        private sealed class ModelCounts
+        {
+            public readonly Counts Total = new Counts();
+            public Counts[] ByTier;
+            public void Add(Counts usage, byte tier)
+            {
+                checked { Total.Input += usage.Input; Total.Cached += usage.Cached; Total.Written += usage.Written; Total.Output += usage.Output; }
+                Total.WriteKnown &= usage.WriteKnown;
+                if (tier > TierUltrafast) tier = TierDefault;
+                if (ByTier == null) ByTier = new Counts[3];
+                var bucket = ByTier[tier];
+                if (bucket == null) ByTier[tier] = bucket = new Counts();
+                checked { bucket.Input += usage.Input; bucket.Cached += usage.Cached; bucket.Written += usage.Written; bucket.Output += usage.Output; }
+                bucket.WriteKnown &= usage.WriteKnown;
+            }
+        }
         private sealed class Bucket
         {
-            private readonly SortedDictionary<string, Counts> models = new SortedDictionary<string, Counts>(StringComparer.Ordinal);
+            private readonly SortedDictionary<string, ModelCounts> models = new SortedDictionary<string, ModelCounts>(StringComparer.Ordinal);
             private readonly SortedDictionary<string, Dictionary<string, object>> issues = new SortedDictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
             private int events;
             private bool partial;
             public void Add(Entry entry)
             {
-                Counts sum;
-                if (!models.TryGetValue(entry.Model, out sum)) { sum = new Counts(); models[entry.Model] = sum; }
-                checked { sum.Input += entry.Usage.Input; sum.Cached += entry.Usage.Cached; sum.Written += entry.Usage.Written; sum.Output += entry.Usage.Output; }
-                sum.WriteKnown &= entry.Usage.WriteKnown;
+                ModelCounts sum;
+                if (!models.TryGetValue(entry.Model, out sum)) { sum = new ModelCounts(); models[entry.Model] = sum; }
+                sum.Add(entry.Usage, entry.ServiceTier);
                 events++;
             }
             public void Add(Issue issue)
@@ -1075,18 +1129,32 @@ internal static class CodexNativeQuotaPatch
                 row["dateUnknown"] = (bool)row["dateUnknown"] || !issue.Day.HasValue || issue.Before;
                 partial |= issue.AffectsTotals;
             }
+            private static Dictionary<string, object> CountsRow(Counts count)
+            {
+                return new Dictionary<string, object> { { "inputTokens", count.Input },
+                    { "cachedInputTokens", count.Cached }, { "cacheWriteInputTokens", count.Written }, { "cacheWriteKnown", count.WriteKnown },
+                    { "outputTokens", count.Output }, { "totalTokens", count.Total } };
+            }
             public Dictionary<string, object> Payload()
             {
                 var rows = new List<Dictionary<string, object>>();
                 long grandTotal = 0;
                 foreach (var model in models)
                 {
-                    var count = model.Value;
+                    var acc = model.Value;
+                    var count = acc.Total;
                     checked { grandTotal += count.Total; }
                     if (grandTotal > 9007199254740991L) throw new InvalidDataException("Usage exceeds safe numeric range");
-                    rows.Add(new Dictionary<string, object> { { "model", model.Key }, { "inputTokens", count.Input },
-                        { "cachedInputTokens", count.Cached }, { "cacheWriteInputTokens", count.Written }, { "cacheWriteKnown", count.WriteKnown },
-                        { "outputTokens", count.Output }, { "totalTokens", count.Total } });
+                    var row = CountsRow(count);
+                    row["model"] = model.Key;
+                    if (acc.ByTier != null && (acc.ByTier[TierFast] != null || acc.ByTier[TierUltrafast] != null))
+                    {
+                        var tiers = new Dictionary<string, object>();
+                        for (byte t = 0; t < acc.ByTier.Length; t++)
+                            if (acc.ByTier[t] != null) tiers[TierName(t)] = CountsRow(acc.ByTier[t]);
+                        row["tiers"] = tiers;
+                    }
+                    rows.Add(row);
                 }
                 return new Dictionary<string, object> { { "models", rows }, { "eventCount", events }, { "partial", partial },
                     { "issues", new List<Dictionary<string, object>>(issues.Values) } };
@@ -1519,6 +1587,8 @@ internal static class CodexNativeQuotaPatch
             var entries = new List<Entry>();
             var snapshots = new Dictionary<string, DateTimeOffset>();
             var allSnapshots = new List<Snapshot>();
+            var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
+            var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in present)
             {
                 Log log;
@@ -1531,9 +1601,24 @@ internal static class CodexNativeQuotaPatch
                             queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
                     continue;
                 }
+                if (log.Thread != null)
+                {
+                    if (log.Subagent && log.Parent != null && log.Thread != log.Parent && !threadParents.ContainsKey(log.Thread))
+                        threadParents[log.Thread] = log.Parent;
+                    if (log.TierChanges != null && log.TierChanges.Count > 0)
+                    {
+                        List<TierChange> list;
+                        if (!threadTiers.TryGetValue(log.Thread, out list)) threadTiers[log.Thread] = list = new List<TierChange>();
+                        list.AddRange(log.TierChanges);
+                    }
+                }
                 queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
                 entries.AddRange(log.Entries);
+            }
+            foreach (var list in threadTiers.Values)
+            {
+                if (list.Count > 1) list.Sort((left, right) => left.UtcTicks.CompareTo(right.UtcTicks));
             }
             var history = new Dictionary<string, string>();
             var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
@@ -1561,10 +1646,11 @@ internal static class CodexNativeQuotaPatch
             {
                 var key = OriginalEventKey(history, entry.Key);
                 if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
+                var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
                 Entry existing;
-                if (!selected.TryGetValue(key, out existing)) selected[key] = entry;
-                else selected[key] = !existing.HasBaseline && entry.HasBaseline
-                    ? entry.WithDetailsFrom(existing) : existing.WithDetailsFrom(entry);
+                if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
+                else selected[key] = !existing.HasBaseline && resolved.HasBaseline
+                    ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
             }
             Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
@@ -1576,6 +1662,37 @@ internal static class CodexNativeQuotaPatch
             catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
+        }
+        private static Entry ResolveInheritedTier(Entry entry, Dictionary<string, string> threadParents, Dictionary<string, List<TierChange>> threadTiers)
+        {
+            if (entry.Thread == null || threadParents.Count == 0 || threadTiers.Count == 0 || !threadParents.ContainsKey(entry.Thread)) return entry;
+            var atTicks = entry.At.UtcTicks;
+            var bestTicks = entry.TierAtTicks;
+            var bestTier = entry.ServiceTier;
+            string current = entry.Thread;
+            var visited = new HashSet<string>(StringComparer.Ordinal) { current };
+            for (int depth = 0; depth < 8; depth++)
+            {
+                string parent;
+                if (!threadParents.TryGetValue(current, out parent) || !visited.Add(parent)) break;
+                List<TierChange> changes;
+                if (threadTiers.TryGetValue(parent, out changes) && changes.Count > 0)
+                {
+                    int low = 0, high = changes.Count;
+                    while (low < high)
+                    {
+                        int mid = low + (high - low) / 2;
+                        if (changes[mid].UtcTicks <= atTicks) low = mid + 1; else high = mid;
+                    }
+                    if (low > 0)
+                    {
+                        var candidate = changes[low - 1];
+                        if (candidate.UtcTicks > bestTicks) { bestTicks = candidate.UtcTicks; bestTier = candidate.Tier; }
+                    }
+                }
+                current = parent;
+            }
+            return entry.WithTier(bestTier, bestTicks);
         }
         public static bool IsRecentlyActive(string root, DateTimeOffset now, string accountKey)
         {
@@ -1626,6 +1743,7 @@ internal static class CodexNativeQuotaPatch
             {
                 var entry = Timeline[i];
                 var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
+                var tier = entry.ServiceTier <= TierUltrafast ? (long)entry.ServiceTier : TierDefault;
                 Dictionary<long, long[]> buckets;
                 if (!byModel.TryGetValue(entry.Model, out buckets))
                 {
@@ -1634,8 +1752,9 @@ internal static class CodexNativeQuotaPatch
                     if (!grouped.TryGetValue(model, out buckets)) grouped.Add(model, buckets = new Dictionary<long, long[]>());
                     byModel.Add(entry.Model, buckets);
                 }
+                var slotKey = checked(at * 4 + tier);
                 long[] row;
-                if (!buckets.TryGetValue(at, out row)) buckets.Add(at, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0 });
+                if (!buckets.TryGetValue(slotKey, out row)) buckets.Add(slotKey, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0, tier });
                 checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
                     row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
             }
@@ -1646,7 +1765,7 @@ internal static class CodexNativeQuotaPatch
                 foreach (var row in model.Value.Values) { row[1] = models.Count; rows.Add(row); }
                 models.Add(model.Key);
             }
-            rows.Sort((left, right) => left[0] == right[0] ? left[1].CompareTo(right[1]) : left[0].CompareTo(right[0]));
+            rows.Sort((left, right) => left[0] != right[0] ? left[0].CompareTo(right[0]) : left[1] != right[1] ? left[1].CompareTo(right[1]) : left[8].CompareTo(right[8]));
             BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
             BucketStart = first; BucketEnd = end;
         }
@@ -1826,6 +1945,8 @@ internal static class CodexNativeQuotaPatch
     {
         private static readonly string IndexPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local-usage-index.v1.bin");
         private static readonly Timer IndexTimer = new Timer(_ => SaveIndex(), null, Timeout.Infinite, Timeout.Infinite);
+        // Tier change timestamps now record when the tier became active.
+        private const int IndexMagic = 0x34555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -1838,6 +1959,7 @@ internal static class CodexNativeQuotaPatch
             public IndexCodec(BinaryWriter output) { writer = output; }
             private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
             private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
+            private void Field(ref byte v) { if (reader == null) writer.Write(v); else v = reader.ReadByte(); }
             private void Field(ref bool v) { if (reader == null) writer.Write(v); else v = reader.ReadBoolean(); }
             private void Field(ref double v) { if (reader == null) writer.Write(v); else v = reader.ReadDouble(); }
             private void Field(ref string v)
@@ -1912,6 +2034,7 @@ internal static class CodexNativeQuotaPatch
                 if (reader != null) v = new Entry();
                 Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
                 Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
+                Field(ref v.ServiceTier); Field(ref v.TierAtTicks);
             }
             private void Field(ref Snapshot v)
             {
@@ -1925,6 +2048,7 @@ internal static class CodexNativeQuotaPatch
                 Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
             }
             private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); }
+            private void Field(ref TierChange v) { Field(ref v.UtcTicks); Field(ref v.Tier); }
             public void FileSummary(Log log)
             {
                 Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
@@ -1932,13 +2056,17 @@ internal static class CodexNativeQuotaPatch
                 if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
                 else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
                 Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
-                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
-                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.MetadataAt); Field(ref log.Previous);
+                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.CurrentTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
+                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.InTurn); Field(ref log.TurnSawToken);
+                Field(ref log.PendingTier); Field(ref log.ActiveTier); Field(ref log.PendingTierTicks); Field(ref log.ActiveTierTicks);
+                Field(ref log.MetadataAt); Field(ref log.Previous);
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
                 Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
                 Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
                 var weekly = log.WeeklySamples != null; Field(ref weekly);
                 if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field); }
+                var tiers = log.TierChanges != null; Field(ref tiers);
+                if (tiers) { if (reader != null) log.TierChanges = new List<TierChange>(); Items(log.TierChanges, Field); }
                 var n = log.TurnActivities.Count; Field(ref n);
                 if (reader != null)
                 {
@@ -1967,7 +2095,7 @@ internal static class CodexNativeQuotaPatch
                 using (var stream = new MemoryStream(bytes, false))
                 using (var r = new BinaryReader(stream))
                 {
-                    if (r.ReadInt32() != 0x32555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if (r.ReadInt32() != IndexMagic || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     var frames = new List<ArraySegment<byte>>();
                     while (stream.Position < stream.Length)
                     {
@@ -2020,7 +2148,7 @@ internal static class CodexNativeQuotaPatch
                     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     using (var w = new BinaryWriter(stream))
                     {
-                        w.Write(0x32555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        w.Write(IndexMagic); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
                         using (var frame = new MemoryStream())
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)
@@ -2065,8 +2193,10 @@ internal static class CodexNativeQuotaPatch
             if (reset)
             {
                 log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                 log.WeeklySamples = null;
+                log.TierChanges = null;
                 log.AccountKey = null;
                 log.CompleteTokenTail = false;
             }
@@ -2350,7 +2480,29 @@ internal static class CodexNativeQuotaPatch
             if (samples.Count == 0 || samples[samples.Count - 1].UtcTicks != sample.UtcTicks || samples[samples.Count - 1].Used != sample.Used)
                 samples.Add(sample);
         }
-        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete))""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static void ApplyServiceTier(Log log, byte tier, string timestamp)
+        {
+            DateTimeOffset at;
+            log.PendingTier = tier;
+            log.PendingTierTicks = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ? at.UtcTicks : 0L;
+            if (!log.InTurn || !log.TurnSawToken) ActivateServiceTier(log, timestamp);
+        }
+        private static void ActivateServiceTier(Log log, string timestamp)
+        {
+            if (log.ActiveTier == log.PendingTier && log.ActiveTierTicks == log.PendingTierTicks) return;
+            log.ActiveTier = log.PendingTier;
+            log.ActiveTierTicks = log.PendingTierTicks;
+            // Descendants inherit the active tier at the time of their usage.
+            DateTimeOffset at;
+            if (!DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) || at.UtcTicks == 0) return;
+            var changes = log.TierChanges ?? (log.TierChanges = new List<TierChange>());
+            var change = new TierChange { UtcTicks = at.UtcTicks, Tier = log.ActiveTier };
+            if (changes.Count > 0 && changes[changes.Count - 1].UtcTicks == change.UtcTicks)
+                changes[changes.Count - 1] = change;
+            else if (changes.Count == 0 || changes[changes.Count - 1].Tier != change.Tier)
+                changes.Add(change);
+        }
+        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
             if (record == null && !UsageMarker.IsMatch(line)) return;
@@ -2362,8 +2514,19 @@ internal static class CodexNativeQuotaPatch
                 var data = root.TryGetValue("payload", out raw) ? raw as Dictionary<string, object> : null;
                 if (data == null) return;
                 var type = StringValue(root, "type");
+                var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
                 if (type == "session_meta")
                 {
+                    // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
+                    if (replayedHistory)
+                    {
+                        if (String.IsNullOrEmpty(log.Provider))
+                        {
+                            log.Provider = StringValue(data, "model_provider");
+                            if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
+                        }
+                        return;
+                    }
                     if (log.Line == 1 && data.TryGetValue("account_scoped", out raw) && object.Equals(raw, true))
                     {
                         var creator = StringValue(data, "creator_account_id");
@@ -2384,6 +2547,24 @@ internal static class CodexNativeQuotaPatch
                     log.Subagent = source != null && source.TryGetValue("subagent", out raw) && (raw is string || raw is Dictionary<string, object>);
                     double ordinal;
                     log.HistoryStart = Number(data, "subagent_history_start_ordinal", out ordinal) && ordinal >= 1 && ordinal <= Int32.MaxValue && ordinal == Math.Truncate(ordinal) ? (int)ordinal : 0;
+                    var metaTier = StringValue(data, "service_tier");
+                    if (!String.IsNullOrEmpty(metaTier)) ApplyServiceTier(log, ParseTier(metaTier), StringValue(root, "timestamp"));
+                    return;
+                }
+                if (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")
+                {
+                    if (replayedHistory) return;
+                    var settings = data.TryGetValue("thread_settings", out raw) ? raw as Dictionary<string, object> : null;
+                    if (settings != null)
+                    {
+                        var rawTier = StringValue(settings, "service_tier");
+                        if (!String.IsNullOrEmpty(rawTier)) ApplyServiceTier(log, ParseTier(rawTier), StringValue(root, "timestamp"));
+                        if (log.Model == "unknown")
+                        {
+                            var settingsModel = StringValue(settings, "model");
+                            if (Regex.IsMatch(settingsModel, @"\A[A-Za-z0-9._:/-]{1,100}\z")) log.Model = settingsModel;
+                        }
+                    }
                     return;
                 }
                 if (type == "turn_context")
@@ -2392,15 +2573,36 @@ internal static class CodexNativeQuotaPatch
                     log.Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : "unknown";
                     var rootTurn = StringValue(data, "root_turn_id");
                     if (ValidTurnId(rootTurn)) { log.RootTurn = rootTurn; log.StartedTurns.Add(rootTurn); }
+                    var turnId = StringValue(data, "turn_id");
+                    if (ValidTurnId(turnId) && turnId != log.CurrentTurn)
+                    {
+                        log.CurrentTurn = turnId;
+                        log.InTurn = true;
+                        log.TurnSawToken = false;
+                        if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
+                    }
+                    var tcTier = StringValue(data, "service_tier");
+                    if (String.IsNullOrEmpty(tcTier))
+                    {
+                        var collab = data.TryGetValue("collaboration_mode", out raw) ? raw as Dictionary<string, object> : null;
+                        var collabSettings = collab != null && collab.TryGetValue("settings", out raw) ? raw as Dictionary<string, object> : null;
+                        if (collabSettings != null) tcTier = StringValue(collabSettings, "service_tier");
+                    }
+                    if (!String.IsNullOrEmpty(tcTier) && !replayedHistory)
+                        ApplyServiceTier(log, ParseTier(tcTier), StringValue(root, "timestamp"));
                     return;
                 }
                 if (type == "event_msg" && (StringValue(data, "type") == "task_started" || StringValue(data, "type") == "turn_started"))
                 {
+                    log.InTurn = true;
+                    log.TurnSawToken = false;
+                    if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
                     var rootTurn = StringValue(data, "root_turn_id");
                     log.RootTurn = ValidTurnId(rootTurn) ? rootTurn : null;
+                    var operation = StringValue(data, "turn_id");
+                    if (ValidTurnId(operation)) log.CurrentTurn = operation;
                     if (log.RootTurn != null) {
                         log.StartedTurns.Add(log.RootTurn);
-                        var operation = StringValue(data, "turn_id");
                         if (ValidTurnId(operation)) SetTurnActivity(log, log.RootTurn, operation, StringValue(root, "timestamp"), true);
                     }
                     DateTimeOffset started;
@@ -2410,6 +2612,9 @@ internal static class CodexNativeQuotaPatch
                 }
                 if (type == "event_msg" && (StringValue(data, "type") == "task_complete" || StringValue(data, "type") == "turn_complete" || StringValue(data, "type") == "turn_aborted"))
                 {
+                    log.InTurn = false;
+                    log.TurnSawToken = false;
+                    if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
                     var rootTurn = StringValue(data, "root_turn_id");
                     var operation = StringValue(data, "turn_id");
                     if (ValidTurnId(rootTurn) && ValidTurnId(operation)) SetTurnActivity(log, rootTurn, operation, StringValue(root, "timestamp"), false);
@@ -2484,7 +2689,8 @@ internal static class CodexNativeQuotaPatch
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
-                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key });
+                log.TurnSawToken = true;
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
@@ -5950,15 +6156,23 @@ try {
             return count;
         }
         private const int AccountScopedSnapshotVersion = 2;
-        private static bool AccountScopedSnapshot(Map snapshot)
+        private const int TierAwareSnapshotVersion = 3;
+        private static long SnapshotVersion(Map snapshot)
         {
             var version = Field(snapshot, "v");
-            return version is int && (int)version == AccountScopedSnapshotVersion ||
-                version is long && (long)version == AccountScopedSnapshotVersion;
+            if (version is int) return (int)version;
+            if (version is long) return (long)version;
+            return 0;
+        }
+        private static bool AccountScopedSnapshot(Map snapshot)
+        {
+            var version = SnapshotVersion(snapshot);
+            return version == AccountScopedSnapshotVersion || version == TierAwareSnapshotVersion;
         }
         private static void ValidateSnapshot(Map s, string account, string member)
         {
-            if (Str(s, "format") != "codex-bar-sync" || !(Count(Field(s, "v")) == 1 || AccountScopedSnapshot(s)) || Str(s, "accountHash") != account ||
+            var version = Count(Field(s, "v"));
+            if (Str(s, "format") != "codex-bar-sync" || !(version == 1 || version == AccountScopedSnapshotVersion || version == TierAwareSnapshotVersion) || Str(s, "accountHash") != account ||
                 Str(s, "memberId") != member || Count(Field(s, "bucketSeconds")) != 300 || Count(Field(s, "retentionDays")) != 90 ||
                 Count(Field(s, "updatedAt")) > 253402300799L) throw new InvalidDataException();
             Label(Str(s, "nickname"));
@@ -5972,14 +6186,16 @@ try {
                 models.Distinct().Count() != models.Length) throw new InvalidDataException();
             var updated = Count(s["updatedAt"]);
             long total = 0, events = 0;
+            var expectedColumns = version == TierAwareSnapshotVersion ? 9 : 8;
             foreach (var raw in ArrayField(s, "buckets"))
             {
                 var row = raw as object[];
-                if (row == null || row.Length != 8) throw new InvalidDataException();
+                if (row == null || row.Length != expectedColumns) throw new InvalidDataException();
                 var values = row.Select(Count).ToArray();
                 if (values[0] + 300 <= updated - 90 * 86400L || values[0] > updated + 300 || values[0] % 300 != 0 ||
                     values[1] >= models.Length || values[3] > values[2] ||
-                    values[4] > values[2] - values[3] || values[5] > 1 || values[7] == 0) throw new InvalidDataException();
+                    values[4] > values[2] - values[3] || values[5] > 1 || values[7] == 0 ||
+                    (expectedColumns == 9 && values[8] > 2)) throw new InvalidDataException();
                 total += values[2] + values[6]; events += values[7];
                 if (total > MaxCount || events > MaxCount) throw new InvalidDataException();
             }
@@ -6475,7 +6691,7 @@ try {
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
                     if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
-                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = AccountScopedSnapshotVersion;
+                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
                     if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
@@ -6685,17 +6901,56 @@ try {
         }
         private sealed class Totals
         {
-            private readonly SortedDictionary<string, long[]> models = new SortedDictionary<string, long[]>(StringComparer.Ordinal);
+            private sealed class ModelTotals
+            {
+                public readonly long[] Total = new long[] { 0, 0, 0, 1, 0 };
+                public long[][] ByTier;
+                public void Add(long input, long cached, long written, bool known, long output, int tier)
+                {
+                    Total[0] += input; Total[1] += cached; Total[2] += written; Total[3] &= known ? 1 : 0; Total[4] += output;
+                    if (tier < 0 || tier > 2) tier = 0;
+                    if (ByTier == null) ByTier = new long[3][];
+                    var bucket = ByTier[tier];
+                    if (bucket == null) ByTier[tier] = bucket = new long[] { 0, 0, 0, 1, 0 };
+                    bucket[0] += input; bucket[1] += cached; bucket[2] += written; bucket[3] &= known ? 1 : 0; bucket[4] += output;
+                }
+            }
+            private readonly SortedDictionary<string, ModelTotals> models = new SortedDictionary<string, ModelTotals>(StringComparer.Ordinal);
             private long events;
             private long total;
             private bool partial;
-            public void AddModel(string model, long input, long cached, long written, bool known, long output)
+            private static string TierName(int tier) { return tier == 1 ? "fast" : tier == 2 ? "ultrafast" : "default"; }
+            private static int TierCode(string tier) { return tier == "fast" ? 1 : tier == "ultrafast" ? 2 : 0; }
+            private static Map CountsMap(long[] v)
             {
-                long[] row;
-                if (!models.TryGetValue(model, out row)) models[model] = row = new long[] { 0, 0, 0, 1, 0 };
-                row[0] += input; row[1] += cached; row[2] += written; row[3] &= known ? 1 : 0; row[4] += output;
+                return new Map { { "inputTokens", v[0] }, { "cachedInputTokens", v[1] }, { "cacheWriteInputTokens", v[2] },
+                    { "cacheWriteKnown", v[3] == 1 }, { "outputTokens", v[4] }, { "totalTokens", v[0] + v[4] } };
+            }
+            public void AddModel(string model, long input, long cached, long written, bool known, long output, int tier = 0)
+            {
+                ModelTotals row;
+                if (!models.TryGetValue(model, out row)) models[model] = row = new ModelTotals();
+                row.Add(input, cached, written, known, output, tier);
                 total += input + output;
                 if (total > MaxCount) throw new InvalidDataException();
+            }
+            public void AddModelRow(Map row)
+            {
+                var model = Str(row, "model");
+                var tiers = Field(row, "tiers") as Map;
+                if (tiers != null && tiers.Count > 0)
+                {
+                    foreach (var pair in tiers)
+                    {
+                        var sub = pair.Value as Map;
+                        if (sub == null) continue;
+                        AddModel(model, Count(sub["inputTokens"]), Count(sub["cachedInputTokens"]), Count(sub["cacheWriteInputTokens"]),
+                            (bool)sub["cacheWriteKnown"], Count(sub["outputTokens"]), TierCode(pair.Key));
+                    }
+                    return;
+                }
+                AddModel(model, Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
+                    (bool)row["cacheWriteKnown"], Count(row["outputTokens"]), 0);
             }
             public void AddEvents(long value, bool incomplete)
             {
@@ -6704,9 +6959,21 @@ try {
             }
             public Map Payload()
             {
-                return new Map { { "models", models.Select(m => new Map { { "model", m.Key }, { "inputTokens", m.Value[0] }, { "cachedInputTokens", m.Value[1] },
-                    { "cacheWriteInputTokens", m.Value[2] }, { "cacheWriteKnown", m.Value[3] == 1 }, { "outputTokens", m.Value[4] },
-                    { "totalTokens", m.Value[0] + m.Value[4] } }).ToArray() }, { "eventCount", events }, { "partial", partial } };
+                var list = new List<Map>();
+                foreach (var m in models)
+                {
+                    var item = CountsMap(m.Value.Total);
+                    item["model"] = m.Key;
+                    if (m.Value.ByTier != null && (m.Value.ByTier[1] != null || m.Value.ByTier[2] != null))
+                    {
+                        var tiers = new Map();
+                        for (int t = 0; t < m.Value.ByTier.Length; t++)
+                            if (m.Value.ByTier[t] != null) tiers[TierName(t)] = CountsMap(m.Value.ByTier[t]);
+                        item["tiers"] = tiers;
+                    }
+                    list.Add(item);
+                }
+                return new Map { { "models", list.ToArray() }, { "eventCount", events }, { "partial", partial } };
             }
         }
         private static bool IsStale(string stamp, DateTimeOffset end, DateTimeOffset now)
@@ -6736,7 +7003,8 @@ try {
                 {
                     var at = Count(row[0]);
                     if (at + 300 <= from || at >= through) continue;
-                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]));
+                    var tier = row.Length >= 9 ? (int)Count(row[8]) : 0;
+                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]), tier);
                     stats.AddEvents(Count(row[7]), false);
                 }
                 var partial = !scoped || from < Count(peer["updatedAt"]) - 90 * 86400L;
@@ -6767,8 +7035,7 @@ try {
             foreach (var m in members)
             {
                 foreach (Map row in (IEnumerable<Map>)m["models"])
-                    combined.AddModel(Str(row,"model"), Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
-                        (bool)row["cacheWriteKnown"], Count(row["outputTokens"]));
+                    combined.AddModelRow(row);
                 combined.AddEvents(Count(m["eventCount"]), (bool)m["partial"] || (bool)m["stale"]);
             }
             var totals = combined.Payload();

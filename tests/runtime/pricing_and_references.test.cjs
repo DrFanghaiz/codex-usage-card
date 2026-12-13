@@ -8,15 +8,19 @@ const {
   openReferences, sparkbarModel, pageFor,
 } = createRuntimeFixture();
 
-test('dual Token and API reference estimates preserve same-model envelopes, partial coverage and actual zero',async()=>{
+test('weighted API estimates take precedence while retaining Token references, partial coverage and actual zero',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',lastSuccessAt:null,referenceSnapshotAt:'2026-10-30',models:{'gpt-6-astra':849560154},apiModels:{'gpt-6-astra':1313.419998084}};
   const astra={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
   const set=async(models,ref=reference)=>updateLocalUsage(page,localUsagePayload(range,{models,eventCount:1,reference:ref}),id);
-  await set([astra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.08.*0.12/);
-  await set([{...astra,cachedInputTokens:0}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.12.*0.76/);
-  await set([astra,{...astra,model:'unknown-model'}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0.08.*0.12/);assert.match(await page.locator('.cq-local-primary-estimate').getAttribute('title'),/1 \/ 2 个模型可估算/);assert.equal(await page.locator('.cq-local-primary-estimate .cq-local-partial').allTextContents().then(a=>a.some(x=>x.includes('部分统计'))),false);
+  await set([astra]);
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.08%');
+  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 0.08%','≈ 0.12%']);
+  await set([{...astra,cachedInputTokens:0}]);
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.76%');
+  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 0.76%','≈ 0.12%']);
+  await set([astra,{...astra,model:'unknown-model'}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.08%/);assert.match(await page.locator('.cq-local-primary-estimate').getAttribute('title'),/1 \/ 2 个模型可估算/);assert.equal(await page.locator('.cq-local-primary-estimate .cq-local-partial').allTextContents().then(a=>a.some(x=>x.includes('部分统计'))),false);
   await set([{...astra,inputTokens:0,cachedInputTokens:0,totalTokens:0}]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0/);
   await set([{...astra,model:'unknown-model'}]);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);
  }finally{await close(page);}
@@ -32,7 +36,7 @@ test('priced models prefer calibrated siblings and only unruled models use both 
   await set([terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 0\.5%$/);
   assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').innerText(),/间接估算/);
   assert.match(await page.locator('.cq-local-method-note').textContent(),/官方额度比例与 API 等值间接换算/);
-  await set([astra,terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 1\.5–10\.5%$/);
+  await set([astra,terra]);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈ 1\.5%$/);
   const hero=page.locator('.cq-local-primary-estimate');
   for(const [model,anchor,value] of [['gpt-6-luna','gpt-6-sol','0.1'],['gpt-5.6-terra','gpt-5.6-sol','2'],['gpt-5.6-luna','gpt-5.6-sol','0.2']]) {
     await set([{...terra,model}],{...reference,apiModels:{...reference.apiModels,[anchor]:100}});
@@ -68,7 +72,7 @@ test('6.2 uses Standard API prices and the matching predecessor until a direct r
   await set([astra],{...reference,apiModels:{'gpt-6.1-sol':200}});
   assert.equal(await estimate.textContent(),'—部分','the Sol reference cannot replace the Astra reference');
   await set([astra],{...reference,models:{...reference.models,[astra.model]:20000000},apiModels:{...reference.apiModels,[astra.model]:500}});
-  assert.equal(await estimate.textContent(),'≈ 11.68–20%');
+  assert.equal(await estimate.textContent(),'≈ 11.68–13.68%');
   assert.equal(await page.locator('.cq-local-method-note').count(),0);
  }finally{await close(page);}
 });
@@ -105,8 +109,8 @@ test('6.3 Astra prefers direct then 3x weekly references, with an older Astra US
   }
   const calibrated={...reference,models:{...reference.models,'gpt-6.2-astra':100000000},apiModels:{...reference.apiModels,'gpt-6.2-astra':500}};
   await render([astra],calibrated);
-  assert.equal(await hero.textContent(),'≈ 1.33–4.56%');
-  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 1.33%','≈ 3.89–4.56%']);
+  assert.equal(await hero.textContent(),'≈ 3.89–4.56%');
+  assert.deepEqual(await page.locator('.cq-local-method-values dd').allTextContents(),['≈ 3.89–4.56%','≈ 1.33%']);
   await render([astra],{...calibrated,apiModels:reference.apiModels});
   assert.equal(await hero.textContent(),'≈ 1.33%');
   await render([astra],{...calibrated,models:{}});
@@ -159,25 +163,25 @@ test('6.3 Astra with a chosen Pro tier never prompts again and partial conversat
     reference:{...reference,models:{'gpt-6.2-astra':100000000},apiModels:{'gpt-6.2-astra':1000}},
     conversation:{eventCount:1,models:[astra],partial:false,issues:[]}
   });
-  assert.match(await trigger.innerText(),/0\.27–0\.33%/);
+  assert.match(await trigger.innerText(),/≈ 0\.27%/);
   assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dt').innerText(),'周额度间接估算');
   assert.equal(await page.locator('#cq-conversation-total p').count(),0);
  }finally{await close(page);}
 });
 
-test('long dual-estimate ranges stay aligned when the viewport narrows the popup',async()=>{
+test('long estimate ranges stay aligned when the viewport narrows the popup',async()=>{
  const page=await pageFor(officialPayload(),{width:252,height:800});try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
-  const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:1000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
-  const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':1/2.0909}}});
-  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/106\.14.*209\.09/);
+  const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:1000000,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
+  const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':12.5/1.0614}}});
+  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/106\.14.*212\.28/);
   assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'27px');
   assert.ok(Math.abs((await geometry(page)).popup.width-228)<1);
 
   const primary=await page.locator('.cq-local-primary-estimate, .cq-local-highlight-metrics strong').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect(),p=node.parentElement.getBoundingClientRect();return {text:node.textContent,width:node.clientWidth,scrollWidth:node.scrollWidth,left:r.left,right:r.right,parentLeft:p.left,parentRight:p.right}}));
   for(const metric of primary)assert.ok(metric.scrollWidth<=metric.width+1&&metric.left>=metric.parentLeft-1&&metric.right<=metric.parentRight+1,JSON.stringify(metric));
-  data.reference={...data.reference,models:{'gpt-6-astra':1000000/11.844},apiModels:{'gpt-6-astra':1/12.765}};
-  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/1,184\.4.*1,276\.5/);
+  data.reference={...data.reference,models:{'gpt-6-astra':1000000/11.844},apiModels:{'gpt-6-astra':12.5/11.844}};
+  await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/1,184\.4.*2,368\.8/);
   assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(node=>node.scrollWidth<=node.clientWidth+1),true,'four-digit ranges wrap at the bound without horizontal overflow');
 
  }finally{await close(page);}
@@ -203,7 +207,7 @@ test('reference selection lives in settings, preserves the selected exact range 
   const sample={model,inputTokens:1000000,cachedInputTokens:1000000,outputTokens:0,totalTokens:1000000,cacheWriteKnown:true};
   const directReference={...ref,selectedPlan:'pro200',referenceKind:'current',status:'ok',models:{[model]:100000000},apiModels:{[model]:100}};
   await updateLocalUsage(page,localUsagePayload(catalog.range,{models:[sample],eventCount:1,reference:directReference}),catalog.id);
-  assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/0\.4–1%/);
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.4%');
   assert.equal(await page.locator('.cq-local-method-note').count(),0);
   const next=catalog;assert.equal(next.range.intervalStart,range.intervalStart);
   for(let i=0;i<3;i++)await updateLocalUsage(page,localUsagePayload(next.range),next.id);assert.equal(await page.locator('.cq-local-estimate-methods').count(),1);
@@ -353,4 +357,45 @@ test('account tier survives helper reinjection and stays isolated between accoun
   await page.evaluate(source);await settle(page);await showLocalUsage(page);
   ({range}=await localUsageRequest(page));assert.equal(range.referencePlan,'');
  }finally{await close(page)}
+});
+
+test('speed tiers apply official quota, API and credit multipliers and validate tier breakdowns strictly',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'current',status:'ok',
+    models:{'gpt-6.2-sol':5000000000,'gpt-6.3-astra':2500000000},
+    apiModels:{'gpt-6.2-sol':1000,'gpt-6.3-astra':2000}};
+  // 10M cached gpt-6.2-sol: 5M default ($0.50 -> 0.05%, 12.5 cr) + 3M fast ($0.30*2=$0.60 -> 0.06%, 15 cr) + 2M ultrafast ($0.20*6=$1.20 -> 0.12%, promo 3x=15 cr).
+  // Total: quota = 0.23%, API = $2.30, Credits = 42.5.
+  const solMixed={
+    model:'gpt-6.2-sol',inputTokens:10000000,cachedInputTokens:10000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:10000000,
+    tiers:{
+      default:{inputTokens:5000000,cachedInputTokens:5000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:5000000},
+      fast:{inputTokens:3000000,cachedInputTokens:3000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:3000000},
+      ultrafast:{inputTokens:2000000,cachedInputTokens:2000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:2000000},
+    }
+  };
+  await updateLocalUsage(page,localUsagePayload(range,{models:[solMixed],eventCount:3,reference}),id);
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.23%');
+  assert.equal(await page.locator('.cq-local-cost > span:first-child').textContent(),'≈ $2.30');
+  assert.match(await page.locator('.cq-local-method-note').textContent(),/Ultrafast 20%.*Fast 30%/);
+  await page.locator('.cq-local-highlights').click();
+  assert.equal(await page.locator('.cq-local-credit-row a').innerText(),'折算 ≈ 42.5 Credits');
+  assert.match(await page.locator('.cq-local-credit-row a').getAttribute('title'),/加速档倍率/);
+  assert.match(await page.locator('.cq-local-model').getAttribute('title'),/加速档 Ultrafast 20% \/ Fast 30%/);
+
+  // GPT-6.3 Astra does not support Ultrafast -> degrades to Fast 2x ($4.00 * 2 = $8.00 -> 0.4% of $2000).
+  const astraUltra={
+    model:'gpt-6.3-astra',inputTokens:10000000,cachedInputTokens:10000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:10000000,
+    tiers:{ultrafast:{inputTokens:10000000,cachedInputTokens:10000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:10000000}}
+  };
+  await updateLocalUsage(page,localUsagePayload(range,{models:[astraUltra],eventCount:1,reference}),id);
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.4%');
+  assert.equal(await page.locator('.cq-local-cost > span:first-child').textContent(),'≈ $8.00');
+
+  // Mismatched tier totals must be rejected by validLocalModels.
+  const tampered={...solMixed,tiers:{ultrafast:{inputTokens:1000,cachedInputTokens:1000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000}}};
+  await updateLocalUsage(page,localUsagePayload(range,{models:[tampered],eventCount:1,reference}),id);
+  assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+ }finally{await close(page);}
 });

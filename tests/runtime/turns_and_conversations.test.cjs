@@ -37,12 +37,12 @@ test('conversation totals are on demand, anchored to the title and discard stale
   const result={reference,conversation:{eventCount:3,partial:true,models:[model],issues:[]}};
   await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
   assert.deepEqual(await output.locator('dt').allTextContents(),['周额度估算','Token','API 等值']);
-  assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.1–1.5%','110万','≈ $3.00']);
+  assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.5%','110万','≈ $3.00']);
   assert.equal(await output.locator('dl').evaluate(el=>getComputedStyle(el).borderRadius),'10px');
   assert.equal(await output.locator('p').textContent(),'统计不完整');
   const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
   assert.ok(Math.abs(details[0]-details[1])<1,'detail values share a right edge');
-  assert.match(await trigger.innerText(),/1\.1.*1\.5%/);
+  assert.match(await trigger.innerText(),/≈ 1\.5%/);
   const anchor=await trigger.boundingBox(), popup=await output.boundingBox();
   assert.ok(Math.abs(popup.x-anchor.x)<1 && popup.y>=anchor.y+anchor.height);
   await page.setViewportSize({width:390,height:600});

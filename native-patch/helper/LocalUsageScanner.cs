@@ -25,8 +25,10 @@ internal static partial class CodexNativeQuotaPatch
             if (reset)
             {
                 log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                 log.WeeklySamples = null;
+                log.TierChanges = null;
                 log.AccountKey = null;
                 log.CompleteTokenTail = false;
             }
@@ -310,7 +312,29 @@ internal static partial class CodexNativeQuotaPatch
             if (samples.Count == 0 || samples[samples.Count - 1].UtcTicks != sample.UtcTicks || samples[samples.Count - 1].Used != sample.Used)
                 samples.Add(sample);
         }
-        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete))""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static void ApplyServiceTier(Log log, byte tier, string timestamp)
+        {
+            DateTimeOffset at;
+            log.PendingTier = tier;
+            log.PendingTierTicks = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ? at.UtcTicks : 0L;
+            if (!log.InTurn || !log.TurnSawToken) ActivateServiceTier(log, timestamp);
+        }
+        private static void ActivateServiceTier(Log log, string timestamp)
+        {
+            if (log.ActiveTier == log.PendingTier && log.ActiveTierTicks == log.PendingTierTicks) return;
+            log.ActiveTier = log.PendingTier;
+            log.ActiveTierTicks = log.PendingTierTicks;
+            // Descendants inherit the active tier at the time of their usage.
+            DateTimeOffset at;
+            if (!DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) || at.UtcTicks == 0) return;
+            var changes = log.TierChanges ?? (log.TierChanges = new List<TierChange>());
+            var change = new TierChange { UtcTicks = at.UtcTicks, Tier = log.ActiveTier };
+            if (changes.Count > 0 && changes[changes.Count - 1].UtcTicks == change.UtcTicks)
+                changes[changes.Count - 1] = change;
+            else if (changes.Count == 0 || changes[changes.Count - 1].Tier != change.Tier)
+                changes.Add(change);
+        }
+        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
             if (record == null && !UsageMarker.IsMatch(line)) return;
@@ -322,8 +346,19 @@ internal static partial class CodexNativeQuotaPatch
                 var data = root.TryGetValue("payload", out raw) ? raw as Dictionary<string, object> : null;
                 if (data == null) return;
                 var type = StringValue(root, "type");
+                var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
                 if (type == "session_meta")
                 {
+                    // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
+                    if (replayedHistory)
+                    {
+                        if (String.IsNullOrEmpty(log.Provider))
+                        {
+                            log.Provider = StringValue(data, "model_provider");
+                            if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
+                        }
+                        return;
+                    }
                     if (log.Line == 1 && data.TryGetValue("account_scoped", out raw) && object.Equals(raw, true))
                     {
                         var creator = StringValue(data, "creator_account_id");
@@ -344,6 +379,24 @@ internal static partial class CodexNativeQuotaPatch
                     log.Subagent = source != null && source.TryGetValue("subagent", out raw) && (raw is string || raw is Dictionary<string, object>);
                     double ordinal;
                     log.HistoryStart = Number(data, "subagent_history_start_ordinal", out ordinal) && ordinal >= 1 && ordinal <= Int32.MaxValue && ordinal == Math.Truncate(ordinal) ? (int)ordinal : 0;
+                    var metaTier = StringValue(data, "service_tier");
+                    if (!String.IsNullOrEmpty(metaTier)) ApplyServiceTier(log, ParseTier(metaTier), StringValue(root, "timestamp"));
+                    return;
+                }
+                if (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")
+                {
+                    if (replayedHistory) return;
+                    var settings = data.TryGetValue("thread_settings", out raw) ? raw as Dictionary<string, object> : null;
+                    if (settings != null)
+                    {
+                        var rawTier = StringValue(settings, "service_tier");
+                        if (!String.IsNullOrEmpty(rawTier)) ApplyServiceTier(log, ParseTier(rawTier), StringValue(root, "timestamp"));
+                        if (log.Model == "unknown")
+                        {
+                            var settingsModel = StringValue(settings, "model");
+                            if (Regex.IsMatch(settingsModel, @"\A[A-Za-z0-9._:/-]{1,100}\z")) log.Model = settingsModel;
+                        }
+                    }
                     return;
                 }
                 if (type == "turn_context")
@@ -352,15 +405,36 @@ internal static partial class CodexNativeQuotaPatch
                     log.Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : "unknown";
                     var rootTurn = StringValue(data, "root_turn_id");
                     if (ValidTurnId(rootTurn)) { log.RootTurn = rootTurn; log.StartedTurns.Add(rootTurn); }
+                    var turnId = StringValue(data, "turn_id");
+                    if (ValidTurnId(turnId) && turnId != log.CurrentTurn)
+                    {
+                        log.CurrentTurn = turnId;
+                        log.InTurn = true;
+                        log.TurnSawToken = false;
+                        if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
+                    }
+                    var tcTier = StringValue(data, "service_tier");
+                    if (String.IsNullOrEmpty(tcTier))
+                    {
+                        var collab = data.TryGetValue("collaboration_mode", out raw) ? raw as Dictionary<string, object> : null;
+                        var collabSettings = collab != null && collab.TryGetValue("settings", out raw) ? raw as Dictionary<string, object> : null;
+                        if (collabSettings != null) tcTier = StringValue(collabSettings, "service_tier");
+                    }
+                    if (!String.IsNullOrEmpty(tcTier) && !replayedHistory)
+                        ApplyServiceTier(log, ParseTier(tcTier), StringValue(root, "timestamp"));
                     return;
                 }
                 if (type == "event_msg" && (StringValue(data, "type") == "task_started" || StringValue(data, "type") == "turn_started"))
                 {
+                    log.InTurn = true;
+                    log.TurnSawToken = false;
+                    if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
                     var rootTurn = StringValue(data, "root_turn_id");
                     log.RootTurn = ValidTurnId(rootTurn) ? rootTurn : null;
+                    var operation = StringValue(data, "turn_id");
+                    if (ValidTurnId(operation)) log.CurrentTurn = operation;
                     if (log.RootTurn != null) {
                         log.StartedTurns.Add(log.RootTurn);
-                        var operation = StringValue(data, "turn_id");
                         if (ValidTurnId(operation)) SetTurnActivity(log, log.RootTurn, operation, StringValue(root, "timestamp"), true);
                     }
                     DateTimeOffset started;
@@ -370,6 +444,9 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (type == "event_msg" && (StringValue(data, "type") == "task_complete" || StringValue(data, "type") == "turn_complete" || StringValue(data, "type") == "turn_aborted"))
                 {
+                    log.InTurn = false;
+                    log.TurnSawToken = false;
+                    if (!replayedHistory) ActivateServiceTier(log, StringValue(root, "timestamp"));
                     var rootTurn = StringValue(data, "root_turn_id");
                     var operation = StringValue(data, "turn_id");
                     if (ValidTurnId(rootTurn) && ValidTurnId(operation)) SetTurnActivity(log, rootTurn, operation, StringValue(root, "timestamp"), false);
@@ -444,7 +521,8 @@ internal static partial class CodexNativeQuotaPatch
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
-                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key });
+                log.TurnSawToken = true;
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }

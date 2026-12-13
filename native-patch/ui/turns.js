@@ -332,7 +332,11 @@ export function createTurns(ui) {
         const partial = row.partial || estimate.partial;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
         const text = `${estimate.proxy ? words('周额度间接估算','Weekly proxy est.') : words('周估算','Weekly est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
-        turnRows.set(id, {text,display,retryAt,title:`${title}${estimate.proxy ? words(' · 按官方额度比例与 API 等值间接换算',' · Estimated from official allowance ratios and API equivalents') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
+        const speedParts = [];
+        if (estimate.accelerated?.ultrafastTokens) speedParts.push("Ultrafast");
+        if (estimate.accelerated?.fastTokens) speedParts.push("Fast");
+        const speedSuffix = speedParts.length ? words(` · 加速档 ${speedParts.join("/")}`, ` · Speed ${speedParts.join("/")}`) : "";
+        turnRows.set(id, {text,display,retryAt,title:`${title}${speedSuffix}${estimate.proxy ? words(' · 按官方额度比例与 API 等值间接换算',' · Estimated from official allowance ratios and API equivalents') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
       }
     }
     renderTurns();

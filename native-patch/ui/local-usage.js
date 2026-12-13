@@ -12,7 +12,7 @@ export function createLocalUsage(ui) {
     validLocalIssues, validLocalDaily} = ui.config;
   const {reducedMotion, motions, showTriggerHint, stopMotion, move, finishLocalLayout, toolIcon,
     animateLocalLayout, localDetailBodies, installLocalDetails, stopLocalMotions} = ui.motion;
-  const {localApiPriceCheckedAt, localApiPrices, apiEquivalent, localCreditRates, localQuotaEstimate,
+  const {localApiPriceCheckedAt, localApiPrices, apiEquivalent, creditEquivalent, speedTierSummary, localQuotaEstimate,
     localEstimateText, referenceMaps, usageReferenceBaselines, turnPlan} = ui.pricing;
   const {hasNewRelease, syncReleaseUI} = ui.release;
   const {openSettings} = ui.settings;
@@ -481,8 +481,14 @@ export function createLocalUsage(ui) {
     const methods=addText('details','cq-local-estimate-methods','');methods.hidden=localOnly || !estimate.range;
     const methodsSummary=addText('summary','',words('估算明细','Estimate details'),methods);methodsSummary.append(toolIcon("chevron","cq-local-detail-arrow"));
     const methodValues=addText('dl','cq-local-method-values','',methods);
-    for(const [label,value] of [['Token',estimate.token===null ? '—' : `≈ ${localPercent(estimate.token)}%`],[words('API 等值','API equivalent'),estimate.api ? localEstimateText({range:estimate.api}) : '—']]) {
+    for(const [label,value] of [[words('加权估算','Weighted est.'),estimate.api ? localEstimateText({range:estimate.api}) : '—'],[words('Token 参考','Token ref.'),estimate.token===null ? '—' : `≈ ${localPercent(estimate.token)}%`]]) {
       const pair=addText('div','','',methodValues);addText('dt','',label,pair);addText('dd','',value,pair);
+    }
+    if (estimate.accelerated?.hasAccelerated) {
+      const parts = [];
+      if (estimate.accelerated.ultrafastTokens) parts.push(`Ultrafast ${localPercent(estimate.accelerated.ultrafastShare)}%`);
+      if (estimate.accelerated.fastTokens) parts.push(`Fast ${localPercent(estimate.accelerated.fastShare)}%`);
+      addText("p", "cq-local-method-note", words(`含加速档倍率：${parts.join(" · ")}`, `Includes speed tiers: ${parts.join(" · ")}`), methods);
     }
     if(partialEstimate && estimate.covered<data.models.length) addText("p","cq-local-method-note",
       words("部分模型暂无周额度参考，未计入估算","Models without a weekly reference are excluded"),methods);
@@ -535,11 +541,12 @@ export function createLocalUsage(ui) {
       if (!localOnly) {
         let creditTotal=0, creditModels=0;
         for (const model of data.models) {
-          const rates=localCreditRates.get(model.model);
-          if (!rates) continue;
+          const amount=creditEquivalent(model);
+          if (amount === null) continue;
           creditModels++;
-          creditTotal+=((model.inputTokens-model.cachedInputTokens)*rates[0]+model.cachedInputTokens*rates[1]+model.outputTokens*rates[2])/1e6;
+          creditTotal+=amount;
         }
+        const acceleratedCredits = speedTierSummary(data.models).hasAccelerated;
         const credits=addText("div","cq-local-credits","",detailFoot);
         const creditRow=addText("div","cq-local-credit-row","",credits);
         const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(creditTotal)}`
@@ -547,7 +554,9 @@ export function createLocalUsage(ui) {
         const creditPartial=creditModels && (row.local.partial || creditModels<data.models.length);
         const creditText=creditAmount+(creditPartial ? words("（部分）"," (partial)") : "");
         const officialUsage=addText("a","cq-official-usage-link",words(`折算 ${creditText} Credits`,`${creditText} Credits`),creditRow);
-        officialUsage.title=words("本机用量的 Standard 等值 · 查看账号实扣明细","Local usage at Standard rates · View official account charges");
+        officialUsage.title=acceleratedCredits
+          ? words("按公开费率与加速档倍率折算 · 查看账号实扣明细","Includes speed-tier multipliers · View official account charges")
+          : words("本机用量的 Standard 等值 · 查看账号实扣明细","Local usage at Standard rates · View official account charges");
         officialUsage.href="https://chatgpt.com/codex/settings/usage";
         officialUsage.target="_blank";
         officialUsage.rel="noopener noreferrer";
@@ -562,7 +571,8 @@ export function createLocalUsage(ui) {
         model:row.model, inputTokens:row.inputTokens, cachedInputTokens:row.cachedInputTokens,
         cacheWriteInputTokens:row.cacheWriteKnown === true ? row.cacheWriteInputTokens ?? 0 : null,
         outputTokens:row.outputTokens, totalTokens:row.totalTokens, apiEquivalentUsd:apiEquivalent(row),
-        apiEquivalentPartial:row.cacheWriteKnown===false
+        apiEquivalentPartial:row.cacheWriteKnown===false,
+        ...(row.tiers ? {tiers:row.tiers} : {})
       });
       const apiPartial = Boolean(unpriced || priced.some(item=>item.row.cacheWriteKnown===false));
       const createReport = () => ({
@@ -684,8 +694,8 @@ export function createLocalUsage(ui) {
     panel.querySelector("header").append(refresh,settings); syncReleaseUI();
     panel.querySelector(".cq-local-result").setAttribute("aria-label", words("用量统计结果", "Usage statistics results"));
     panel.querySelector("details p").textContent = words(
-      "按每周参考值估算。Token 和 API 等值共同决定估算范围。",
-      "Estimates use weekly references. The range combines token and API-equivalent estimates.");
+      "主估算按模型公开 API 费率与速度档位（Fast / Ultrafast）加权折算，Token 比例仅作明细对照。",
+      "Primary estimates weight tokens by public API rates and speed tiers (Fast / Ultrafast); token ratios are shown for reference.");
     const retryRef=panel.querySelector(".cq-reference-retry");
     retryRef.textContent=words("重试","Retry");
     retryRef.onclick=()=>{

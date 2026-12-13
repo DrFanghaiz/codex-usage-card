@@ -5,7 +5,7 @@ export function createUsageCharts(ui) {
   const {localOnly} = ui;
   const {words, localWallStamp, localDate} = ui.config;
   const {move, slideSelection, toolIcon, stopLocalMotions} = ui.motion;
-  const {localApiPrices, apiEquivalent} = ui.pricing;
+  const {localApiPrices, apiEquivalent, speedTierSummary} = ui.pricing;
   const {openSettings} = ui.settings;
 
   const localBarSnapshots = root => {
@@ -111,9 +111,14 @@ export function createUsageCharts(ui) {
       const cost = apiEquivalent(row);
       const cache = row.inputTokens ? `${localPercent(row.cachedInputTokens/row.inputTokens*100)}%` : "—";
       const price = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
+      const speed = speedTierSummary([row]);
+      const speedParts = [];
+      if (speed.ultrafastTokens) speedParts.push(`Ultrafast ${localPercent(speed.ultrafastShare)}%`);
+      if (speed.fastTokens) speedParts.push(`Fast ${localPercent(speed.fastShare)}%`);
+      const speedNote = speedParts.length ? words(` · 加速档 ${speedParts.join(" / ")}`, ` · Speed ${speedParts.join(" / ")}`) : "";
       line.title=words(`输入 ${numberText(row.inputTokens)} · 缓存 ${numberText(row.cachedInputTokens)} (${cache}) · 输出 ${numberText(row.outputTokens)} · API 等值 ${price}`,
         `In ${numberText(row.inputTokens)} · Cached ${numberText(row.cachedInputTokens)} (${cache}) · Out ${numberText(row.outputTokens)} · API equivalent ${price}`) +
-        (cost && row.cacheWriteKnown===false ? words("（部分）"," (partial)") : "");
+        (cost && row.cacheWriteKnown===false ? words("（部分）"," (partial)") : "") + speedNote;
       line.setAttribute("aria-description",line.title);
     }
   };

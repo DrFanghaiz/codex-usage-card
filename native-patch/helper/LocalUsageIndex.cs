@@ -11,6 +11,8 @@ internal static partial class CodexNativeQuotaPatch
     {
         private static readonly string IndexPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local-usage-index.v1.bin");
         private static readonly Timer IndexTimer = new Timer(_ => SaveIndex(), null, Timeout.Infinite, Timeout.Infinite);
+        // Tier change timestamps now record when the tier became active.
+        private const int IndexMagic = 0x34555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -23,6 +25,7 @@ internal static partial class CodexNativeQuotaPatch
             public IndexCodec(BinaryWriter output) { writer = output; }
             private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
             private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
+            private void Field(ref byte v) { if (reader == null) writer.Write(v); else v = reader.ReadByte(); }
             private void Field(ref bool v) { if (reader == null) writer.Write(v); else v = reader.ReadBoolean(); }
             private void Field(ref double v) { if (reader == null) writer.Write(v); else v = reader.ReadDouble(); }
             private void Field(ref string v)
@@ -97,6 +100,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new Entry();
                 Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
                 Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
+                Field(ref v.ServiceTier); Field(ref v.TierAtTicks);
             }
             private void Field(ref Snapshot v)
             {
@@ -110,6 +114,7 @@ internal static partial class CodexNativeQuotaPatch
                 Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
             }
             private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); }
+            private void Field(ref TierChange v) { Field(ref v.UtcTicks); Field(ref v.Tier); }
             public void FileSummary(Log log)
             {
                 Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
@@ -117,13 +122,17 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
                 else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
                 Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
-                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
-                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.MetadataAt); Field(ref log.Previous);
+                Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.CurrentTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
+                Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.InTurn); Field(ref log.TurnSawToken);
+                Field(ref log.PendingTier); Field(ref log.ActiveTier); Field(ref log.PendingTierTicks); Field(ref log.ActiveTierTicks);
+                Field(ref log.MetadataAt); Field(ref log.Previous);
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
                 Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
                 Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
                 var weekly = log.WeeklySamples != null; Field(ref weekly);
                 if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field); }
+                var tiers = log.TierChanges != null; Field(ref tiers);
+                if (tiers) { if (reader != null) log.TierChanges = new List<TierChange>(); Items(log.TierChanges, Field); }
                 var n = log.TurnActivities.Count; Field(ref n);
                 if (reader != null)
                 {
@@ -152,7 +161,7 @@ internal static partial class CodexNativeQuotaPatch
                 using (var stream = new MemoryStream(bytes, false))
                 using (var r = new BinaryReader(stream))
                 {
-                    if (r.ReadInt32() != 0x32555143 || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if (r.ReadInt32() != IndexMagic || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     var frames = new List<ArraySegment<byte>>();
                     while (stream.Position < stream.Length)
                     {
@@ -205,7 +214,7 @@ internal static partial class CodexNativeQuotaPatch
                     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     using (var w = new BinaryWriter(stream))
                     {
-                        w.Write(0x32555143); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        w.Write(IndexMagic); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
                         using (var frame = new MemoryStream())
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)

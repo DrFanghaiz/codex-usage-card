@@ -155,15 +155,23 @@ internal static partial class CodexNativeQuotaPatch
             return count;
         }
         private const int AccountScopedSnapshotVersion = 2;
-        private static bool AccountScopedSnapshot(Map snapshot)
+        private const int TierAwareSnapshotVersion = 3;
+        private static long SnapshotVersion(Map snapshot)
         {
             var version = Field(snapshot, "v");
-            return version is int && (int)version == AccountScopedSnapshotVersion ||
-                version is long && (long)version == AccountScopedSnapshotVersion;
+            if (version is int) return (int)version;
+            if (version is long) return (long)version;
+            return 0;
+        }
+        private static bool AccountScopedSnapshot(Map snapshot)
+        {
+            var version = SnapshotVersion(snapshot);
+            return version == AccountScopedSnapshotVersion || version == TierAwareSnapshotVersion;
         }
         private static void ValidateSnapshot(Map s, string account, string member)
         {
-            if (Str(s, "format") != "codex-bar-sync" || !(Count(Field(s, "v")) == 1 || AccountScopedSnapshot(s)) || Str(s, "accountHash") != account ||
+            var version = Count(Field(s, "v"));
+            if (Str(s, "format") != "codex-bar-sync" || !(version == 1 || version == AccountScopedSnapshotVersion || version == TierAwareSnapshotVersion) || Str(s, "accountHash") != account ||
                 Str(s, "memberId") != member || Count(Field(s, "bucketSeconds")) != 300 || Count(Field(s, "retentionDays")) != 90 ||
                 Count(Field(s, "updatedAt")) > 253402300799L) throw new InvalidDataException();
             Label(Str(s, "nickname"));
@@ -177,14 +185,16 @@ internal static partial class CodexNativeQuotaPatch
                 models.Distinct().Count() != models.Length) throw new InvalidDataException();
             var updated = Count(s["updatedAt"]);
             long total = 0, events = 0;
+            var expectedColumns = version == TierAwareSnapshotVersion ? 9 : 8;
             foreach (var raw in ArrayField(s, "buckets"))
             {
                 var row = raw as object[];
-                if (row == null || row.Length != 8) throw new InvalidDataException();
+                if (row == null || row.Length != expectedColumns) throw new InvalidDataException();
                 var values = row.Select(Count).ToArray();
                 if (values[0] + 300 <= updated - 90 * 86400L || values[0] > updated + 300 || values[0] % 300 != 0 ||
                     values[1] >= models.Length || values[3] > values[2] ||
-                    values[4] > values[2] - values[3] || values[5] > 1 || values[7] == 0) throw new InvalidDataException();
+                    values[4] > values[2] - values[3] || values[5] > 1 || values[7] == 0 ||
+                    (expectedColumns == 9 && values[8] > 2)) throw new InvalidDataException();
                 total += values[2] + values[6]; events += values[7];
                 if (total > MaxCount || events > MaxCount) throw new InvalidDataException();
             }
@@ -680,7 +690,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
                     if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
-                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = AccountScopedSnapshotVersion;
+                    snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
                     if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
@@ -890,17 +900,56 @@ internal static partial class CodexNativeQuotaPatch
         }
         private sealed class Totals
         {
-            private readonly SortedDictionary<string, long[]> models = new SortedDictionary<string, long[]>(StringComparer.Ordinal);
+            private sealed class ModelTotals
+            {
+                public readonly long[] Total = new long[] { 0, 0, 0, 1, 0 };
+                public long[][] ByTier;
+                public void Add(long input, long cached, long written, bool known, long output, int tier)
+                {
+                    Total[0] += input; Total[1] += cached; Total[2] += written; Total[3] &= known ? 1 : 0; Total[4] += output;
+                    if (tier < 0 || tier > 2) tier = 0;
+                    if (ByTier == null) ByTier = new long[3][];
+                    var bucket = ByTier[tier];
+                    if (bucket == null) ByTier[tier] = bucket = new long[] { 0, 0, 0, 1, 0 };
+                    bucket[0] += input; bucket[1] += cached; bucket[2] += written; bucket[3] &= known ? 1 : 0; bucket[4] += output;
+                }
+            }
+            private readonly SortedDictionary<string, ModelTotals> models = new SortedDictionary<string, ModelTotals>(StringComparer.Ordinal);
             private long events;
             private long total;
             private bool partial;
-            public void AddModel(string model, long input, long cached, long written, bool known, long output)
+            private static string TierName(int tier) { return tier == 1 ? "fast" : tier == 2 ? "ultrafast" : "default"; }
+            private static int TierCode(string tier) { return tier == "fast" ? 1 : tier == "ultrafast" ? 2 : 0; }
+            private static Map CountsMap(long[] v)
             {
-                long[] row;
-                if (!models.TryGetValue(model, out row)) models[model] = row = new long[] { 0, 0, 0, 1, 0 };
-                row[0] += input; row[1] += cached; row[2] += written; row[3] &= known ? 1 : 0; row[4] += output;
+                return new Map { { "inputTokens", v[0] }, { "cachedInputTokens", v[1] }, { "cacheWriteInputTokens", v[2] },
+                    { "cacheWriteKnown", v[3] == 1 }, { "outputTokens", v[4] }, { "totalTokens", v[0] + v[4] } };
+            }
+            public void AddModel(string model, long input, long cached, long written, bool known, long output, int tier = 0)
+            {
+                ModelTotals row;
+                if (!models.TryGetValue(model, out row)) models[model] = row = new ModelTotals();
+                row.Add(input, cached, written, known, output, tier);
                 total += input + output;
                 if (total > MaxCount) throw new InvalidDataException();
+            }
+            public void AddModelRow(Map row)
+            {
+                var model = Str(row, "model");
+                var tiers = Field(row, "tiers") as Map;
+                if (tiers != null && tiers.Count > 0)
+                {
+                    foreach (var pair in tiers)
+                    {
+                        var sub = pair.Value as Map;
+                        if (sub == null) continue;
+                        AddModel(model, Count(sub["inputTokens"]), Count(sub["cachedInputTokens"]), Count(sub["cacheWriteInputTokens"]),
+                            (bool)sub["cacheWriteKnown"], Count(sub["outputTokens"]), TierCode(pair.Key));
+                    }
+                    return;
+                }
+                AddModel(model, Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
+                    (bool)row["cacheWriteKnown"], Count(row["outputTokens"]), 0);
             }
             public void AddEvents(long value, bool incomplete)
             {
@@ -909,9 +958,21 @@ internal static partial class CodexNativeQuotaPatch
             }
             public Map Payload()
             {
-                return new Map { { "models", models.Select(m => new Map { { "model", m.Key }, { "inputTokens", m.Value[0] }, { "cachedInputTokens", m.Value[1] },
-                    { "cacheWriteInputTokens", m.Value[2] }, { "cacheWriteKnown", m.Value[3] == 1 }, { "outputTokens", m.Value[4] },
-                    { "totalTokens", m.Value[0] + m.Value[4] } }).ToArray() }, { "eventCount", events }, { "partial", partial } };
+                var list = new List<Map>();
+                foreach (var m in models)
+                {
+                    var item = CountsMap(m.Value.Total);
+                    item["model"] = m.Key;
+                    if (m.Value.ByTier != null && (m.Value.ByTier[1] != null || m.Value.ByTier[2] != null))
+                    {
+                        var tiers = new Map();
+                        for (int t = 0; t < m.Value.ByTier.Length; t++)
+                            if (m.Value.ByTier[t] != null) tiers[TierName(t)] = CountsMap(m.Value.ByTier[t]);
+                        item["tiers"] = tiers;
+                    }
+                    list.Add(item);
+                }
+                return new Map { { "models", list.ToArray() }, { "eventCount", events }, { "partial", partial } };
             }
         }
         private static bool IsStale(string stamp, DateTimeOffset end, DateTimeOffset now)
@@ -941,7 +1002,8 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     var at = Count(row[0]);
                     if (at + 300 <= from || at >= through) continue;
-                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]));
+                    var tier = row.Length >= 9 ? (int)Count(row[8]) : 0;
+                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]), tier);
                     stats.AddEvents(Count(row[7]), false);
                 }
                 var partial = !scoped || from < Count(peer["updatedAt"]) - 90 * 86400L;
@@ -972,8 +1034,7 @@ internal static partial class CodexNativeQuotaPatch
             foreach (var m in members)
             {
                 foreach (Map row in (IEnumerable<Map>)m["models"])
-                    combined.AddModel(Str(row,"model"), Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
-                        (bool)row["cacheWriteKnown"], Count(row["outputTokens"]));
+                    combined.AddModelRow(row);
                 combined.AddEvents(Count(m["eventCount"]), (bool)m["partial"] || (bool)m["stale"]);
             }
             var totals = combined.Payload();

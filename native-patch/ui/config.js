@@ -12,11 +12,34 @@ export const compactLocalTokens = (value, localUnits = false) => {
 export const localDayIndex = key => Date.parse(`${key}T00:00:00Z`) / 86400000;
 export const localDayKey = index => new Date(index * 86400000).toISOString().slice(0,10);
 
-export const validLocalModels = models => Array.isArray(models) && models.every(row => typeof row?.model === "string" &&
+const validTierKeys = new Set(["default", "fast", "ultrafast"]);
+const validLocalCounts = row => Boolean(row && typeof row === "object" && !Array.isArray(row)) &&
   ["inputTokens","cachedInputTokens","outputTokens","totalTokens"].every(key => Number.isSafeInteger(row[key]) && row[key] >= 0) &&
   (row.cacheWriteInputTokens == null || Number.isSafeInteger(row.cacheWriteInputTokens) && row.cacheWriteInputTokens >= 0) &&
   (row.cacheWriteKnown == null || typeof row.cacheWriteKnown === "boolean") &&
-  row.cachedInputTokens + (row.cacheWriteInputTokens || 0) <= row.inputTokens && row.totalTokens === row.inputTokens + row.outputTokens);
+  row.cachedInputTokens + (row.cacheWriteInputTokens || 0) <= row.inputTokens && row.totalTokens === row.inputTokens + row.outputTokens;
+const validLocalTiers = row => {
+  if (row.tiers == null) return true;
+  if (typeof row.tiers !== "object" || Array.isArray(row.tiers)) return false;
+  const entries = Object.entries(row.tiers);
+  if (!entries.length) return false;
+  let input = 0, cached = 0, written = 0, output = 0, total = 0, known = true;
+  for (const [tier, slice] of entries) {
+    if (!validTierKeys.has(tier) || !validLocalCounts(slice)) return false;
+    input += slice.inputTokens;
+    cached += slice.cachedInputTokens;
+    written += slice.cacheWriteInputTokens || 0;
+    output += slice.outputTokens;
+    total += slice.totalTokens;
+    known &&= slice.cacheWriteKnown !== false;
+  }
+  return input === row.inputTokens && cached === row.cachedInputTokens &&
+    written === (row.cacheWriteInputTokens || 0) && output === row.outputTokens && total === row.totalTokens &&
+    (row.cacheWriteKnown == null || row.cacheWriteKnown === known);
+};
+
+export const validLocalModels = models => Array.isArray(models) && models.every(row =>
+  typeof row?.model === "string" && validLocalCounts(row) && validLocalTiers(row));
 
 export function createConfig() {
   const compactClass = "codex-native-compact-usage";
@@ -117,10 +140,15 @@ export function createConfig() {
     }
     const aggregate = models => {
       const totals = new Map();
+      const add = (key, slice) => {
+        const sum = totals.get(key) || [0,0,0,0];
+        [slice.inputTokens,slice.cachedInputTokens,slice.cacheWriteInputTokens || 0,slice.outputTokens].forEach((value,index)=>sum[index]+=value);
+        totals.set(key,sum);
+      };
       for (const row of models) {
-        const sum = totals.get(row.model) || [0,0,0,0];
-        [row.inputTokens,row.cachedInputTokens,row.cacheWriteInputTokens || 0,row.outputTokens].forEach((value,index)=>sum[index]+=value);
-        totals.set(row.model,sum);
+        if (row.tiers) {
+          for (const [tier, slice] of Object.entries(row.tiers)) add(`${row.model}\0${tier}`, slice);
+        } else add(`${row.model}\0default`, row);
       }
       return totals;
     };

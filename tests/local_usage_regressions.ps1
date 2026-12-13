@@ -638,6 +638,7 @@ public static class LocalUsageRegressions
         Check(Json.Serialize(TurnRead(turnRoot,"root-7","root-8"))==beforeRestart &&
             Json.Serialize(ConversationRead(turnRoot,"root-8"))==beforeConversation,"Index preserves turn records, activity and ownership across restart");
         TestLeafPairSupplementalProfiles(Dir(root,"leafpair-home"),localType,flags);
+        TestServiceTiersAndSubagentMetadata(Dir(root,"service-tiers"),localType,flags);
         BenchmarkConversation(Dir(root,"conversation-benchmark"));
         Console.WriteLine("Local usage regressions: {0} checks passed.",checks);
     }
@@ -691,6 +692,134 @@ public static class LocalUsageRegressions
         {
             overrideField.SetValue(null, null);
         }
+    }
+    private static string Tsa(int day, int minute, string model, string tier)
+    {
+        return Json.Serialize(new { type="event_msg", timestamp=Stamp(day, minute), payload=new { type="thread_settings_applied", thread_settings=new { model=model, service_tier=tier } } }) + "\n";
+    }
+    private static void TestServiceTiersAndSubagentMetadata(string root, Type localType, System.Reflection.BindingFlags flags)
+    {
+        var sessions = Dir(root, "sessions");
+        var account = AccountFingerprint("acct-tier-test");
+        var metaMain = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id="tier-main", session_id="tier-main", account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(1, 0) } }) + "\n";
+        // Turn 1: ultrafast latched; mid-turn switch to priority then default stays ultrafast until task_complete/task_started.
+        var mainLog = new StringBuilder(metaMain);
+        mainLog.Append(Tsa(1, 0, "gpt-6.2-sol", "ultrafast"));
+        mainLog.Append(TimedTurnEvent("task_started", "t1", "t1", 0));
+        mainLog.Append(Model("gpt-6.2-sol"));
+        mainLog.Append(E(1, 1, C(100, 80, 10), C(100, 80, 10), "pro"));
+        mainLog.Append(Tsa(1, 2, "gpt-6.2-sol", "priority"));
+        mainLog.Append(Tsa(1, 2, "gpt-6.2-sol", "default"));
+        mainLog.Append(E(1, 3, C(300, 240, 30), C(200, 160, 20), "pro"));
+        mainLog.Append(TimedTurnEvent("task_complete", "t1", "t1", 4));
+        // Turn 2: latches default.
+        mainLog.Append(TimedTurnEvent("task_started", "t2", "t2", 5));
+        mainLog.Append(E(1, 6, C(350, 280, 35), C(50, 40, 5), "pro"));
+        mainLog.Append(TimedTurnEvent("task_complete", "t2", "t2", 7));
+        // Turn 3: priority alias -> canonical fast.
+        mainLog.Append(Tsa(1, 8, "gpt-6.2-sol", "priority"));
+        mainLog.Append(TimedTurnEvent("task_started", "t3", "t3", 8));
+        mainLog.Append(E(1, 9, C(410, 320, 45), C(60, 40, 10), "pro"));
+        mainLog.Append(TimedTurnEvent("task_complete", "t3", "t3", 10));
+        File.WriteAllText(Path.Combine(sessions, "main.jsonl"), mainLog.ToString(), new UTF8Encoding(false));
+
+        // Thread startup: task_started -> turn_context -> thread_settings_applied BEFORE first token_count applies to turn 1.
+        var metaStart = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id="tier-startup", session_id="tier-startup", account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(1, 0) } }) + "\n";
+        var startLog = metaStart + TimedTurnEvent("task_started", "s1", "s1", 0) + Model("gpt-6.3-astra") +
+            Tsa(1, 0, "gpt-6.3-astra", "ultrafast") + E(1, 1, C(100, 90, 10), C(100, 90, 10), "pro");
+        File.WriteAllText(Path.Combine(sessions, "startup.jsonl"), startLog, new UTF8Encoding(false));
+
+        // Default-only model must omit tiers key for backward wire compatibility.
+        var metaDef = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id="tier-def", session_id="tier-def", account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(1, 0) } }) + "\n";
+        File.WriteAllText(Path.Combine(sessions, "default-only.jsonl"), metaDef + Model("gpt-6.1-sol") + E(1, 2, C(50, 20, 5), C(50, 20, 5), "pro"), new UTF8Encoding(false));
+
+        // Parent history preserves the child's identity and deduplicates replayed token counts.
+        var parentId = "parent-tier-thread";
+        var childId = "child-tier-thread";
+        var parentMeta = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id=parentId, session_id=parentId, account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(2, 0) } }) + "\n";
+        var parentLog = new StringBuilder(parentMeta);
+        parentLog.Append(Tsa(2, 1, "gpt-6.2-astra", "default"));
+        parentLog.Append(TimedTurnEvent("task_started", "parent-turn", "parent-turn", 1));
+        parentLog.Append(Model("gpt-6.2-astra"));
+        parentLog.Append(E(2, 2, C(100, 50, 0), C(100, 50, 0), "pro"));
+        parentLog.Append(Tsa(2, 10, "gpt-6.2-astra", "ultrafast"));
+        parentLog.Append(TimedTurnEvent("task_complete", "parent-turn", "parent-turn", 12));
+        parentLog.Append(Tsa(2, 20, "gpt-6.2-astra", "default"));
+        File.WriteAllText(Path.Combine(sessions, "parent-tier.jsonl"), parentLog.ToString(), new UTF8Encoding(false));
+
+        var childMeta = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id=childId, session_id=childId, parent_thread_id=parentId, source=new { subagent=new { thread_spawn=new { parent_thread_id=parentId } } }, subagent_history_start_ordinal=4, account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(2, 3) } }) + "\n";
+        var childLog = new StringBuilder(childMeta); // Line 1: child meta
+        childLog.Append(parentMeta);                 // Line 2: replayed parent meta (must NOT clobber!)
+        childLog.Append(Model("gpt-6.2-astra"));     // Line 3: replayed turn_context
+        childLog.Append(E(2, 2, C(100, 50, 0), C(100, 50, 0), "pro")); // Line 4: replayed parent token_count (must dedup!)
+        childLog.Append(Tsa(2, 3, "gpt-6.2-astra", "default"));        // Line 5: child initial default at spawn time
+        childLog.Append(TimedTurnEvent("task_started", "c1", "c1", 13));
+        childLog.Append(E(2, 13, C(300, 150, 0), C(200, 100, 0), "pro")); // Parent's newer ultrafast (minute 12) propagates to running child.
+        childLog.Append(TimedTurnEvent("task_complete", "c1", "c1", 14));
+        childLog.Append(Tsa(2, 15, "gpt-6.2-astra", "fast"));          // child explicit override at minute 15
+        childLog.Append(TimedTurnEvent("task_started", "c2", "c2", 16));
+        childLog.Append(E(2, 16, C(600, 300, 0), C(300, 150, 0), "pro")); // Newer child fast (minute 15) wins over parent ultrafast (minute 12).
+        childLog.Append(TimedTurnEvent("task_complete", "c2", "c2", 17));
+        childLog.Append(TimedTurnEvent("task_started", "c3", "c3", 22));
+        childLog.Append(E(2, 22, C(1000, 500, 0), C(400, 200, 0), "pro")); // Parent's newer return to default (minute 20) propagates at minute 22.
+        childLog.Append(TimedTurnEvent("task_complete", "c3", "c3", 23));
+        File.WriteAllText(Path.Combine(sessions, "child-tier.jsonl"), childLog.ToString(), new UTF8Encoding(false));
+
+        var inheritingId = "child-inheriting-tier";
+        var inheritingMeta = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id=inheritingId, session_id=inheritingId, parent_thread_id=parentId, source=new { subagent=new { thread_spawn=new { parent_thread_id=parentId } } }, subagent_history_start_ordinal=3, account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(2, 3) } }) + "\n";
+        // This child's only TSA is replayed parent history, exactly at the last history line.
+        var inheritingLog = inheritingMeta + parentMeta + Tsa(2, 1, "gpt-6.2-astra", "default") + Model("gpt-6-astra") +
+            E(2, 11, C(40, 20, 0), C(40, 20, 0), "pro") +
+            E(2, 13, C(120, 60, 0), C(80, 40, 0), "pro") +
+            E(2, 22, C(280, 140, 0), C(160, 80, 0), "pro");
+        File.WriteAllText(Path.Combine(sessions, "child-inheriting-tier.jsonl"), inheritingLog, new UTF8Encoding(false));
+
+        Action<string> verify = phase => {
+            var res = LocalUsage.Read(root, "2026-09-01", "2026-09-02", new DateTimeOffset(2026, 9, 2, 23, 0, 0, TimeSpan.Zero), accountKey: account);
+            var rows = ((List<Dictionary<string, object>>)res["models"]).ToDictionary(r => (string)r["model"]);
+            var sol = rows["gpt-6.2-sol"];
+            var solTiers = (Dictionary<string, object>)sol["tiers"];
+            Check((long)sol["totalTokens"] == 455 &&
+                (long)((Dictionary<string, object>)solTiers["ultrafast"])["totalTokens"] == 330 &&
+                (long)((Dictionary<string, object>)solTiers["default"])["totalTokens"] == 55 &&
+                (long)((Dictionary<string, object>)solTiers["fast"])["totalTokens"] == 70,
+                phase + ": turn-latched ultrafast/default/priority->fast split matches exact turn boundaries");
+            var astra63 = rows["gpt-6.3-astra"];
+            var astra63Tiers = (Dictionary<string, object>)astra63["tiers"];
+            Check((long)astra63["totalTokens"] == 110 && astra63Tiers.Count == 1 &&
+                (long)((Dictionary<string, object>)astra63Tiers["ultrafast"])["totalTokens"] == 110,
+                phase + ": thread-startup TSA before first token_count applies to turn 1");
+            Check(!rows["gpt-6.1-sol"].ContainsKey("tiers"),
+                phase + ": default-only models omit tiers map");
+            var astra62 = rows["gpt-6.2-astra"];
+            var astra62Tiers = (Dictionary<string, object>)astra62["tiers"];
+            Check((long)astra62["totalTokens"] == 1000 &&
+                astra62Tiers.Count == 3 &&
+                (long)((Dictionary<string, object>)astra62Tiers["default"])["totalTokens"] == 500 &&
+                (long)((Dictionary<string, object>)astra62Tiers["ultrafast"])["totalTokens"] == 200 &&
+                (long)((Dictionary<string, object>)astra62Tiers["fast"])["totalTokens"] == 300,
+                phase + ": subagent deduplicates history, inherits newer parent tier changes, and respects newer child overrides");
+            var inherited = rows["gpt-6-astra"];
+            var inheritedTiers = (Dictionary<string, object>)inherited["tiers"];
+            Check((long)inherited["totalTokens"] == 280 && inheritedTiers.Count == 2 &&
+                (long)((Dictionary<string, object>)inheritedTiers["default"])["totalTokens"] == 200 &&
+                (long)((Dictionary<string, object>)inheritedTiers["ultrafast"])["totalTokens"] == 80,
+                phase + ": replay-only TSA leaves child inheriting the parent's active tier at each token count");
+            DailyMatches(res);
+        };
+        verify("cold");
+        var scanVersion = localType.GetField("ScanVersion", flags);
+        var coldVersion = (long)scanVersion.GetValue(null);
+        localType.GetMethod("SaveIndex", flags).Invoke(null, null);
+        localType.GetField("Root", flags).SetValue(null, null);
+        verify("index-reload");
+        Check((long)scanVersion.GetValue(null) == coldVersion, "Tier assertions after index reload used persisted entries");
+        // The previous index stored declaration timestamps for tier changes.
+        var idxFile = Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin");
+        using (var fs = new FileStream(idxFile, FileMode.Create, FileAccess.Write))
+        using (var bw = new BinaryWriter(fs)) { bw.Write(0x33555143); bw.Write("stale"); }
+        localType.GetField("Root", flags).SetValue(null, null);
+        verify("stale-magic-rescan");
     }
     private static void BenchmarkConversation(string root)
     {

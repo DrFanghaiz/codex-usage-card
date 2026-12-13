@@ -54,10 +54,10 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       assert.equal(await fold.evaluate(el => el.open), false);
       assert.equal(await fold.locator(':scope > .cq-local-detail-body').count(), 1);
       await fold.locator('summary').click();
-      assert.match(await fold.locator('summary').innerText(), zh ? /合计 ≈ 4–8%/ : /Total ≈ 4–8%/);
+      assert.match(await fold.locator('summary').innerText(), zh ? /合计 ≈ 8%/ : /Total ≈ 8%/);
       assert.equal(await fold.locator('summary small').innerText(), zh ? '部分' : 'Partial');
       const entries = fold.locator('.cq-local-detail-body > .cq-group-drawer > .cq-group-member');
-      assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 2–4%', '≈ 1–2%', '≈ 1–2%', zh ? '无记录' : 'No records']);
+      assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 4%', '≈ 2%', '≈ 2%', zh ? '无记录' : 'No records']);
       assert.equal(await entries.nth(1).locator('.cq-mini-tag').innerText(), zh ? '本机' : 'You');
       assert.deepEqual(await entries.nth(2).locator('.cq-group-meta > span').allTextContents(),
         zh ? ['25% · 1M','6分钟前'] : ['25% · 1M','6 min ago']);
