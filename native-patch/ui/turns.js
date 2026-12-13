@@ -62,6 +62,20 @@ export function createTurns(ui) {
     setConversationSummary();
     conversationTrigger.setAttribute("aria-expanded","false");
   };
+  const conversationHostAnchor = title => {
+    const toolbar = title.closest(toolbarSelector);
+    if (!toolbar) return title;
+    let node = title;
+    while (node && node.parentElement && node.parentElement !== toolbar) {
+      const parent = node.parentElement;
+      const parentStyle = getComputedStyle(parent);
+      if (parentStyle.display.includes("flex") && !parentStyle.flexDirection.startsWith("column")) return node;
+      const hostChildren = [...parent.children].filter(child => child !== conversationTrigger);
+      if (hostChildren.length > 1) break;
+      node = parent;
+    }
+    return node || title;
+  };
   const mountConversationUsage = () => {
     const title=[...document.querySelectorAll(conversationTitleSelector)].find(node=>node.getClientRects().length);
     if(title!==conversationTitle || title?.textContent!==conversationTitleText) {
@@ -75,9 +89,10 @@ export function createTurns(ui) {
     if (!title) {
       conversationTrigger.remove();conversationOutput.remove();
     } else {
-      if (title.nextElementSibling!==conversationTrigger) {
+      const anchor = conversationHostAnchor(title);
+      if (anchor.nextElementSibling!==conversationTrigger) {
         applyHostTheme(conversationTrigger, getHostTheme());
-        title.after(conversationTrigger);
+        anchor.after(conversationTrigger);
       }
       if (!conversationOutput.isConnected) {
         applyHostTheme(conversationOutput, getHostTheme());

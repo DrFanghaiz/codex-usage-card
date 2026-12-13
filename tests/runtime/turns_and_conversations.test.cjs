@@ -81,6 +81,41 @@ test('conversation totals are on demand, anchored to the title and discard stale
  }finally{await close(page);}
 });
 
+test('conversation totals stay inline beside a block-wrapped title inside a horizontal toolbar row',async()=>{
+ const page=await pageFor();try{
+  await page.evaluate(()=>{
+   const info=console.info;globalThis.conversationRequests=[];
+   console.info=(...args)=>{
+    if(args[0]==='__codexQuotaTurnUsageRequest__')conversationRequests.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});
+    info.apply(console,args);
+   };
+   document.querySelector('#chat').innerHTML=`<div data-app-shell-header-toolbar="true" style="display:flex;width:640px;align-items:center;justify-content:space-between;pointer-events:none">
+    <div style="min-width:0;flex:1">
+     <div id="title-row" style="display:flex;width:fit-content;max-width:100%;min-width:0;align-items:center">
+      <div id="title-wrapper" style="display:block;min-width:0;pointer-events:auto">
+       <button type="button" class="text-conversation-title" style="display:flex;align-items:center;height:28px;white-space:nowrap">根据照片创建寝室3D模型</button>
+      </div>
+     </div>
+    </div>
+    <div style="display:flex;align-items:center;flex-shrink:0">右侧工具</div>
+   </div><div data-thread-find-target><div data-content-search-turn-key="turn-inline">轮次</div></div>`;
+  });
+  await page.waitForSelector('#title-row > #cq-conversation-trigger');
+  const geom=await page.evaluate(()=>{
+   const title=document.querySelector('.text-conversation-title').getBoundingClientRect();
+   const trigger=document.getElementById('cq-conversation-trigger').getBoundingClientRect();
+   const row=document.getElementById('title-row').getBoundingClientRect();
+   return {title,trigger,row,pe:getComputedStyle(document.getElementById('cq-conversation-trigger')).pointerEvents};
+  });
+  assert.equal(geom.pe,'auto');
+  assert.ok(geom.trigger.left>=geom.title.right-1,`trigger should sit right of title: ${JSON.stringify(geom)}`);
+  assert.ok(Math.abs((geom.trigger.top+geom.trigger.height/2)-(geom.title.top+geom.title.height/2))<=2,`trigger should stay on same horizontal row: ${JSON.stringify(geom)}`);
+  assert.ok(geom.row.height<=34,`toolbar row must not wrap to a second line: ${geom.row.height}`);
+  await page.locator('#cq-conversation-trigger').click();
+  await page.waitForFunction(()=>conversationRequests.some(x=>x.query.conversationTurnIds));
+ }finally{await close(page);}
+});
+
 test('previous-message summaries use the same single-turn quota lookup',async()=>{
  const page=await pageFor();try{
   await page.evaluate(()=>{
