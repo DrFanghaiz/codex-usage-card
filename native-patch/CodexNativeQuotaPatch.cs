@@ -499,7 +499,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.22";
+    internal const string ProductVersion = "3.2.23";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -4735,7 +4735,10 @@ internal static class CodexNativeQuotaPatch
         var scope = socket.Scope;
         Task.Run(() => {
             var root = AppDomain.CurrentDomain.BaseDirectory;
-            var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force);
+            string requiredTarget;
+            var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
+            if (requiredTarget != null)
+                SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
             if (CurrentLogin != socket.Login) return;
             try
@@ -5574,6 +5577,8 @@ internal static class CodexNativeQuotaPatch
         private const string ReleaseRoot = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v";
         private const string Endpoint = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/latest";
         private const int MaximumResponse = 262144;
+        private const string RequiredUpdateAsset = "codex-usage-card.required-update.txt";
+        private const string ArchiveAsset = "codex-usage-card.skill.zip";
         private static readonly object Gate = new object();
 
         public static bool ValidVersion(string text)
@@ -5625,7 +5630,7 @@ internal static class CodexNativeQuotaPatch
 
         private static TimeSpan RetryDelay(Dictionary<string, object> state)
         {
-            return TimeSpan.FromMinutes(StringValue(state, "errorCode") == "UPDATE_OFFLINE" ? 15 : 1440);
+            return TimeSpan.FromMinutes(StringValue(state, "errorCode") == "UPDATE_OFFLINE" ? 15 : 60);
         }
 
         public static void Save(string path, Dictionary<string, object> state)
@@ -5648,7 +5653,24 @@ internal static class CodexNativeQuotaPatch
                 !release.TryGetValue("prerelease", out prerelease) || !(prerelease is bool) || (bool)prerelease ||
                 !ValidVersion(version) || StringValue(release, "html_url") != ReleaseRoot + version)
                 throw new InvalidDataException("Invalid stable release");
-            return new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version } };
+            object rawAssets;
+            var required = false;
+            if (release.TryGetValue("assets", out rawAssets) && rawAssets is object[])
+            {
+                var hasMarker = false;
+                var hasArchive = false;
+                foreach (var raw in (object[])rawAssets)
+                {
+                    var asset = raw as Dictionary<string, object>;
+                    if (asset == null || StringValue(asset, "state") != "uploaded") continue;
+                    var name = StringValue(asset, "name");
+                    hasMarker |= name == RequiredUpdateAsset;
+                    hasArchive |= name == ArchiveAsset;
+                }
+                required = hasMarker && hasArchive;
+            }
+            return new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version },
+                { "requiredUpdate", required } };
         }
 
         public static Dictionary<string, object> Fetch()
@@ -5689,6 +5711,14 @@ internal static class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch, bool force)
         {
+            string ignored;
+            return Check(root, now, fetch, force, out ignored);
+        }
+
+        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch,
+            bool force, out string requiredTarget)
+        {
+            requiredTarget = null;
             lock (Gate)
             {
                 var path = Path.Combine(root, "release-state.json");
@@ -5710,6 +5740,10 @@ internal static class CodexNativeQuotaPatch
                             successful["latestVersion"] = release["latestVersion"]; successful["releaseUrl"] = release["releaseUrl"];
                             successful["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture); successful["errorCode"] = null;
                             Save(path, successful); state = successful;
+                            var version = (string)release["latestVersion"];
+                            // A withdrawn marker must not trigger an installation from stale or offline cache.
+                            if (object.Equals(release["requiredUpdate"], true) && new Version(version) > new Version(ProductVersion))
+                                requiredTarget = version;
                         }
                         catch (WebException error)
                         {
@@ -5745,10 +5779,19 @@ internal static class CodexNativeQuotaPatch
         private const string Repository = "/DrFanghaiz/codex-usage-card";
         private const string ArchiveName = "codex-usage-card.skill.zip";
         private static int running;
+        private static volatile Map requiredStatus;
 
         private sealed class Rejected : Exception
         {
             public Rejected(string code) : base(code) { }
+        }
+
+        public static void QueueRequired(string runtime, string target, Func<Map> fetch,
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null)
+        {
+            if (Interlocked.CompareExchange(ref running, 1, 0) != 0) return;
+            requiredStatus = Progress(target, "checking");
+            Task.Run(() => RunClaimed(runtime, target, status => requiredStatus = status, fetch, readProxy, install, loopback));
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
@@ -5760,6 +5803,13 @@ internal static class CodexNativeQuotaPatch
                 return;
             }
 
+            requiredStatus = null;
+            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback);
+        }
+
+        private static void RunClaimed(string runtime, string target, Action<Map> publish, Func<Map> fetch,
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback)
+        {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
             try
@@ -5933,8 +5983,10 @@ internal static class CodexNativeQuotaPatch
                 { "completedAt", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture) } };
         }
 
-        public static Map ReadStatus(string runtime)
+        public static Map ReadStatus(string runtime, bool includeRequired = true)
         {
+            var pending = requiredStatus;
+            if (includeRequired && pending != null) return pending;
             var path = Path.Combine(runtime, StatusName);
             try
             {
@@ -5988,7 +6040,7 @@ internal static class CodexNativeQuotaPatch
                 }))
                 {
                     if (!process.WaitForExit(600)) process.WaitForExit();
-                    var status = ReadStatus(runtime);
+                    var status = ReadStatus(runtime, includeRequired: false);
                     if (status != null && StringValue(status, "status") == (process.ExitCode == 0 ? "succeeded" : "failed"))
                     {
                         publish(status);

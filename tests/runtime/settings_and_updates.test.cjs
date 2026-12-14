@@ -113,6 +113,25 @@ test('maintenance forces a check, handles update stages and retries, then shows 
   }finally{await close(page);}
 });
 
+test('publisher-required update progress arrives through the release check without a click', async () => {
+ const page = await pageFor();
+ try {
+  const first = await releaseProbe(page);
+  const release = releasePayload();
+  const targetVersion = release.latestVersion;
+  await replyRelease(page, {...release, selfUpdate:{status:'downloading', targetVersion, progress:24}}, first);
+  await openMaintenance(page);
+  const progress = page.getByRole('progressbar');
+  assert.equal(await progress.getAttribute('aria-valuenow'), '24');
+  await page.waitForFunction(() => __releaseRequests.length > 1);
+  const next = await page.evaluate(() => __releaseRequests.at(-1));
+  assert.deepEqual(await page.evaluate(() => __releaseArgs.at(-1)), [next]);
+  await replyRelease(page, {...release, selfUpdate:{status:'verifying', targetVersion, progress:82}}, next);
+  assert.equal(await progress.getAttribute('aria-valuenow'), '82');
+  assert.equal(await page.evaluate(() => __selfUpdateArgs.length), 0);
+ } finally { await close(page); }
+});
+
 test('completion waits for the animated More tab and stays dismissed across close and reload',async()=>{
  const {context,pages:[page]}=await sharedPages(1,{locale:'en-US',reducedMotion:'no-preference'});
  try{

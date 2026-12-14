@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Threading.Tasks;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
 internal static partial class CodexNativeQuotaPatch
@@ -20,10 +21,19 @@ internal static partial class CodexNativeQuotaPatch
         private const string Repository = "/DrFanghaiz/codex-usage-card";
         private const string ArchiveName = "codex-usage-card.skill.zip";
         private static int running;
+        private static volatile Map requiredStatus;
 
         private sealed class Rejected : Exception
         {
             public Rejected(string code) : base(code) { }
+        }
+
+        public static void QueueRequired(string runtime, string target, Func<Map> fetch,
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null)
+        {
+            if (Interlocked.CompareExchange(ref running, 1, 0) != 0) return;
+            requiredStatus = Progress(target, "checking");
+            Task.Run(() => RunClaimed(runtime, target, status => requiredStatus = status, fetch, readProxy, install, loopback));
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
@@ -35,6 +45,13 @@ internal static partial class CodexNativeQuotaPatch
                 return;
             }
 
+            requiredStatus = null;
+            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback);
+        }
+
+        private static void RunClaimed(string runtime, string target, Action<Map> publish, Func<Map> fetch,
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback)
+        {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
             try
@@ -208,8 +225,10 @@ internal static partial class CodexNativeQuotaPatch
                 { "completedAt", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture) } };
         }
 
-        public static Map ReadStatus(string runtime)
+        public static Map ReadStatus(string runtime, bool includeRequired = true)
         {
+            var pending = requiredStatus;
+            if (includeRequired && pending != null) return pending;
             var path = Path.Combine(runtime, StatusName);
             try
             {
@@ -263,7 +282,7 @@ internal static partial class CodexNativeQuotaPatch
                 }))
                 {
                     if (!process.WaitForExit(600)) process.WaitForExit();
-                    var status = ReadStatus(runtime);
+                    var status = ReadStatus(runtime, includeRequired: false);
                     if (status != null && StringValue(status, "status") == (process.ExitCode == 0 ? "succeeded" : "failed"))
                     {
                         publish(status);

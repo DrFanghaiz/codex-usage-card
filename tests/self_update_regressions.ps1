@@ -70,15 +70,15 @@ public static class SelfUpdateRegressions
         Func<Map> fetch = () => { calls++; return Release(NewVersion); };
         ReleaseUpdates.Check(runtime, now, fetch);
         ReleaseUpdates.Check(runtime, now.AddSeconds(5), fetch, true);
-        ReleaseUpdates.Check(runtime, now.AddHours(1), fetch);
-        Check(calls == 1, "Automatic daily cache and forced ten-second guard");
-        ReleaseUpdates.Check(runtime, now.AddHours(1), fetch, true);
-        ReleaseUpdates.Check(runtime, now.AddHours(1).AddSeconds(1), fetch, true);
-        Check(calls == 2, "Manual check bypasses daily cache, then shares the guarded attempt");
-        ReleaseUpdates.Check(runtime, now.AddHours(24), fetch);
+        ReleaseUpdates.Check(runtime, now.AddMinutes(30), fetch);
+        Check(calls == 1, "Automatic hourly cache and forced ten-second guard");
+        ReleaseUpdates.Check(runtime, now.AddMinutes(30), fetch, true);
+        ReleaseUpdates.Check(runtime, now.AddMinutes(30).AddSeconds(1), fetch, true);
+        Check(calls == 2, "Manual check bypasses hourly cache, then shares the guarded attempt");
+        ReleaseUpdates.Check(runtime, now.AddMinutes(89), fetch);
         Check(calls == 2, "Forced attempt resets the durable automatic deadline");
-        ReleaseUpdates.Check(runtime, now.AddHours(25), fetch);
-        Check(calls == 3, "Automatic checks resume at the daily deadline");
+        ReleaseUpdates.Check(runtime, now.AddMinutes(90), fetch);
+        Check(calls == 3, "Automatic checks resume at the hourly deadline");
         var release = Arg("__codexQuotaReleaseRequest__");
         var update = Arg("__codexQuotaSelfUpdateRequest__");
         var id = Arg("fixture-1");
@@ -315,6 +315,45 @@ public static class SelfUpdateRegressions
         }
     }
 
+    private static void CheckRequiredTransfer(string root, byte[] archive, string digest)
+    {
+        var runtime = Runtime(root, "required");
+        var script = InstallerArguments + "$releaseTag = 'v" + NewVersion + "'\r\n$expectedSha256 = '" + digest + "'\r\n";
+        var release = Release(NewVersion);
+        release["assets"] = new object[] {
+            new Map { {"name","codex-usage-card.required-update.txt"},{"state","uploaded"} },
+            new Map { {"name","codex-usage-card.skill.zip"},{"state","uploaded"} }
+        };
+        string target;
+        ReleaseUpdates.Check(runtime, DateTimeOffset.UtcNow, () => release, false, out target);
+        Check(target == NewVersion, "Fresh required update reaches its installer");
+        int handoffs = 0;
+        bool verifiedBytes = false;
+        using (var busy = new ManualResetEventSlim(false))
+        using (var server = new Server(script, archive, "/asset", false, false))
+        {
+            Action<string, string, string, Action<Map>> install = (staging, installRoot, version, publish) =>
+            {
+                Interlocked.Increment(ref handoffs);
+                verifiedBytes = File.ReadAllBytes(Path.Combine(staging, "codex-usage-card.skill.zip")).SequenceEqual(archive);
+                busy.Wait(5000);
+                publish(new Map { {"status","succeeded"},{"targetVersion",version},{"completedAt",DateTimeOffset.UtcNow.ToString("o")} });
+            };
+            SelfUpdates.QueueRequired(runtime, target, () => release, () => null, install, server.Origin);
+            try
+            {
+                Check(SpinWait.SpinUntil(() => Volatile.Read(ref handoffs) == 1, 10000), "Automatic update reaches the verified handoff");
+                Check(StringValue(SelfUpdates.ReadStatus(runtime), "status") == "installing", "Automatic progress is visible to the release poll");
+                SelfUpdates.QueueRequired(runtime, target, () => release, () => null, install, server.Origin);
+            }
+            finally { busy.Set(); }
+            Check(SpinWait.SpinUntil(() => StringValue(SelfUpdates.ReadStatus(runtime), "status") == "succeeded", 5000), "Automatic completion is visible to the release poll");
+            Check(verifiedBytes && handoffs == 1 && server.Headers.Count == 3, "Verified bytes and a single automatic handoff");
+            var running = typeof(SelfUpdates).GetField("running", BindingFlags.Static | BindingFlags.NonPublic);
+            Check(SpinWait.SpinUntil(() => (int)running.GetValue(null) == 0, 5000), "Automatic installation releases the single-flight gate");
+        }
+    }
+
     private static void Run(string root)
     {
         CheckScheduling(Runtime(root, "checks"));
@@ -327,6 +366,7 @@ public static class SelfUpdateRegressions
         var archive = File.ReadAllBytes(Path.Combine(root, "fixture.zip"));
         string digest;
         using (var sha = SHA256.Create()) digest = BitConverter.ToString(sha.ComputeHash(archive)).Replace("-", "");
+        CheckRequiredTransfer(root, archive, digest);
         Transfer(root, archive, digest, "standalone", null, ReleasePath, InstallerPath, ArchivePath, "/asset");
         Transfer(root, archive, digest, "unknown-length", null, ReleasePath, InstallerPath, ArchivePath, "/asset");
         Transfer(root, archive, digest, "registered", null, ReleasePath, InstallerPath, ArchivePath, "/asset");

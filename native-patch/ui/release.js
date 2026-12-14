@@ -27,6 +27,7 @@ export function createRelease(ui) {
   let releaseState = validRelease(globalThis.__codexQuotaReleasePayload) ? globalThis.__codexQuotaReleasePayload : null;
   let releaseSeen = globalThis.__codexQuotaReleaseSeen || null;
   try {releaseSeen=localStorage.getItem(releaseSeenKey) || releaseSeen;} catch {}
+  const releaseCheckIntervalMs = 3600000;
   let releaseTimer=null, releaseDeadline=null, releaseRequest=null, releaseSequence=0;
   let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
@@ -75,15 +76,14 @@ export function createRelease(ui) {
   };
   const restoreSelfUpdate = data => {
     if(selfUpdateId || !releaseVersion(data?.targetVersion))return;
-    if(data.status==="installing") {
+    if(Object.hasOwn(selfUpdateStages,data.status)) {
       if(data.targetVersion===installedVersion()) {
-        if(selfUpdate?.stage==="installing") { clearTimeout(selfUpdateDeadline); selfUpdate=null; }
+        if(selfUpdate?.stage) { clearTimeout(selfUpdateDeadline); selfUpdate=null; }
         return;
       }
-      if(selfUpdate?.stage!=="installing") {
-        selfUpdate={...data,stage:"installing"};
-        watchSelfUpdate();
-      }
+      const changed=selfUpdate?.stage!==data.status || selfUpdate?.targetVersion!==data.targetVersion;
+      selfUpdate={...data,stage:data.status};
+      if(changed) watchSelfUpdate();
       return;
     }
     if(!releaseDate(data.completedAt) || !["succeeded","failed"].includes(data.status))return;
@@ -191,8 +191,8 @@ export function createRelease(ui) {
   const scheduleReleaseCheck = () => {
     clearTimeout(releaseTimer);releaseTimer=null;
     if(ui.disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId)return;
-    releaseTimer=setTimeout(()=>requestReleaseCheck(),selfUpdate?.stage==="installing" ? 2000 :
-      Math.min(86400000,Math.max(0,releaseDue-Date.now())));
+    releaseTimer=setTimeout(()=>requestReleaseCheck(),selfUpdate?.stage ? 2000 :
+      Math.min(releaseCheckIntervalMs,Math.max(0,releaseDue-Date.now())));
   };
   const requestReleaseCheck = (force=false) => {
     if(ui.disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId || force && selfUpdate?.stage)return;
@@ -201,7 +201,7 @@ export function createRelease(ui) {
     const id=releaseRequest;
     releaseDeadline=setTimeout(()=>{
       if(releaseRequest!==id)return;
-      releaseRequest=null;releaseCheckFailed=true;releaseDue=Date.now()+86400000;
+      releaseRequest=null;releaseCheckFailed=true;releaseDue=Date.now()+releaseCheckIntervalMs;
       if(releaseState) {releaseState={...releaseState,errorCode:"UPDATE_CHECK_FAILED",nextCheckAt:new Date(releaseDue).toISOString()};globalThis.__codexQuotaReleasePayload=releaseState;}
       syncReleaseUI();scheduleReleaseCheck();
     },20000);

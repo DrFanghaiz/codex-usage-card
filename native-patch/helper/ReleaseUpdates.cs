@@ -15,6 +15,8 @@ internal static partial class CodexNativeQuotaPatch
         private const string ReleaseRoot = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v";
         private const string Endpoint = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/latest";
         private const int MaximumResponse = 262144;
+        private const string RequiredUpdateAsset = "codex-usage-card.required-update.txt";
+        private const string ArchiveAsset = "codex-usage-card.skill.zip";
         private static readonly object Gate = new object();
 
         public static bool ValidVersion(string text)
@@ -66,7 +68,7 @@ internal static partial class CodexNativeQuotaPatch
 
         private static TimeSpan RetryDelay(Dictionary<string, object> state)
         {
-            return TimeSpan.FromMinutes(StringValue(state, "errorCode") == "UPDATE_OFFLINE" ? 15 : 1440);
+            return TimeSpan.FromMinutes(StringValue(state, "errorCode") == "UPDATE_OFFLINE" ? 15 : 60);
         }
 
         public static void Save(string path, Dictionary<string, object> state)
@@ -89,7 +91,24 @@ internal static partial class CodexNativeQuotaPatch
                 !release.TryGetValue("prerelease", out prerelease) || !(prerelease is bool) || (bool)prerelease ||
                 !ValidVersion(version) || StringValue(release, "html_url") != ReleaseRoot + version)
                 throw new InvalidDataException("Invalid stable release");
-            return new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version } };
+            object rawAssets;
+            var required = false;
+            if (release.TryGetValue("assets", out rawAssets) && rawAssets is object[])
+            {
+                var hasMarker = false;
+                var hasArchive = false;
+                foreach (var raw in (object[])rawAssets)
+                {
+                    var asset = raw as Dictionary<string, object>;
+                    if (asset == null || StringValue(asset, "state") != "uploaded") continue;
+                    var name = StringValue(asset, "name");
+                    hasMarker |= name == RequiredUpdateAsset;
+                    hasArchive |= name == ArchiveAsset;
+                }
+                required = hasMarker && hasArchive;
+            }
+            return new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version },
+                { "requiredUpdate", required } };
         }
 
         public static Dictionary<string, object> Fetch()
@@ -130,6 +149,14 @@ internal static partial class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch, bool force)
         {
+            string ignored;
+            return Check(root, now, fetch, force, out ignored);
+        }
+
+        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch,
+            bool force, out string requiredTarget)
+        {
+            requiredTarget = null;
             lock (Gate)
             {
                 var path = Path.Combine(root, "release-state.json");
@@ -151,6 +178,10 @@ internal static partial class CodexNativeQuotaPatch
                             successful["latestVersion"] = release["latestVersion"]; successful["releaseUrl"] = release["releaseUrl"];
                             successful["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture); successful["errorCode"] = null;
                             Save(path, successful); state = successful;
+                            var version = (string)release["latestVersion"];
+                            // A withdrawn marker must not trigger an installation from stale or offline cache.
+                            if (object.Equals(release["requiredUpdate"], true) && new Version(version) > new Version(ProductVersion))
+                                requiredTarget = version;
                         }
                         catch (WebException error)
                         {

@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.22 支持按额度重置查看「本周期」，简化了同步和诊断设置。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.23 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.22。
+以下安装命令对应 v3.2.23。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.22 支持按额度重置查看「本周期」，简化了�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.22/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.23/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,20 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.22'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.23'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## 必更版本
+
+维护者可以在正式 Release 发布并核对安装包后，运行以下命令将当前 GitHub 最新正式版标记为必更。命令使用当前 GitHub CLI 登录账号。
+
+```powershell
+./scripts/require_update.ps1
+```
+
+v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。Codex 窗口可见时自动检查，正常每小时一次。旧版客户端仍可通过卡片手动升级。要撤回尚未被设备接收的必更指令，从发布页删除 `codex-usage-card.required-update.txt` 附件。
 
 ## v3.2.22 本周期统计与同步设置精简
 
