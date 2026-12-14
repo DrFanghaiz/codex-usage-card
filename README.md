@@ -1,8 +1,8 @@
 # Codex Usage Card
 
-Codex Usage Card v3.2.20 新增 LeafPair 隔离 Codex CLI 用量零配置自动发现，修复新版 Codex 顶栏「累计用量」掉行错位，并完成前后端与测试套件的全面模块化架构升级。统计页首次打开显示「今日」，也支持近 10 分钟、本周和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card v3.2.22 支持按额度重置查看「本周期」，简化了同步和诊断设置。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.21。
+以下安装命令对应 v3.2.22。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card v3.2.20 新增 LeafPair 隔离 Codex CLI 用量零配置自动�
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.21/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.22/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,10 +19,16 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.21'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.22'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.2.22 本周期统计与同步设置精简
+
+- 按官方额度重置查看当前周期。合用同步启用后，成员设备自动共享加密的官方额度采样。
+- 同步设置默认收起成员管理与低频选项。「更多」页保留诊断并移除手动网络模式选择。
+- 安装包校验值与升级说明见 [v3.2.22 发布记录](docs/releases/v3.2.22.md)。
 
 ## v3.2.20 LeafPair 用量自动发现、顶栏「累计用量」对齐修复与模块化架构升级
 

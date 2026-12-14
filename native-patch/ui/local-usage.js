@@ -169,7 +169,10 @@ export function createLocalUsage(ui) {
     localUsageRequestScope = globalThis.__codexQuotaSessionScope;
     localUsageRequestPlan = sparkbarPlanKey();
     localUsageRequestId = `local-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
+    const weeklyResetAt = !localOnly && panel.cqPeriod === "week"
+      ? globalThis.__codexQuotaOfficialPayload?.windows?.find(w => w?.label === "Weekly")?.resetAt : null;
     globalThis.__codexQuotaLocalUsageRange = {start, end, ...interval,
+      ...(panel.cqPeriod === "week" && !localOnly ? {period:"cycle", ...(Number.isFinite(weeklyResetAt) && weeklyResetAt > 0 ? {cycleResetAt:weeklyResetAt} : {})} : {}),
       ...(ui.config.preferences.timeZone ? {timeZone:ui.config.preferences.timeZone} : {}),
       referencePlan:turnPlan(), ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
       ...(refreshReference ? {refreshReference:true} : {})};
@@ -216,9 +219,12 @@ export function createLocalUsage(ui) {
       const note=document.querySelector('.cq-local-reference-status');
       if(note) {note.textContent=reply?.referencePlanSaveError ? words('套餐保存失败，请重新选择。','Could not save tier; choose it again.') : words('套餐保存状态未知，请重新选择。','Tier save status unknown; choose it again.');note.setAttribute('data-cq-warning','');}
     }
-    const data=reply?.interval?.local && {...reply.interval.local,reference:reply.reference,interval:reply.interval};
-    const valid = reply && !reply.errorCode && reply.start===range?.start && reply.end===range?.end && data && data.start===range.start && data.end===range.end &&
-      reply.interval.start===range.intervalStart && reply.interval.end===range.intervalEnd &&
+    const cycleStart = range?.period === "cycle" && releaseDate(reply?.cycle?.startAt) ? reply.cycle.startAt : null;
+    const expectedIntervalStart = cycleStart || range?.intervalStart;
+    const expectedStartDate = cycleStart ? localDate(new Date(cycleStart)) : range?.start;
+    const data=reply?.interval?.local && {...reply.interval.local,reference:reply.reference,interval:reply.interval,cycle:reply.cycle};
+    const valid = reply && !reply.errorCode && reply.start===expectedStartDate && reply.end===range?.end && data && data.start===expectedStartDate && data.end===range?.end &&
+      reply.interval.start===expectedIntervalStart && reply.interval.end===range.intervalEnd &&
       releaseDate(reply.interval.start) && releaseDate(reply.interval.end) && Date.parse(reply.interval.start)<Date.parse(reply.interval.end) &&
       validLocalModels(data.models) &&
       Number.isSafeInteger(data.eventCount) && data.eventCount >= 0 && typeof data.partial === "boolean" &&
@@ -324,6 +330,7 @@ export function createLocalUsage(ui) {
         localDate(new Date(row.end)) === localDate(new Date()) && budgetLimit > 0 && budgetAmount >= budgetLimit) {
       const label = budgetUnit === "api" ? moneyText(budgetLimit) : `${numberText(budgetLimit)} token`;
       const message = budgetPeriod === "today" ? words(`已达到今日预算 ${label}`,`Daily budget reached: ${label}`) :
+        data.cycle?.startAt ? words(`已达到本周期预算 ${label}`,`Cycle budget reached: ${label}`) :
         words(`已达到本周预算 ${label}`,`Weekly budget reached: ${label}`);
       const banner=addText("p","cq-local-budget-status",message,result);
       recent.before(banner);
@@ -354,10 +361,15 @@ export function createLocalUsage(ui) {
     editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
     editRange.setAttribute("aria-controls","cq-interval-controls");
     editRange.setAttribute("aria-expanded",panel.querySelector('[data-period="custom"]').getAttribute("aria-expanded"));
+    const cycleActive = Boolean(panel.cqPeriod === "week" && data.cycle?.startAt);
+    const cycleKindText = data.cycle?.kind === "in_cycle" ? words("周期内重置","In-cycle reset") :
+      data.cycle?.kind === "early" ? words("提前重置","Early reset") : words("自然重置","Weekly reset");
     const rangeText={
       hour:`${words("近 10 分钟","Last 10 min")} · ${data.start===data.end ? `${startTime}–${endTime}` : dateText}`,
       today:`${words("今日","Today")} · ${startTime}–${endTime}`,
-      week:`${words("本周","This week")} · ${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`,
+      week:cycleActive
+        ? `${words("本周期","This cycle")} · ${data.start===data.end ? `${startTime}–${endTime}` : `${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`}`
+        : `${words("本周","This week")} · ${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`,
       custom:dateText,
     }[panel.cqPeriod];
     addText("span","",rangeText,editRange);
@@ -365,7 +377,9 @@ export function createLocalUsage(ui) {
     editRange.onclick=()=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end});
     addText("i","cq-range-spinner","",intervalLabel).setAttribute("aria-hidden","true");
     addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
-    intervalLabel.title=`${row.start} — ${row.end} · ${usageZoneId()}`;
+    intervalLabel.title=cycleActive
+      ? `${cycleKindText} · ${intervalStamp(row.start,row.end)} · ${usageZoneId()}`
+      : `${row.start} — ${row.end} · ${usageZoneId()}`;
     const foot=panel.querySelector(".cq-local-result-stamp");
     foot.dataset.updatedAt = new Date().toISOString();
     foot.dataset.appliedInterval = intervalLabel.title;
@@ -790,8 +804,8 @@ export function createLocalUsage(ui) {
     };
     panel.cqEditInterval=range=>choose("custom",range);
     for(const button of periods) {
-      button.textContent={hour:words("10分","10 min"),today:words("今日","Today"),week:words("本周","Week"),custom:words("自选","Custom")}[button.dataset.period];
-      if(button.dataset.period==="week")button.title=words("从本地周一开始","Starts Monday in local time");
+      button.textContent={hour:words("10分","10 min"),today:words("今日","Today"),week:words("本周期","Cycle"),custom:words("自选","Custom")}[button.dataset.period];
+      if(button.dataset.period==="week")button.title=words("从上次重置开始统计；无重置记录时从本地周一开始","Starts from the last reset; falls back to Monday in local time");
       button.onclick=()=>choose(button.dataset.period);
     }
     installLocalDetails(panel);

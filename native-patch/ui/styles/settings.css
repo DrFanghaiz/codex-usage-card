@@ -91,7 +91,7 @@
   #cq-settings .cq-self-update-steps [data-state=pending] { color:GrayText; }
   #cq-settings .cq-self-update-steps [data-state=active] { text-decoration:underline; }
 }
-#cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
+#cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
 #cq-settings :is(.cq-budget,.cq-reference-pane > .cq-local-reference,.cq-sync-more) { margin:10px 0 0; }
 #cq-settings :is(.cq-budget,.cq-local-reference,.cq-sync-more) > summary { display:flex; align-items:center; gap:6px; list-style:none; cursor:pointer; }
 #cq-settings summary:hover, #cq-settings .cq-reference-links a:hover, #cq-settings .cq-tools a:hover { background:var(--cq-hover); }

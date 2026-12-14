@@ -127,7 +127,7 @@ export function createSyncSettings(ui) {
     };
     const render = data => {
       const moreOpen = controls.querySelector(".cq-sync-more")?.open;
-      const adminOpen = controls.querySelector(".cq-sync-admin-fold")?.open ?? true;
+      const adminOpen = controls.querySelector(".cq-sync-admin-fold")?.open ?? false;
       controls.replaceChildren();
       if (!data.configured) {
         inviteCode = "";
@@ -161,7 +161,7 @@ export function createSyncSettings(ui) {
         return;
       }
       const members = data.members.filter(member => member && !member.revokedAt);
-      const save = () => send({action:"update_settings", enabled:enabled.checked, shareSamples:samples.checked,
+      const save = () => send({action:"update_settings", enabled:enabled.checked,
         nickname:nickname.value.trim(), syncIntervalMinutes:Number(interval.value)});
       const toggle = (parent, name, label, checked) => {
         const row = add(parent, "label", label);
@@ -179,7 +179,6 @@ export function createSyncSettings(ui) {
         track.setAttribute("aria-hidden", "true");
         return input;
       };
-      add(controls,"h3",words("合用组","Sharing group"));
       const card = add(controls, "div");
       card.className = "cq-sync-card";
       const enabled = toggle(card, "sync-enabled", "", data.enabled);
@@ -196,27 +195,6 @@ export function createSyncSettings(ui) {
       dot.className = "cq-sync-dot";
       dot.dataset.state = data.lastError ? "error" : data.enabled ? "on" : "off";
       add(title, "span", words("合用同步", "Shared sync"));
-      add(title, "small", words(`${members.length} 人`, `${members.length} member${members.length === 1 ? "" : "s"}`));
-      const nickRow = add(card, "label", words("我的昵称", "Nickname"));
-      nickRow.className = "cq-setting-row";
-      const nickname = add(nickRow, "input");
-      nickname.name = "sync-nickname";
-      nickname.setAttribute("aria-label", words("我的昵称", "Nickname"));
-      nickname.value = data.nickname || "";
-      nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(); };
-      nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
-      const cadenceRow = add(card, "label");
-      cadenceRow.className = "cq-setting-row";
-      add(cadenceRow, "span", words("同步节奏", "Sync cadence"));
-      const interval = add(cadenceRow, "select");
-      interval.name = "sync-interval";
-      interval.setAttribute("aria-label", words("同步节奏", "Sync cadence"));
-      for (const [value, zh, en] of [[0,"仅打开时","On open"],[2,"每 2 分钟","Every 2 min"],[5,"每 5 分钟","Every 5 min"],[15,"每 15 分钟","Every 15 min"],[30,"每 30 分钟","Every 30 min"]])
-        interval.add(new Option(words(zh, en), String(value)));
-      const confirmedInterval = String([0, 2, 5, 15, 30].includes(data.syncIntervalMinutes) ? data.syncIntervalMinutes : 5);
-      interval.value = confirmedInterval;
-      interval.dataset.confirmed = confirmedInterval;
-      interval.onchange = save;
       const bottom = add(card, "div");
       bottom.className = "cq-setting-row";
       const lastSync = add(bottom, "small", data.lastError ? syncError(data.lastError) :
@@ -302,7 +280,26 @@ export function createSyncSettings(ui) {
       more.className = "cq-sync-more";
       more.open = moreOpen || false;
       add(more, "summary", words("更多", "More")).append(toolIcon("chevron","cq-local-detail-arrow"));
-      const samples = toggle(more, "sync-share-samples", words("合并官方采样", "Merge official samples"), data.shareSamples);
+      const nickRow = add(more, "label", words("我的昵称", "Nickname"));
+      nickRow.className = "cq-setting-row";
+      const nickname = add(nickRow, "input");
+      nickname.name = "sync-nickname";
+      nickname.setAttribute("aria-label", words("我的昵称", "Nickname"));
+      nickname.value = data.nickname || "";
+      nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(); };
+      nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
+      const cadenceRow = add(more, "label");
+      cadenceRow.className = "cq-setting-row";
+      add(cadenceRow, "span", words("同步节奏", "Sync cadence"));
+      const interval = add(cadenceRow, "select");
+      interval.name = "sync-interval";
+      interval.setAttribute("aria-label", words("同步节奏", "Sync cadence"));
+      for (const [value, zh, en] of [[0,"仅打开时","On open"],[2,"每 2 分钟","Every 2 min"],[5,"每 5 分钟","Every 5 min"],[15,"每 15 分钟","Every 15 min"],[30,"每 30 分钟","Every 30 min"]])
+        interval.add(new Option(words(zh, en), String(value)));
+      const confirmedInterval = String([0, 2, 5, 15, 30].includes(data.syncIntervalMinutes) ? data.syncIntervalMinutes : 5);
+      interval.value = confirmedInterval;
+      interval.dataset.confirmed = confirmedInterval;
+      interval.onchange = save;
       button(more, words("退出合用组", "Leave group"), event =>
         confirmAction(event.currentTarget, words("退出后需重新获取邀请码才能再次加入","You will need a new invite code to rejoin"),
           words("确认退出","Leave group"), () => send({action:"leave_group"}))).className="cq-sync-leave";

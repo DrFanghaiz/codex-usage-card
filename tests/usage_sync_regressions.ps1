@@ -336,12 +336,12 @@ $code += @'
         var configs=File.ReadAllText(Path.Combine(baseRoot,"A","sync-config.json"))+File.ReadAllText(Path.Combine(baseRoot,"B","sync-config.json"));
         Check(accounts.Count==2 && groupKey==(string)invite["k"] && Unprotect(config,"adminSecret")==admin && secrets.All(s=>!configs.Contains(s)),"DPAPI and per-account storage");
         var status=Json.Serialize(Act("A","status")); Check(secrets.All(s=>!status.Contains(s)),"Status excludes all secrets");
-        Act("A","update_settings",new Map{{"nickname","Owner"},{"shareSamples",true},{"syncIntervalMinutes",15}});
+        Check((bool)Act("A","status")["shareSamples"] && (bool)Act("B","status")["shareSamples"],"Official sample sharing defaults to always-on for created and joined groups");
+        Act("A","update_settings",new Map{{"nickname","Owner"},{"syncIntervalMinutes",15}});
         Check(Convert.ToInt32(Act("A","status")["syncIntervalMinutes"])==15,"Custom sync cadence persisted");
         foreach(var badCadence in new object[]{-1,1,7,60,"5",true})
             Act("A","update_settings",new Map{{"syncIntervalMinutes",badCadence}},error:"SYNC_NETWORK_ERROR");
         Act("A","update_settings",new Map{{"syncIntervalMinutes",5}});
-        Act("B","update_settings",new Map{{"shareSamples",true}});
         var bucket=Epoch.AddSeconds(((long)(DateTimeOffset.UtcNow-Epoch).TotalSeconds/300-2)*300);
         var from=bucket;var to=bucket.AddMinutes(5);var reset=(long)(to.AddDays(2)-Epoch).TotalSeconds;
         Logs("A","gpt-6-astra",20,bucket);Logs("B","gpt-6-sol",30,bucket);
@@ -438,10 +438,11 @@ $code += @'
         var p14ValidAttached=attachP14("p14-valid",new object[][]{new object[]{(long)(from-Epoch).TotalSeconds,75,reset},new object[]{(long)(from.AddMinutes(10)-Epoch).TotalSeconds,4,reset}});
         Check(p14ValidAttached.ContainsKey("mergedFromSync") && object.Equals(p14ValidAttached["mergedFromSync"],true) && (double)p14ValidAttached["usedPercent"]==14 && (bool)p14ValidAttached["inCycleReset"] && ((List<Dictionary<string,object>>)p14ValidAttached["segments"]).Count==2,"AttachInterval rescues local status=reset when peer samples are clean and 300s-spaced");
         Act("A","update_settings",new Map{{"shareSamples",false}});
-        Check(!((Map)Interval("A",from,to)["account"]).ContainsKey("mergedFromSync"),"Disabled sample merging");
+        Check((bool)Act("A","status")["shareSamples"],"Official sample sharing stays enabled even if legacy caller sends false");
+        Check(object.Equals(((Map)Interval("A",from,to)["account"])["mergedFromSync"],true),"Sample merging remains active unconditionally");
         Act("A","sync_now");Act("B","sync_now");
-        var noSamples=(Map)((object[])Cache("B")["peers"])[0];
-        Check(!noSamples.ContainsKey("accountSamples"),"Disabled sharing omits samples on wire");
+        var alwaysSamples=(Map)((object[])Cache("B")["peers"])[0];
+        Check(alwaysSamples.ContainsKey("accountSamples") && ((object[])alwaysSamples["accountSamples"]).Length>0,"Always-on sharing keeps samples on wire");
         Act("A","revoke_member",new Map{{"memberId",member["memberId"]}});
         var revoked=Act("B","sync_now",error:"SYNC_AUTH_FAILED");
         Check((string)revoked["lastError"]=="SYNC_AUTH_FAILED","Revocation reported to member");

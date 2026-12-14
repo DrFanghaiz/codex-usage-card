@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.21";
+    internal const string ProductVersion = "3.2.22";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 

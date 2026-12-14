@@ -319,6 +319,9 @@ internal static partial class CodexNativeQuotaPatch
         var intervalStart = !sparkbar && range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
         var intervalEnd = !sparkbar && range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
         var timeZone = range != null && range.ContainsKey("timeZone") ? StringValue(range, "timeZone") : null;
+        var period = !sparkbar && range != null && range.ContainsKey("period") ? StringValue(range, "period") : null;
+        double cycleResetValue;
+        double? cycleResetAt = !sparkbar && range != null && NumberValue(range, "cycleResetAt", out cycleResetValue) && cycleResetValue > 0 ? (double?)cycleResetValue : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
         var proTier = ReferencePlans.Tier(referencePlan);
         var target = socket.Endpoint;
@@ -341,17 +344,40 @@ internal static partial class CodexNativeQuotaPatch
             Dictionary<string, object> payload;
             try
             {
-                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(AppDomain.CurrentDomain.BaseDirectory);
-                payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
+                var root = AppDomain.CurrentDomain.BaseDirectory;
+                var now = DateTimeOffset.UtcNow;
+                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(root);
+                Dictionary<string, object> cycle = null;
+                var resolvedStart = start;
+                var resolvedIntervalStart = intervalStart;
+                if (period == "cycle" && accountKey != null && !String.IsNullOrEmpty(intervalEnd))
+                {
+                    DateTimeOffset endInstant;
+                    var endAt = DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out endInstant) ? endInstant : now;
+                    if (endAt > now) endAt = now;
+                    cycle = RecentUsage.CurrentCycle(root, accountKey, endAt, cycleResetAt, UsageSync.PeerSamples(root, accountKey));
+                    if (cycle != null)
+                    {
+                        var cycleStart = DateTimeOffset.Parse((string)cycle["startAt"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+                        if (cycleStart < endAt)
+                        {
+                            resolvedIntervalStart = (string)cycle["startAt"];
+                            resolvedStart = LocalUsage.LocalDateString(cycleStart, timeZone);
+                        }
+                        else cycle = null;
+                    }
+                }
+                payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
                     localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey);
+                if (period == "cycle")
+                    payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
                 if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
                 if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
                 {
                     var interval = (Dictionary<string, object>)payload["interval"];
-                    var root = AppDomain.CurrentDomain.BaseDirectory;
-                    var from = DateTimeOffset.Parse(intervalStart, CultureInfo.InvariantCulture);
+                    var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
                     var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
                     interval["account"] = RecentUsage.Read(root, accountKey, from, to);
                     if (CurrentLogin == socket.Login)

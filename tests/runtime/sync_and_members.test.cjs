@@ -460,15 +460,19 @@ test('four settings segments fit in both locales and an invited teammate can ret
       await section.locator('[name=sync-invite]').press('Enter');
       await syncReply(page, {action:'join_invite',inviteCode:invite}, {...syncOn,role:'member',nickname:'Teammate'});
       assert.equal(await section.locator('.cq-sync-composer,[name=sync-invite],[data-action=list_members]').count(),0);
+      assert.equal(await section.locator('.cq-sync-admin-fold').evaluate(el => el.open), false);
+      assert.equal(await section.locator('.cq-sync-more').evaluate(el => el.open), false);
       assert.equal(await section.locator('.cq-sync-member').count(),1);
-      assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
       const card = section.locator('.cq-sync-card');
-      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [31,31,31,31]);
+      assert.deepEqual(await card.locator(':scope > *').evaluateAll(rows => rows.map(row => row.offsetHeight)), [31,31]);
       assert.equal(await card.locator('[role=switch]').boundingBox().then(box => box.width), 28);
-      const nickname = card.locator('[name=sync-nickname]');
+      await section.locator('.cq-sync-more > summary').click();
+      assert.equal(await section.locator('[name=sync-nickname]').inputValue(), 'Teammate');
+      const nickname = section.locator('[name=sync-nickname]');
       await nickname.fill(' Teammate ');
       await nickname.press('Enter');
       assert.equal(await page.evaluate(() => syncCalls.length),0);
+      await section.locator('.cq-sync-more > summary').click();
       for (const tab of ['sync','display','alerts','tools']) {
         await tabs.locator(`[data-settings=${tab}]`).click();
         const detail = {sync:'.cq-sync-more',alerts:'.cq-budget',tools:'.cq-local-reference'}[tab];
@@ -486,6 +490,7 @@ test('four settings segments fit in both locales and an invited teammate can ret
       }
       await tabs.locator('[data-settings=sync]').click();
       await syncReply(page, {action:'status'}, {...syncOn,members:[syncSelf,{memberId:'peer',nickname:'LongMemberName'.repeat(5)}]});
+      await section.locator('.cq-sync-admin-fold > summary').click();
       assert.equal(await section.locator('.cq-sync-admin-card > .cq-sync-member').count(), 2);
       assert.ok(await section.locator('.cq-sync-admin-card').evaluate(el =>
         [el,...el.querySelectorAll('div,button')].every(n => n.scrollWidth <= n.clientWidth)));
@@ -512,18 +517,17 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     const more = section.locator('.cq-sync-more');
     assert.equal(await more.evaluate(el => el.open), false);
     await more.locator('summary').click();
-    await section.getByRole('switch',{name:'Merge official samples'}).uncheck();
-    const saved = {...syncOn,shareSamples:false,syncIntervalMinutes:5};
-    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Owner',syncIntervalMinutes:5}, saved);
+    assert.equal(await section.getByRole('switch',{name:'Merge official samples'}).count(), 0);
+    const saved = {...syncOn,syncIntervalMinutes:5};
     assert.equal(await section.locator('[name=sync-interval]').inputValue(), '5');
     await section.locator('[name=sync-interval]').selectOption('15');
     saved.syncIntervalMinutes = 15;
-    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Owner',syncIntervalMinutes:15}, saved);
+    await syncReply(page, {action:'update_settings',enabled:true,nickname:'Owner',syncIntervalMinutes:15}, saved);
     assert.equal(await section.locator('[name=sync-interval]').inputValue(), '15');
     await section.locator('[name=sync-nickname]').fill('Host');
     await section.locator('[name=sync-nickname]').press('Enter');
     saved.nickname = 'Host';
-    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Host',syncIntervalMinutes:15}, saved);
+    await syncReply(page, {action:'update_settings',enabled:true,nickname:'Host',syncIntervalMinutes:15}, saved);
     await click('Sync');
     await syncReply(page, {action:'sync_now'}, {...saved,lastError:'SYNC_DISABLED'});
     assert.match(await section.innerText(), /Sync is off/);
@@ -534,7 +538,11 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await section.locator('[name=sync-nickname]').fill('Host Two');
     await section.locator('[name=sync-nickname]').blur();
     saved.nickname = 'Host Two';
-    await syncReply(page, {action:'update_settings',enabled:true,shareSamples:false,nickname:'Host Two',syncIntervalMinutes:15}, saved);
+    await syncReply(page, {action:'update_settings',enabled:true,nickname:'Host Two',syncIntervalMinutes:15}, saved);
+    const fold=section.locator('.cq-sync-admin-fold');
+    assert.equal(await fold.evaluate(el=>el.open),false);
+    await fold.locator('summary').click();
+    assert.equal(await fold.evaluate(el=>el.open),true);
     await section.locator('[name=sync-new-member]').fill('Peer');
     await click('Invite');
     const peer = {memberId:'peer',nickname:'Peer',isLocal:false,updatedAt:null};
@@ -548,12 +556,10 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await click('Copy');
     assert.equal(await page.evaluate(() => testClipboard), invite);
     assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 1);
-    assert.equal(await section.locator('.cq-sync-card label:first-child small').innerText(), '2 members');
+    assert.equal(await fold.locator('summary > span').innerText(), 'Members (2)');
     assert.equal(await section.locator('.cq-sync-admin-card .cq-mini-tag').innerText(), 'You');
     assert.equal(await section.evaluate(el => [el,...el.querySelectorAll('*')].filter(n => n.clientWidth && n.tagName !== 'INPUT')
       .every(n => n.scrollWidth <= n.clientWidth)), true);
-    const fold=section.locator('.cq-sync-admin-fold');
-    assert.equal(await fold.evaluate(el=>el.open),true);
     await fold.locator('summary').click();
     assert.equal(await section.locator('.cq-sync-admin-card').isVisible(),false);
     await click('Refresh members');
@@ -624,6 +630,7 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     const section = page.locator('.cq-sync'), more = section.locator('.cq-sync-more');
     await more.locator('summary').click();
     assert.equal(await more.locator(':scope > .cq-local-detail-body').isVisible(), true);
+    await section.locator('.cq-sync-admin-fold > summary').click();
     await section.locator('[name=sync-new-member]').fill('Peer');
     await section.locator('[name=sync-new-member]').press('Enter');
     const invite = 'codexbar-sync://v1/synthetic-fallback';
@@ -697,6 +704,8 @@ test('more than four members collapse by default in both usage drawer and admin 
     });
     await page.locator('[data-settings=sync]').click();
     await syncReply(page, {action:'status'}, {...syncOn, members:tenMembers});
+    assert.equal(await page.locator('.cq-sync-admin-fold').evaluate(el => el.open), false);
+    await page.locator('.cq-sync-admin-fold > summary').click();
     const adminCard = page.locator('.cq-sync-admin-card');
     assert.equal(await adminCard.locator(':scope > :first-child').evaluate(el => el.className), 'cq-sync-composer');
     assert.equal(await adminCard.locator('.cq-sync-member').count(), 4);
@@ -731,11 +740,12 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
     await openSync(page);
     await syncReply(page, {action:'status'}, syncOn);
     const enabled = page.locator('[name=sync-enabled]');
+    await page.locator('.cq-sync-more > summary').click();
     const cadence = page.locator('[name=sync-interval]');
     assert.equal(await cadence.inputValue(), '5');
     await cadence.selectOption('30');
     const cadenceTimedOut = await page.evaluate(() => syncCalls.shift());
-    assert.deepEqual(cadenceTimedOut.query, {action:'update_settings', enabled:true, nickname:'Owner', shareSamples:true, syncIntervalMinutes:30});
+    assert.deepEqual(cadenceTimedOut.query, {action:'update_settings', enabled:true, nickname:'Owner', syncIntervalMinutes:30});
     await page.clock.fastForward(20001);
     assert.equal(await cadence.inputValue(), '5');
     await enabled.click();
@@ -749,7 +759,7 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
     await enabled.click();
     await warning.getByText('Turn off').click();
     const timedOut = await page.evaluate(() => syncCalls.shift());
-    assert.deepEqual(timedOut.query, {action:'update_settings', enabled:false, nickname:'Owner', shareSamples:true, syncIntervalMinutes:5});
+    assert.deepEqual(timedOut.query, {action:'update_settings', enabled:false, nickname:'Owner', syncIntervalMinutes:5});
     await page.clock.fastForward(20001);
     assert.equal(await page.locator('.cq-sync [role=status]').innerText(), 'Connection failed; check network');
     assert.equal(await enabled.isChecked(), true);

@@ -512,7 +512,7 @@ internal static partial class CodexNativeQuotaPatch
             }
             return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
-                { "nickname", Str(cfg,"nickname") }, { "shareSamples", object.Equals(Field(cfg,"shareSamples"), true) },
+                { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "members", members.Values.ToArray() } };
         }
@@ -563,7 +563,7 @@ internal static partial class CodexNativeQuotaPatch
                         var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
                         if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
                         var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
-                            { "nickname", nick }, { "enabled", true }, { "shareSamples", object.Equals(Field(query, "shareSamples"), true) },
+                            { "nickname", nick }, { "enabled", true }, { "shareSamples", true },
                             { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
                             { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
                         if (admin) created["adminSecretProtected"] = Protect(secret);
@@ -581,8 +581,9 @@ internal static partial class CodexNativeQuotaPatch
                         if (action == "leave_group") { SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account); }
                         else if (action == "update_settings")
                         {
-                            foreach (var flag in new[] { "enabled", "shareSamples" })
-                                if (query.ContainsKey(flag)) { if (!(query[flag] is bool)) throw new InvalidDataException(); cfg[flag] = query[flag]; }
+                            if (query.ContainsKey("enabled")) { if (!(query["enabled"] is bool)) throw new InvalidDataException(); cfg["enabled"] = query["enabled"]; }
+                            if (query.ContainsKey("shareSamples") && !(query["shareSamples"] is bool)) throw new InvalidDataException();
+                            cfg["shareSamples"] = true;
                             if (query.ContainsKey("nickname")) cfg["nickname"] = Label(Str(query, "nickname"));
                             if (query.ContainsKey("syncIntervalMinutes")) cfg["syncIntervalMinutes"] = ParseSyncIntervalMinutes(query["syncIntervalMinutes"]);
                             SaveConfig(root, account, cfg);
@@ -693,7 +694,7 @@ internal static partial class CodexNativeQuotaPatch
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
-                    if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
+                    snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
                     // Compare content independently of upload time and the random encryption IV.
                     string hash;
                     using (var sha = SHA256.Create())
@@ -874,6 +875,20 @@ internal static partial class CodexNativeQuotaPatch
                 finally { lock (StoreGate) Background.Remove(path); }
             });
         }
+        public static object[][] PeerSamples(string root, string key)
+        {
+            try
+            {
+                if (String.IsNullOrEmpty(key)) return null;
+                var account = AccountHash(key);
+                var cfg = Config(root, account);
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
+                var cache = Cache(CachePath(root, account), cfg);
+                var points = Peers(cache).SelectMany(p => ArrayField(p, "accountSamples")).Cast<object[]>().ToArray();
+                return points.Length > 0 ? points : null;
+            }
+            catch { return null; }
+        }
         public static void AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active)
         {
             try
@@ -886,7 +901,7 @@ internal static partial class CodexNativeQuotaPatch
                 TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 var local = (Map)interval["account"];
-                if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset"))
+                if (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset")
                 {
                     var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
                     if (points.Length == 0) return;

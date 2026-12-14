@@ -188,6 +188,36 @@ public static class RecentUsageRegressions
         seek=Read("seek",selected,selected.AddMinutes(2));
         Check((string)seek["coverageStartAt"]==selected.ToString("o") && (string)seek["coverageEndAt"]==selected.AddMinutes(2).ToString("o"),
             "An empty edge partition cannot hide the first or last recorded sample");Pass("empty edge partitions preserve real coverage");
+        var cycReset=(long)(Now.AddDays(5)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds;
+        var natCycle=RecentUsage.CurrentCycle(Root,Key("cyc-nat"),Now,cycReset);
+        Check(natCycle!=null && (string)natCycle["kind"]=="weekly" && (string)natCycle["startAt"]==Now.AddDays(-2).ToString("o"),
+            "Natural weekly cycle derives exact resetAt - 7d start without prior samples");
+        Sample("cyc-card","s1",Now.AddHours(-5),88,cycReset);
+        Sample("cyc-card","s1",Now.AddHours(-2),0,cycReset);
+        Sample("cyc-card","s1",Now.AddHours(-1),6,cycReset);
+        var cardCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset);
+        Check(cardCycle!=null && (string)cardCycle["kind"]=="in_cycle" && (string)cardCycle["startAt"]==Now.AddHours(-2).ToString("o"),
+            "In-cycle reset card sets cycle start to the post-reset sample");
+        var stalePeer=new object[][]{new object[]{(long)(Now.AddHours(-2).AddSeconds(1)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds,88,cycReset}};
+        var guardedCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,stalePeer);
+        Check(guardedCycle!=null && (string)guardedCycle["kind"]=="in_cycle" && (string)guardedCycle["startAt"]==Now.AddHours(-2).ToString("o"),
+            "Stale peer sample right after in-cycle reset cannot shift cycle start");
+        var peerResetPts=new object[][]{
+            new object[]{(long)(Now.AddHours(-4)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds,70,cycReset},
+            new object[]{(long)(Now.AddHours(-3)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds,0,cycReset}
+        };
+        var peerCycle=RecentUsage.CurrentCycle(Root,Key("cyc-peer"),Now,cycReset,peerResetPts);
+        Check(peerCycle!=null && (string)peerCycle["kind"]=="in_cycle" && (string)peerCycle["startAt"]==Now.AddHours(-3).ToString("o"),
+            "Peer shared samples propagate in-cycle reset start to teammates");
+        var earlyOldReset=(long)(Now.AddDays(3)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds;
+        var earlyNewReset=(long)(Now.AddDays(6)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds;
+        Sample("cyc-early","s1",Now.AddHours(-6),90,earlyOldReset);
+        Sample("cyc-early","s1",Now.AddHours(-4),2,earlyNewReset);
+        var earlyCycle=RecentUsage.CurrentCycle(Root,Key("cyc-early"),Now,earlyNewReset);
+        Check(earlyCycle!=null && (string)earlyCycle["kind"]=="early" && (string)earlyCycle["startAt"]==Now.AddHours(-4).ToString("o"),
+            "Early reset before previous deadline sets cycle start to new cycle");
+        Check(RecentUsage.CurrentCycle(Root,Key("cyc-none"),Now)==null,"Missing reset metadata returns null for week fallback");
+        Pass("current cycle resolves natural, early, in-cycle and peer resets cleanly");
         Console.WriteLine("Durable account history regressions: "+Groups+" groups passed.");
     }
 __RECENT__

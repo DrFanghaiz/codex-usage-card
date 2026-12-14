@@ -345,78 +345,12 @@ export function createSettings(ui) {
     checkRelease.onclick = () => requestReleaseCheck(true);
     release.querySelector(".cq-release-row").append(checkRelease);
     tools.querySelector(".cq-self-update").onclick = requestSelfUpdate;
-    const network = document.createElement("section");
-    network.className = "cq-network";
-    network.innerHTML = '<h3></h3><div class="cq-network-card"><label class="cq-setting-row"><span></span><select name="proxy-mode"></select></label><p class="cq-network-hint"></p><label class="cq-setting-row"><span></span><input name="proxy-endpoint" type="text" placeholder="http://127.0.0.1:8080" autocomplete="off"></label><div class="cq-network-actions"><p role="status"></p><button type="button"></button></div></div>';
-    network.querySelector("h3").textContent = words("连接与诊断", "Connection and diagnosis");
-    const proxyMode = network.querySelector("select"), proxyAddress = network.querySelector("input");
-    const proxySave = network.querySelector("button"), proxyStatus = network.querySelector("[role=status]");
-    const proxyHint = network.querySelector(".cq-network-hint");
-    proxyMode.previousElementSibling.textContent = words("网络连接", "Network connection");
-    proxyMode.add(new Option(words("系统网络", "System network"), "system"));
-    proxyMode.add(new Option(words("HTTP 代理", "HTTP proxy"), "proxy"));
-    proxyAddress.previousElementSibling.textContent = words("代理地址", "Proxy address");
-    proxySave.textContent = words("保存", "Save");
-    let confirmedMode, confirmedAddress;
-    const syncNetworkFields = () => {
-      const usesProxy=proxyMode.value==="proxy";
-      proxyHint.textContent=usesProxy
-        ? words("仅为本插件指定独立 HTTP 代理，不影响系统与其他应用","Uses a dedicated HTTP proxy for this plugin only; system and other apps stay unchanged.")
-        : words("跟随 Windows 系统代理设置；未设代理时直连网络","Follows Windows system proxy settings, or connects directly if none is set.");
-      proxyAddress.parentElement.hidden=!usesProxy;
-      proxySave.hidden=confirmedMode===proxyMode.value && (!usesProxy || proxyAddress.value===confirmedAddress);
-    };
-    proxyMode.onchange=()=>settingsLayout(network, () => {
-      if(!networkPending) proxyStatus.textContent="";
-      syncNetworkFields();
-    });
-    proxyAddress.oninput=()=>{
-      if(proxySave.hidden!==(confirmedMode==="proxy" && proxyAddress.value===confirmedAddress)) settingsLayout(network,syncNetworkFields);
-    };
-    let networkPending, networkSequence = 0, networkTimeout;
-    const requestNetwork = query => {
-      if (networkPending) return;
-      const id = `network-${requestEpoch}-${uiRevision}-${++networkSequence}`;
-      networkPending = id;
-      proxySave.disabled = true;
-      proxyStatus.textContent = words("正在读取…", "Reading…");
-      networkTimeout = setTimeout(() => globalThis.__codexQuotaUpdateNetwork?.(null, id), 20000);
-      console.debug("__codexQuotaNetworkRequest__", id, JSON.stringify(query));
-    };
-    globalThis.__codexQuotaUpdateNetwork = (data, id) => {
-      if (ui.disposed || !panel.isConnected || !networkPending || networkPending !== id) return;
-      clearTimeout(networkTimeout);
-      networkPending = null;
-      settingsLayout(network, () => {
-        proxySave.disabled = false;
-        if (!["system", "proxy"].includes(data?.NetworkMode)) {
-          proxyStatus.textContent = words("无法读取或保存网络设置。", "Could not read or save network settings.");
-          return;
-        }
-        proxyMode.value=confirmedMode=data.NetworkMode;
-        proxyAddress.value=confirmedAddress=data.NetworkMode === "proxy" && typeof data.ProxyEndpoint === "string" ? data.ProxyEndpoint : "";
-        syncNetworkFields();
-        proxyStatus.textContent="";
-        proxyAddress.title=words("带凭据的代理请用命令行设置。", "Use the command line for proxies that require credentials.");
-      });
-    };
-    proxySave.onclick = () => {
-      if (proxyMode.value === "system") { requestNetwork({mode:"system"}); return; }
-      const text = proxyAddress.value.trim();
-      let url;
-      try { url = new URL(text); } catch {}
-      if (text.length > 512 || !url || url.protocol !== "http:" || !url.hostname || text.includes("@") || url.port === "0" ||
-          url.pathname !== "/" || url.search || url.hash) {
-        settingsLayout(network, () => { proxyStatus.textContent = words("请输入不含凭据的 HTTP 代理地址。", "Enter an HTTP proxy address without credentials."); });
-        return;
-      }
-      requestNetwork({mode:"proxy",endpoint:url.origin});
-    };
-    syncNetworkFields();
+    const connectionHeading = document.createElement("h3");
+    connectionHeading.textContent = words("诊断", "Diagnosis");
     const connectionCard=document.createElement("div");
     connectionCard.className="cq-connection-card";
-    tools.querySelector(".cq-tools").before(network.querySelector("h3"),connectionCard);
-    connectionCard.append(network,tools.querySelector(".cq-tools"));
+    tools.querySelector(".cq-tools").before(connectionHeading,connectionCard);
+    connectionCard.append(tools.querySelector(".cq-tools"));
     const syncSection = createSyncSection(panel);
     const choices=[
       ["display",words("通用","General"),displayOptions.parentElement],
@@ -434,7 +368,6 @@ export function createSettings(ui) {
       body.scrollTop=0;
       feedback.textContent=active==="alerts" && (!navigator.locks || !globalThis.__codexQuotaSessionScope)
         ? words("提醒等待兼容的 Helper 与浏览器连接。", "Alerts require a compatible helper and browser connection.") : "";
-      if (active === "tools") requestNetwork({});
       if (active === "sync") syncSection.cqOpen();
       else panel.cqCloseSync();
     };

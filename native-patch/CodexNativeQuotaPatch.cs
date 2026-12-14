@@ -499,7 +499,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.21";
+    internal const string ProductVersion = "3.2.22";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -1233,6 +1233,18 @@ internal static class CodexNativeQuotaPatch
                 !DateTime.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out result))
                 throw new ArgumentException("Invalid usage date");
             return result;
+        }
+        public static string LocalDateString(DateTimeOffset instant, string timeZone = null)
+        {
+            TimeZoneInfo.ClearCachedData();
+            var zone = TimeZoneInfo.Local;
+            if (timeZone != null)
+            {
+                string windowsId;
+                if (!WindowsTimeZones.TryGetValue(timeZone, out windowsId)) throw new ArgumentException("Unknown statistics time zone");
+                zone = TimeZoneInfo.FindSystemTimeZoneById(windowsId);
+            }
+            return TimeZoneInfo.ConvertTime(instant, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
         public static Dictionary<string, object> Read(string root, string start, string end)
         {
@@ -4551,6 +4563,9 @@ internal static class CodexNativeQuotaPatch
         var intervalStart = !sparkbar && range != null && range.ContainsKey("intervalStart") ? StringValue(range, "intervalStart") : null;
         var intervalEnd = !sparkbar && range != null && range.ContainsKey("intervalEnd") ? StringValue(range, "intervalEnd") : null;
         var timeZone = range != null && range.ContainsKey("timeZone") ? StringValue(range, "timeZone") : null;
+        var period = !sparkbar && range != null && range.ContainsKey("period") ? StringValue(range, "period") : null;
+        double cycleResetValue;
+        double? cycleResetAt = !sparkbar && range != null && NumberValue(range, "cycleResetAt", out cycleResetValue) && cycleResetValue > 0 ? (double?)cycleResetValue : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
         var proTier = ReferencePlans.Tier(referencePlan);
         var target = socket.Endpoint;
@@ -4573,17 +4588,40 @@ internal static class CodexNativeQuotaPatch
             Dictionary<string, object> payload;
             try
             {
-                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(AppDomain.CurrentDomain.BaseDirectory);
-                payload = LocalUsage.Read(ConfigurationRoot(), start, end, DateTimeOffset.UtcNow, intervalStart, intervalEnd,
+                var root = AppDomain.CurrentDomain.BaseDirectory;
+                var now = DateTimeOffset.UtcNow;
+                if (refreshRef && accountKey != null) ModelDialReferences.RefreshNow(root);
+                Dictionary<string, object> cycle = null;
+                var resolvedStart = start;
+                var resolvedIntervalStart = intervalStart;
+                if (period == "cycle" && accountKey != null && !String.IsNullOrEmpty(intervalEnd))
+                {
+                    DateTimeOffset endInstant;
+                    var endAt = DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out endInstant) ? endInstant : now;
+                    if (endAt > now) endAt = now;
+                    cycle = RecentUsage.CurrentCycle(root, accountKey, endAt, cycleResetAt, UsageSync.PeerSamples(root, accountKey));
+                    if (cycle != null)
+                    {
+                        var cycleStart = DateTimeOffset.Parse((string)cycle["startAt"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+                        if (cycleStart < endAt)
+                        {
+                            resolvedIntervalStart = (string)cycle["startAt"];
+                            resolvedStart = LocalUsage.LocalDateString(cycleStart, timeZone);
+                        }
+                        else cycle = null;
+                    }
+                }
+                payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
                     localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey);
+                if (period == "cycle")
+                    payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
                 if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
                 if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
                 {
                     var interval = (Dictionary<string, object>)payload["interval"];
-                    var root = AppDomain.CurrentDomain.BaseDirectory;
-                    var from = DateTimeOffset.Parse(intervalStart, CultureInfo.InvariantCulture);
+                    var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
                     var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
                     interval["account"] = RecentUsage.Read(root, accountKey, from, to);
                     if (CurrentLogin == socket.Login)
@@ -5373,6 +5411,158 @@ internal static class CodexNativeQuotaPatch
                 result["status"] = full ? "ok" : "partial"; result["fullWindow"] = full;
                 return result;
             }
+        }
+
+        public static Dictionary<string, object> CurrentCycle(string root, string accountKey, DateTimeOffset now,
+            double? officialResetAt = null, IEnumerable<object[]> external = null)
+        {
+            if (String.IsNullOrEmpty(accountKey)) return null;
+            var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var nowSec = (now - origin).TotalSeconds;
+            var lookback = now.AddDays(-14);
+            var samples = new List<Sample>();
+            var clockChanged = false;
+            var account = Folder(root, accountKey);
+            lock (Gate)
+            {
+                string[] files;
+                try
+                {
+                    int revision;
+                    long boundary;
+                    var folder = ClockFolder(account, now.UtcTicks, out revision, out boundary);
+                    if (boundary > lookback.UtcTicks) { clockChanged = true; lookback = new DateTimeOffset(boundary, TimeSpan.Zero); }
+                    files = Directory.GetFiles(folder, "????-??-??.jsonl");
+                }
+                catch (DirectoryNotFoundException) { files = new string[0]; }
+                catch (IOException) { files = new string[0]; }
+                catch (UnauthorizedAccessException) { files = new string[0]; }
+                catch (System.Security.SecurityException) { files = new string[0]; }
+                Array.Sort(files, StringComparer.Ordinal);
+                var firstDay = lookback.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var lastDay = now.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    var day = Path.GetFileNameWithoutExtension(files[i]);
+                    if (String.CompareOrdinal(day, firstDay) < 0 || String.CompareOrdinal(day, lastDay) > 0) continue;
+                    string error;
+                    var saved = ReadFile(files[i], out error);
+                    if (error != null) continue;
+                    foreach (var s in saved) if (s.At >= lookback && s.At <= now) samples.Add(s);
+                }
+            }
+            if (external != null && !clockChanged)
+            {
+                var extList = new List<Sample>();
+                foreach (var row in external)
+                {
+                    if (row == null || row.Length < 3) continue;
+                    var at = origin.AddSeconds(Convert.ToInt64(row[0]));
+                    if (at < lookback || at > now) continue;
+                    extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
+                }
+                extList.Sort((a, b) => a.At.CompareTo(b.At));
+                var localResets = new List<Tuple<Sample, Sample>>();
+                Sample lp = null;
+                foreach (var s in samples)
+                {
+                    if (s.Reset <= (s.At - origin).TotalSeconds) continue;
+                    if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin))) localResets.Add(Tuple.Create(lp, s));
+                    lp = s;
+                }
+                var resetConflict = false;
+                foreach (var lr in localResets)
+                {
+                    foreach (var es in extList)
+                    {
+                        if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
+                        if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
+                        if (SameDeadline(lr.Item2, es, origin) && (es.At - lr.Item2.At).TotalSeconds < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
+                    }
+                    if (resetConflict) break;
+                }
+                if (!resetConflict)
+                {
+                    var timeline = new SortedDictionary<DateTimeOffset, Sample>();
+                    foreach (var s in samples) timeline[s.At] = s;
+                    foreach (var es in extList)
+                        if (!timeline.ContainsKey(es.At)) timeline[es.At] = es;
+                    samples = new List<Sample>(timeline.Values);
+                }
+            }
+            var activeReset = officialResetAt.HasValue && !Double.IsNaN(officialResetAt.Value) && !Double.IsInfinity(officialResetAt.Value) && officialResetAt.Value > nowSec
+                ? officialResetAt.Value : 0d;
+            if (activeReset <= 0)
+            {
+                for (int i = samples.Count - 1; i >= 0; i--)
+                {
+                    if (samples[i].Reset > nowSec) { activeReset = samples[i].Reset; break; }
+                }
+            }
+            if (activeReset <= 0) return null;
+            var naturalStart = origin.AddSeconds(activeReset - 7d * 86400d);
+            Sample prev = null;
+            Sample currentCycleFirst = null;
+            DateTimeOffset? transitionStart = null;
+            string transitionKind = null;
+            foreach (var s in samples)
+            {
+                var sec = (s.At - origin).TotalSeconds;
+                if (s.Reset <= sec) continue;
+                var inActiveCycle = Math.Abs(s.Reset - activeReset) <= 1 || s.Reset == activeReset;
+                if (prev != null)
+                {
+                    var sameDeadline = SameDeadline(prev, s, origin);
+                    var midCycle = IsMidCycleReset(prev, s, origin);
+                    if (!sameDeadline || midCycle)
+                    {
+                        if (inActiveCycle)
+                        {
+                            currentCycleFirst = s;
+                            if (midCycle)
+                            {
+                                transitionKind = "in_cycle";
+                                transitionStart = s.At;
+                            }
+                            else if (prev.Reset > sec || s.Reset <= prev.Reset)
+                            {
+                                transitionKind = "early";
+                                transitionStart = naturalStart > prev.At && naturalStart <= s.At ? naturalStart : s.At;
+                            }
+                            else
+                            {
+                                transitionKind = "weekly";
+                                transitionStart = naturalStart >= prev.At && naturalStart <= s.At ? naturalStart : (naturalStart < now ? naturalStart : s.At);
+                            }
+                        }
+                    }
+                }
+                if (inActiveCycle && currentCycleFirst == null) currentCycleFirst = s;
+                prev = s;
+            }
+            DateTimeOffset startAt;
+            string kind;
+            if (transitionStart.HasValue && transitionStart.Value < now)
+            {
+                startAt = transitionStart.Value;
+                kind = transitionKind;
+            }
+            else if (naturalStart < now && naturalStart.Year >= 2022)
+            {
+                startAt = naturalStart;
+                kind = "weekly";
+            }
+            else if (currentCycleFirst != null && currentCycleFirst.At < now)
+            {
+                startAt = currentCycleFirst.At;
+                kind = "weekly";
+            }
+            else return null;
+            return new Dictionary<string, object> {
+                { "startAt", startAt.ToString("o", CultureInfo.InvariantCulture) },
+                { "resetAt", activeReset },
+                { "kind", kind }
+            };
         }
     }
     #endregion
@@ -6513,7 +6703,7 @@ try {
             }
             return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
-                { "nickname", Str(cfg,"nickname") }, { "shareSamples", object.Equals(Field(cfg,"shareSamples"), true) },
+                { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "members", members.Values.ToArray() } };
         }
@@ -6564,7 +6754,7 @@ try {
                         var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
                         if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
                         var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
-                            { "nickname", nick }, { "enabled", true }, { "shareSamples", object.Equals(Field(query, "shareSamples"), true) },
+                            { "nickname", nick }, { "enabled", true }, { "shareSamples", true },
                             { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
                             { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
                         if (admin) created["adminSecretProtected"] = Protect(secret);
@@ -6582,8 +6772,9 @@ try {
                         if (action == "leave_group") { SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account); }
                         else if (action == "update_settings")
                         {
-                            foreach (var flag in new[] { "enabled", "shareSamples" })
-                                if (query.ContainsKey(flag)) { if (!(query[flag] is bool)) throw new InvalidDataException(); cfg[flag] = query[flag]; }
+                            if (query.ContainsKey("enabled")) { if (!(query["enabled"] is bool)) throw new InvalidDataException(); cfg["enabled"] = query["enabled"]; }
+                            if (query.ContainsKey("shareSamples") && !(query["shareSamples"] is bool)) throw new InvalidDataException();
+                            cfg["shareSamples"] = true;
                             if (query.ContainsKey("nickname")) cfg["nickname"] = Label(Str(query, "nickname"));
                             if (query.ContainsKey("syncIntervalMinutes")) cfg["syncIntervalMinutes"] = ParseSyncIntervalMinutes(query["syncIntervalMinutes"]);
                             SaveConfig(root, account, cfg);
@@ -6694,7 +6885,7 @@ try {
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
-                    if (object.Equals(cfg["shareSamples"], true)) snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
+                    snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
                     // Compare content independently of upload time and the random encryption IV.
                     string hash;
                     using (var sha = SHA256.Create())
@@ -6875,6 +7066,20 @@ try {
                 finally { lock (StoreGate) Background.Remove(path); }
             });
         }
+        public static object[][] PeerSamples(string root, string key)
+        {
+            try
+            {
+                if (String.IsNullOrEmpty(key)) return null;
+                var account = AccountHash(key);
+                var cfg = Config(root, account);
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
+                var cache = Cache(CachePath(root, account), cfg);
+                var points = Peers(cache).SelectMany(p => ArrayField(p, "accountSamples")).Cast<object[]>().ToArray();
+                return points.Length > 0 ? points : null;
+            }
+            catch { return null; }
+        }
         public static void AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active)
         {
             try
@@ -6887,7 +7092,7 @@ try {
                 TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 var local = (Map)interval["account"];
-                if (object.Equals(cfg["shareSamples"], true) && (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset"))
+                if (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset")
                 {
                     var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
                     if (points.Length == 0) return;

@@ -393,10 +393,6 @@ test('network, diagnosis and update changes animate the visible settings layout'
       .some(a=>a.effect.getKeyframes().some(frame=>frame.clipPath))));
     await finishAnimations(page);
   };
-  await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkId));
-  await animated();
-  await page.locator('[name=proxy-mode]').selectOption('proxy');
-  await animated();
   await page.locator('.cq-doctor').click();
   await animated();
   await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:true},doctorId));
@@ -410,33 +406,14 @@ test('network, diagnosis and update changes animate the visible settings layout'
  }finally{await close(page);}
 });
 
-test('proxy settings send only validated endpoints and retry local transport failures without bypassing the server',async()=>{
+test('more tab hides manual proxy controls and network changes retry local transport failures without bypassing the server',async()=>{
   const page=await pageFor();
   try {
     await page.clock.install();
-    await page.evaluate(()=>{
-      globalThis.networkRequests=[];
-      const debug=console.debug;
-      console.debug=(...args)=>{if(args[0]==='__codexQuotaNetworkRequest__') networkRequests.push({id:args[1],query:JSON.parse(args[2])});debug(...args);};
-    });
     await open(page);
     await page.locator('.cq-settings-button').click();
     await page.locator('[data-settings=tools]').click();
-    assert.deepEqual(await page.evaluate(()=>networkRequests[0].query),{});
-    await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'system'},networkRequests[0].id));
-    const hint=page.locator('.cq-network-hint');
-    assert.match(await hint.innerText(),/跟随 Windows 系统代理设置/);
-    await page.locator('[name=proxy-mode]').selectOption('proxy');
-    assert.match(await hint.innerText(),/不影响系统与其他应用/);
-    const endpoint=page.locator('[name=proxy-endpoint]');
-    await endpoint.fill('http://user:fixture@localhost:8080');
-    await page.locator('.cq-network button').click();
-    assert.equal(await page.evaluate(()=>networkRequests.length),1);
-    await endpoint.fill('http://127.0.0.1:8080');
-    await page.locator('.cq-network button').click();
-    assert.deepEqual(await page.evaluate(()=>networkRequests[1].query),{mode:'proxy',endpoint:'http://127.0.0.1:8080'});
-    await page.evaluate(()=>__codexQuotaUpdateNetwork({NetworkMode:'proxy',ProxyEndpoint:'http://127.0.0.1:8080'},networkRequests[1].id));
-    assert.equal(await endpoint.inputValue(),'http://127.0.0.1:8080');
+    assert.equal(await page.locator('[name=proxy-mode],[name=proxy-endpoint]').count(),0);
     const retryAt=new Date(Date.now()+120000).toISOString();
     await update(page,{errorCode:'DNS_FAILED',retryReason:'network',networkGeneration:0,retryAt});
     await page.evaluate(()=>__codexQuotaNetworkChanged(1));
@@ -526,8 +503,6 @@ test('all usage-card pickers share the theme, fit a short window and dismiss bef
   await inspectPicker(budgetPeriod);
   await budgetPeriod.selectOption('today');
   await inspectPicker(page.locator('[name=budgetUnit]'));
-  await page.locator('[data-settings=tools]').click();
-  await inspectPicker(page.locator('[name=proxy-mode]'));
   await page.locator('[data-settings=display]').click();
   await inspectPicker(page.locator('.cq-local-reference-plan'));
   await page.locator('#cq-settings header button').click();

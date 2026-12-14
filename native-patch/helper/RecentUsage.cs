@@ -505,6 +505,158 @@ internal static partial class CodexNativeQuotaPatch
                 return result;
             }
         }
+
+        public static Dictionary<string, object> CurrentCycle(string root, string accountKey, DateTimeOffset now,
+            double? officialResetAt = null, IEnumerable<object[]> external = null)
+        {
+            if (String.IsNullOrEmpty(accountKey)) return null;
+            var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var nowSec = (now - origin).TotalSeconds;
+            var lookback = now.AddDays(-14);
+            var samples = new List<Sample>();
+            var clockChanged = false;
+            var account = Folder(root, accountKey);
+            lock (Gate)
+            {
+                string[] files;
+                try
+                {
+                    int revision;
+                    long boundary;
+                    var folder = ClockFolder(account, now.UtcTicks, out revision, out boundary);
+                    if (boundary > lookback.UtcTicks) { clockChanged = true; lookback = new DateTimeOffset(boundary, TimeSpan.Zero); }
+                    files = Directory.GetFiles(folder, "????-??-??.jsonl");
+                }
+                catch (DirectoryNotFoundException) { files = new string[0]; }
+                catch (IOException) { files = new string[0]; }
+                catch (UnauthorizedAccessException) { files = new string[0]; }
+                catch (System.Security.SecurityException) { files = new string[0]; }
+                Array.Sort(files, StringComparer.Ordinal);
+                var firstDay = lookback.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var lastDay = now.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    var day = Path.GetFileNameWithoutExtension(files[i]);
+                    if (String.CompareOrdinal(day, firstDay) < 0 || String.CompareOrdinal(day, lastDay) > 0) continue;
+                    string error;
+                    var saved = ReadFile(files[i], out error);
+                    if (error != null) continue;
+                    foreach (var s in saved) if (s.At >= lookback && s.At <= now) samples.Add(s);
+                }
+            }
+            if (external != null && !clockChanged)
+            {
+                var extList = new List<Sample>();
+                foreach (var row in external)
+                {
+                    if (row == null || row.Length < 3) continue;
+                    var at = origin.AddSeconds(Convert.ToInt64(row[0]));
+                    if (at < lookback || at > now) continue;
+                    extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
+                }
+                extList.Sort((a, b) => a.At.CompareTo(b.At));
+                var localResets = new List<Tuple<Sample, Sample>>();
+                Sample lp = null;
+                foreach (var s in samples)
+                {
+                    if (s.Reset <= (s.At - origin).TotalSeconds) continue;
+                    if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin))) localResets.Add(Tuple.Create(lp, s));
+                    lp = s;
+                }
+                var resetConflict = false;
+                foreach (var lr in localResets)
+                {
+                    foreach (var es in extList)
+                    {
+                        if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
+                        if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
+                        if (SameDeadline(lr.Item2, es, origin) && (es.At - lr.Item2.At).TotalSeconds < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
+                    }
+                    if (resetConflict) break;
+                }
+                if (!resetConflict)
+                {
+                    var timeline = new SortedDictionary<DateTimeOffset, Sample>();
+                    foreach (var s in samples) timeline[s.At] = s;
+                    foreach (var es in extList)
+                        if (!timeline.ContainsKey(es.At)) timeline[es.At] = es;
+                    samples = new List<Sample>(timeline.Values);
+                }
+            }
+            var activeReset = officialResetAt.HasValue && !Double.IsNaN(officialResetAt.Value) && !Double.IsInfinity(officialResetAt.Value) && officialResetAt.Value > nowSec
+                ? officialResetAt.Value : 0d;
+            if (activeReset <= 0)
+            {
+                for (int i = samples.Count - 1; i >= 0; i--)
+                {
+                    if (samples[i].Reset > nowSec) { activeReset = samples[i].Reset; break; }
+                }
+            }
+            if (activeReset <= 0) return null;
+            var naturalStart = origin.AddSeconds(activeReset - 7d * 86400d);
+            Sample prev = null;
+            Sample currentCycleFirst = null;
+            DateTimeOffset? transitionStart = null;
+            string transitionKind = null;
+            foreach (var s in samples)
+            {
+                var sec = (s.At - origin).TotalSeconds;
+                if (s.Reset <= sec) continue;
+                var inActiveCycle = Math.Abs(s.Reset - activeReset) <= 1 || s.Reset == activeReset;
+                if (prev != null)
+                {
+                    var sameDeadline = SameDeadline(prev, s, origin);
+                    var midCycle = IsMidCycleReset(prev, s, origin);
+                    if (!sameDeadline || midCycle)
+                    {
+                        if (inActiveCycle)
+                        {
+                            currentCycleFirst = s;
+                            if (midCycle)
+                            {
+                                transitionKind = "in_cycle";
+                                transitionStart = s.At;
+                            }
+                            else if (prev.Reset > sec || s.Reset <= prev.Reset)
+                            {
+                                transitionKind = "early";
+                                transitionStart = naturalStart > prev.At && naturalStart <= s.At ? naturalStart : s.At;
+                            }
+                            else
+                            {
+                                transitionKind = "weekly";
+                                transitionStart = naturalStart >= prev.At && naturalStart <= s.At ? naturalStart : (naturalStart < now ? naturalStart : s.At);
+                            }
+                        }
+                    }
+                }
+                if (inActiveCycle && currentCycleFirst == null) currentCycleFirst = s;
+                prev = s;
+            }
+            DateTimeOffset startAt;
+            string kind;
+            if (transitionStart.HasValue && transitionStart.Value < now)
+            {
+                startAt = transitionStart.Value;
+                kind = transitionKind;
+            }
+            else if (naturalStart < now && naturalStart.Year >= 2022)
+            {
+                startAt = naturalStart;
+                kind = "weekly";
+            }
+            else if (currentCycleFirst != null && currentCycleFirst.At < now)
+            {
+                startAt = currentCycleFirst.At;
+                kind = "weekly";
+            }
+            else return null;
+            return new Dictionary<string, object> {
+                { "startAt", startAt.ToString("o", CultureInfo.InvariantCulture) },
+                { "resetAt", activeReset },
+                { "kind", kind }
+            };
+        }
     }
     #endregion
 }

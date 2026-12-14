@@ -545,3 +545,26 @@ test('first-read skeleton provides content at a comparable height before the res
   assert.equal(await page.locator('.cq-local-skeleton').count(),0);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'1,100,000 token');
  }finally{await close(page);}}
 });
+
+test('cycle period sends reset context and renders reset-anchored cycle days cleanly',async()=>{
+ const resetAt=Math.floor(Date.parse('2026-11-10T05:00:00Z')/1000);
+ const page=await pageFor({...officialPayload(),windows:[{label:'Weekly',usedPercent:18,resetAt}]},{width:390,height:800},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-05T14:00:00+08:00')});
+  await showLocalUsage(page);
+  const first=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(first.range),first.id);
+  const cycleBtn=page.locator('[data-period=week]');
+  assert.equal(await cycleBtn.innerText(),'本周期');
+  await cycleBtn.click();
+  const req=await localUsageRequest(page);
+  assert.equal(req.range.period,'cycle');
+  assert.equal(req.range.cycleResetAt,resetAt);
+  const cycleStart='2026-11-03T05:00:00.000Z';
+  const cycleRange={...req.range,start:'2026-11-03',intervalStart:cycleStart};
+  const payload=localUsagePayload(cycleRange,{cycle:{startAt:cycleStart,resetAt,kind:'in_cycle'}});
+  await updateLocalUsage(page,payload,req.id);
+  assert.match(await page.locator('.cq-range-dates').innerText(),/^本周期 · 11\.03–11\.05$/);
+  assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/周期内重置/);
+  assert.equal(await page.locator('.cq-local-day').count(),3);
+ }finally{await close(page);}
+});

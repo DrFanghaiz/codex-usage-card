@@ -299,6 +299,18 @@ internal static partial class CodexNativeQuotaPatch
                 throw new ArgumentException("Invalid usage date");
             return result;
         }
+        public static string LocalDateString(DateTimeOffset instant, string timeZone = null)
+        {
+            TimeZoneInfo.ClearCachedData();
+            var zone = TimeZoneInfo.Local;
+            if (timeZone != null)
+            {
+                string windowsId;
+                if (!WindowsTimeZones.TryGetValue(timeZone, out windowsId)) throw new ArgumentException("Unknown statistics time zone");
+                zone = TimeZoneInfo.FindSystemTimeZoneById(windowsId);
+            }
+            return TimeZoneInfo.ConvertTime(instant, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        }
         public static Dictionary<string, object> Read(string root, string start, string end)
         {
             return Read(root, start, end, DateTimeOffset.UtcNow);

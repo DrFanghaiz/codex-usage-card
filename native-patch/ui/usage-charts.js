@@ -123,7 +123,7 @@ export function createUsageCharts(ui) {
     }
   };
   const renderLocalDaily = (data, group, addText, previousBars = []) => {
-    const weekly=group.closest('#cq-local-usage').cqPeriod==="week";
+    const weekly=group.closest('#cq-local-usage').cqPeriod==="week" && !data.cycle?.startAt;
     if(data.start===data.end && !weekly)return;
     const chart = addText("section", "cq-local-daily", "", group);
     chart.setAttribute("aria-label", words("每日 token 用量", "Daily token usage"));
