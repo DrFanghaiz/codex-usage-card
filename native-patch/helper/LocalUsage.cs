@@ -70,6 +70,10 @@ internal static partial class CodexNativeQuotaPatch
                 return parsed.Key + "/" + (parsed.WriteKnown ? parsed.Written.ToString(CultureInfo.InvariantCulture) : "-") +
                     "/" + reasoning.ToString(CultureInfo.InvariantCulture) + "/" + reported.ToString(CultureInfo.InvariantCulture) + "/";
             }
+            public bool SameTokens(Counts other)
+            {
+                return Input == other.Input && Cached == other.Cached && Output == other.Output;
+            }
             public string Key { get { return Input + "/" + Cached + "/" + Output; } }
         }
         private sealed class Entry
@@ -83,7 +87,7 @@ internal static partial class CodexNativeQuotaPatch
 
             public Entry WithDetailsFrom(Entry other)
             {
-                if (Usage.Key != other.Usage.Key) return this;
+                if (!Usage.SameTokens(other.Usage)) return this;
                 var model = Model == "unknown" ? other.Model : Model;
                 var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
                 var tier = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.ServiceTier : ServiceTier;
@@ -123,6 +127,8 @@ internal static partial class CodexNativeQuotaPatch
         private sealed class Log
         {
             public long Offset, Length;
+            // Last encoded sizes are allocation hints only. They are not part of the index schema.
+            public int FrameLength, StringCount;
             public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
@@ -273,7 +279,11 @@ internal static partial class CodexNativeQuotaPatch
             try
             {
                 thread.Priority = ThreadPriority.BelowNormal;
-                if (Directory.Exists(root)) ReadSyncBuckets(root, DateTimeOffset.UtcNow);
+                // Warm only the file index. The first real query determines the account and range.
+                if (Directory.Exists(root)) lock (Gate)
+                {
+                    if (Root == null) RefreshLogs(Path.GetFullPath(root), false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                }
             }
             finally { thread.Priority = priority; }
         }
@@ -355,46 +365,11 @@ internal static partial class CodexNativeQuotaPatch
             {
                 root = Path.GetFullPath(root);
                 if (!localOnly && !Directory.Exists(root)) throw new DirectoryNotFoundException();
-                var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
-                if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
                 LocalZone = zone;
-                var files = new List<FileInfo>();
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
-                var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
-                if (reload)
-                    System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
-                else ListFiles(root, files, readErrors);
-                var changed = 0;
-                var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                files.RemoveAll(file => !present.Add(file.FullName));
-                foreach (var file in files)
-                {
-                    if (Logs.ContainsKey(file.FullName)) continue;
-                    var id = PathId(file.FullName);
-                    Log log;
-                    if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
-                    else { log = new Log { FileId = id }; changed = 1; }
-                    log.FileKey = file.FullName;
-                    Logs.Add(file.FullName, log);
-                }
-                if (indexed != null && indexed.Count != 0) changed = 1;
-                foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
-                { Logs.Remove(removed); changed = 1; }
-                System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
-                    var log = Logs[file.FullName];
-                    try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
-                    catch (IOException) { readErrors.Add(file.FullName); }
-                    catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
-                });
-                foreach (var path in readErrors)
-                {
-                    Log failed;
-                    if (Logs.TryGetValue(path, out failed) && failed.Updating)
-                    { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
-                }
-                if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+                var present = RefreshLogs(root, localOnly, readErrors);
                 if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
-                    Merge(present, syncBuckets ? now.AddMinutes(-5) : now, accountKey);
+                    Merge(present, accountKey);
                 var selected = Selected;
                 var history = History;
                 var inherited = Inherited;
@@ -657,20 +632,61 @@ internal static partial class CodexNativeQuotaPatch
             ScanDirectories = visited.ToArray();
             files.AddRange(archived);
         }
-        private static void Merge(HashSet<string> present, DateTimeOffset now, string accountKey)
+        // Caller holds Gate across the scan and any subsequent use of Logs.
+        private static HashSet<string> RefreshLogs(string root, bool localOnly, System.Collections.Concurrent.ConcurrentBag<string> readErrors)
+        {
+            var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
+            if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
+            var files = new List<FileInfo>();
+            var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
+            if (reload)
+                System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
+            else ListFiles(root, files, readErrors);
+            var changed = 0;
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            files.RemoveAll(file => !present.Add(file.FullName));
+            foreach (var file in files)
+            {
+                if (Logs.ContainsKey(file.FullName)) continue;
+                var id = PathId(file.FullName);
+                Log log;
+                if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
+                else { log = new Log { FileId = id }; changed = 1; }
+                log.FileKey = file.FullName;
+                Logs.Add(file.FullName, log);
+            }
+            if (indexed != null && indexed.Count != 0) changed = 1;
+            foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
+            { Logs.Remove(removed); changed = 1; }
+            System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
+                var log = Logs[file.FullName];
+                try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
+                catch (IOException) { readErrors.Add(file.FullName); }
+                catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
+            });
+            foreach (var path in readErrors)
+            {
+                Log failed;
+                if (Logs.TryGetValue(path, out failed) && failed.Updating)
+                { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
+            }
+            if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+            return present;
+        }
+
+        private static void Merge(HashSet<string> present, string accountKey)
         {
             var queryIssues = new List<Issue>();
-            var selected = new Dictionary<string, Entry>();
-            var entries = new List<Entry>();
+            var logs = new List<Log>(present.Count);
+            int entryCount = 0;
             var snapshots = new Dictionary<string, DateTimeOffset>();
-            var allSnapshots = new List<Snapshot>();
             var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
             var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in present)
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                allSnapshots.AddRange(log.Snapshots);
+                logs.Add(log);
                 if (accountKey != null && log.AccountKey != accountKey)
                 {
                     if (log.AccountKey == null)
@@ -691,7 +707,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
-                entries.AddRange(log.Entries);
+                entryCount += log.Entries.Count;
             }
             foreach (var list in threadTiers.Values)
             {
@@ -700,43 +716,51 @@ internal static partial class CodexNativeQuotaPatch
             var history = new Dictionary<string, string>();
             var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
                 .GroupBy(issue => issue.Session).ToDictionary(group => group.Key, group => new HashSet<string>(group.Select(issue => issue.BaselineKey)));
-            foreach (var snapshot in allSnapshots)
+            var startups = new List<Snapshot>();
+            foreach (var log in logs)
+            foreach (var snapshot in log.Snapshots)
             {
                 if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
+                else if (snapshot.Startup && snapshot.Fingerprint != null) startups.Add(snapshot);
                 HashSet<string> keys;
                 if (snapshot.Session == null || !baselines.TryGetValue(snapshot.Session, out keys) || !keys.Contains(snapshot.Key)) continue;
                 var key = snapshot.Session + "/" + snapshot.Key;
                 DateTimeOffset earliest;
                 if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
             }
-            var starts = allSnapshots.Where(snapshot => snapshot.Startup && snapshot.HistoryKey == null && snapshot.Fingerprint != null)
-                .ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
             var inherited = new HashSet<string>();
-            if (starts.Count != 0) foreach (var prior in allSnapshots)
+            if (startups.Count != 0)
             {
-                if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
-                foreach (var startup in starts[prior.Fingerprint])
-                    if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
-                        inherited.Add(startup.EventKey);
+                var starts = startups.ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
+                foreach (var log in logs)
+                foreach (var prior in log.Snapshots)
+                {
+                    if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
+                    foreach (var startup in starts[prior.Fingerprint])
+                        if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
+                            inherited.Add(startup.EventKey);
+                }
             }
-            foreach (var entry in entries)
+            var selected = new Dictionary<string, Entry>(entryCount);
+            foreach (var log in logs)
             {
-                var key = OriginalEventKey(history, entry.Key);
-                if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
-                var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
-                Entry existing;
-                if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
-                else selected[key] = !existing.HasBaseline && resolved.HasBaseline
-                    ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
+                if (accountKey != null && log.AccountKey != accountKey) continue;
+                foreach (var entry in log.Entries)
+                {
+                    if (accountKey != null && history.ContainsKey(entry.Key)) continue;
+                    var key = accountKey == null ? OriginalEventKey(history, entry.Key) : entry.Key;
+                    if (inherited.Contains(entry.Key) || (key != entry.Key && inherited.Contains(key))) continue;
+                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
+                    Entry existing;
+                    if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
+                    else selected[key] = !existing.HasBaseline && resolved.HasBaseline
+                        ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
+                }
             }
             Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
             Array.Sort(Timeline, (left, right) => left.At.UtcTicks.CompareTo(right.At.UtcTicks));
             BucketRows = null;
-            // A narrow local query may fit even when the shared 90-day totals overflow.
-            // A sync read repeats the checked aggregation and surfaces that error to its caller.
-            try { PrepareBuckets(now); }
-            catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
         }
@@ -923,9 +947,9 @@ internal static partial class CodexNativeQuotaPatch
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                started.UnionWith(log.StartedTurns.Where(wanted.Contains));
-                completed.UnionWith(log.CompletedTurns.Where(wanted.Contains));
-                aborted.UnionWith(log.AbortedTurns.Where(wanted.Contains));
+                foreach (var id in log.StartedTurns) if (wanted.Contains(id)) started.Add(id);
+                foreach (var id in log.CompletedTurns) if (wanted.Contains(id)) completed.Add(id);
+                foreach (var id in log.AbortedTurns) if (wanted.Contains(id)) aborted.Add(id);
                 foreach (var pair in log.TurnActivities)
                 {
                     var activity = pair.Value;

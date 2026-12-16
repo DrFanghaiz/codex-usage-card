@@ -2,11 +2,14 @@ export const releaseDate = value => typeof value === "string" && value.length<=4
 
 export const formatPercent = (value) => String(Number(value.toFixed(2)));
 
-export const numberText = value => new Intl.NumberFormat(navigator.language, {maximumFractionDigits: 0}).format(value);
+const decimalFormats = [0, 1, 2].map(maximumFractionDigits =>
+  new Intl.NumberFormat(navigator.language, {maximumFractionDigits}).format);
+export const numberText = decimalFormats[0];
+export const decimalText = decimalFormats[2];
 export const compactLocalTokens = (value, localUnits = false) => {
   const units = localUnits ? [[1e8,"亿"],[1e4,"万"]] : [[1e9,"B"],[1e6,"M"],[1e3,"K"]];
   const [scale,unit] = units.find(([scale]) => value >= scale) || [1,""];
-  const number = new Intl.NumberFormat(navigator.language,{maximumFractionDigits:scale === 1 ? 0 : value / scale >= 100 ? 1 : 2}).format(value / scale);
+  const number = decimalFormats[scale === 1 ? 0 : value / scale >= 100 ? 1 : 2](value / scale);
   return {number,unit,text:number + unit};
 };
 export const localDayIndex = key => Date.parse(`${key}T00:00:00Z`) / 86400000;

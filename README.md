@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.24。
+以下安装命令对应 v3.2.25。
 
 ## 一键安装
 
@@ -11,7 +11,7 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.24/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.25/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,7 +19,7 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.24'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.25'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
@@ -33,6 +33,12 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ```
 
 v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。Codex 窗口可见时自动检查，正常每小时一次。旧版客户端仍可通过卡片手动升级。要撤回尚未被设备接收的必更指令，从发布页删除 `codex-usage-card.required-update.txt` 附件。
+
+## v3.2.25 周基准更新修复与性能优化
+
+- ModelDial 改为分段读取，适应更大的页面、脚本和资源清单。核对失败时显示原因，重试期间保留本地统计。
+- 减少日志合并、索引保存和助手通信中的内存分配，按需计算同步数据，减少长对话中的重复扫描。
+- 安装命令及校验值见 [v3.2.25 发布记录](docs/releases/v3.2.25.md)。
 
 ## v3.2.22 本周期统计与同步设置精简
 

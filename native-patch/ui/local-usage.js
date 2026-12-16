@@ -1,4 +1,4 @@
-import { releaseDate, compactLocalTokens, numberText, localDayIndex, localDayKey, validLocalModels } from "./config.js";
+import { releaseDate, compactLocalTokens, numberText, decimalText, localDayIndex, localDayKey, validLocalModels } from "./config.js";
 import { moneyText, localPercent } from "./pricing.js";
 import { renderSyncMembers } from "./sync-members.js";
 
@@ -177,7 +177,8 @@ export function createLocalUsage(ui) {
       referencePlan:turnPlan(), ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
       ...(refreshReference ? {refreshReference:true} : {})};
     const result = panel.querySelector(".cq-local-result");
-    animateLocalLayout(panel,()=>{
+    // A reference retry must leave the last local reading and range controls usable.
+    if (!refreshReference) animateLocalLayout(panel,()=>{
       change();
       if (!result.dataset.loaded) showLocalPlaceholder(panel,true);
       const replacingRange = Boolean(result.dataset.loaded) && panel.cqPeriod === "custom" &&
@@ -230,6 +231,20 @@ export function createLocalUsage(ui) {
       Number.isSafeInteger(data.eventCount) && data.eventCount >= 0 && typeof data.partial === "boolean" &&
       validLocalIssues(data.issues) && validLocalDaily(data);
     if (!valid) {
+      const retry = document.querySelector(".cq-reference-retry");
+      if (retry) {
+        retry.disabled = false;
+        retry.textContent = words("重试", "Retry");
+      }
+      if (range?.refreshReference) {
+        localUsageRequestId = null;
+        const note = document.querySelector(".cq-local-reference-status");
+        if (note) {
+          note.textContent = reply?.errorCode === "TIMEOUT" ? words("核对超时", "Check timed out") : words("刷新失败", "Refresh failed");
+          note.setAttribute("data-cq-warning", "");
+        }
+        return;
+      }
       animateLocalLayout(panel,()=>{
       panel.removeAttribute("data-cq-range-pending");
       result.setAttribute("aria-busy", "false");
@@ -288,7 +303,11 @@ export function createLocalUsage(ui) {
       planRow.querySelector("select").value=ui.pricing.localReferencePlan;
       const note=reference.querySelector(".cq-local-reference-status");
       const retry=reference.querySelector(".cq-reference-retry");
-      const referenceFailed=source.status==='stale' || Boolean(source.referenceCheckFailed);
+      const referenceFailed=source.status==="stale" || Boolean(source.referenceCheckFailed || source.referenceErrorCode);
+      const reason=source.referenceErrorCode==="REFERENCE_NETWORK" ? words("网络异常","Network error")
+        : source.referenceErrorCode==="REFERENCE_SOURCE" ? words("未找到数据源","Source not found")
+        : source.referenceErrorCode==="REFERENCE_INVALID" ? words("校验失败","Invalid data")
+        : words("更新失败","Update failed");
       const unsupportedPlan=source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase());
       note.textContent=reply.referencePlanSaveError ? words("套餐保存失败，请重新选择", "Could not save tier. Choose it again.")
         :unsupportedPlan
@@ -304,7 +323,7 @@ export function createLocalUsage(ui) {
       link.toggleAttribute("data-cq-warning",referenceFailed);
       const checked=releaseDate(source.lastSuccessAt) ? localWallStamp(new Date(source.lastSuccessAt)).slice(5,10).replace("-",".") : "";
       const snapshot=source.status==="snapshot" && /^\d{4}-\d\d-\d\d$/.test(source.referenceSnapshotAt || "") ? source.referenceSnapshotAt : "";
-      link.textContent=[referenceFailed ? words("更新失败","Update failed") : "",
+      link.textContent=[referenceFailed ? reason : "",
         checked ? words(`${referenceFailed ? "上次核对" : "已核对"} ${checked}`,`${referenceFailed ? "Last checked" : "Checked"} ${checked}`)
           : snapshot ? words(`参考快照 ${snapshot}`,`Snapshot ${snapshot}`) : ""].filter(Boolean).join(" · ");
       link.title=[releaseDate(source.lastSuccessAt) ? words(`上次成功 ${new Date(source.lastSuccessAt).toLocaleString()}`, `Last success ${new Date(source.lastSuccessAt).toLocaleString()}`) : "",referenceFailed && releaseDate(source.lastAttemptAt) ? words(`上次尝试 ${new Date(source.lastAttemptAt).toLocaleString()}`, `Last attempt ${new Date(source.lastAttemptAt).toLocaleString()}`) : "",releaseDate(source.nextCheckAt) ? words(`下次检查 ${new Date(source.nextCheckAt).toLocaleString()}`, `Next check ${new Date(source.nextCheckAt).toLocaleString()}`) : ""].filter(Boolean).join(" · ");
@@ -563,7 +582,7 @@ export function createLocalUsage(ui) {
         const acceleratedCredits = speedTierSummary(data.models).hasAccelerated;
         const credits=addText("div","cq-local-credits","",detailFoot);
         const creditRow=addText("div","cq-local-credit-row","",credits);
-        const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(creditTotal)}`
+        const creditAmount=creditModels ? creditTotal>0 && creditTotal<.01 ? "<0.01" : `≈ ${decimalText(creditTotal)}`
           : words("未计价","Not priced");
         const creditPartial=creditModels && (row.local.partial || creditModels<data.models.length);
         const creditText=creditAmount+(creditPartial ? words("（部分）"," (partial)") : "");
@@ -713,6 +732,7 @@ export function createLocalUsage(ui) {
     const retryRef=panel.querySelector(".cq-reference-retry");
     retryRef.textContent=words("重试","Retry");
     retryRef.onclick=()=>{
+      if (localUsageTimer) return;
       retryRef.disabled=true;
       retryRef.textContent=words("刷新中…","Refreshing…");
       if(!localOnly && !globalThis.__codexQuotaOfficialPayload?.planName) ui.official.requestOfficialData();

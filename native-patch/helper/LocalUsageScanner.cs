@@ -480,7 +480,8 @@ internal static partial class CodexNativeQuotaPatch
                 var current = Counts.Parse(info.TryGetValue("last_token_usage", out raw) ? raw : null);
                 var previous = log.Previous;
                 if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + total.Key;
+                var totalKey = total.Key;
+                var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + totalKey;
                 var eventKey = log.Thread == null ? eventSuffix : log.Thread + "/" + eventSuffix;
                 // Only declared history from before the child existed belongs to its parent.
                 var historyKey = log.Thread != null && log.Parent != null && log.Thread != log.Parent && log.Subagent &&
@@ -488,13 +489,13 @@ internal static partial class CodexNativeQuotaPatch
                     ? log.Parent + "/" + eventSuffix : null;
                 var fingerprintTotal = Counts.Fingerprint(info.TryGetValue("total_token_usage", out raw) ? raw : null, total);
                 var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
-                var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = total.Key, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
+                var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = totalKey, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
                     Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line };
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
-                if (previous != null && total.Key == previous.Key) return;
+                if (previous != null && total.SameTokens(previous)) return;
                 var hasBaseline = previous != null && total.Input >= previous.Input && total.Cached >= previous.Cached && total.Output >= previous.Output;
                 Counts delta;
                 if (hasBaseline)
@@ -503,7 +504,7 @@ internal static partial class CodexNativeQuotaPatch
                         WriteKnown = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written };
                 else if (current != null) delta = current;
                 else { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                if (!delta.WriteKnown && current != null && current.WriteKnown && current.Key == delta.Key)
+                if (!delta.WriteKnown && current != null && current.WriteKnown && current.SameTokens(delta))
                 { delta.Written = current.Written; delta.WriteKnown = true; }
                 if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
                 if (delta.Total == 0) return;
@@ -515,14 +516,14 @@ internal static partial class CodexNativeQuotaPatch
                     return;
                 }
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP")); return; }
-                if (!hasBaseline && (current == null || total.Key != current.Key))
+                if (!hasBaseline && (current == null || !total.SameTokens(current)))
                     log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
-                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }

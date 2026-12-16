@@ -331,6 +331,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (frame.Opcode == 0x1)
                     {
+                        if (frame.Fin && !started) return Encoding.UTF8.GetString(frame.Payload);
                         started = true;
                         message.Write(frame.Payload, 0, frame.Payload.Length);
                     }
@@ -343,7 +344,7 @@ internal static partial class CodexNativeQuotaPatch
                         continue;
                     }
                     if (frame.Fin)
-                        return Encoding.UTF8.GetString(message.ToArray());
+                        return Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
                 }
             }
         }
@@ -385,12 +386,11 @@ internal static partial class CodexNativeQuotaPatch
                     header.WriteByte((byte)(length >> shift));
             }
             header.Write(mask, 0, mask.Length);
-            var masked = new byte[payload.Length];
+            // Both callers transfer ownership of the newly encoded text or received ping.
             for (var index = 0; index < payload.Length; index++)
-                masked[index] = (byte)(payload[index] ^ mask[index % 4]);
-            var prefix = header.ToArray();
-            stream.Write(prefix, 0, prefix.Length);
-            stream.Write(masked, 0, masked.Length);
+                payload[index] ^= mask[index % 4];
+            stream.Write(header.GetBuffer(), 0, (int)header.Length);
+            stream.Write(payload, 0, payload.Length);
             stream.Flush();
         }
 

@@ -19,10 +19,14 @@ internal static partial class CodexNativeQuotaPatch
         {
             private readonly BinaryReader reader;
             private readonly BinaryWriter writer;
-            private readonly Dictionary<string, int> ids = new Dictionary<string, int>(StringComparer.Ordinal);
-            private readonly List<string> strings = new List<string>();
-            public IndexCodec(BinaryReader input) { reader = input; }
-            public IndexCodec(BinaryWriter output) { writer = output; }
+            private readonly Dictionary<string, int> ids;
+            private readonly List<string> strings;
+            public IndexCodec(BinaryReader input) { reader = input; strings = new List<string>(); }
+            public IndexCodec(BinaryWriter output, int capacity)
+            {
+                writer = output;
+                ids = new Dictionary<string, int>(capacity, StringComparer.Ordinal);
+            }
             private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
             private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
             private void Field(ref byte v) { if (reader == null) writer.Write(v); else v = reader.ReadByte(); }
@@ -146,6 +150,8 @@ internal static partial class CodexNativeQuotaPatch
                     var key = pair.Key; var v = pair.Value;
                     Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At);
                 }
+                log.StringCount = reader != null ? strings.Count : ids.Count;
+                log.FrameLength = checked((int)(reader != null ? reader.BaseStream.Position : writer.BaseStream.Position));
             }
         }
 
@@ -215,7 +221,7 @@ internal static partial class CodexNativeQuotaPatch
                     using (var w = new BinaryWriter(stream))
                     {
                         w.Write(IndexMagic); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
-                        using (var frame = new MemoryStream())
+                        using (var frame = new MemoryStream(logs.Length == 0 ? 0 : logs.Max(log => log.FrameLength)))
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)
                         {
@@ -223,7 +229,9 @@ internal static partial class CodexNativeQuotaPatch
                             {
                                 if (version != ScanVersion || root != Root || mode != LocalOnly) return;
                                 if (log.Anchor == null) continue;
-                                frame.SetLength(0); new IndexCodec(output).FileSummary(log); output.Flush();
+                                frame.SetLength(0);
+                                new IndexCodec(output, log.StringCount).FileSummary(log);
+                                output.Flush();
                             }
                             w.Write((int)frame.Length);
                             w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));

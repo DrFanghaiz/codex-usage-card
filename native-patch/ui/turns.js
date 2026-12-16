@@ -36,15 +36,17 @@ export function createTurns(ui) {
       if (conversationTitle) turnTextObserver.observe(conversationTitle,{childList:true,characterData:true,subtree:true});
       turnTextTargets = candidates;
     }
-    const seen = new Set();
-    return candidates.filter(button => {
+    const seen = new Set(), visible = [];
+    for (const button of candidates) {
       const id = button.closest('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key');
-      if (seen.has(id) || !/^[a-zA-Z0-9-]{1,80}$/.test(id || '') || !/^(?:(?:用时|worked\s+for|worked)\s*\d|上\s*\d[\d,，]*\s*条消息(?:\s|$)|\d[\d,]*\s+previous\s+messages?(?:\s|$))/i.test(button.textContent.trim())) return false;
+      if (seen.has(id) || !/^[a-zA-Z0-9-]{1,80}$/.test(id || '') || !/^(?:(?:用时|worked\s+for|worked)\s*\d|上\s*\d[\d,，]*\s*条消息(?:\s|$)|\d[\d,]*\s+previous\s+messages?(?:\s|$))/i.test(button.textContent.trim())) continue;
       const rect = button.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0 || rect.bottom < -300 || rect.top > innerHeight + 300) return false;
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom < -300 || rect.top > innerHeight + 300) continue;
       seen.add(id);
-      return true;
-    }).slice(0, 50);
+      visible.push(button);
+      if (visible.length === 50) break;
+    }
+    return visible;
   };
   const scheduleTurnScan = (delay = 200) => {
     if (!turnInstalled) return;
@@ -168,7 +170,7 @@ export function createTurns(ui) {
     document.querySelectorAll('.cq-turn-usage').forEach(label => {
       if (!live.has(label.previousElementSibling)) label.remove();
     });
-    buttons.forEach((button,index) => {
+    const ids = buttons.map((button,index) => {
       const id = button.closest('[data-content-search-turn-key]').getAttribute('data-content-search-turn-key');
       const row = turnRows.get(id);
       if (row) {
@@ -176,9 +178,10 @@ export function createTurns(ui) {
         turnRows.set(id, row);
       }
       turnLabel(button, row, styles[index]);
+      return id;
     });
     while (turnRows.size > 100) turnRows.delete(turnRows.keys().next().value);
-    return buttons.map(button => button.closest('[data-content-search-turn-key]').getAttribute('data-content-search-turn-key'));
+    return ids;
   };
   const turnUnavailable = () => ({text:words('估算暂不可用','Estimate unavailable'),title:turnDescription});
   const storeUnavailableTurn = id => {
@@ -247,6 +250,7 @@ export function createTurns(ui) {
   };
   const scanTurns = () => {
     if (!turnInstalled || document.visibilityState === 'hidden') return;
+    clearTimeout(turnScanTimer);
     const plan = turnPlan(), scope = globalThis.__codexQuotaSessionScope;
     if (turnScope !== scope) { resetTurnUsage(); turnScope = scope; }
     mountConversationUsage();
@@ -276,8 +280,7 @@ export function createTurns(ui) {
       for (const id of needed) storeUnavailableTurn(id);
       turnPending = null;
       delete globalThis.__codexQuotaTurnUsageQuery;
-      renderTurns();
-      scheduleTurnScan();
+      scanTurns();
     }, 60000);
   };
   globalThis.__codexQuotaUpdateTurnUsage = (payload, requestId) => {
@@ -339,8 +342,7 @@ export function createTurns(ui) {
         turnRows.set(id, {text,display,retryAt,title:`${title}${speedSuffix}${estimate.proxy ? words(' · 按官方额度比例与 API 等值间接换算',' · Estimated from official allowance ratios and API equivalents') : ''}${estimate.exempt ? words(' · 自动审核不占周额度',' · Automatic review uses no weekly quota') : ''}${partial ? words(' · 部分记录或参考缺失',' · Incomplete records or reference') : ''}`});
       }
     }
-    renderTurns();
-    scheduleTurnScan();
+    scanTurns();
   };
   const installTurnUsage = () => {
     if (turnInstalled) return;

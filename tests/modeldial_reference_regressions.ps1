@@ -150,8 +150,10 @@ public static class ModelDialRegression
         ModelDialReferences.Check(root,now.AddDays(1),()=>{calls++;throw new WebException("offline");});
         snap=ModelDialReferences.Snapshot("pro","200");Assert((string)snap["status"]=="stale"&&snap["models"]!=null&&(string)snap["lastSuccessAt"]==now.ToString("o"),"Failure preserves success");
         ModelDialReferences.Check(root,now.AddDays(1).AddMinutes(59),fetch);Assert(calls==2,"Failed attempts limited across reads");
+        Assert((string)ModelDialReferences.Snapshot("plus",null)["referenceErrorCode"]=="REFERENCE_NETWORK","Network cause survives a cached read");
         Console.WriteLine("PASS failed check retains last success until the persistent retry deadline");
         ModelDialReferences.Check(root,now.AddDays(2),()=>"broken");Assert((string)ModelDialReferences.Snapshot("plus",null)["status"]=="stale","Layout drift preserves baseline");
+        Assert((string)ModelDialReferences.Snapshot("plus",null)["referenceErrorCode"]=="REFERENCE_SOURCE","Missing source is distinct from a network error");
         Console.WriteLine("PASS source layout drift retains confirmed data");
         ModelDialReferences.Check(root,now.AddDays(3),()=>html.Replace("4.38","4.39"),url=>LegacyFixture().Replace("849560154","849560155"));
         Assert((double)((Dictionary<string,object>)ModelDialReferences.Snapshot("pro","100")["models"])["gpt-6-astra"]==439000000,"New modern daily reference applied");
@@ -201,7 +203,7 @@ public static class ModelDialRegression
         var migratedTokens=(Dictionary<string,object>)migrated["models"];var migratedUsd=(Dictionary<string,object>)migrated["apiModels"];
         Assert((double)migratedTokens["gpt-6-astra"]==876923076.9230769d&&(double)migratedTokens["gpt-6.1-sol"]==4707692307.692307d,"Use explicit current weekly values, never monthly or a derived replacement");
         Assert((double)migratedUsd["gpt-6-astra"]==1337.076923076923d&&(double)migratedUsd["gpt-6.1-sol"]==961.8461538461538d,"Current weekly USD retains source precision");
-        ReadLegacy(currentHtml,url=>canonical.PadRight(1082159));
+        ReadLegacy(currentHtml,url=>canonical.PadRight(4 * 1024 * 1024));
         Console.WriteLine("PASS proven 20x migration and identical duplicate literal rows in measured larger assets");
         var metadataOnly="[{\"id\":\"openai-pro-200-gpt-6-astra\",\"group\":\"OpenAI\",\"plan\":\"Pro 200\"},{\"id\":\"openai-pro-200-gpt-6.1-sol\",\"group\":\"OpenAI\",\"plan\":\"Pro 200\"}]";
         int metadataCandidates=0;ReadLegacy(currentHtml,url=>++metadataCandidates==1?metadataOnly:canonical);
@@ -214,7 +216,7 @@ public static class ModelDialRegression
             canonical.Replace("\"archive\":false","\"archive\":true"),canonical.Replace("\"conflict\":false","\"conflict\":true"),
             canonical.Replace("\"allowance_multiplier\":2","\"allowance_multiplier\":1"),canonical.Replace("gpt-6-astra-20261005","gpt-6.1-sol-20261005"),
             canonical.Replace("876923076.9230769","438461538.4615384"),canonical.Replace("weekly_tokens","month_only"),
-            canonical+canonical.Replace("876923076.9230769","876923077"),canonical.PadRight(1572865)})
+            canonical+canonical.Replace("876923076.9230769","876923077"),canonical.PadRight(4 * 1024 * 1024 + 1)})
         {bool rejected=false;try{ReadLegacy(currentHtml,url=>bad);}catch(InvalidDataException){rejected=true;}Assert(rejected,"Reject unproven, conflicting, reduced or oversized canonical data");}
         bool htmlBound=false;try{ModelDialReferences.ReadWeeklyAsset(new string(' ',1048577),url=>{throw new Exception("Oversized HTML must not request assets");});}catch(InvalidDataException){htmlBound=true;}
         Assert(htmlBound,"HTML and scripts remain independently bounded");
@@ -306,6 +308,49 @@ public static class ModelDialRegression
         var raw=Json.Serialize(weeklyRows)+LegacyFixture();
         var rebuiltHtml="<script src=\"/_next/static/chunks/data-renamed.js\"></script><script src=\"/_next/static/chunks/metadata.js\"></script>"+
             html.Replace("period=week","period=month").Replace("\"SubscriptionPage\"","\"MovedSubscriptionPage\"");
+        const int block = 64 * 1024;
+        var largePage = ModelDialReferences.ReadEvidence(new StringReader(new string(' ', 32 * block - 4) + rebuiltHtml), true);
+        var largeScript = ModelDialReferences.ReadEvidence(new StringReader(new string(' ', 256 * block - 6) + raw), false);
+        var streamed = ModelDialReferences.CollectWeekly(largePage, url => largeScript, now);
+        Assert(largePage.Length < block && largeScript.Length < block, "Unrelated page and bundle content is discarded");
+        Assert(Json.Serialize(streamed) == Json.Serialize(ModelDialReferences.CollectWeekly(rebuiltHtml, url => raw, now)),
+            "Split script tags and row IDs preserve complete current and legacy data");
+        var compactPage = ModelDialReferences.ReadEvidence(new StringReader(html), true);
+        Assert(Json.Serialize(ModelDialReferences.Parse(compactPage)) == Json.Serialize(ModelDialReferences.Parse(html)),
+            "HTML-only weekly references survive extraction");
+        var compactCanonical = ModelDialReferences.ReadEvidence(new StringReader(canonical), false);
+        ReadLegacy(compactPage, url => compactCanonical);
+        var lateConflict = ModelDialReferences.ReadEvidence(new StringReader(raw + new string(' ', 80 * block) +
+            raw.Replace("1200123456", "1200123457")), false);
+        bool conflictRejected = false;
+        try { ModelDialReferences.CollectWeekly(largePage, url => lateConflict, now); }
+        catch (InvalidDataException) { conflictRejected = true; }
+        Assert(conflictRejected, "Conflicting rows beyond the old download limit must not be ignored");
+        bool truncated = false;
+        try { ModelDialReferences.ReadEvidence(new StringReader(raw + "{\"id\":\"openai-plus-gpt-6-astra\","), false); }
+        catch (InvalidDataException) { truncated = true; }
+        Assert(truncated, "A truncated final row invalidates the script");
+        Console.WriteLine("PASS streaming large pages and bundles, split records, migration, late conflicts and truncation");
+        var longManifest = new StringBuilder("[");
+        for (int i = 0; i < 32000; i++) longManifest.Append("\\\"/_next/static/chunks/part").Append(i).Append(".js\\\",");
+        longManifest.Append("\\\"/_next/static/chunks/part31998.js\\\",\\\"https://evil.test/foreign.js\\\"],\\\"SubscriptionPage\\\"");
+        longManifest.Append("[\"/_next/static/chunks/wrong.js\"],\"OtherPage\"<script src=\"/_next/static/chunks/fallback.js\"></script>");
+        var compactManifest = ModelDialReferences.ReadEvidence(new StringReader(longManifest.ToString()), true);
+        var visited = new List<string>();
+        ModelDialReferences.ReadWeeklyAsset(compactManifest, url => { visited.Add(url); return visited.Count == 16 ? raw : "metadata"; });
+        Assert(compactManifest.Length < block && visited.Distinct().Count() == 16 &&
+            visited[0] == "https://modeldial.com/_next/static/chunks/part31998.js" &&
+            visited[1] == "https://modeldial.com/_next/static/chunks/part31999.js" &&
+            visited[15] == "https://modeldial.com/_next/static/chunks/part31984.js",
+            "Long escaped manifests preserve reverse distinct same-origin priority across blocks");
+        var oversizedNote = new string('x', block * 2);
+        var unrelatedScript = "{\"id\":\"openai-plus-gpt-5-other\",\"description\":\"" + oversizedNote + "\"}";
+        var unrelatedLink = "<a href=\"?calc_row=openai-pro-100-gpt-6-astra-extra&period=week\">" + oversizedNote + "</a>";
+        var filtered = ModelDialReferences.ReadEvidence(new StringReader(unrelatedScript + raw), false);
+        var filteredPage = ModelDialReferences.ReadEvidence(new StringReader(unrelatedLink + rebuiltHtml), true);
+        Assert(Json.Serialize(ModelDialReferences.CollectWeekly(filteredPage, url => filtered, now)) == Json.Serialize(streamed),
+            "Oversized unrelated models cannot invalidate verified records");
+        Console.WriteLine("PASS long subscription manifests and oversized unrelated models");
         int rotationScans=0;
         var rebuilt=ModelDialReferences.CollectWeekly(rebuiltHtml,url=>++rotationScans==1?"metadata only":raw,now);
         Assert(rotationScans==2,"Continue past metadata to a renamed script tag when the manifest changes");
@@ -370,6 +415,14 @@ public static class ModelDialRegression
         var upgraded=ModelDialReferences.Check(upgradeRoot,now.AddMinutes(2),()=>{upgradeCalls++;return rebuiltHtml;},url=>datedAsset);
         Assert(upgradeCalls==1 && upgraded["errorCode"]==null && (int)upgraded["failureCount"]==0 && (string)upgraded["parserVersion"]==ProductVersion,
             "Upgraded Helper retries legacy failureCount backoff immediately");
+        var errorsRoot=Path.Combine(root,"failure-reasons");Directory.CreateDirectory(errorsRoot);
+        ModelDialReferences.Check(errorsRoot,now,()=>rebuiltHtml,url=>{throw new WebException("offline");});
+        Assert((string)ModelDialReferences.Snapshot("plus",null)["referenceErrorCode"]=="REFERENCE_NETWORK","Asset download failed");
+        ModelDialReferences.Check(errorsRoot,now.AddDays(1),()=>rebuiltHtml,url=>raw.Replace("weekly_tokens","invalid_tokens"));
+        Assert((string)ModelDialReferences.Snapshot("plus",null)["referenceErrorCode"]=="REFERENCE_INVALID","Invalid data does not look like a network fault");
+        ModelDialReferences.Check(errorsRoot,now.AddDays(2),()=>rebuiltHtml,url=>raw);
+        Assert(ModelDialReferences.Snapshot("plus",null)["referenceErrorCode"]==null,"Verified data clears the error");
+        Console.WriteLine("PASS network, source, validation and recovery diagnostics");
         var forceRoot=Path.Combine(root,"force-retry");Directory.CreateDirectory(forceRoot);
         int forceCalls=0;
         ModelDialReferences.Check(forceRoot,now,()=>{forceCalls++;throw new WebException("offline");});

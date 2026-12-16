@@ -1,6 +1,9 @@
-export const localPercent = value => value>0 && value<.01 ? "<0.01" : new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(value);
+import { decimalText } from "./config.js";
 
-export const moneyText = value => value > 0 && value < .01 ? "<$0.01" : new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format(value);
+const formatUsd = new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format;
+export const localPercent = value => value>0 && value<.01 ? "<0.01" : decimalText(value);
+
+export const moneyText = value => value > 0 && value < .01 ? "<$0.01" : formatUsd(value);
 
 export function createPricing() {
   // Only the helper's matched public references can produce a weekly estimate.

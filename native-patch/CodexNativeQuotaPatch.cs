@@ -345,6 +345,7 @@ internal static class CodexNativeQuotaPatch
                     }
                     if (frame.Opcode == 0x1)
                     {
+                        if (frame.Fin && !started) return Encoding.UTF8.GetString(frame.Payload);
                         started = true;
                         message.Write(frame.Payload, 0, frame.Payload.Length);
                     }
@@ -357,7 +358,7 @@ internal static class CodexNativeQuotaPatch
                         continue;
                     }
                     if (frame.Fin)
-                        return Encoding.UTF8.GetString(message.ToArray());
+                        return Encoding.UTF8.GetString(message.GetBuffer(), 0, (int)message.Length);
                 }
             }
         }
@@ -399,12 +400,11 @@ internal static class CodexNativeQuotaPatch
                     header.WriteByte((byte)(length >> shift));
             }
             header.Write(mask, 0, mask.Length);
-            var masked = new byte[payload.Length];
+            // Both callers transfer ownership of the newly encoded text or received ping.
             for (var index = 0; index < payload.Length; index++)
-                masked[index] = (byte)(payload[index] ^ mask[index % 4]);
-            var prefix = header.ToArray();
-            stream.Write(prefix, 0, prefix.Length);
-            stream.Write(masked, 0, masked.Length);
+                payload[index] ^= mask[index % 4];
+            stream.Write(header.GetBuffer(), 0, (int)header.Length);
+            stream.Write(payload, 0, payload.Length);
             stream.Flush();
         }
 
@@ -499,7 +499,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.24";
+    internal const string ProductVersion = "3.2.25";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -1005,6 +1005,10 @@ internal static class CodexNativeQuotaPatch
                 return parsed.Key + "/" + (parsed.WriteKnown ? parsed.Written.ToString(CultureInfo.InvariantCulture) : "-") +
                     "/" + reasoning.ToString(CultureInfo.InvariantCulture) + "/" + reported.ToString(CultureInfo.InvariantCulture) + "/";
             }
+            public bool SameTokens(Counts other)
+            {
+                return Input == other.Input && Cached == other.Cached && Output == other.Output;
+            }
             public string Key { get { return Input + "/" + Cached + "/" + Output; } }
         }
         private sealed class Entry
@@ -1018,7 +1022,7 @@ internal static class CodexNativeQuotaPatch
 
             public Entry WithDetailsFrom(Entry other)
             {
-                if (Usage.Key != other.Usage.Key) return this;
+                if (!Usage.SameTokens(other.Usage)) return this;
                 var model = Model == "unknown" ? other.Model : Model;
                 var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
                 var tier = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.ServiceTier : ServiceTier;
@@ -1058,6 +1062,8 @@ internal static class CodexNativeQuotaPatch
         private sealed class Log
         {
             public long Offset, Length;
+            // Last encoded sizes are allocation hints only. They are not part of the index schema.
+            public int FrameLength, StringCount;
             public bool AnchorHashed, Updating;
             public byte[] Anchor;
             public DateTime Written, Created;
@@ -1208,7 +1214,11 @@ internal static class CodexNativeQuotaPatch
             try
             {
                 thread.Priority = ThreadPriority.BelowNormal;
-                if (Directory.Exists(root)) ReadSyncBuckets(root, DateTimeOffset.UtcNow);
+                // Warm only the file index. The first real query determines the account and range.
+                if (Directory.Exists(root)) lock (Gate)
+                {
+                    if (Root == null) RefreshLogs(Path.GetFullPath(root), false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                }
             }
             finally { thread.Priority = priority; }
         }
@@ -1290,46 +1300,11 @@ internal static class CodexNativeQuotaPatch
             {
                 root = Path.GetFullPath(root);
                 if (!localOnly && !Directory.Exists(root)) throw new DirectoryNotFoundException();
-                var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
-                if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
                 LocalZone = zone;
-                var files = new List<FileInfo>();
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
-                var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
-                if (reload)
-                    System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
-                else ListFiles(root, files, readErrors);
-                var changed = 0;
-                var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                files.RemoveAll(file => !present.Add(file.FullName));
-                foreach (var file in files)
-                {
-                    if (Logs.ContainsKey(file.FullName)) continue;
-                    var id = PathId(file.FullName);
-                    Log log;
-                    if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
-                    else { log = new Log { FileId = id }; changed = 1; }
-                    log.FileKey = file.FullName;
-                    Logs.Add(file.FullName, log);
-                }
-                if (indexed != null && indexed.Count != 0) changed = 1;
-                foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
-                { Logs.Remove(removed); changed = 1; }
-                System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
-                    var log = Logs[file.FullName];
-                    try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
-                    catch (IOException) { readErrors.Add(file.FullName); }
-                    catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
-                });
-                foreach (var path in readErrors)
-                {
-                    Log failed;
-                    if (Logs.TryGetValue(path, out failed) && failed.Updating)
-                    { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
-                }
-                if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+                var present = RefreshLogs(root, localOnly, readErrors);
                 if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
-                    Merge(present, syncBuckets ? now.AddMinutes(-5) : now, accountKey);
+                    Merge(present, accountKey);
                 var selected = Selected;
                 var history = History;
                 var inherited = Inherited;
@@ -1592,20 +1567,61 @@ internal static class CodexNativeQuotaPatch
             ScanDirectories = visited.ToArray();
             files.AddRange(archived);
         }
-        private static void Merge(HashSet<string> present, DateTimeOffset now, string accountKey)
+        // Caller holds Gate across the scan and any subsequent use of Logs.
+        private static HashSet<string> RefreshLogs(string root, bool localOnly, System.Collections.Concurrent.ConcurrentBag<string> readErrors)
+        {
+            var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
+            if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
+            var files = new List<FileInfo>();
+            var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
+            if (reload)
+                System.Threading.Tasks.Parallel.Invoke(() => LoadIndex(indexed), () => ListFiles(root, files, readErrors));
+            else ListFiles(root, files, readErrors);
+            var changed = 0;
+            var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            files.RemoveAll(file => !present.Add(file.FullName));
+            foreach (var file in files)
+            {
+                if (Logs.ContainsKey(file.FullName)) continue;
+                var id = PathId(file.FullName);
+                Log log;
+                if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
+                else { log = new Log { FileId = id }; changed = 1; }
+                log.FileKey = file.FullName;
+                Logs.Add(file.FullName, log);
+            }
+            if (indexed != null && indexed.Count != 0) changed = 1;
+            foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
+            { Logs.Remove(removed); changed = 1; }
+            System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
+                var log = Logs[file.FullName];
+                try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
+                catch (IOException) { readErrors.Add(file.FullName); }
+                catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
+            });
+            foreach (var path in readErrors)
+            {
+                Log failed;
+                if (Logs.TryGetValue(path, out failed) && failed.Updating)
+                { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
+            }
+            if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+            return present;
+        }
+
+        private static void Merge(HashSet<string> present, string accountKey)
         {
             var queryIssues = new List<Issue>();
-            var selected = new Dictionary<string, Entry>();
-            var entries = new List<Entry>();
+            var logs = new List<Log>(present.Count);
+            int entryCount = 0;
             var snapshots = new Dictionary<string, DateTimeOffset>();
-            var allSnapshots = new List<Snapshot>();
             var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
             var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in present)
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                allSnapshots.AddRange(log.Snapshots);
+                logs.Add(log);
                 if (accountKey != null && log.AccountKey != accountKey)
                 {
                     if (log.AccountKey == null)
@@ -1626,7 +1642,7 @@ internal static class CodexNativeQuotaPatch
                 }
                 queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
-                entries.AddRange(log.Entries);
+                entryCount += log.Entries.Count;
             }
             foreach (var list in threadTiers.Values)
             {
@@ -1635,43 +1651,51 @@ internal static class CodexNativeQuotaPatch
             var history = new Dictionary<string, string>();
             var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
                 .GroupBy(issue => issue.Session).ToDictionary(group => group.Key, group => new HashSet<string>(group.Select(issue => issue.BaselineKey)));
-            foreach (var snapshot in allSnapshots)
+            var startups = new List<Snapshot>();
+            foreach (var log in logs)
+            foreach (var snapshot in log.Snapshots)
             {
                 if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
+                else if (snapshot.Startup && snapshot.Fingerprint != null) startups.Add(snapshot);
                 HashSet<string> keys;
                 if (snapshot.Session == null || !baselines.TryGetValue(snapshot.Session, out keys) || !keys.Contains(snapshot.Key)) continue;
                 var key = snapshot.Session + "/" + snapshot.Key;
                 DateTimeOffset earliest;
                 if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
             }
-            var starts = allSnapshots.Where(snapshot => snapshot.Startup && snapshot.HistoryKey == null && snapshot.Fingerprint != null)
-                .ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
             var inherited = new HashSet<string>();
-            if (starts.Count != 0) foreach (var prior in allSnapshots)
+            if (startups.Count != 0)
             {
-                if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
-                foreach (var startup in starts[prior.Fingerprint])
-                    if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
-                        inherited.Add(startup.EventKey);
+                var starts = startups.ToLookup(snapshot => snapshot.Fingerprint, StringComparer.Ordinal);
+                foreach (var log in logs)
+                foreach (var prior in log.Snapshots)
+                {
+                    if (!prior.ConfirmedConsumption || prior.Startup || prior.Fingerprint == null) continue;
+                    foreach (var startup in starts[prior.Fingerprint])
+                        if (prior.At < startup.At && (prior.Thread == startup.Parent || prior.Parent == startup.Parent))
+                            inherited.Add(startup.EventKey);
+                }
             }
-            foreach (var entry in entries)
+            var selected = new Dictionary<string, Entry>(entryCount);
+            foreach (var log in logs)
             {
-                var key = OriginalEventKey(history, entry.Key);
-                if (inherited.Contains(entry.Key) || inherited.Contains(key) || (accountKey != null && history.ContainsKey(entry.Key))) continue;
-                var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
-                Entry existing;
-                if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
-                else selected[key] = !existing.HasBaseline && resolved.HasBaseline
-                    ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
+                if (accountKey != null && log.AccountKey != accountKey) continue;
+                foreach (var entry in log.Entries)
+                {
+                    if (accountKey != null && history.ContainsKey(entry.Key)) continue;
+                    var key = accountKey == null ? OriginalEventKey(history, entry.Key) : entry.Key;
+                    if (inherited.Contains(entry.Key) || (key != entry.Key && inherited.Contains(key))) continue;
+                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
+                    Entry existing;
+                    if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
+                    else selected[key] = !existing.HasBaseline && resolved.HasBaseline
+                        ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
+                }
             }
             Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
             Array.Sort(Timeline, (left, right) => left.At.UtcTicks.CompareTo(right.At.UtcTicks));
             BucketRows = null;
-            // A narrow local query may fit even when the shared 90-day totals overflow.
-            // A sync read repeats the checked aggregation and surfaces that error to its caller.
-            try { PrepareBuckets(now); }
-            catch (OverflowException) { BucketRows = null; }
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
         }
@@ -1858,9 +1882,9 @@ internal static class CodexNativeQuotaPatch
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                started.UnionWith(log.StartedTurns.Where(wanted.Contains));
-                completed.UnionWith(log.CompletedTurns.Where(wanted.Contains));
-                aborted.UnionWith(log.AbortedTurns.Where(wanted.Contains));
+                foreach (var id in log.StartedTurns) if (wanted.Contains(id)) started.Add(id);
+                foreach (var id in log.CompletedTurns) if (wanted.Contains(id)) completed.Add(id);
+                foreach (var id in log.AbortedTurns) if (wanted.Contains(id)) aborted.Add(id);
                 foreach (var pair in log.TurnActivities)
                 {
                     var activity = pair.Value;
@@ -1965,10 +1989,14 @@ internal static class CodexNativeQuotaPatch
         {
             private readonly BinaryReader reader;
             private readonly BinaryWriter writer;
-            private readonly Dictionary<string, int> ids = new Dictionary<string, int>(StringComparer.Ordinal);
-            private readonly List<string> strings = new List<string>();
-            public IndexCodec(BinaryReader input) { reader = input; }
-            public IndexCodec(BinaryWriter output) { writer = output; }
+            private readonly Dictionary<string, int> ids;
+            private readonly List<string> strings;
+            public IndexCodec(BinaryReader input) { reader = input; strings = new List<string>(); }
+            public IndexCodec(BinaryWriter output, int capacity)
+            {
+                writer = output;
+                ids = new Dictionary<string, int>(capacity, StringComparer.Ordinal);
+            }
             private void Field(ref long v) { if (reader == null) writer.Write(v); else v = reader.ReadInt64(); }
             private void Field(ref int v) { if (reader == null) writer.Write(v); else v = reader.ReadInt32(); }
             private void Field(ref byte v) { if (reader == null) writer.Write(v); else v = reader.ReadByte(); }
@@ -2092,6 +2120,8 @@ internal static class CodexNativeQuotaPatch
                     var key = pair.Key; var v = pair.Value;
                     Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At);
                 }
+                log.StringCount = reader != null ? strings.Count : ids.Count;
+                log.FrameLength = checked((int)(reader != null ? reader.BaseStream.Position : writer.BaseStream.Position));
             }
         }
 
@@ -2161,7 +2191,7 @@ internal static class CodexNativeQuotaPatch
                     using (var w = new BinaryWriter(stream))
                     {
                         w.Write(IndexMagic); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
-                        using (var frame = new MemoryStream())
+                        using (var frame = new MemoryStream(logs.Length == 0 ? 0 : logs.Max(log => log.FrameLength)))
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)
                         {
@@ -2169,7 +2199,9 @@ internal static class CodexNativeQuotaPatch
                             {
                                 if (version != ScanVersion || root != Root || mode != LocalOnly) return;
                                 if (log.Anchor == null) continue;
-                                frame.SetLength(0); new IndexCodec(output).FileSummary(log); output.Flush();
+                                frame.SetLength(0);
+                                new IndexCodec(output, log.StringCount).FileSummary(log);
+                                output.Flush();
                             }
                             w.Write((int)frame.Length);
                             w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));
@@ -2660,7 +2692,8 @@ internal static class CodexNativeQuotaPatch
                 var current = Counts.Parse(info.TryGetValue("last_token_usage", out raw) ? raw : null);
                 var previous = log.Previous;
                 if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + total.Key;
+                var totalKey = total.Key;
+                var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + totalKey;
                 var eventKey = log.Thread == null ? eventSuffix : log.Thread + "/" + eventSuffix;
                 // Only declared history from before the child existed belongs to its parent.
                 var historyKey = log.Thread != null && log.Parent != null && log.Thread != log.Parent && log.Subagent &&
@@ -2668,13 +2701,13 @@ internal static class CodexNativeQuotaPatch
                     ? log.Parent + "/" + eventSuffix : null;
                 var fingerprintTotal = Counts.Fingerprint(info.TryGetValue("total_token_usage", out raw) ? raw : null, total);
                 var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
-                var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = total.Key, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
+                var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = totalKey, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
                     Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line };
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
-                if (previous != null && total.Key == previous.Key) return;
+                if (previous != null && total.SameTokens(previous)) return;
                 var hasBaseline = previous != null && total.Input >= previous.Input && total.Cached >= previous.Cached && total.Output >= previous.Output;
                 Counts delta;
                 if (hasBaseline)
@@ -2683,7 +2716,7 @@ internal static class CodexNativeQuotaPatch
                         WriteKnown = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written };
                 else if (current != null) delta = current;
                 else { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                if (!delta.WriteKnown && current != null && current.WriteKnown && current.Key == delta.Key)
+                if (!delta.WriteKnown && current != null && current.WriteKnown && current.SameTokens(delta))
                 { delta.Written = current.Written; delta.WriteKnown = true; }
                 if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
                 if (delta.Total == 0) return;
@@ -2695,14 +2728,14 @@ internal static class CodexNativeQuotaPatch
                     return;
                 }
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP")); return; }
-                if (!hasBaseline && (current == null || total.Key != current.Key))
+                if (!hasBaseline && (current == null || !total.SameTokens(current)))
                     log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
-                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.Key == current.Key), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
@@ -2976,11 +3009,18 @@ internal static class CodexNativeQuotaPatch
     private static class ModelDialReferences
     {
         private const string SourceUrl = "https://modeldial.com/subscriptions?period=week&view=insights";
-        private const string SnapshotUrl = "https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/main/data/modeldial-weekly-v1.json";
+        private const string NetworkFailure = "REFERENCE_NETWORK";
+        private const string SourceFailure = "REFERENCE_SOURCE";
+        private const string InvalidReference = "REFERENCE_INVALID";
         private const int MaximumResponse = 524288;
-        private const int MaximumPageResponse = 1048576;
-        private const int MaximumScriptResponse = 1572864;
+        // Bound retained references independently of the total page and bundle sizes.
+        private const int MaximumPageEvidence = 1048576;
+        private const int MaximumScriptEvidence = 4 * 1024 * 1024;
+        private const string Migration = "replace(/^openai-pro-20x-(gpt-(?:6(?:\\.1-sol|-astra|-sol)|5\\.6-sol))$/,\"openai-pro-200-$1\")";
+        private const string MigrationPlan = @"""OpenAI:Pro 20x""\s*===\s*\w+\s*\?\s*""OpenAI:Pro 200""";
         private const int MaximumAssets = 16;
+        private const string ChunkPath = @"/_next/static/chunks/[A-Za-z0-9_-]+\.js";
+        private const string ModelSuffix = @"gpt-[0-9]+(?:\.[0-9]+)?-(?:astra|sol)(?:-[0-9]{8})?";
         private static readonly int[] CheckIntervalsHours = { 24, 1, 3, 6 };
         private static readonly string[] CatalogTiers = { "plus", "100", "200", "500" };
         private static readonly string[] LegacyAnchors = { "gpt-6-astra", "gpt-6.1-sol" };
@@ -3009,7 +3049,7 @@ internal static class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Parse(string html, bool api = false)
         {
-            if (html == null || html.Length > MaximumPageResponse || !Regex.IsMatch(html, @"Token\s*(?:单位\s*)?[：:]\s*亿"))
+            if (html == null || html.Length > MaximumPageEvidence || !Regex.IsMatch(html, @"Token\s*(?:单位\s*)?[：:]\s*亿"))
                 throw new InvalidDataException("ModelDial token unit missing");
             var plans = new Dictionary<string, object>();
             foreach (var tier in CatalogTiers) plans[tier] = new Dictionary<string, object>();
@@ -3106,10 +3146,10 @@ internal static class CodexNativeQuotaPatch
         public static Dictionary<string, object> ParseLegacy(string script)
         {
             // Read literal row objects only; downloaded JavaScript is never executed.
-            if (script == null || script.Length > MaximumScriptResponse) throw new InvalidDataException("ModelDial script too large");
+            if (script == null || script.Length > MaximumScriptEvidence) throw new InvalidDataException("ModelDial script too large");
             var models = new Dictionary<string, object>(); var apiModels = new Dictionary<string, object>();
-            var migrated = script.Contains("replace(/^openai-pro-20x-(gpt-(?:6(?:\\.1-sol|-astra|-sol)|5\\.6-sol))$/,\"openai-pro-200-$1\")") &&
-                Regex.IsMatch(script, @"""OpenAI:Pro 20x""\s*===\s*\w+\s*\?\s*""OpenAI:Pro 200""");
+            var migrated = script.Contains(Migration) &&
+                Regex.IsMatch(script, MigrationPlan);
             foreach (var model in LegacyAnchors.Concat(Gpt62Models))
             {
                 var matches = Regex.Matches(script, "\\{\\s*\"id\"\\s*:\\s*\"openai-pro-20x-" + Regex.Escape(model) + "\"");
@@ -3153,13 +3193,14 @@ internal static class CodexNativeQuotaPatch
 
         public static Tuple<string, string> ReadWeeklyAsset(string html, Func<string, string> fetchAsset)
         {
-            if (html == null || html.Length > MaximumPageResponse) throw new InvalidDataException("ModelDial HTML too large");
+            if (html == null || html.Length > MaximumPageEvidence) throw new InvalidDataException("ModelDial HTML too large");
             if (fetchAsset == null) throw new InvalidDataException("ModelDial asset fetch unavailable");
-            const string pathPattern = @"""(?<path>/_next/static/chunks/[A-Za-z0-9_-]+\.js)""";
-            var references = Regex.Matches(html.Replace("\\\"", "\""), @"\[(?<assets>[^\[\]]{1,4096})\],""SubscriptionPage""");
+            const string pathPattern = @"""(?<path>" + ChunkPath + @")""";
+            var references = Regex.Matches(html.Replace("\\\"", "\""), @"\[(?<assets>[^\[\]]+)\],""SubscriptionPage""");
             var manifest = references.Cast<Match>().SelectMany(reference => Regex.Matches(reference.Groups["assets"].Value, pathPattern).Cast<Match>());
             var scripts = Regex.Matches(html, @"<script\b[^>]*\bsrc\s*=\s*" + pathPattern, RegexOptions.IgnoreCase).Cast<Match>();
             var paths = manifest.Reverse().Concat(scripts.Reverse()).Select(match => match.Groups["path"].Value).Distinct(StringComparer.Ordinal).Take(MaximumAssets);
+            Exception assetFailure = null;
             var timer = Stopwatch.StartNew();
             foreach (var path in paths)
             {
@@ -3167,22 +3208,37 @@ internal static class CodexNativeQuotaPatch
                 var url = "https://modeldial.com" + path;
                 string script;
                 try { script = fetchAsset(url); }
-                catch (Exception error) when (error is WebException || error is InvalidDataException) { continue; }
-                if (script == null || script.Length > MaximumScriptResponse) continue;
+                catch (Exception error) when (error is WebException || error is IOException || error is InvalidDataException)
+                {
+                    assetFailure = error;
+                    continue;
+                }
+                if (script == null || script.Length > MaximumScriptEvidence) continue;
                 if (script.Contains("\"weekly_tokens\"") && script.Contains("\"weekly_api_equivalent_usd\"") &&
                     (script.Contains("openai-pro-20x-") || script.Contains("openai-pro-200-")))
                     return Tuple.Create(url, script);
             }
-            throw new InvalidDataException("ModelDial weekly data asset unavailable");
+            throw new InvalidDataException("ModelDial weekly data asset unavailable", assetFailure);
         }
 
         public static Dictionary<string, object> CollectWeekly(string html, Func<string, string> fetchAsset, DateTimeOffset now)
         {
+            string failure;
+            return CollectWeeklyCore(html, fetchAsset, now, out failure);
+        }
+
+        private static Dictionary<string, object> CollectWeeklyCore(string html, Func<string, string> fetchAsset, DateTimeOffset now, out string failure)
+        {
+            failure = InvalidReference;
             var collected = new Dictionary<string, object> { { "schemaVersion", 1 }, { "period", "week" }, { "source", "modeldial" } };
             var checkedAt = now.ToString("o", CultureInfo.InvariantCulture);
             Tuple<string, string> asset = null;
             try { asset = ReadWeeklyAsset(html, fetchAsset); }
-            catch (InvalidDataException) { }
+            catch (InvalidDataException error)
+            {
+                if (error.InnerException is WebException || error.InnerException is IOException) failure = NetworkFailure;
+                else if (error.InnerException == null && (html == null || !html.Contains("calc_row=openai-"))) failure = SourceFailure;
+            }
             if (asset != null)
             {
                 try
@@ -3321,8 +3377,12 @@ internal static class CodexNativeQuotaPatch
                     validated["sourceUrl"] = legacy["sourceUrl"]; validated["checkedAt"] = legacy["checkedAt"]; state["legacy"] = validated;
                 }
             }
-            if (StringValue(saved, "legacyErrorCode") == "REFERENCE_CHECK_FAILED") state["legacyErrorCode"] = "REFERENCE_CHECK_FAILED";
-            if (StringValue(saved, "errorCode") == "REFERENCE_CHECK_FAILED") state["errorCode"] = "REFERENCE_CHECK_FAILED";
+            foreach (var key in new[] { "errorCode", "legacyErrorCode" })
+            {
+                var code = StringValue(saved, key);
+                if (code == "REFERENCE_CHECK_FAILED" || code == NetworkFailure || code == SourceFailure || code == InvalidReference)
+                    state[key] = code;
+            }
             var parserVersion = StringValue(saved, "parserVersion");
             if (!String.IsNullOrEmpty(parserVersion) && parserVersion.Length <= 32) state["parserVersion"] = parserVersion;
             object failures;
@@ -3411,13 +3471,20 @@ internal static class CodexNativeQuotaPatch
                         }
                         if (state["errorCode"] != null || state["legacyErrorCode"] != null)
                         {
+                            var failure = InvalidReference;
                             try
                             {
-                                var snapshot = CollectWeekly(fetch(), fetchAsset, now);
+                                var snapshot = CollectWeeklyCore(fetch(), fetchAsset, now, out failure);
                                 ApplyWeekly(state, ReadPublishedSnapshot(Json.Serialize(snapshot), now), now);
                             }
                             catch (Exception error) when (error is WebException || error is IOException || error is InvalidDataException || error is ArgumentException || error is FormatException || error is InvalidOperationException ||
-                                error is CryptographicException || error is System.Security.SecurityException || error is NetworkConfigurationException) { }
+                                error is CryptographicException || error is System.Security.SecurityException || error is NetworkConfigurationException)
+                            {
+                                if (error is WebException || error is IOException || error is NetworkConfigurationException || error is CryptographicException)
+                                    failure = NetworkFailure;
+                            }
+                            if (state["errorCode"] != null) state["errorCode"] = failure;
+                            if (state["legacyErrorCode"] != null) state["legacyErrorCode"] = failure;
                         }
                         if (state["errorCode"] == null) state["failureCount"] = 0;
                         Save(path, state);
@@ -3441,7 +3508,7 @@ internal static class CodexNativeQuotaPatch
 
         public static void RefreshNow(string root)
         {
-            Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl), force: true);
+            Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: true);
         }
 
         public static void Wake()
@@ -3468,13 +3535,14 @@ internal static class CodexNativeQuotaPatch
                     { "apiModels", legacy != null ? legacy["apiModels"] : new Dictionary<string, object> { { "gpt-6-astra", 1313.419998084d }, { "gpt-6.1-sol", 942.1581147136362d } } },
                     { "referenceKind", "legacy20x" }, { "referenceSnapshotAt", legacy != null ? ((string)legacy["checkedAt"]).Substring(0, 10) : "2026-10-30" },
                     { "referenceSourceUrl", legacy != null ? legacy["sourceUrl"] : "https://modeldial.com/_next/static/chunks/0yf-t1ygnk8ho.js" },
-                    { "status", "snapshot" }, { "referenceCheckFailed", state["legacyErrorCode"] != null }, { "lastSuccessAt", legacy != null ? legacy["checkedAt"] : null },
+                    { "status", "snapshot" }, { "referenceCheckFailed", state["legacyErrorCode"] != null }, { "referenceErrorCode", state["legacyErrorCode"] }, { "lastSuccessAt", legacy != null ? legacy["checkedAt"] : null },
                     { "lastAttemptAt", state["lastAttemptAt"] }, { "nextCheckAt", state.ContainsKey("nextCheckAt") ? state["nextCheckAt"] : null }, { "sourceUrl", SourceUrl } };
             }
             var apiPlans = state["apiPlans"] as Dictionary<string, object>;
             return new Dictionary<string, object> { { "planName", planName }, { "selectedPlan", tier == null ? null : tier == "plus" ? "plus" : "pro" + tier }, { "models", tier != null && plans != null ? plans[tier] : null },
                 { "apiModels", tier != null && apiPlans != null ? apiPlans[tier] : null }, { "referenceKind", "current" }, { "referenceSnapshotAt", state["lastSuccessAt"] != null ? ((string)state["lastSuccessAt"]).Substring(0, 10) : null }, { "referenceSourceUrl", state["catalogSourceUrl"] ?? SourceUrl },
                 { "status", tier == null ? String.Equals(planName, "pro", StringComparison.OrdinalIgnoreCase) ? "needs_plan" : "unavailable" : plans == null ? "unavailable" : state["errorCode"] != null ? "stale" : "ok" },
+                { "referenceErrorCode", tier == null ? null : state["errorCode"] },
                 { "lastSuccessAt", state["lastSuccessAt"] }, { "lastAttemptAt", state["lastAttemptAt"] },
                 { "nextCheckAt", state.ContainsKey("nextCheckAt") ? state["nextCheckAt"] : null }, { "sourceUrl", SourceUrl } };
         }
@@ -3487,6 +3555,82 @@ internal static class CodexNativeQuotaPatch
         private static string FetchPublic(string url)
         {
             return FetchReference(url, SettingsProxy(ReadNetworkSettings(), null));
+        }
+
+        // Discovery visits the last distinct paths first. Only those can be requested.
+        private static void RememberAsset(List<string> paths, string path)
+        {
+            paths.Remove(path);
+            paths.Add(path);
+            if (paths.Count > MaximumAssets) paths.RemoveAt(0);
+        }
+
+        // One block of lookahead covers split markers and rows. Read through EOF
+        // so conflicting records at the end still reach the existing validators.
+        public static string ReadEvidence(TextReader reader, bool page)
+        {
+            const int block = 64 * 1024;
+            var buffer = new char[2 * block];
+            var kept = new StringBuilder();
+            var limit = page ? MaximumPageEvidence : MaximumScriptEvidence;
+            var manifest = new List<string>();
+            var scripts = new List<string>();
+            var pending = new List<string>();
+            bool inList = false;
+            var marker = page
+                ? new Regex(@"Token\s*(?:单位\s*)?[：:]\s*亿|(?i:<script\b[^>]*\bsrc\s*=\s*""(?<src>" + ChunkPath + @")""[^>]*>|" +
+                    @"<a\b[^>]*\bhref\s*=\s*""[^""]*calc_row=openai-(?:plus|pro-(?:5x|100|200|500))-" + ModelSuffix + @"(?=[&""\s])[^""]*""[^>]*>)|" +
+                    @"\[|\](?<subscription>,\\?""SubscriptionPage\\?"")?|\\?""(?<chunk>" + ChunkPath + @")\\?""")
+                : new Regex(@"\{\s*""id""\s*:\s*""openai-(?:plus|pro-(?:20x|100|200|500))-" + ModelSuffix + @"""|" + Regex.Escape(Migration) + "|" + MigrationPlan);
+            int count = reader.ReadBlock(buffer, 0, buffer.Length);
+            int skip = 0;
+            while (count > 0)
+            {
+                var window = new string(buffer, 0, count);
+                int end = count == buffer.Length ? block : count;
+                int position = skip;
+                while (position < end)
+                {
+                    var match = marker.Match(window, position);
+                    if (!match.Success || match.Index >= end) break;
+                    var fragment = match.Value;
+                    // The list may span arbitrarily many blocks. Commit its paths only
+                    // when the closing bracket identifies the subscription module.
+                    if (page && (fragment[0] == '[' || fragment[0] == ']' || match.Groups["chunk"].Success || match.Groups["src"].Success))
+                    {
+                        if (fragment[0] == '[') { pending.Clear(); inList = true; }
+                        else if (fragment[0] == ']')
+                        {
+                            if (inList && match.Groups["subscription"].Success)
+                                foreach (var path in pending) RememberAsset(manifest, path);
+                            inList = false;
+                        }
+                        else if (match.Groups["src"].Success) RememberAsset(scripts, match.Groups["src"].Value);
+                        else if (inList) RememberAsset(pending, match.Groups["chunk"].Value);
+                        position = match.Index + match.Length;
+                        continue;
+                    }
+                    if (!page && window[match.Index] == '{')
+                        fragment = RowLiteral(window, match.Index);
+                    else if (page && fragment.StartsWith("<a", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int close = window.IndexOf("</a>", match.Index + match.Length, StringComparison.OrdinalIgnoreCase);
+                        if (close < 0) throw new InvalidDataException("Incomplete ModelDial link");
+                        fragment = window.Substring(match.Index, close + 4 - match.Index);
+                    }
+                    if (fragment.Length > block || kept.Length + fragment.Length + 1 > limit)
+                        throw new InvalidDataException("Too much ModelDial reference data");
+                    kept.Append(fragment).Append('\n');
+                    position = match.Index + fragment.Length;
+                }
+                if (end == count) break;
+                skip = Math.Max(0, position - block);
+                Array.Copy(buffer, block, buffer, 0, block);
+                count = block + reader.ReadBlock(buffer, block, block);
+            }
+            if (manifest.Count > 0) kept.Append("[\"").Append(String.Join("\",\"", manifest)).Append("\"],\"SubscriptionPage\"\n");
+            foreach (var path in scripts) kept.Append("<script src=\"").Append(path).Append("\"></script>\n");
+            return kept.ToString();
         }
 
         public static string FetchReference(string url, IWebProxy proxy)
@@ -3504,7 +3648,7 @@ internal static class CodexNativeQuotaPatch
                     request.Proxy = proxy;
                     request.Timeout = 10000; request.ReadWriteTimeout = 10000;
                     request.UserAgent = "Mozilla/5.0 (compatible; CodexUsageCard/" + ProductVersion + ")";
-                    request.Accept = url == SnapshotUrl ? "application/json" : "text/html";
+                    request.Accept = IsSourceAsset(url) ? "*/*" : "text/html";
                     request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
                     using (deadline.Token.Register(request.Abort))
                     using (var response = (HttpWebResponse)request.GetResponse())
@@ -3520,13 +3664,13 @@ internal static class CodexNativeQuotaPatch
                             continue;
                         }
                         if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("ModelDial request failed");
-                        var maximum = url == SnapshotUrl ? MaximumResponse : url == SourceUrl ? MaximumPageResponse : MaximumScriptResponse;
                         using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
                         {
+                            if (url == SourceUrl || IsSourceAsset(url)) return ReadEvidence(reader, url == SourceUrl);
                             var buffer = new char[4096]; var text = new StringBuilder(); int count;
                             while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
                             {
-                                if (text.Length + count > maximum) throw new InvalidDataException("ModelDial response too large");
+                                if (text.Length + count > MaximumResponse) throw new InvalidDataException("ModelDial response too large");
                                 text.Append(buffer, 0, count);
                             }
                             return text.ToString();
@@ -3544,7 +3688,7 @@ internal static class CodexNativeQuotaPatch
             {
                 try
                 {
-                    var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, () => FetchPublic(SnapshotUrl), force: forceNext);
+                    var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: forceNext);
                     forceNext = false;
                     var next = DateTimeOffset.Parse((string)state["nextCheckAt"], CultureInfo.InvariantCulture);
                     var delay = next - DateTimeOffset.UtcNow;

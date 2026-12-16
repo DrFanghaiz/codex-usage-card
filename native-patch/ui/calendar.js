@@ -1,4 +1,4 @@
-import { localDayIndex, localDayKey } from "./config.js";
+import { decimalText, localDayIndex, localDayKey } from "./config.js";
 
 export function createCalendar(ui) {
   const {words, localWallStamp, localDate, localWallTime, localDayStart} = ui.config;
@@ -27,13 +27,15 @@ export function createCalendar(ui) {
     const grid=calendar.querySelector('[role="grid"]');
     const draw=(focus=false)=>{
       const [min,max]=bounds(), today=localDate(new Date());
+      const weekday = new Intl.DateTimeFormat(navigator.language,{weekday:"narrow",timeZone:"UTC"});
+      const fullDate = new Intl.DateTimeFormat(navigator.language,{dateStyle:"full",timeZone:"UTC"});
       calendar.querySelector("strong").textContent=new Intl.DateTimeFormat(navigator.language,{year:"numeric",month:"long",timeZone:"UTC"}).format(new Date(month*86400000));
       for(const button of calendar.querySelectorAll("[data-month]"))button.disabled=Number(button.dataset.month)<0 ? month<=monthStart(min) : month>=monthStart(max);
       grid.replaceChildren();
       const weekdays=document.createElement("div");weekdays.setAttribute("role","row");grid.append(weekdays);
       for(let i=0;i<7;i++){
         const label=document.createElement("span");label.setAttribute("role","columnheader");
-        label.textContent=new Intl.DateTimeFormat(navigator.language,{weekday:"narrow",timeZone:"UTC"}).format(new Date(Date.UTC(2026,9,26+i)));weekdays.append(label);
+        label.textContent=weekday.format(new Date(Date.UTC(2026,9,26+i)));weekdays.append(label);
       }
       const start=month-(new Date(month*86400000).getUTCDay()+6)%7;
       for(let row=0;row<6;row++){
@@ -41,7 +43,7 @@ export function createCalendar(ui) {
         for(let column=0;column<7;column++){
           const index=start+row*7+column,date=localDayKey(index),button=document.createElement("button");
           button.type="button";button.setAttribute("role","gridcell");button.dataset.date=date;button.textContent=String(Number(date.slice(8)));
-          button.setAttribute("aria-label",new Intl.DateTimeFormat(navigator.language,{dateStyle:"full",timeZone:"UTC"}).format(new Date(index*86400000)));
+          button.setAttribute("aria-label",fullDate.format(new Date(index*86400000)));
           button.setAttribute("aria-selected",String(date===active.value));button.tabIndex=index===focusDay?0:-1;
           button.disabled=index<min || index>max;button.toggleAttribute("data-other-month",monthStart(index)!==month);
           if(date===today)button.setAttribute("aria-current","date");
@@ -177,7 +179,7 @@ export function createCalendar(ui) {
     const sync=(dates=read())=>{
       const seconds=dates ? (dates[1]-dates[0])/1000 : 0;
       form.querySelector("output").textContent=dates
-        ? new Intl.NumberFormat(navigator.language,{maximumFractionDigits:2}).format(seconds>=3600 ? seconds/3600 : seconds/60) +
+        ? decimalText(seconds>=3600 ? seconds/3600 : seconds/60) +
           (seconds>=3600 ? words(" 小时"," h") : words(" 分钟"," min"))
         : "";
       const selected = !dates ? "" : Date.now()-dates[1].getTime()<2000 ? String(seconds/60) :

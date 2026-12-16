@@ -133,8 +133,10 @@ public static class LocalUsageRegressions
         Check(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin"))).Contains("synthetic-account-a"),
             "The ownership index stores only a fingerprint of the account ID");
         typeof(LocalUsage).GetField("Root", flags).SetValue(null, null);
-        Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
-            "Scoped attribution survives reload from the index");
+        LocalUsage.Prewarm(root);
+        Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:b)) == 50 &&
+            Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
+            "First scoped query after index prewarm uses only the requested account");
     }
 
     private static string TestIndexDirectory;

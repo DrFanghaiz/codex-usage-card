@@ -153,7 +153,7 @@ try {
     try { $isServerOs = ((Get-CimInstance Win32_OperatingSystem).ProductType -ne 1) } catch {}
     foreach ($scriptName in $windowsRegressions) {
       $scriptPath = Join-Path $projectRoot ("tests\" + $scriptName)
-      if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { continue }
+      if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "Missing Windows regression suite: $scriptName" }
       if ($CiWindowsOnly -and $isServerOs -and $scriptName -eq 'official_shortcut_regressions.ps1') {
         Write-Host ("    [SKIP] ps51:{0} - Windows Desktop AppsFolder shell namespace required" -f $scriptName) -ForegroundColor Yellow
         $results.Add([PSCustomObject]@{

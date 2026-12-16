@@ -313,9 +313,49 @@ test('stale reference checks retain the confirmed tier and never fall back to an
   const link=page.locator('.cq-modeldial-link'), stamp=page.locator('.cq-modeldial-status');
   assert.match(await stamp.innerText(),/^更新失败 · 上次核对 /);
   assert.match(await stamp.getAttribute('title'),/上次成功.*上次尝试.*下次检查/);
+  for(const [referenceErrorCode, label] of [['REFERENCE_NETWORK','网络异常'],['REFERENCE_SOURCE','未找到数据源'],['REFERENCE_INVALID','校验失败']]){
+    await updateLocalUsage(page,localUsagePayload(range,{reference:{...reference,referenceErrorCode}}),id);
+    assert.ok((await stamp.innerText()).startsWith(label+' · 上次核对'));
+  }
   assert.equal(await link.getAttribute('href'),'https://modeldial.com/subscriptions?period=week&view=insights');
   await updateLocalUsage(page,localUsagePayload(range,{reference:{...reference,status:'ok'}}),id);assert.match(await stamp.innerText(),/已核对/);
   for(const ref of [{...reference,models:{'gpt-6-astra':0}},undefined]){await updateLocalUsage(page,localUsagePayload(range,{reference:ref}),id);assert.equal(await page.locator('.cq-local-estimate-methods').evaluate(el=>el.hidden),true);assert.doesNotMatch(await page.locator('.cq-local-primary-estimate').textContent(),/0%/);}
+ }finally{await close(page);}
+});
+
+test('reference retries leave local results available and timeouts release retry',async()=>{
+ const page=await pageFor();try{
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const reference={planName:'pro',selectedPlan:'pro100',status:'stale',referenceErrorCode:'REFERENCE_NETWORK',models:{'gpt-6-astra':438000000}};
+  await updateLocalUsage(page,localUsagePayload(range,{reference}),id);
+  await openReferences(page);
+  const result=page.locator('.cq-local-result'), retry=page.locator('.cq-reference-retry');
+  const before=await result.textContent();
+  await retry.click();
+  const pending=await localUsageRequest(page);
+  assert.equal(pending.range.refreshReference,true);
+  assert.equal(await result.getAttribute('aria-busy'),'false');
+  assert.equal(await result.textContent(),before);
+  await updateLocalUsage(page,{errorCode:'TIMEOUT'},pending.id);
+  assert.equal(await retry.isEnabled(),true);
+  assert.equal(await page.locator('.cq-local-reference-status').textContent(),'核对超时');
+  await updateLocalUsage(page,localUsagePayload(pending.range,{reference:{...reference,status:'ok',referenceErrorCode:null}}),pending.id);
+  assert.equal(await result.textContent(),before);
+  assert.equal(await retry.isVisible(),true);
+  await retry.click();
+  const older=await localUsageRequest(page);
+  await page.locator('[data-settings=display]').click();
+  await page.locator('.cq-local-reference-plan').selectOption('pro500');
+  const current=await localUsageRequest(page);
+  assert.equal(current.range.referencePlan,'pro500');
+  assert.equal(current.range.refreshReference,undefined);
+  await updateLocalUsage(page,localUsagePayload(current.range,{reference:{...reference,selectedPlan:'pro500',status:'ok',referenceErrorCode:null}}),current.id);
+  await updateLocalUsage(page,localUsagePayload(older.range,{reference}),older.id);
+  assert.equal(await page.locator('.cq-local-reference-plan').inputValue(),'pro500');
+  await page.locator('[data-settings=tools]').click();
+  assert.equal(await retry.isVisible(),false);
+  assert.doesNotMatch(await page.locator('.cq-modeldial-status').innerText(),/网络异常/);
  }finally{await close(page);}
 });
 
