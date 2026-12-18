@@ -145,7 +145,11 @@ public static class LocalUsageRegressions
         Check((double)bill["balanceDrop"]==-265.5 && (string)bill["state"]=="included" && sum("included")==33 &&
             sum("credits")==33 && sum("unknown")==44,"Only consecutive capped falls count, paid reset returns to included, top-up is a net gain");
         bill=(Dictionary<string,object>)query(7,8)["billing"];
-        Check(sum("credits")==0 && (double)bill["balanceDrop"]==1,"One fall cannot confirm a paid interval");
+        Check(sum("credits")==11 && (double)bill["balanceDrop"]==1 && (string)bill["state"]=="credits",
+            "A narrow query sees the previously confirmed interval while its balance reflects selected endpoints only");
+        bill=(Dictionary<string,object>)query(5,6)["billing"];
+        Check(sum("credits")==11 && (double)bill["balanceDrop"]==7 && (string)bill["state"]=="credits",
+            "The first decline retains its full-range classification after the next decline confirms it");
         File.AppendAllText(file,point(11,100,0,null)+point(12,100,0,"not-a-number"));
         bill=(Dictionary<string,object>)query(10,12)["billing"];
         Check((string)bill["state"]=="capped" && bill["balanceDrop"]==null && sum("unknown")==22,"Cap without a balance change stays unassigned");
@@ -172,6 +176,33 @@ public static class LocalUsageRegressions
         bill=(Dictionary<string,object>)query(31,48)["billing"];
         Check(sum("credits")==0 && (double)bill["balanceDrop"]==2,
             "A full rebound undoes a transient hold and isolated declines across a flat interval cannot join");
+        bill=(Dictionary<string,object>)query(31,33)["billing"];
+        Check(sum("credits")==0 && (double)bill["balanceDrop"]==20 && (string)bill["state"]=="capped",
+            "A later full rebound cancels the same hold in a view ending before the rebound");
+        var shared=new LocalUsage.Billing();
+        shared.ObservePaid(time(5).ToUnixTimeSeconds(),time(15).ToUnixTimeSeconds());
+        for(int m=0;m<=20;m+=5) shared.ObservePeer(time(m),70,reset);
+        shared.Resolve(time(0),time(20));
+        Check(shared.Phase(time(5).UtcTicks,time(15).UtcTicks)==1 &&
+            shared.Phase(time(1).UtcTicks,time(4).UtcTicks)==2 && shared.Phase(time(16).UtcTicks,time(19).UtcTicks)==2,
+            "Weekly headroom alone neither proves 5h availability nor invalidates confirmed remote credit ranges");
+        var mixed=new LocalUsage.Billing();
+        mixed.ObservePaid(time(5).ToUnixTimeSeconds(),time(15).ToUnixTimeSeconds());
+        mixed.ObservePeer(time(10),70,reset);
+        mixed.Observe(time(10),70,reset,-reset);
+        mixed.Resolve(time(0),time(20));
+        Check(mixed.Phase(time(10).UtcTicks,time(10).UtcTicks)==0 && mixed.ConfirmedRanges().Length==0,
+            "Direct 5h availability still prevents a conflicting paid range at the same timestamp");
+        var context=new LocalUsage.Billing {ContextStart=time(1),ContextEnd=time(35)};
+        int samples=0;
+        context.OnReadings=readings=>samples=readings.Count;
+        var shortView=(Dictionary<string,object>)LocalUsage.Read(root,"2026-09-02","2026-09-02",time(48),
+            Stamp(2,9),Stamp(2,10),accountKey:key,billing:context)["interval"];
+        Check(samples==18 && context.Phase(time(6).UtcTicks,time(8).UtcTicks)==1 &&
+            context.Phase(time(32).UtcTicks,time(33).UtcTicks)==1 && (double)context.Summary["balanceDrop"]==0 &&
+            (long)context.Summary["stateAt"]==time(10).ToUnixTimeSeconds() && (string)context.Summary["state"]=="included" &&
+            (double)((Dictionary<string,object>)shortView["logQuota"])["latestUsedPercent"]==2,
+            "Calibration sees the entire supplied context but selected log and balance summaries cannot leak future observations");
         var peer=new LocalUsage.Billing();
         peer.ObservePaid(time(1).ToUnixTimeSeconds(),time(8).ToUnixTimeSeconds());
         peer.ObservePaid(time(7).ToUnixTimeSeconds(),time(10).ToUnixTimeSeconds());
@@ -192,6 +223,12 @@ public static class LocalUsageRegressions
         expiry.Resolve(time(1),time(10));
         Check(expiry.Phase(time(3).UtcTicks,time(7).UtcTicks)==2 && (string)expiry.Summary["state"]=="unknown",
             "Peer ranges never bridge an expired cap even when no post-reset sample is available");
+        var weeklyExpiry=new LocalUsage.Billing();
+        weeklyExpiry.ObservePeer(time(1),70,time(5).ToUnixTimeSeconds());
+        weeklyExpiry.ObservePaid(time(2).ToUnixTimeSeconds(),time(8).ToUnixTimeSeconds());
+        weeklyExpiry.Resolve(time(1),time(10));
+        Check(weeklyExpiry.Phase(time(3).UtcTicks,time(7).UtcTicks)==2,
+            "The weekly deadline remains a reset boundary even when the peer supplied no 5h evidence");
         var clock=new LocalUsage.Billing {ClockChanged=true};
         clock.Observe(DateTimeOffset.Parse(Stamp(2,1)),98,reset,0);
         clock.ObservePaid(time(1).ToUnixTimeSeconds(),time(5).ToUnixTimeSeconds());

@@ -511,7 +511,19 @@ function Restore-CodexOfficialShortcuts {
   Limit-CodexBackups -InstallRoot $global:installerTest_destination
   $backupRoot = Join-Path $global:installerTest_destination 'backups'
   Assert (([IO.Directory]::GetDirectories($backupRoot)).Count -eq 6 -and [IO.Directory]::Exists((Join-Path $backupRoot (0).ToString('x32')))) 'Rotation must protect incomplete backups and retain the five newest completed backups'
+  $purged = @('account-calibration','sync-cache','local-usage-index.v1.bin','local-usage-index.local.v1.bin','sync-config.json')
+  foreach ($name in $purged) {
+    $path = Join-Path $runtime $name
+    if ($name -in @('account-calibration','sync-cache')) {
+      [IO.Directory]::CreateDirectory($path) | Out-Null
+      $path = Join-Path $path 'fixture.json'
+    }
+    [IO.File]::WriteAllText($path,'fixture')
+  }
+  [IO.File]::WriteAllText((Join-Path $runtime 'user-notes.txt'),'keep')
   & $uninstall -InstallRoot $global:installerTest_destination -ShortcutPath (Join-Path $testRoot 'absent-cleaner.lnk') -RemoveSkill -Purge | Out-Null
+  foreach ($name in $purged) { Assert (-not (Test-Path -LiteralPath (Join-Path $runtime $name))) "Purge retained $name" }
+  Assert ([IO.File]::Exists((Join-Path $runtime 'user-notes.txt'))) 'Purge removed unrelated notes'
   Assert (-not [IO.Directory]::Exists($account) -and -not [IO.File]::Exists((Join-Path $runtime 'startup.log'))) 'Purge retained owned usage data'
   Assert (-not [IO.File]::Exists($updateStatus)) 'Purge retained self-update status'
   Assert (-not [IO.File]::Exists((Join-Path $skill 'SKILL.md')) -and [IO.File]::Exists((Join-Path $skill 'notes.txt'))) 'Removing the Skill must preserve unrelated files'

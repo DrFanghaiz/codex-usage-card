@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.3.2";
+    internal const string ProductVersion = "3.3.3";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -248,6 +248,7 @@ internal static partial class CodexNativeQuotaPatch
                         var payload = SharedPayload(login.Scope, login.Generation, true);
                         var code = StringValue(payload, "errorCode");
                         if (code != "") LogStartup("background-quota-" + code, 0);
+                        else if (CurrentLogin == login) CalibrateActiveAccount(folder,root,login.AccountKey,StringValue(payload,"planName"));
                     }
                     var untilIdle = last.AddMinutes(10) - now;
                     var interval = TimeSpan.FromMinutes(5);
@@ -270,6 +271,15 @@ internal static partial class CodexNativeQuotaPatch
         }
     }
     #endregion
+
+    private static void CalibrateActiveAccount(string folder, string logs, string key, string plan)
+    {
+        var tier = ReferencePlans.Tier(ReferencePlans.Read(folder,key));
+        var source = ModelDialReferences.Snapshot(plan.ToLowerInvariant(),tier);
+        if (source["selectedPlan"] == null) return;
+        var now = DateTimeOffset.UtcNow;
+        UsageSync.IntervalReference(folder,logs,key,source,new UsageSync.PeerView(folder,key),now,now,now);
+    }
 
     // A pending native window hook survives login changes. Only one desktop loop runs at a time.
     private static Task WaitingForWindow;

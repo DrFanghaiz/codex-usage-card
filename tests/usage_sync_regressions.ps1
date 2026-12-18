@@ -67,6 +67,26 @@ $code += @'
         var validation=new UsageSync.Charge(stop.UtcTicks,model,22000000,20000000,0,400000,1);
         Check(Math.Abs(validation.Cost*100/(double)((Map)fresh["apiModels"])[model]-4)<1e-9,
             "Held-out cached input, output and fast tier reproduce 4 pp without fitting held-out events");
+        foreach (var mode in new[]{"weekly","paid","cap","one","gap","earlier-gap"}) {
+            var bill=new LocalUsage.Billing();
+            var pts=bill.Points;
+            var costs=new List<UsageSync.Charge>();
+            if(mode=="cap")bill.Observe(start.AddSeconds(-1),10,reset,start.AddHours(1).ToUnixTimeSeconds());
+            if(mode=="paid")bill.ObservePaid(start.AddMinutes(2).ToUnixTimeSeconds(),start.AddMinutes(3).ToUnixTimeSeconds());
+            if(mode=="gap")bill.SegmentStarts.Add(start.AddMinutes(10).UtcTicks);
+            if(mode=="earlier-gap")bill.SegmentStarts.Add(start.UtcTicks);
+            for(int i=0;i<=8;i++) {
+                var time=start.AddMinutes(5*i);
+                if(mode=="gap" || mode=="earlier-gap" || (mode=="one" && i<=4))bill.Observe(time,10+i,reset,0);
+                else bill.ObservePeer(time,10+i,reset);
+                if(i>0)costs.Add(new UsageSync.Charge(time.AddSeconds(-30).UtcTicks,model,mode=="one" && i>4?1300000:2500000,0,0,0,0));
+            }
+            bill.Resolve(start,stop);
+            var measured=UsageSync.ApplyCycle(root,AccountFingerprint(mode),source,cycle,start,stop,stop,pts,bill,costs,new Map[0],true);
+            Check(((string)measured["basis"]=="account")==(mode=="earlier-gap") &&
+                ((string[])measured["suspect"]).Length==(mode=="weekly" || mode=="earlier-gap"?1:0),
+                "Weak weekly evidence cannot train, cross a gap/cap/paid span or double-count a single warning: "+mode);
+        }
         var weak=estimate("B",false,new Map[0],7);
         Check((string)weak["basis"]=="cycle" && (double)((Map)weak["apiModels"])[model]==1096,"Sparse history and account isolation");
         var dirty=estimate("C",true,new Map[0],8);
@@ -106,6 +126,44 @@ $code += @'
         var changed=UsageSync.ApplyCycle(root,AccountFingerprint("A"),source,cycle,start.AddDays(-2),stop,stop,
             new List<LocalUsage.WeeklyLogSample>(),new LocalUsage.Billing(),null,new Map[0],false);
         Check((string)changed["basis"]=="unverified","Cross-cycle interval cannot borrow one rate");
+        var home=Path.Combine(root,"headless");
+        var logs=Path.Combine(home,"logs");
+        var sessions=Directory.CreateDirectory(Path.Combine(logs,"sessions")).FullName;
+        var lines=new List<string>{
+            Json.Serialize(new {type="session_meta",payload=new {id="headless",creator_account_id="fixture-account-a",account_scoped=true,model_provider="openai"}}),
+            Json.Serialize(new {type="turn_context",payload=new {model=model}})};
+        for(int i=0;i<=8;i++){
+            var at=start.AddMinutes(i*5);
+            Sample("headless",at,10+i,reset);
+            if(i==0)continue;
+            Func<int,object> tokens=n=>new {input_tokens=2500000*n,cached_input_tokens=0,cache_write_input_tokens=0,
+                output_tokens=0,reasoning_output_tokens=0,total_tokens=2500000*n};
+            lines.Add(Json.Serialize(new {type="event_msg",timestamp=at.AddSeconds(-30).ToString("o"),payload=new {
+                type="token_count",info=new {total_token_usage=tokens(i),last_token_usage=tokens(1)},rate_limits=new {plan_type="pro"}}}));
+        }
+        File.WriteAllLines(Path.Combine(sessions,"events.jsonl"),lines,new UTF8Encoding(false));
+        LocalUsage.Prewarm(logs);
+        var view=new UsageSync.PeerView(home,keyA);
+        var background=UsageSync.IntervalReference(home,logs,keyA,source,view,stop,stop,stop);
+        var preview=UsageSync.PreviewReference(home,keyA,source,stop.AddMinutes(-1).UtcTicks,stop.UtcTicks);
+        Check((string)background["basis"]=="account" && Convert.ToDouble(((Map)preview["apiModels"])[model])==2000,
+            "A background scan without a panel learns from the full active cycle for turn previews");
+        var revised=new LocalUsage.Billing();
+        var revisedSamples=revised.Points;
+        for(int i=0;i<=8;i++)revised.ObservePeer(start.AddMinutes(5*i),10+i,reset);
+        revised.ObservePaid(start.ToUnixTimeSeconds(),stop.ToUnixTimeSeconds());
+        revised.Resolve(start,stop);
+        var invalidated=UsageSync.ApplyCycle(home,keyA,source,RecentUsage.CurrentCycle(home,keyA,stop,null,view.Samples),
+            start,stop,stop,revisedSamples,revised,new List<UsageSync.Charge>(),new Map[0],true,new HashSet<string>());
+        Check((string)invalidated["basis"]=="cycle" && ((string[])invalidated["suspect"]).Length==0,
+            "Revised complete cycle removes unsupported calibration and warnings");
+        File.WriteAllText(Path.Combine(home,"sync-config.json"),"{bad");
+        var damaged=new UsageSync.PeerView(home,keyA);
+        var result=new Map{{"local",new Map{{"eventCount",8}}}};
+        UsageSync.AttachInterval(home,logs,keyA,result,start,stop,()=>true,refresh:false,view:damaged);
+        Check((string)((Map)result["group"])["lastError"]=="SYNC_CACHE_UNAVAILABLE" && (int)((Map)result["local"])["eventCount"]==8 &&
+            (string)UsageSync.IntervalReference(home,logs,keyA,source,damaged,stop,stop,stop)["basis"]=="unverified",
+            "Damaged sync state leaves local statistics available without training");
         Console.WriteLine("PASS calibrated reference, held-out 4 pp, freshness, isolation, durable cycle pins and uncertainty");
     }
     static void Crypto(string account) {
@@ -597,6 +655,48 @@ $code += @'
         peer=(Map)((object[])Cache("reader")["peers"]).Single();
         Check(((object[])peer["accountSamples"]).Length==1,"Reader receives the restored sample");
     }
+    static void BucketChecks() {
+        var cutoff=DateTimeOffset.Parse("2027-03-01T08:00:00+08:00");
+        var start=cutoff.AddMinutes(-5); var end=cutoff.AddMinutes(5);
+        var root=Directory.CreateDirectory(Path.Combine(baseRoot,"promo")).FullName;
+        var dir=Directory.CreateDirectory(Path.Combine(root,"sessions")).FullName;
+        const string model="gpt-6.2-astra";
+        File.WriteAllLines(Path.Combine(dir,"mixed.jsonl"),new[]{
+            Json.Serialize(new {type="session_meta",payload=new {id="promo",model_provider="openai",account_scoped=true,creator_account_id="fixture-account-a"}}),
+            Json.Serialize(new {type="event_msg",timestamp=start.ToString("o"),payload=new {type="thread_settings_applied",thread_settings=new {model=model,service_tier="ultrafast"}}}),
+            Json.Serialize(new {type="turn_context",payload=new {root_turn_id="promo",model=model}}),
+            Event(cutoff.AddSeconds(-1),100,1),Event(cutoff,100,2)},new UTF8Encoding(false));
+        var timeline=new LocalUsage.Billing();
+        timeline.ObservePaid(start.ToUnixTimeSeconds(),end.ToUnixTimeSeconds());
+        var interval=(Map)LocalUsage.Read(root,"2027-02-28","2027-03-01",end,start.ToString("o"),end.ToString("o"),
+            timeZone:"UTC",accountKey:keyA,billing:timeline)["interval"];
+        var local=(Map)interval["local"];
+        var peer=(Map)Json.DeserializeObject(Json.Serialize(LocalUsage.ReadSyncBuckets(root,end,keyA)));
+        peer["v"]=3;peer["memberId"]="peer";peer["nickname"]="peer";peer["updatedAt"]=end.ToUnixTimeSeconds();peer["relayUpdatedAt"]=end.ToString("o");
+        var cache=new Map{{"peers",new object[]{peer}}};
+        var cfg=new Map{{"groupId","promo"},{"memberId","self"}};
+        var group=UsageSync.BuildGroupPayload(cfg,cache,local,start,end,billing:timeline);
+        Func<object,Map> modelRow=rows=>((IEnumerable<Map>)rows).Single();
+        Action<object,long> promo=(rows,copies)=>{
+            var p=(Map)modelRow(rows)["promoUltrafast"];
+            Check((long)p["inputTokens"]==100*copies && (long)p["cachedInputTokens"]==2*copies && (long)p["outputTokens"]==3*copies,
+                "Ultrafast promotion uses the UTC event date and excludes the cutoff instant");
+        };
+        foreach(Map member in (IEnumerable<Map>)group["members"]) {
+            promo(member["models"],1);
+            promo(((Map)member["billing"])["credits"],1);
+        }
+        promo(((Map)group["combined"])["models"],2);
+        var empty=new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}};
+        Func<DateTimeOffset,DateTimeOffset,Map> part=(a,b)=>(Map)UsageSync.BuildGroupPayload(cfg,cache,empty,a,b)["combined"];
+        var left=part(start,start.AddMinutes(1));var right=part(start.AddMinutes(1),cutoff);
+        var full=part(start,cutoff);var after=part(cutoff,end);
+        Check((bool)left["partial"] && (bool)right["partial"] && !(bool)full["partial"] && !(bool)after["partial"] &&
+              (long)left["eventCount"]==1 && (long)right["eventCount"]==0 &&
+              (long)modelRow(left["models"])["totalTokens"]==(long)modelRow(full["models"])["totalTokens"],
+              "An unaligned split assigns the crossing bucket once and marks both sides partial");
+        promo(full["models"],1);promo(after["models"],0);
+    }
     static void PaidSync() {
         var start=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()-780);
         var reset=start.AddDays(1).ToUnixTimeSeconds();
@@ -618,7 +718,9 @@ $code += @'
         Check(peer.ContainsKey("paidRanges") && !Json.Serialize(peer).Contains("balance") && !Json.Serialize(peer).Contains("9876.5"),
             "Signed paid ranges arrive through the relay without raw balances");
         var b=new LocalUsage.Billing();
-        UsageSync.PeerSamples(Path.Combine(baseRoot,"paid-reader"),keyA,b);
+        var reader=Path.Combine(baseRoot,"paid-reader");
+        var peers=new UsageSync.PeerView(reader,keyA);
+        UsageSync.LoadBilling(reader,keyA,peers,b,start,start.AddMinutes(13),start.AddMinutes(13));
         b.Resolve(start,start.AddMinutes(13));
         Check(b.Phase(start.UtcTicks,start.AddMinutes(3).UtcTicks)==2 &&
               b.Phase(start.AddMinutes(4).UtcTicks,start.AddMinutes(12).UtcTicks)==1 &&
@@ -807,7 +909,7 @@ $code += @'
                 "Sleeping member discovers revocation");
             var evicted=Cache("B");
             Check(!new[]{"peers","presence","etag","roster"}.Any(k=>evicted.ContainsKey(k)) &&
-                ((Map[])Act("B","status")["members"]).Length==1 && UsageSync.PeerSamples(br,keyA)==null,
+                ((Map[])Act("B","status")["members"]).Length==1 && new UsageSync.PeerView(br,keyA).Samples.Length==0,
                 "Idle revocation drops persisted peers, presence, roster and shared samples");
             Check(!UsageSync.FlushBeforeIdle(br,Path.Combine(br,"logs"),keyA,DateTimeOffset.UtcNow,()=>true,true),
                 "Revoked account cannot trigger an idle upload");
@@ -827,6 +929,7 @@ $code += @'
         Check(CurrentNetworkDiagnosis.Count==1 && object.Equals(CurrentNetworkDiagnosis["fixture"],true),"Official network diagnosis untouched");
         Act("A","leave_group");
         Check(!(bool)Act("A","status")["configured"] && (bool)Act("A","status",key:keyOther)["configured"] && !File.Exists(Path.Combine(baseRoot,"A","sync-cache",account+".json")),"Leave isolates accounts and evicts cache");
+        BucketChecks();
         PaidSync();
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
     }

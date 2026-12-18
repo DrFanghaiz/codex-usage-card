@@ -15,9 +15,9 @@ export function weeklyBasisText(words, estimate) {
   return suspect ? label + words(" · 第三方基准偏差大", " · Third-party mismatch") : label;
 }
 
-export function creditEstimateText(ui, models, partial) {
+export function creditEstimateText(ui, models, partial, interval) {
   const {words} = ui.config;
-  const amounts = models.map(ui.pricing.creditEquivalent).filter(Number.isFinite);
+  const amounts = models.map(model => ui.pricing.creditEquivalent(model, interval)).filter(Number.isFinite);
   if (!amounts.length) return words("未计价", "Not priced");
   const total = amounts.reduce((sum, value) => sum + value, 0);
   if (!total && amounts.length !== models.length) return words("未计价", "Not priced");
@@ -25,7 +25,7 @@ export function creditEstimateText(ui, models, partial) {
   return amount + (partial || amounts.length !== models.length ? words("（部分）", " (partial)") : "");
 }
 
-export function billingEstimate(ui, billing, total) {
+export function billingEstimate(ui, billing, total, interval) {
   const {words} = ui.config;
   const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
   const phases = [billing?.included, billing?.credits, billing?.unknown];
@@ -40,7 +40,7 @@ export function billingEstimate(ui, billing, total) {
     parts.push(words("套餐 ", "Plan ") + (estimate.range ? localEstimateText(estimate) + partial :
       compactLocalTokens(tokens(included)).text + " tokens"));
   }
-  if (credits.length) parts.push(creditEstimateText(ui, credits, false) + " Credits");
+  if (credits.length) parts.push(creditEstimateText(ui, credits, false, interval) + " Credits");
   const pending = unknown.length ? words("待确认 ", "Unassigned ") + compactLocalTokens(tokens(unknown)).text + " tokens" : "";
   return {text:parts.join(" · ") || pending || words("免计费", "Exempt"), pending:parts.length ? pending : ""};
 }
@@ -70,12 +70,11 @@ export function createPricing() {
   const modernSpeedModels = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
   const noUltrafastModels = new Set(["gpt-6.3-astra"]);
   const ultrafastCreditPromoEndMs = Date.parse("2027-03-01T00:00:00Z");
-  const speedMultiplier = (model, tier, kind = "quota", nowMs = Date.now()) => {
+  const speedMultiplier = (model, tier) => {
     if (!tier || tier === "default" || model === quotaExemptModel) return 1;
     if (tier === "fast" || tier === "priority") return modernSpeedModels.has(model) ? 2 : 2.5;
     if (tier === "ultrafast") {
       if (noUltrafastModels.has(model)) return 2;
-      if (kind === "credit" && (model === "gpt-6.2-astra" || model === "gpt-6.2-sol") && nowMs < ultrafastCreditPromoEndMs) return 3;
       return modernSpeedModels.has(model) ? 6 : 8;
     }
     return 1;
@@ -118,7 +117,7 @@ export function createPricing() {
     if (!rates) return null;
     let low = 0, high = 0;
     for (const slice of rowTierSlices(row)) {
-      const mult = applySpeed ? speedMultiplier(row.model, slice.tier, "quota") : 1;
+      const mult = applySpeed ? speedMultiplier(row.model, slice.tier) : 1;
       const write = slice.cacheWriteInputTokens || 0;
       const ordinary = slice.inputTokens - slice.cachedInputTokens - write;
       const common = ordinary * rates[0] + slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2];
@@ -139,17 +138,29 @@ export function createPricing() {
     ["gpt-5.6-sol", [125, 12.5, 750]], ["gpt-5.6-terra", [50, 5, 300]], ["gpt-5.6-luna", [5, .5, 30]],
     [quotaExemptModel, [0, 0, 0]],
   ]);
-  const computeCreditEquivalent = (row, nowMs) => {
+  const creditEquivalent = (row, interval) => {
     const rates = localCreditRates.get(row.model);
     if (!rates) return null;
+    const cost = slice => ((slice.inputTokens - slice.cachedInputTokens) * rates[0] +
+      slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2]) / 1e6;
     let total = 0;
     for (const slice of rowTierSlices(row)) {
-      const mult = speedMultiplier(row.model, slice.tier, "credit", nowMs);
-      total += mult * ((slice.inputTokens - slice.cachedInputTokens) * rates[0] + slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2]) / 1e6;
+      const mult = speedMultiplier(row.model, slice.tier);
+      total += mult * cost(slice);
+      if (slice.tier !== "ultrafast" || (row.model !== "gpt-6.2-astra" && row.model !== "gpt-6.2-sol")) continue;
+      // Apply the discount only to usage recorded before the UTC cutoff.
+      const promo = row.promoUltrafast;
+      if (promo != null) {
+        if (!["inputTokens","cachedInputTokens","outputTokens"].every(k =>
+          Number.isSafeInteger(promo[k]) && promo[k] >= 0 && promo[k] <= slice[k]) ||
+          promo.cachedInputTokens > promo.inputTokens ||
+          promo.inputTokens - promo.cachedInputTokens > slice.inputTokens - slice.cachedInputTokens) return null;
+        total -= (mult - 3) * cost(promo);
+      } else if (Date.parse(interval?.end) < ultrafastCreditPromoEndMs) total -= (mult - 3) * cost(slice);
+      else if (!(Date.parse(interval?.start) >= ultrafastCreditPromoEndMs)) return null;
     }
     return total;
   };
-  const creditEquivalent = row => computeCreditEquivalent(row, Date.now());
   const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps) => {
     const exempt = models.filter(row => row.model === quotaExemptModel);
     // Calibration belongs to one model. Never use it to extrapolate another model's allowance.
@@ -175,7 +186,7 @@ export function createPricing() {
       }
       const cost = apiEquivalent(row);
       const weightedTokens = rowTierSlices(row).reduce((sum, slice) =>
-        sum + slice.totalTokens * speedMultiplier(row.model, slice.tier, "quota"), 0);
+        sum + slice.totalTokens * speedMultiplier(row.model, slice.tier), 0);
       const hasDirect = baselines.has(row.model) || apiBaselines.has(row.model);
       if (hasDirect) {
         const tokenPct = baselines.has(row.model) ? weightedTokens / baselines.get(row.model) * 100 : null;

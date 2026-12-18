@@ -27,7 +27,7 @@ export function createTurns(ui) {
   const turnDisclosure = 'button[data-turn-disclosure-button]';
   const turnSelector = `${turnKeySelector} :is(${turnDisclosure}, .text-size-chat.text-secondary > button)`;
   const turnDescription = localOnly ? words("本机记录，金额为 API 等值估算","Local records with estimated API equivalents") :
-    words("按本机用量估算周额度","Weekly quota estimate based on local usage");
+    words("按本机全部用量折算，含 Credits 和待确认用量。实际套餐用量见分账。","Full local equivalent includes Credits and unassigned usage. See the plan breakdown for usage by phase.");
   const turnButtons = () => {
     const candidates = [...document.querySelectorAll(turnSelector)];
     if (turnTextObserver && (candidates.length !== turnTextTargets?.length || candidates.some((button,index) => button !== turnTextTargets[index]))) {
@@ -223,7 +223,7 @@ export function createTurns(ui) {
     const tokenText=compactLocalTokens(tokens,isChinese).text;
     const range=estimate.range ? localEstimateText(estimate) : "";
     const fields=[];
-    if(range) fields.push([estimate.proxy ? words("周额度间接估算","Weekly proxy estimate") : words("周额度估算","Weekly estimate"),range,"cq-conversation-estimate"]);
+    if(range) fields.push([estimate.proxy ? words("间接周额度等值","Proxy weekly equiv.") : words("全量周额度等值","Full weekly equiv."),range,"cq-conversation-estimate"]);
     fields.push(["Token",tokenText,""]);
     if(costs.length) {
       const equivalent=moneyText(cost[0])+(cost[1]>cost[0] ? `–${moneyText(cost[1])}` : "");
@@ -235,6 +235,7 @@ export function createTurns(ui) {
     for (const [label,value,className] of fields) {
       const row=document.createElement("div"), name=document.createElement("dt"), number=document.createElement("dd");
       row.className=className;
+      if (className) row.title=turnDescription;
       name.textContent=label;
       number.textContent=value;
       row.append(name,number);
@@ -252,7 +253,7 @@ export function createTurns(ui) {
       note.textContent=data.partial ? words("统计不完整","Incomplete usage data") : words("估算不完整","Partial estimate");
       conversationOutput.append(note);
     }
-    setConversationSummary(range && !estimate.partial ? range : `${tokenText} token`);
+    setConversationSummary(range && !estimate.partial ? words("周等值 ","Weekly equiv. ")+range : `${tokenText} token`);
   };
   const scanTurns = () => {
     if (!turnInstalled || document.visibilityState === 'hidden') return;
@@ -338,12 +339,12 @@ export function createTurns(ui) {
       if (basis) title += " · " + basis;
       if (!estimate.range) {
         turnRows.set(id, {text:estimate.basis === "blocked" ? words("周基准异常","Weekly mismatch") :
-          words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
+          words('周等值缺少基准','Weekly equivalent needs reference'),display,title,retryAt,
           chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan});
       } else {
         const partial = row.partial || estimate.partial;
         const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
-        const text = `${estimate.proxy ? words('周额度间接估算','Weekly proxy est.') : words('周估算','Weekly est.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
+        const text = `${estimate.proxy ? words('间接周等值','Proxy weekly equiv.') : words('全量周等值','Full weekly equiv.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
         const speedParts = [];
         if (estimate.accelerated?.ultrafastTokens) speedParts.push("Ultrafast");
         if (estimate.accelerated?.fastTokens) speedParts.push("Fast");

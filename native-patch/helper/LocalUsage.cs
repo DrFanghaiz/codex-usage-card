@@ -158,7 +158,7 @@ internal static partial class CodexNativeQuotaPatch
         }
         // ShortReset encodes the 5h deadline: positive when capped, negative when available, zero when absent.
         // Missing weekly readings and missing credit balances use NaN internally and never reach JSON.
-        public struct WeeklyLogSample { public long UtcTicks; public double Used, Reset, ShortReset, Balance; }
+        public struct WeeklyLogSample { public long UtcTicks; public double Used, Reset, ShortReset, Balance; public bool PeerOnly; }
         public static long[][] PaidRanges(string accountKey, DateTimeOffset now, Billing billing = null)
         {
             if (String.IsNullOrEmpty(accountKey)) return new long[0][];
@@ -184,6 +184,8 @@ internal static partial class CodexNativeQuotaPatch
         {
             public Action<DateTimeOffset, DateTimeOffset> LoadHistory;
             public Action<List<WeeklyLogSample>> OnReadings { get; set; }
+            public DateTimeOffset? ContextStart { get; set; }
+            public DateTimeOffset? ContextEnd { get; set; }
             public List<WeeklyLogSample> Points = new List<WeeklyLogSample>();
             public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
             public bool ClockChanged { get; set; }
@@ -258,8 +260,30 @@ internal static partial class CodexNativeQuotaPatch
                     ShortReset = shortReset, Balance = Double.NaN });
             }
 
+            public void ObservePeer(DateTimeOffset at, double used, double reset)
+            {
+                if (reset <= at.ToUnixTimeSeconds()) return;
+                Points.Add(new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = used, Reset = reset,
+                    PeerOnly = true, Balance = Double.NaN });
+            }
+
             // 0 = included, 1 = estimated credits, 2 = unresolved. A peer bucket must fit in its entirety.
             public int Phase(long first, long last)
+            {
+                int lo = FirstOverlap(first);
+                return lo < spans.Count && spans[lo].First <= first && last <= spans[lo].Last ? spans[lo].Kind : 2;
+            }
+
+            public readonly List<long> SegmentStarts = new List<long>();
+            public readonly HashSet<long> WeeklyOnly = new HashSet<long>();
+            public bool OverlapsPaid(long first, long last)
+            {
+                for (int i = FirstOverlap(first); i < spans.Count && spans[i].First <= last; i++)
+                    if (spans[i].Kind == 1) return true;
+                return false;
+            }
+
+            private int FirstOverlap(long first)
             {
                 int lo = 0, hi = spans.Count;
                 while (lo < hi)
@@ -267,16 +291,24 @@ internal static partial class CodexNativeQuotaPatch
                     int mid = lo + (hi - lo) / 2;
                     if (spans[mid].Last < first) lo = mid + 1; else hi = mid;
                 }
-                return lo < spans.Count && spans[lo].First <= first && last <= spans[lo].Last ? spans[lo].Kind : 2;
+                return lo;
             }
 
             public void Resolve(DateTimeOffset start, DateTimeOffset end)
             {
                 if (ClockChanged) { Points.Clear(); reported.Clear(); }
+                else if (ClockBoundary > 0)
+                {
+                    Points.RemoveAll(p => p.UtcTicks < ClockBoundary);
+                    reported.RemoveAll(r => r.First < ClockBoundary);
+                }
                 var barriers = new List<long>();
                 Points.Sort((a,b) => a.UtcTicks.CompareTo(b.UtcTicks));
                 long? first = null, last = null, stateAt = null;
-                double opening = 0, closing = 0, shortReset = 0, deadline = 0;
+                double opening = 0, closing = 0, previousBalance = 0, shortReset = 0, deadline = 0;
+                double weekDeadline = 0, stateDeadline = 0;
+                bool weekCapped = false;
+                long stateTicks = 0;
                 bool conflict = false;
                 string state = "unknown";
                 Span current = null;
@@ -290,6 +322,7 @@ internal static partial class CodexNativeQuotaPatch
                     while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
                     {
                         var other = Points[i++];
+                        p.PeerOnly &= other.PeerOnly;
                         if (other.Reset > 0)
                         {
                             if (p.Reset > 0 && ((p.Used >= 100) != (other.Used >= 100) || Math.Abs(p.Reset - other.Reset) > 1)) mixed = true;
@@ -307,8 +340,29 @@ internal static partial class CodexNativeQuotaPatch
                         }
                     }
                     var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
+                    var selected = p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks;
+                    if (p.Reset > 0)
+                    {
+                        if (reported.Count > 0 && weekDeadline > 0 && weekDeadline <= at)
+                            barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
+                        var weekChanged = weekDeadline > 0 && (weekDeadline <= at ||
+                            Math.Abs(weekDeadline - p.Reset) > 1 || (weekCapped && p.Used < 100));
+                        weekDeadline = p.Reset;
+                        weekCapped = p.Used >= 100;
+                        // Peers transmit no 5h availability. Keep the reading for calibration, but
+                        // never extend an included span or veto a paid span with weekly headroom.
+                        if (p.PeerOnly && !weekCapped)
+                        {
+                            if (!mixed && !weekChanged)
+                            {
+                                if (shortReset <= 0) WeeklyOnly.Add(p.UtcTicks);
+                                continue;
+                            }
+                            mixed = true;
+                        }
+                    }
                     if (p.ShortReset != 0) shortReset = p.ShortReset;
-                    if (balanceConflict) { conflict = true; p.Balance = Double.NaN; }
+                    if (balanceConflict) { conflict |= selected; p.Balance = Double.NaN; }
                     var capped = p.Used >= 100 || shortReset > at;
                     var until = p.Used >= 100 ? p.Reset : shortReset > at ? shortReset : p.Reset;
                     // A weekly-only peer cannot confirm that an expired 5h cap actually reset.
@@ -318,7 +372,7 @@ internal static partial class CodexNativeQuotaPatch
                     var kind = !known ? 2 : capped ? 1 : 0;
                     var reset = current != null && (deadline <= at || Math.Abs(deadline - until) > 1);
                     var changed = current == null || current.Kind != kind || reset || p.UtcTicks - current.Last > MaxGap;
-                    var rising = lastBalance > 0 && p.Balance > closing;
+                    var rising = lastBalance > 0 && p.Balance > previousBalance;
                     if (reported.Count > 0)
                     {
                         if (current != null && deadline > 0 && deadline <= at)
@@ -346,12 +400,16 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (!Double.IsNaN(p.Balance))
                     {
-                        if (first == null) { first = at; opening = p.Balance; }
-                        if (kind == 1 && lastBalance > 0 && p.Balance < closing)
+                        if (selected)
+                        {
+                            if (first == null) { first = at; opening = p.Balance; }
+                            last = at; closing = p.Balance;
+                        }
+                        if (kind == 1 && lastBalance > 0 && p.Balance < previousBalance)
                         {
                             if (paid == null)
                             {
-                                beforeDecline = closing;
+                                beforeDecline = previousBalance;
                                 paid = new Span { First = p.UtcTicks, Kind = 1 };
                             }
                             else
@@ -361,18 +419,24 @@ internal static partial class CodexNativeQuotaPatch
                             }
                         }
                         lastBalance = p.UtcTicks;
-                        last = at; closing = p.Balance;
+                        previousBalance = p.Balance;
                     }
-                    state = kind == 0 ? "included" : kind == 2 ? "unknown" :
-                        paid != null && paid.Last > 0 ? "credits" : "capped";
-                    stateAt = at;
+                    if (selected)
+                    {
+                        state = kind == 0 ? "included" : kind == 2 ? "unknown" : "capped";
+                        stateAt = at; stateTicks = p.UtcTicks; stateDeadline = deadline;
+                    }
                 }
                 if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
                 if (reported.Count > 0)
                 {
-                    if (deadline > 0 && deadline <= end.ToUnixTimeSeconds())
+                    var through = ContextEnd ?? end;
+                    if (deadline > 0 && deadline <= through.ToUnixTimeSeconds())
                         barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)deadline).UtcTicks);
-                    MergePaid(start, end, barriers);
+                    if (weekDeadline > 0 && weekDeadline <= through.ToUnixTimeSeconds())
+                        barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
+                    barriers.Sort();
+                    MergePaid(ContextStart ?? start, through, barriers);
                 }
                 limits.Clear();
                 var paired = first.HasValue && last > first;
@@ -381,8 +445,9 @@ internal static partial class CodexNativeQuotaPatch
                 Summary["balanceDrop"] = paired ? (double?)Math.Round(opening - closing, 6) : null;
                 Summary["partial"] = !paired || conflict || first > start.ToUnixTimeSeconds() || last < end.ToUnixTimeSeconds();
                 Summary["stateAt"] = stateAt;
-                Summary["state"] = current == null || deadline <= end.ToUnixTimeSeconds() ||
-                    end.UtcTicks - current.Last > MaxGap ? "unknown" : state;
+                Summary["state"] = !stateAt.HasValue || stateDeadline <= end.ToUnixTimeSeconds() ||
+                    end.UtcTicks - stateTicks > MaxGap ? "unknown" :
+                    state == "capped" && Phase(stateTicks, stateTicks) == 1 ? "credits" : state;
                 if (OnReadings != null) OnReadings(Points);
                 OnReadings = null;
                 Points = null;
@@ -391,10 +456,28 @@ internal static partial class CodexNativeQuotaPatch
         }
         private sealed class TurnRecord { public string Root, Thread, Response, Key; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
+        // The promotion ends on a UTC five-minute boundary, so the same cutoff works
+        // for local events and for peers' UTC buckets without changing the wire format.
+        public struct PromoUltrafast
+        {
+            public static readonly long EndTicks = new DateTimeOffset(2027, 3, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+            private long input, cached, output;
+            public void Add(long inputTokens, long cachedTokens, long outputTokens)
+            {
+                checked { input += inputTokens; cached += cachedTokens; output += outputTokens; }
+            }
+            public void Attach(Dictionary<string, object> row, string model)
+            {
+                if (model == "gpt-6.2-astra" || model == "gpt-6.2-sol")
+                    row["promoUltrafast"] = new Dictionary<string, object> {
+                        { "inputTokens", input }, { "cachedInputTokens", cached }, { "outputTokens", output } };
+            }
+        }
         private sealed class ModelCounts
         {
             public readonly Counts Total = new Counts();
             public Counts[] ByTier;
+            public PromoUltrafast Promo;
             public void Add(Counts usage, byte tier)
             {
                 checked { Total.Input += usage.Input; Total.Cached += usage.Cached; Total.Written += usage.Written; Total.Output += usage.Output; }
@@ -418,6 +501,8 @@ internal static partial class CodexNativeQuotaPatch
                 ModelCounts sum;
                 if (!models.TryGetValue(entry.Model, out sum)) { sum = new ModelCounts(); models[entry.Model] = sum; }
                 sum.Add(entry.Usage, entry.ServiceTier);
+                if (entry.ServiceTier == TierUltrafast && entry.At.UtcTicks < PromoUltrafast.EndTicks)
+                    sum.Promo.Add(entry.Usage.Input, entry.Usage.Cached, entry.Usage.Output);
                 events++;
             }
             public void Add(Issue issue)
@@ -459,6 +544,7 @@ internal static partial class CodexNativeQuotaPatch
                         for (byte t = 0; t < acc.ByTier.Length; t++)
                             if (acc.ByTier[t] != null) tiers[TierName(t)] = CountsRow(acc.ByTier[t]);
                         row["tiers"] = tiers;
+                        if (acc.ByTier[TierUltrafast] != null) acc.Promo.Attach(row, model.Key);
                     }
                     rows.Add(row);
                 }
@@ -497,6 +583,7 @@ internal static partial class CodexNativeQuotaPatch
         private static JavaScriptSerializer Parser { get { return parser ?? (parser = new JavaScriptSerializer { MaxJsonLength = 16777216 }); } }
         private static readonly System.Threading.Tasks.ParallelOptions ScanOptions = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, Environment.ProcessorCount) };
         private static long ScanVersion, MergedVersion = -1;
+        private static bool LastScanComplete;
         private static string MergedAccountKey;
         private static Dictionary<string, Entry> Selected;
         private static Dictionary<string, string> History;
@@ -641,7 +728,14 @@ internal static partial class CodexNativeQuotaPatch
                 if (intervalFirst.Year < 2022) throw new ArgumentException("Invalid usage interval");
             }
             if (!hasInterval || localOnly || accountKey == null) billing = null;
-            if (billing != null && billing.LoadHistory != null) billing.LoadHistory(selectedStart, selectedEnd);
+            if (billing != null)
+            {
+                // Two successive debits can start before or finish after the displayed range.
+                if (!billing.ContextStart.HasValue) billing.ContextStart = selectedStart.AddMinutes(-20);
+                if (!billing.ContextEnd.HasValue) billing.ContextEnd = selectedEnd.AddMinutes(20);
+                if (billing.ContextEnd > now) billing.ContextEnd = now;
+                if (billing.LoadHistory != null) billing.LoadHistory(selectedStart, selectedEnd);
+            }
             lock (Gate)
             {
                 root = Path.GetFullPath(root);
@@ -665,14 +759,17 @@ internal static partial class CodexNativeQuotaPatch
                 double? lastObservedUsed = null;
                 var startTicks = selectedStart.UtcTicks;
                 var endTicks = selectedEnd.UtcTicks;
+                var contextStart = billing == null ? startTicks : billing.ContextStart.Value.UtcTicks;
+                var contextEnd = billing == null ? endTicks : billing.ContextEnd.Value.UtcTicks;
                 if (hasInterval) foreach (var log in Logs.Values)
                 {
                     if ((accountKey == null || log.AccountKey == accountKey) && log.WeeklySamples != null)
                     {
                         foreach (var sample in log.WeeklySamples)
                         {
+                            if (billing != null && sample.UtcTicks >= contextStart && sample.UtcTicks <= contextEnd)
+                                billing.Points.Add(sample);
                             if (sample.UtcTicks < startTicks || sample.UtcTicks > endTicks) continue;
-                            if (billing != null) billing.Points.Add(sample);
                             if (Double.IsNaN(sample.Used)) continue;
                             firstObserved = Math.Min(firstObserved, sample.UtcTicks);
                             if (sample.UtcTicks > lastObserved)
@@ -722,13 +819,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last)) &&
                         !(hasInterval && (issue.Before ? issue.At >= selectedStart : issue.At > selectedStart && issue.At <= selectedEnd))) continue;
                     var key = OriginalEventKey(history, issue.Key);
-                    if (inherited.Contains(issue.Key) || inherited.Contains(key)) continue;
-                    Entry entry;
-                    DateTimeOffset predecessor;
-                    if (issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
-                        snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At) continue;
-                    if (issue.NeedsBaseline && selected.TryGetValue(key, out entry) && entry.HasBaseline) continue;
-                    if (issue.Code == "SOURCE_UNCONFIRMED" && selected.ContainsKey(key)) continue;
+                    if (ResolvedIssue(issue, key)) continue;
                     if (!issueKeys.Add(issue.Code + "/" + key)) continue;
                     if (syncBuckets)
                     {
@@ -985,7 +1076,20 @@ internal static partial class CodexNativeQuotaPatch
                 ScanVersion++;
                 if (!IndexPending) ScheduleIndexWrite(IndexBytes == 0 && IndexClock.ElapsedMilliseconds >= NextIdleWrite ? 1000 : IndexIntervalMs);
             }
+            LastScanComplete = readErrors.IsEmpty;
             return present;
+        }
+
+        // Caller holds Gate over the merged account index.
+        private static bool ResolvedIssue(Issue issue, string key)
+        {
+            Entry entry;
+            DateTimeOffset predecessor;
+            return Inherited.Contains(issue.Key) || Inherited.Contains(key) ||
+                issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
+                    Snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At ||
+                issue.NeedsBaseline && Selected.TryGetValue(key, out entry) && entry.HasBaseline ||
+                issue.Code == "SOURCE_UNCONFIRMED" && Selected.ContainsKey(key);
         }
 
         private static void Merge(HashSet<string> present, string accountKey)

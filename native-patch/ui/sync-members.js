@@ -277,7 +277,7 @@ export function renderSyncMembers(ui, {
       const name = addText("span", "", member.nickname, header);
       appendPresenceDot(name, presence);
       if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
-      const split = splitBilling && count ? billingEstimate(ui, member.billing, count) : null;
+      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, row) : null;
       addText("strong", split ? "cq-member-billing" : "", member.eventCount === 0 ? words("无记录", "No records") :
         split?.text ?? localEstimateText(localQuotaEstimate(member.models)), header);
       const share = total ? count / total * 100 : 0;
@@ -364,7 +364,7 @@ export function renderSyncMembers(ui, {
     if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人用量未更新`,
       `Usage not updated: ${combined.staleMembers}`));
     if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), drawer).title =
-      words("成员用量按 5 分钟汇总。最后上传早于所选区间结束前 10 分钟或从未上传，计为未更新。在线仅表示收到心跳。",
-        "Usage is grouped into 5-minute buckets. Missing uploads or uploads over 10 minutes before the selected end count as outdated. Online status only confirms a heartbeat.");
+      words("成员用量按 5 分钟汇总，按每段起点归入所选区间。最后上传早于所选区间结束前 10 分钟或从未上传，计为未更新。在线仅表示收到心跳。",
+        "Each 5-minute usage bucket is counted by its start time. Missing uploads or uploads over 10 minutes before the selected end count as outdated. Online status only confirms a heartbeat.");
   }
 }

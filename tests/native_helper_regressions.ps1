@@ -79,6 +79,8 @@ public static class NativeHelperRegressions
     }
     private static int FetchCount;
     private static bool TestOnline = true;
+    private static int calibrations;
+    private static void CalibrateActiveAccount(string folder,string logs,string key,string plan) { calibrations++; }
     private static class UsageSync
     {
         public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online) { return false; }
@@ -681,7 +683,7 @@ public static class NativeHelperRegressions
         TestRoot = TestUserProfile = TestNetworkRoot;
         var stop = new TaskCompletionSource<bool>();
         var background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
-        Check(LocalUsage.Scans == 1 && FetchCount == 1, "No desktop: scan and fetch quota");
+        Check(LocalUsage.Scans == 1 && FetchCount == 1 && calibrations == 1, "No desktop: scan, fetch quota and calibrate");
         stop.SetResult(true);
         Check(background.Wait(2000), "Login changes interrupt the background delay");
         CachedPayloadExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-2);

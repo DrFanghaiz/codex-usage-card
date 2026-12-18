@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.3.2。
+以下安装命令对应 v3.3.3。
 
 ## 一键安装
 
@@ -24,7 +24,7 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.3.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.3.3/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -32,10 +32,18 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.3.2'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.3.3'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.3.3 后台校准与跨设备分账修复（必更）
+
+升级说明及校验值见 [v3.3.3 发布记录](docs/releases/v3.3.3.md)。
+
+- 活跃时，后台复用本轮日志扫描，按当前账号的整个额度周期检查校准条件。打开短时段也可使用同一基准。仅有成员周额度读数时，可以提醒参考值可能偏高，不能据此认定五小时额度可用或校准费率。
+- 成员记录以五分钟为一组，归入包含该组起点的区间，含开始、不含结束。切到记录中间时会标为部分，连续查看两个相邻区间不会重复计数。成员用量或分账证据变化后会重算当前选区。
+- 单轮和会话展示全量用量的周额度等值，可能包含 Credits 和待确认用量。核对套餐消耗请看统计页的分账和账号实测。6.2 Ultrafast 的 Credits 优惠按用量发生时间计算。
 
 ## v3.3.2 套餐和 Credits 分账（必更）
 
@@ -45,7 +53,7 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 
 本机和成员共用当前查看设备上的计费时间线。控件结合该账号的本机日志、官方额度历史和已同步的周额度采样，分别估算套餐用量和额度用尽后的 Credits。仅达到上限，或仅持有 Credits，都不能证明发生了扣费。缺少证据、切换边界不明或跨越边界的五分钟记录保留在总量中，列为待确认。
 
-周额度估算按账号、套餐档位、模型和周期分别校准。打开用量面板时，控件检查所选时段。至少需要两段互不重叠、各增长 4 个百分点以上的完整单模型记录，且按同一基准回算时每段误差不超过 1 个百分点。混用模型、成员数据缺失、采样中断、额度用尽或跨重置的记录不用于校准。查看「本周期」可以检查更长时段。
+周额度估算按账号、套餐档位、模型和周期分别校准。从 v3.3.3 起，控件在后台检查当前周期。至少需要两段互不重叠、各增长 4 个百分点以上的完整单模型记录，且按同一基准回算时每段误差不超过 1 个百分点。混用模型、成员数据缺失、采样中断、额度用尽或跨重置的记录不用于校准。查看「本周期」可以检查更长时段。
 
 样本不足时沿用本机在该周期首次保存的第三方参考值。两段记录都显示同方向偏差超过 35% 时暂停对应模型的估算。缺失记录只能用于识别明显高估。已结束的周期缺少基准、或选区跨周期时，不用当前参考值补算。
 

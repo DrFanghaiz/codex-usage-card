@@ -349,7 +349,7 @@ internal static partial class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Read(string root, string accountKey, DateTimeOffset start, DateTimeOffset end,
             IEnumerable<object[]> external = null, Action<DateTimeOffset, double, double, double> observe = null,
-            Action<DateTimeOffset, bool> observeLimit = null)
+            Action<DateTimeOffset, bool> observeLimit = null, Action<long> observeBoundary = null, Action<long> observeGap = null)
         {
             var result = new Dictionary<string, object> { { "requestedStartAt", start.ToString("o", CultureInfo.InvariantCulture) },
                 { "requestedEndAt", end.ToString("o", CultureInfo.InvariantCulture) },
@@ -369,6 +369,7 @@ internal static partial class CodexNativeQuotaPatch
                     long boundary;
                     // Measurements before and after a backward clock jump cannot share a UTC timeline.
                     var folder = ClockFolder(account, end.UtcTicks, out revision, out boundary);
+                    if (observeBoundary != null) observeBoundary(boundary);
                     if (boundary > start.UtcTicks) { result["hasGaps"] = true; result["clockChanged"] = true; }
                     files = Directory.GetFiles(folder, "????-??-??.jsonl");
                 }
@@ -498,11 +499,16 @@ internal static partial class CodexNativeQuotaPatch
                         if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
                         periodStart = null;
                         expired = true; result["hasGaps"] = true;
+                        if (observeGap != null) observeGap(sample.At.UtcTicks);
                         continue;
                     }
                     if (previous != null)
                     {
-                        if (sample.Segment != previous.Segment) result["hasGaps"] = true;
+                        if (sample.Segment != previous.Segment)
+                        {
+                            result["hasGaps"] = true;
+                            if (observeGap != null) observeGap(sample.At.UtcTicks);
+                        }
                         var stillActive = previous.Reset > (sample.At - epoch).TotalSeconds;
                         var sameDeadline = SameDeadline(previous, sample, epoch);
                         var midCycleReset = IsMidCycleReset(previous, sample, epoch);

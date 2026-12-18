@@ -566,5 +566,19 @@ test('cycle period sends reset context and renders reset-anchored cycle days cle
   assert.match(await page.locator('.cq-range-dates').innerText(),/^本周期 · 11\.03–11\.05$/);
   assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/周期内重置/);
   assert.equal(await page.locator('.cq-local-day').count(),3);
+  await page.locator('.cq-local-highlights').click();
+  const reports=page.locator('.cq-local-reports');
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText(text){globalThis.copiedUsage=text;return Promise.resolve();}
+  }}));
+  await reports.getByRole('button',{name:'复制摘要'}).click();
+  assert.ok((await page.evaluate(()=>copiedUsage)).includes(cycleStart));
+  for(const format of ['JSON','CSV']){
+    const pending=page.waitForEvent('download');
+    await reports.getByRole('button',{name:format,exact:true}).click();
+    const report=readFileSync(await (await pending).path(),'utf8');
+    assert.ok(report.includes(cycleStart));
+    assert.ok(!report.includes(req.range.intervalStart));
+  }
  }finally{await close(page);}
 });

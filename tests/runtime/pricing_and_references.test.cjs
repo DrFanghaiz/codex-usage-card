@@ -5,7 +5,7 @@ const {createRuntimeFixture} = require('./_fixture.cjs');
 const {
   source, shell, officialPayload, settle, open, close, geometry, finishAnimations,
   assertMotionClean, localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage,
-  openReferences, sparkbarModel, pageFor,
+  openReferences, sparkbarModel, pageFor, applyCustom,
 } = createRuntimeFixture();
 
 test('weekly estimates honor the account cycle, quarantine suspect models and preserve token and credit totals', async()=>{
@@ -33,6 +33,11 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
     for (const line of [local,peer]) assert.match(await line.innerText(),/1M tokens · ≈ 200 Credits/);
     assert.match(await note.innerText(), zh ? /暂停估算/ : /Estimate paused/);
     assert.equal(await page.locator('.cq-local-estimate-methods').isHidden(),true);
+    const onlyPaid={included:[],credits:data.models,unknown:[]};
+    data.interval.billing=member.billing=onlyPaid;
+    await render();
+    assert.equal(await note.count(),0);
+    data.interval.billing=member.billing=split;
     reference.basis='unverified';
     delete reference.suspect;
     await render();
@@ -192,7 +197,7 @@ test('6.3 Astra with a chosen Pro tier never prompts again and partial conversat
   assert.equal(await page.evaluate(()=>__codexQuotaTurnUsageQuery.referencePlan),'pro100');
   await page.evaluate(data=>__codexQuotaUpdateTurnUsage(data,requests[0]),
     {reference,turns:[{turnId:'astra',models:[astra],eventCount:1,partial:false,issues:[],status:'complete'}]});
-  assert.equal(await page.locator('span.cq-turn-usage').innerText(),'周估算缺少基准');
+  assert.equal(await page.locator('span.cq-turn-usage').innerText(),'周等值缺少基准');
   const trigger=page.locator('#cq-conversation-trigger');
   await trigger.click();
   await page.waitForFunction(()=>requests.length===2);
@@ -209,7 +214,7 @@ test('6.3 Astra with a chosen Pro tier never prompts again and partial conversat
     conversation:{eventCount:1,models:[astra],partial:false,issues:[]}
   });
   assert.match(await trigger.innerText(),/≈ 0\.27%/);
-  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dt').innerText(),'周额度间接估算');
+  assert.equal(await page.locator('#cq-conversation-total .cq-conversation-estimate dt').innerText(),'间接周额度等值');
   assert.equal(await page.locator('#cq-conversation-total p').count(),0);
  }finally{await close(page);}
 });
@@ -444,8 +449,31 @@ test('account tier survives helper reinjection and stays isolated between accoun
  }finally{await close(page)}
 });
 
+test('6.2 Ultrafast Credits follow event dates across the cutoff for local and peer usage',async()=>{
+ const page=await pageFor(officialPayload(),{width:460,height:870},{timezoneId:'UTC'});try{
+  await page.clock.install({time:new Date('2027-03-02T13:00:00Z')});
+  await showLocalUsage(page);
+  const {range,id}=await applyCustom(page,'2027-02-28 23:55:00','2027-03-01 00:05:00');
+  const row=sparkbarModel(2000000,'gpt-6.2-astra');
+  row.tiers={ultrafast:{...row}};
+  const data=localUsagePayload(range,{models:[row]});
+  const billing=data.interval.billing={included:[],credits:[row],unknown:[]};
+  const peer={memberId:'other',nickname:'Peer',models:data.models,eventCount:2,billing};
+  data.interval.group={enabled:true,members:[peer],combined:{models:data.models}};
+  await updateLocalUsage(page,data,id);
+  await page.locator('.cq-group-usage > summary').click();
+  for(const [amount,expected] of [[undefined,/未计价/],[1e6,/≈ 1800 Credits/],[0,/≈ 2400 Credits/],[3e6,/未计价/]]){
+    if(amount!==undefined) row.promoUltrafast={inputTokens:amount,cachedInputTokens:0,outputTokens:0};
+    await updateLocalUsage(page,data,id);
+    for(const selector of ['.cq-local-billing','.cq-member-billing'])
+      assert.match((await page.locator(selector).innerText()).replaceAll(',',''),expected);
+  }
+ }finally{await close(page);}
+});
+
 test('speed tiers apply official quota, API and credit multipliers and validate tier breakdowns strictly',async()=>{
  const page=await pageFor();try{
+  await page.clock.install({time:new Date('2026-12-18T12:30:00Z')});
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const reference={planName:'pro',selectedPlan:'pro200',referenceKind:'current',status:'ok',
     models:{'gpt-6.2-sol':5000000000,'gpt-6.3-astra':2500000000},
@@ -460,6 +488,8 @@ test('speed tiers apply official quota, API and credit multipliers and validate 
       ultrafast:{inputTokens:2000000,cachedInputTokens:2000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:2000000},
     }
   };
+  await updateLocalUsage(page,localUsagePayload(range,{models:[solMixed],eventCount:3,reference}),id);
+  await page.clock.setSystemTime(new Date('2027-03-15T12:00:00Z'));
   await updateLocalUsage(page,localUsagePayload(range,{models:[solMixed],eventCount:3,reference}),id);
   assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.23%');
   assert.equal(await page.locator('.cq-local-cost > span:first-child').textContent(),'≈ $2.30');

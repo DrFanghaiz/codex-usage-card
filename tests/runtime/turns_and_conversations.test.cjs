@@ -36,13 +36,14 @@ test('conversation totals are on demand, anchored to the title and discard stale
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.2-sol':100000000},apiModels:{'gpt-6.2-sol':200}};
   const result={reference,conversation:{eventCount:3,partial:true,models:[model],issues:[]}};
   await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
-  assert.deepEqual(await output.locator('dt').allTextContents(),['周额度估算','Token','API 等值']);
+  assert.deepEqual(await output.locator('dt').allTextContents(),['全量周额度等值','Token','API 等值']);
+  assert.match(await output.locator('.cq-conversation-estimate').getAttribute('title'),/含 Credits 和待确认用量/);
   assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.5%','110万','≈ $3.00']);
   assert.equal(await output.locator('dl').evaluate(el=>getComputedStyle(el).borderRadius),'10px');
   assert.equal(await output.locator('p').textContent(),'统计不完整');
   const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
   assert.ok(Math.abs(details[0]-details[1])<1,'detail values share a right edge');
-  assert.match(await trigger.innerText(),/≈ 1\.5%/);
+  assert.match(await trigger.innerText(),/周等值 ≈ 1\.5%/);
   const anchor=await trigger.boundingBox(), popup=await output.boundingBox();
   assert.ok(Math.abs(popup.x-anchor.x)<1 && popup.y>=anchor.y+anchor.height);
   await page.setViewportSize({width:390,height:600});
@@ -128,7 +129,7 @@ test('previous-message summaries use the same single-turn quota lookup',async()=
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}};
   const row=id=>({turnId:id,models:[{model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000}],eventCount:1,partial:false,issues:[],status:'complete'});
   await page.evaluate(({req,reference,rows})=>__codexQuotaUpdateTurnUsage({reference,turns:rows},req.id),{req,reference,rows:[row('turn-zh'),{...row('turn-en'),models:[],eventCount:0,status:'unavailable'},row('turn-en-many'),row('turn-worked')]});
-  assert.match(await page.locator('[data-content-search-turn-key="turn-zh"] .cq-turn-usage').innerText(),/估算.*%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-zh"] .cq-turn-usage').innerText(),/周等值.*%/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-en"] .cq-turn-usage').innerText(),/暂不可用/);
   assert.equal(await page.locator('[data-content-search-turn-key="unrelated"] .cq-turn-usage').count(),0);
   await page.locator('[data-content-search-turn-key="unrelated"] button').evaluate(button=>{button.firstChild.data='上89条消息'});
@@ -232,10 +233,11 @@ test('turn estimates follow native duration controls and reject stale or incompl
   const row=(turnId,other={})=>({turnId,models:[model],eventCount:1,partial:false,issues:[],status:'complete',...other});
   await page.evaluate(({req,reference,row1,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1,row2]},req.id),{req,reference,row1:row('turn-1'),row2:row('turn-2',{partial:true})});
   const badge=page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage');
-  assert.match(await badge.innerText(),/周估算/);
+  assert.match(await badge.innerText(),/全量周等值/);
+  assert.match(await badge.getAttribute('title'),/含 Credits 和待确认用量/);
   assert.match(await badge.getAttribute('title'),/11万 token · 缓存命中 50% · API 等值 ≈ \$/);
   await page.waitForTimeout(300);
-  assert.match(await page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage').innerText(),/估算.*%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage').innerText(),/周等值.*%/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/不完整/);
   assert.equal(await page.locator('.cq-turn-usage').count(),2);
   for(const zoom of [1,1.25,1.5]){
@@ -269,14 +271,14 @@ test('turn estimates follow native duration controls and reject stale or incompl
   const proxyReference={...reference,models:{...reference.models,'gpt-6.1-sol':20000000},apiModels:{...reference.apiModels,'gpt-6.1-sol':200}};
   const sol={...model,model:'gpt-6.2-sol'};
   await page.evaluate(({recycled,reference,row4})=>__codexQuotaUpdateTurnUsage({reference,turns:[row4]},recycled.id),{recycled,reference:proxyReference,row4:row('turn-4',{models:[sol,{...sol,model:'codex-auto-review'}]})});
-  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/间接估算.*0\.1%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/间接周等值.*0\.1%/);
   assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').innerText(),/不完整/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/官方额度比例与 API 等值间接换算/);
   assert.match(await page.locator('[data-content-search-turn-key="turn-4"] .cq-turn-usage').getAttribute('title'),/审核不占周额度/);
   await page.evaluate(()=>{document.querySelector('[data-content-search-turn-key="turn-4"]').dataset.contentSearchTurnKey='turn-5'});
   await page.waitForFunction(()=>turnRequests.length===4);const exempt=await page.evaluate(()=>turnRequests[3]);
   await page.evaluate(({exempt,reference,row5})=>__codexQuotaUpdateTurnUsage({reference,turns:[row5]},exempt.id),{exempt,reference:proxyReference,row5:row('turn-5',{models:[{...sol,model:'codex-auto-review'}]})});
-  assert.match(await page.locator('[data-content-search-turn-key="turn-5"] .cq-turn-usage').innerText(),/估算.*0%/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-5"] .cq-turn-usage').innerText(),/周等值.*0%/);
   assert.doesNotMatch(await page.locator('[data-content-search-turn-key="turn-5"] .cq-turn-usage').innerText(),/不完整/);
   await page.evaluate(()=>{__codexQuotaSessionScope='another-account';__codexQuotaResetSession();});
   await page.waitForFunction(()=>turnRequests.length===5);const third=await page.evaluate(()=>turnRequests[4]);

@@ -918,13 +918,25 @@ test('open members refresh cached presence without changing applied dates or pol
     assert.doesNotMatch(await fold.innerText(),/同步失败，显示缓存/);
     assert.equal(await status.innerText(),'运行中');
     await page.clock.fastForward(61000);
+    const memberId=(await localUsageRequest(page)).id;
+    await updateLocalUsage(page, {refreshInterval:true}, memberId);
+    assert.deepEqual(await page.evaluate(()=>cacheQueries.at(-1)), {...range,skipSync:true});
+    const rebuilt=(await localUsageRequest(page)).id;
+    assert.notEqual(rebuilt,memberId);
+    await updateLocalUsage(page, {refreshInterval:true}, memberId);
+    assert.equal((await localUsageRequest(page)).id,rebuilt);
+    data.interval.billing = peer.billing = {included:[],credits:data.models,unknown:[]};
+    await updateLocalUsage(page,data,rebuilt);
+    assert.match(await fold.locator('.cq-member-billing').innerText(),/Credits/);
+    assert.match(await page.locator('.cq-local-billing').innerText(),/Credits/);
+    await page.clock.fastForward(61000);
     await updateLocalUsage(page, {interval:{start,end}}, (await localUsageRequest(page)).id);
     assert.equal(await fold.count(),0);
     assert.equal(await page.locator('.cq-account-sampling').count(),1);
     assert.equal(await page.locator('.cq-local-refresh:focus').count(),1);
     assert.equal(await page.locator('.cq-local-usage-details').count(),1);
     await page.clock.fastForward(61000);
-    assert.equal(await page.evaluate(()=>cacheQueries.length),5);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),7);
   } finally { await close(page); }
 });
 

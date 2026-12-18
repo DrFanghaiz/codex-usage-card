@@ -209,7 +209,7 @@ export function createSettings(ui) {
       return select;
     };
     const turnUnit = addChoice(displayOptions, "turnUnit", words("回复显示口径","Reply usage unit"),
-      [["weekly", localOnly ? words("本机用量","Local usage") : words("周额度 %","Weekly %")],
+      [["weekly", localOnly ? words("本机用量","Local usage") : words("全量周等值","Weekly equiv.")],
         ["tokens","Token"],["api",words("API 等值","API equivalent")]]);
     const turnUnitRow=turnUnit.closest("label");
     turnUnitRow.classList.add("cq-setting-subrow");

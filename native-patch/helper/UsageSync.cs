@@ -1119,34 +1119,21 @@ internal static partial class CodexNativeQuotaPatch
                 return pending;
             }
         }
-        public static object[][] PeerSamples(string root, string key, LocalUsage.Billing billing = null)
-        {
-            try
-            {
-                if (String.IsNullOrEmpty(key)) return null;
-                var account = AccountHash(key);
-                var cfg = Config(root, account);
-                if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
-                var cache = Cache(CachePath(root, account), cfg);
-                if (billing != null)
-                    foreach (var peer in Peers(cache).Where(AccountScopedSnapshot))
-                        foreach (object[] pair in ArrayField(peer, "paidRanges"))
-                            billing.ObservePaid(Count(pair[0]), Count(pair[1]));
-                var points = Peers(cache).SelectMany(p => ArrayField(p, "accountSamples")).Cast<object[]>().ToArray();
-                return points.Length > 0 ? points : null;
-            }
-            catch { return null; }
-        }
-        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false, LocalUsage.Billing billing = null)
+        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false, LocalUsage.Billing billing = null, PeerView view = null)
         {
             Task pending = null;
             try
             {
                 var account = AccountHash(key);
-                var cfg = Config(root, account);
+                if (view != null && view.Error != null)
+                {
+                    interval["group"] = new Map { { "enabled", true }, { "lastError", view.Error } };
+                    return null;
+                }
+                var cfg = view == null ? Config(root, account) : view.ConfigData;
                 if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var path = CachePath(root, account);
-                var cache = Cache(path, cfg);
+                var cache = view == null ? Cache(path, cfg) : view.CacheData;
                 if (refresh && membersOnly && System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
                 {
                     lock (Operation(path))
@@ -1181,6 +1168,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 public readonly long[] Total = new long[] { 0, 0, 0, 1, 0 };
                 public long[][] ByTier;
+                public LocalUsage.PromoUltrafast Promo;
                 public void Add(long input, long cached, long written, bool known, long output, int tier)
                 {
                     Total[0] += input; Total[1] += cached; Total[2] += written; Total[3] &= known ? 1 : 0; Total[4] += output;
@@ -1202,11 +1190,13 @@ internal static partial class CodexNativeQuotaPatch
                 return new Map { { "inputTokens", v[0] }, { "cachedInputTokens", v[1] }, { "cacheWriteInputTokens", v[2] },
                     { "cacheWriteKnown", v[3] == 1 }, { "outputTokens", v[4] }, { "totalTokens", v[0] + v[4] } };
             }
-            public void AddModel(string model, long input, long cached, long written, bool known, long output, int tier = 0)
+            public void AddModel(string model, long input, long cached, long written, bool known, long output, int tier, long? bucketTicks = null)
             {
                 ModelTotals row;
                 if (!models.TryGetValue(model, out row)) models[model] = row = new ModelTotals();
                 row.Add(input, cached, written, known, output, tier);
+                if (tier == 2 && bucketTicks < LocalUsage.PromoUltrafast.EndTicks)
+                    row.Promo.Add(input, cached, output);
                 total += input + output;
                 if (total > MaxCount) throw new InvalidDataException();
             }
@@ -1223,6 +1213,8 @@ internal static partial class CodexNativeQuotaPatch
                         AddModel(model, Count(sub["inputTokens"]), Count(sub["cachedInputTokens"]), Count(sub["cacheWriteInputTokens"]),
                             (bool)sub["cacheWriteKnown"], Count(sub["outputTokens"]), TierCode(pair.Key));
                     }
+                    var promo = Field(row, "promoUltrafast") as Map;
+                    if (promo != null) models[model].Promo.Add(Count(promo["inputTokens"]), Count(promo["cachedInputTokens"]), Count(promo["outputTokens"]));
                     return;
                 }
                 AddModel(model, Count(row["inputTokens"]), Count(row["cachedInputTokens"]), Count(row["cacheWriteInputTokens"]),
@@ -1246,6 +1238,7 @@ internal static partial class CodexNativeQuotaPatch
                         for (int t = 0; t < m.Value.ByTier.Length; t++)
                             if (m.Value.ByTier[t] != null) tiers[TierName(t)] = CountsMap(m.Value.ByTier[t]);
                         item["tiers"] = tiers;
+                        if (m.Value.ByTier[2] != null) m.Value.Promo.Attach(item, m.Key);
                     }
                     list.Add(item);
                 }
@@ -1270,37 +1263,40 @@ internal static partial class CodexNativeQuotaPatch
             if (billing != null) self["billing"] = new Map { { "included", billing.Summary["included"] },
                 { "credits", billing.Summary["credits"] }, { "unknown", billing.Summary["unknown"] } };
             var members = new List<Map> { self };
-            var from = (start - Epoch).TotalSeconds; var through = (end - Epoch).TotalSeconds;
+            const long bucketTicks = 300 * TimeSpan.TicksPerSecond;
             foreach (var peer in Peers(cache))
             {
                 var id = Str(peer,"memberId");
                 var stats = new Totals();
                 var split = billing == null ? null : new[] { new Totals(), new Totals(), new Totals() };
                 var scoped = AccountScopedSnapshot(peer);
+                var partial = !scoped || start.ToUnixTimeSeconds() < Count(peer["updatedAt"]) - 90 * 86400L;
                 var names = ArrayField(peer,"models");
                 // Legacy peers may have uploaded mixed-account totals. Their member identity and official samples remain usable.
                 if (scoped) foreach (object[] row in ArrayField(peer,"buckets"))
                 {
-                    var at = Count(row[0]);
-                    if (at + 300 <= from || at >= through) continue;
+                    var ticks = Epoch.UtcTicks + Count(row[0]) * TimeSpan.TicksPerSecond;
+                    if (ticks + bucketTicks <= start.UtcTicks || ticks >= end.UtcTicks) continue;
+                    // Assign a bucket only to the interval containing its start. Both
+                    // sides of a cut are approximate, including the side that omits it.
+                    if (ticks < start.UtcTicks) { partial = true; continue; }
+                    if (ticks + bucketTicks > end.UtcTicks) partial = true;
                     var tier = row.Length >= 9 ? (int)Count(row[8]) : 0;
                     var model = (string)names[Count(row[1])];
                     var input = Count(row[2]); var cached = Count(row[3]); var written = Count(row[4]);
                     var writeKnown = Count(row[5]) == 1; var output = Count(row[6]);
-                    stats.AddModel(model, input, cached, written, writeKnown, output, tier);
+                    stats.AddModel(model, input, cached, written, writeKnown, output, tier, ticks);
                     if (billing != null)
                     {
-                        var ticks = Epoch.UtcTicks + at * TimeSpan.TicksPerSecond;
-                        var phase = billing.Phase(ticks, ticks + 300 * TimeSpan.TicksPerSecond - 1);
-                        split[phase].AddModel(model, input, cached, written, writeKnown, output, tier);
+                        var phase = billing.Phase(ticks, ticks + bucketTicks - 1);
+                        split[phase].AddModel(model, input, cached, written, writeKnown, output, tier, ticks);
                     }
                     stats.AddEvents(Count(row[7]), false);
                 }
-                var partial = !scoped || from < Count(peer["updatedAt"]) - 90 * 86400L;
                 foreach (string day in ArrayField(peer,"partialDays"))
                 {
                     var midnight = DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
-                    if (midnight.AddDays(1) > start && midnight <= end) { partial = true; break; }
+                    if (midnight.AddDays(1) > start && midnight < end) { partial = true; break; }
                 }
                 stats.AddEvents(0, partial);
                 var item = stats.Payload();
