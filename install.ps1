@@ -8,9 +8,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$releaseTag = 'v3.2.28'
+$releaseTag = 'v3.3.0'
 $archiveName = 'codex-usage-card.skill.zip'
-$expectedSha256 = 'F32B0E14750BB8DF07EA28749A1BCD5B416F7B54E291806CA31CE41AD0E6B19B'
+$expectedSha256 = 'B9DA73BEA8918A468F2A171379839F57F3DE0E4AD66CDBEEF42F5EB7C04482D3'
 $archiveUrl = 'https://github.com/DrFanghaiz/codex-usage-card/releases/download/{0}/{1}' -f $releaseTag, $archiveName
 
 if ($env:OS -ne 'Windows_NT') {

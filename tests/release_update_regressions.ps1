@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
 $methods = Get-HelperModuleBody ReleaseUpdates
+$loop = Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Update checks'
+$methods += $loop.Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('Task.Delay(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $installer = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\install.ps1')
 $installVersion = [regex]::Match($installer, '\$releaseTag = ''v([^'']+)''').Groups[1].Value
@@ -36,6 +38,30 @@ public static class ReleaseUpdateRegressions
     private static string StringValue(Dictionary<string, object> data, string key) { object value; return data.TryGetValue(key, out value) ? value as string : null; }
     private static void Check(bool ok, string label) { if (!ok) throw new Exception(label); }
     private static Dictionary<string, object> Release(string version) { return new Dictionary<string, object> { {"tag_name","v"+version},{"draft",false},{"prerelease",false},{"html_url","https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v"+version} }; }
+    private static DateTimeOffset Clock;
+    private static bool Online;
+    private static Func<Dictionary<string,object>> BackgroundFetch;
+    private static TaskCompletionSource<bool> timer;
+    private static TimeSpan delaySeen;
+    private static Task Advance(TimeSpan delay) {
+        delaySeen = delay;
+        timer = new TaskCompletionSource<bool>();
+        return timer.Task;
+    }
+    private static void Tick(TimeSpan expected) {
+        Check(delaySeen == expected, "Unexpected background check delay: " + delaySeen);
+        Clock += delaySeen;
+        timer.SetResult(true);
+    }
+    private static int errors, queued;
+    private static void LogStartup(string stage, int pid, Exception e) { errors++; }
+    private static class SelfUpdates {
+        public static void Launch() {}
+        public static void QueueRequired(string root, string target, Func<Dictionary<string,object>> fetch, Func<IWebProxy> proxy, Action launch) {
+            Check(target=="99.0.0","Wrong background install target");
+            queued++;
+        }
+    }
     public static void Run(string root)
     {
         var now = new DateTimeOffset(2026,10,28,3,0,0,TimeSpan.Zero); int calls=0;
@@ -58,6 +84,27 @@ public static class ReleaseUpdateRegressions
         marker["state"] = "starter";
         Check(!(bool)ReleaseUpdates.Parse(marked)["requiredUpdate"], "An unfinished upload cannot mark a required update");
         marker["state"] = "uploaded";
+        var unattended = Directory.CreateDirectory(Path.Combine(root,"unattended")).FullName;
+        int backgroundCalls=0;
+        Clock=now;
+        BackgroundFetch=()=>{
+            backgroundCalls++;
+            if(backgroundCalls==1) throw new WebException("offline",WebExceptionStatus.ConnectFailure);
+            return backgroundCalls==2 ? marked : Release("99.1.0");
+        };
+        var loop=RunUpdateChecksAsync(unattended);
+        Tick(TimeSpan.FromSeconds(15));
+        Check(backgroundCalls==0 && !File.Exists(Path.Combine(unattended,"release-state.json")),"Disconnected startup skips HTTP and writes");
+        Online=true;
+        Tick(TimeSpan.FromMinutes(15));
+        Check(backgroundCalls==1 && queued==0,"Failed connection cannot install");
+        Tick(TimeSpan.FromMinutes(15));
+        Check(backgroundCalls==2 && queued==1,"Headless recovery installs a fresh required update");
+        CheckForUpdates(unattended,false);
+        Check(backgroundCalls==2 && queued==1,"Desktop shares the background check without installing twice");
+        Tick(TimeSpan.FromHours(1));
+        Check(backgroundCalls==3 && queued==1 && errors==0 && !loop.IsCompleted,"Optional updates remain manual");
+        Console.WriteLine("PASS headless startup, offline recovery, required install, shared window cooldown and optional release");
         string requiredTarget;
         ReleaseUpdates.Check(requiredRoot, now, () => marked, false, out requiredTarget);
         Check(requiredTarget == "99.0.0", "Fresh marked stable release schedules automatic installation");

@@ -501,7 +501,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.28";
+    internal const string ProductVersion = "3.3.0";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -531,6 +531,7 @@ internal static class CodexNativeQuotaPatch
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "native_patch.js"),
                     Encoding.UTF8);
                 Task.Run(() => ModelDialReferences.RunAsync(AppDomain.CurrentDomain.BaseDirectory));
+                Task.Run(() => RunUpdateChecksAsync(AppDomain.CurrentDomain.BaseDirectory));
                 using (var shortcuts = new OfficialShortcutMonitor())
                     MainAsync().GetAwaiter().GetResult();
             }
@@ -545,6 +546,41 @@ internal static class CodexNativeQuotaPatch
             }
             else LogStartup("helper-fatal " + error.GetType().Name + " HRESULT=0x" + error.HResult.ToString("X8"), 0);
             Environment.ExitCode = 1;
+        }
+    }
+    #endregion
+
+    #region Update checks
+    private static Dictionary<string, object> CheckForUpdates(string root, bool force)
+    {
+        string requiredTarget;
+        var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
+        if (requiredTarget != null)
+            SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
+        return payload;
+    }
+
+    // One loop per Helper process, independent of desktop windows, usage sleep and account changes.
+    private static async Task RunUpdateChecksAsync(string root)
+    {
+        var delay = TimeSpan.FromSeconds(15);
+        while (true)
+        {
+            await Task.Delay(delay);
+            delay = TimeSpan.FromMinutes(15);
+            try
+            {
+                if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) continue;
+                var state = CheckForUpdates(root, false);
+                var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
+                var remaining = due - DateTimeOffset.UtcNow;
+                // An unwritable state file can leave an expired deadline. Never spin on it.
+                if (remaining > TimeSpan.Zero) delay = remaining > TimeSpan.FromHours(1) ? TimeSpan.FromHours(1) : remaining;
+            }
+            catch (Exception error)
+            {
+                LogStartup("background-update-check-failed", 0, error);
+            }
         }
     }
     #endregion
@@ -5381,10 +5417,7 @@ internal static class CodexNativeQuotaPatch
         var scope = socket.Scope;
         Task.Run(() => {
             var root = AppDomain.CurrentDomain.BaseDirectory;
-            string requiredTarget;
-            var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
-            if (requiredTarget != null)
-                SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
+            var payload = CheckForUpdates(root, force);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
             if (CurrentLogin != socket.Login) return;
             try

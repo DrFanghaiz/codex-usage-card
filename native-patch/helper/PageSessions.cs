@@ -539,10 +539,7 @@ internal static partial class CodexNativeQuotaPatch
         var scope = socket.Scope;
         Task.Run(() => {
             var root = AppDomain.CurrentDomain.BaseDirectory;
-            string requiredTarget;
-            var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
-            if (requiredTarget != null)
-                SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
+            var payload = CheckForUpdates(root, force);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
             if (CurrentLogin != socket.Login) return;
             try
