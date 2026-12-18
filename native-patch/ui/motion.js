@@ -221,6 +221,7 @@ export function createMotion(ui) {
     ui.alerts.removeNotice();
     clearInterval(ui.installRetryTimer);
     ui.official.cancelTimers();
+    ui.usage.stopMembers();
 
     hideRefreshMessage();
     finishMotion();

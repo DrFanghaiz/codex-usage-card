@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.27";
+    internal const string ProductVersion = "3.2.28";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -177,6 +177,7 @@ internal static partial class CodexNativeQuotaPatch
                         var retry = pendingUpload && connected ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
                         var reconnect = pendingUpload ? signal.Task : changed;
                         var sleep = last > checkedAt.AddMinutes(-30) ? Task.Delay(last.AddMinutes(30) - checkedAt) : changed;
+                        using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted, idle: true))
                         while (!changed.IsCompleted && CurrentLogin == login)
                         {
                             var ready = await Task.WhenAny(changed, files.Task, reconnect, retry, sleep);

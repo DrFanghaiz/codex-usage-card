@@ -894,13 +894,27 @@ internal static partial class CodexNativeQuotaPatch
             lock (Gate)
             {
                 var latest = DateTimeOffset.MinValue;
+                var upperBound = now.AddMinutes(5);
                 foreach (var log in Logs.Values)
                 {
-                    if (key != null && log.AccountKey != key || log.Entries.Count == 0) continue;
-                    var at = log.Entries[log.Entries.Count - 1].At;
-                    if (at > latest && at <= now.AddMinutes(5)) latest = at;
+                    if (key != null && log.AccountKey != key) continue;
+                    // Appended history and clock jumps can put older or invalid timestamps at EOF.
+                    foreach (var entry in log.Entries)
+                        if (entry.At > latest && entry.At <= upperBound) latest = entry.At;
                 }
                 return latest > now ? now : latest;
+            }
+        }
+
+        public static bool RefreshActivity(string root, DateTimeOffset now, string accountKey)
+        {
+            lock (Gate)
+            {
+                // A heartbeat racing idle cleanup must never reload a released or local-only index.
+                if (Root == null || LocalOnly || String.IsNullOrEmpty(accountKey) ||
+                    !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(root)) return false;
+                RefreshLogs(root, false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                return LastActivity(accountKey, now) >= now.AddMinutes(-3);
             }
         }
 
@@ -908,7 +922,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
             lock (Gate)
-                return accountKey != null && String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) &&
+                return !LocalOnly && !String.IsNullOrEmpty(accountKey) && String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) &&
                     LastActivity(accountKey, now) >= now.AddMinutes(-3);
         }
 

@@ -254,6 +254,11 @@ for (const backend of ['memory', 'D1']) {
     status(refreshed, 304);
     const refreshedHeader = JSON.parse(Buffer.from(refreshed.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
     assert.deepEqual(refreshedHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'a']);
+    clock += 300000;
+    const idle = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': '*', 'X-Codex-Activity': 'idle' });
+    status(idle, 304);
+    const idleHeader = JSON.parse(Buffer.from(idle.headers.get('x-codex-presence'), 'base64url').toString('utf8'));
+    assert.deepEqual(idleHeader.presence.find(row => row[0] === a.memberId), [a.memberId, clock, 'i']);
   });
 }
 

@@ -68,8 +68,8 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       assert.deepEqual(await entries.locator('i').evaluateAll(bars => bars.map(bar =>
         Math.round(100 * bar.getBoundingClientRect().width / bar.parentElement.getBoundingClientRect().width))), [50, 25, 25, 0]);
       assert.match(await fold.locator('p').getAttribute('title'), /5/);
-      assert.match(await fold.locator('p').innerText(), zh ? /^账号实测 \+2.75 pp · 2 人滞后$/ :
-        /^Account measured \+2.75 pp · 2 stale members/);
+      assert.match(await fold.locator('p').innerText(), zh ? /^账号实测 \+2.75 pp · 2 人用量未更新$/ :
+        /^Account measured \+2.75 pp · Usage not updated: 2/);
       await page.locator('.cq-account-sampling > summary').click();
       assert.match(await page.locator('.cq-account-coverage').innerText(), zh ? /含成员合并采样/ : /Includes merged member samples/);
       for (const disclosure of ['.cq-account-sampling','.cq-local-usage-details']) {
@@ -783,5 +783,53 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
       await page.locator('[data-settings=sync]').click();
       await syncReply(page, {action:'status'}, syncOn);
     }
+  } finally { await close(page); }
+});
+test('open members refresh cached presence without changing applied dates or polling while collapsed', async () => {
+  const page = await pageFor();
+  try {
+    await page.clock.install();
+    await showLocalUsage(page);
+    const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const peer = {nickname:'Peer', memberId:'other', models:data.models, eventCount:3, presence:'offline',
+      lastSeenAt:new Date(Date.now()-1200000).toISOString(), updatedAt:new Date(Date.now()-3600000).toISOString()};
+    data.interval.group = {enabled:true, members:[peer], combined:{models:data.models, eventCount:3}};
+    await updateLocalUsage(page, data, id);
+    const fold = page.locator('.cq-group-usage');
+    await fold.locator('summary').click();
+    await settle(page);
+    assert.match(await fold.locator('.cq-group-meta > span').last().getAttribute('title'), /最后在线 20分钟前 · 用量更新 1小时前/);
+    await page.evaluate(() => {
+      const info = console.info;
+      globalThis.cacheQueries = [];
+      console.info = (...args) => {
+        if (args[0] === '__codexQuotaLocalUsageRequest__') cacheQueries.push(JSON.parse(args[2]));
+        info(...args);
+      };
+    });
+    await page.clock.fastForward(60001);
+    const refreshed = await localUsageRequest(page);
+    assert.deepEqual(await page.evaluate(()=>cacheQueries), [{...range,cacheOnly:true}]);
+    assert.deepEqual(refreshed.range,range);
+    peer.presence = 'active';
+    const {start,end,group} = data.interval;
+    await updateLocalUsage(page, {interval:{start,end,group}}, refreshed.id);
+    assert.match(await fold.innerText(),/运行中/);
+    await fold.locator('summary').click();
+    await settle(page);
+    await page.clock.fastForward(61000);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),1);
+    await fold.locator('summary').click();
+    await settle(page);
+    await page.clock.fastForward(61000);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),2);
+    await page.locator('[data-period=custom]').click();
+    await settle(page);
+    await page.clock.fastForward(61000);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),2);
+    await page.locator('[data-period=custom]').click();
+    await settle(page);
+    await page.clock.fastForward(61000);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),3);
   } finally { await close(page); }
 });

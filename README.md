@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.27。
+以下安装命令对应 v3.2.28。
 
 ## 一键安装
 
@@ -12,15 +12,16 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 
 - 有新用量时，后台每 5 分钟更新本地索引并检查官方额度。最近 5 分钟内已有成功的桌面端采样时，后台复用该结果。只有包含周额度的官方成功响应才会写入实测历史，缺失时段不补造。
 - 活跃时，索引通常每 10 分钟合并保存一次，只追加有变化的会话。首次建库、删除会话或过期记录超过有效记录时会重建。官方和本地模式的索引分开保存，未保存的增量可从原始日志重读。
-- 连续 10 分钟没有可归属的新增用量，暂停后台采样和定时同步，释放历史缓存。休眠期间只检查变化的日志，其他账号、普通消息和重复用量不会触发全量加载。桌面端打开时仍可按需查询。
-- 启用合用同步后，活跃期间按设置的 2、5、15 或 30 分钟间隔同步。选择 15 或 30 分钟时，每 5 分钟另行检查在线状态。休眠前有未同步用量时会尝试补传。“仅打开时”不启动定时同步和休眠补传。
+- 连续 10 分钟没有可归属的新增用量，暂停后台额度采样和定时用量上传，释放历史缓存。休眠期间只检查变化的日志，其他账号、普通消息和重复用量不会触发全量加载。桌面端打开时仍可按需查询。
+- 启用合用同步后，活跃期间按设置的 2、5、15 或 30 分钟间隔同步。选择 15 或 30 分钟时，每 5 分钟另行检查在线状态。休眠前有未同步用量时会尝试补传。休眠时每 5 分钟只交换在线状态，不重新扫描历史或上传用量。“仅打开时”不启动定时同步、休眠心跳或补传。
+- 展开成员列表后，每分钟读取一次本机缓存，保持所选时间区间。最近 3 分钟有新增用量时上报运行中。其他设备收到的运行中记录保留 7 分钟，最后心跳超过 12 分钟后显示离线。用量更新时间单独计算，心跳不能证明用量已上传。
 - 无可用网络接口时保留本地统计。有待补传用量时监听网络恢复，接口可用但服务不可达时每 15 分钟重试。没有待补传用量时，空闲 30 分钟后停止用量定时唤醒。网络检测不依赖特定 VPN 进程。
 - 切换登录时重新检查 `auth.json` 和 `config.toml`。使用默认 Codex 目录时也监听 CC Switch 的 `live-state.json`。检测到代理接管或自定义提供方时，仅保留本地模式，停用官方额度请求与账号同步。代理内部未反映到本机的上游切号无法识别。
 
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.27/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.28/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -28,7 +29,7 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.27'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.28'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
@@ -42,6 +43,11 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ```
 
 v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。Codex 窗口可见时自动检查，正常每小时一次。旧版客户端仍可通过卡片手动升级。要撤回尚未被设备接收的必更指令，从发布页删除 `codex-usage-card.required-update.txt` 附件。
+
+## v3.2.28 休眠心跳与成员状态修复（必更）
+
+- 休眠时保留轻量心跳，修复乱序日志导致的活跃状态误判。展开成员列表后自动刷新，区分最后在线和用量更新时间。
+- 安装命令及校验值见 [v3.2.28 发布记录](docs/releases/v3.2.28.md)。
 
 ## v3.2.27 成员状态刷新与后台读写优化（必更）
 

@@ -17,6 +17,16 @@ export function createSyncSettings(ui) {
   const syncPresenceLabel = state => state === "active" ? words("运行中", "Running")
     : state === "online" ? words("在线", "Online")
     : state === "offline" ? words("离线", "Offline") : "";
+  const memberStatus = member => {
+    const state = syncPresence(member.presence);
+    if (!state) return {text:syncAge(member.updatedAt), title:releaseDate(member.updatedAt) ? member.updatedAt : ""};
+    const offline = state === "offline" && releaseDate(member.lastSeenAt);
+    const text = offline ? syncAge(member.lastSeenAt) : syncPresenceLabel(state);
+    const title = [syncPresenceLabel(state)];
+    if (offline) title.push(words("最后在线 ", "Last seen ") + text);
+    title.push(words("用量更新 ", "Usage updated ") + syncAge(member.updatedAt));
+    return {text, title:title.join(" · ")};
+  };
   const appendPresenceDot = (parent, state) => {
     if (!state) return;
     const dot = document.createElement("span");
@@ -258,10 +268,9 @@ export function createSyncSettings(ui) {
           const name = add(item, "span", member.nickname);
           appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
-          const ageText = syncAge(member.updatedAt);
-          const subtitle = presence ? (releaseDate(member.updatedAt) ? `${syncPresenceLabel(presence)} · ${ageText}` : syncPresenceLabel(presence)) : ageText;
-          const status=add(item,"small",presence==="active" || presence==="online" ? syncPresenceLabel(presence) : ageText);
-          status.title=subtitle;
+          const {text, title} = memberStatus(member);
+          const status=add(item,"small",text);
+          status.title=title;
           if(presence==="active")status.dataset.presence=presence;
           if (isAdmin && !member.isLocal) button(item, words("移出", "Remove"), event =>
             confirmAction(event.currentTarget, "", words("确认移出", "Confirm removal"),
@@ -354,6 +363,6 @@ export function createSyncSettings(ui) {
   };
 
   return {
-    syncAge, syncPresence, syncPresenceLabel, appendPresenceDot, createSyncSection,
+    syncAge, syncPresence, memberStatus, appendPresenceDot, createSyncSection, syncPresenceLabel,
   };
 }

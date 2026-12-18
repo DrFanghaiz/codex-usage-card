@@ -327,7 +327,28 @@ internal static partial class CodexNativeQuotaPatch
         var target = socket.Endpoint;
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
-        object saveFlag, refreshFlag;
+        object saveFlag, refreshFlag, cacheFlag;
+        var cacheOnly = range != null && range.TryGetValue("cacheOnly", out cacheFlag) && object.Equals(cacheFlag, true);
+        if (cacheOnly)
+        {
+            // Keep the panel's selected period and local totals. A presence tick must not reopen history.
+            var saved = socket.MemberInterval;
+            if (accountKey == null || saved == null) return;
+            QueuePageReply(socket, reply => {
+                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
+                var view = new Map(saved);
+                UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
+                    DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
+                    DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
+                    refresh: false, membersOnly: true);
+                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
+                view.Remove("local");
+                Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                    ") globalThis.__codexQuotaUpdateLocalUsage?.(" + Json.Serialize(new Map { { "interval", view } }) + "," + Json.Serialize(requestId) + ")");
+            });
+            return;
+        }
+        if (!sparkbar) socket.LatestUsageRequest = requestId;
         var savePlan = !sparkbar && range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
         var refreshRef = !sparkbar && range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
         var saveFailed = false;
@@ -385,6 +406,14 @@ internal static partial class CodexNativeQuotaPatch
                     interval["account"] = account;
                     Func<bool> active = () => CurrentLogin == socket.Login;
                     if (active()) pending = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active);
+                    if (socket.LatestUsageRequest == requestId)
+                    {
+                        var local = (Map)interval["local"];
+                        socket.MemberInterval = new Map {
+                            { "start", resolvedIntervalStart }, { "end", intervalEnd },
+                            { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
+                        };
+                    }
                     if (pending != null) reload = () => {
                         interval.Remove("group");
                         interval["account"] = account;

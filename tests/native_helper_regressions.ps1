@@ -81,7 +81,12 @@ public static class NativeHelperRegressions
     private static class UsageSync
     {
         public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online) { return false; }
-        public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active) { return new MemoryStream(); }
+        public static int IdleSchedulers;
+        public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active, bool idle = false)
+        {
+            if (idle) IdleSchedulers++;
+            return new MemoryStream();
+        }
     }
     private static class LocalUsage
     {
@@ -697,7 +702,7 @@ public static class NativeHelperRegressions
             LocalUsage.Idle = true;
             stop = new TaskCompletionSource<bool>();
             background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
-            Check(LocalUsage.Releases >= 1 && FetchCount == 1, "Sleeping releases cache and suspends quota");
+            Check(LocalUsage.Releases >= 1 && FetchCount == 1 && UsageSync.IdleSchedulers == 1, "Sleeping releases cache and suspends quota");
             var scans = LocalUsage.Scans;
             stream.WriteByte(10);
             stream.Flush(true);

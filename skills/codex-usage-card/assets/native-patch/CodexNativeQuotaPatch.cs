@@ -285,6 +285,8 @@ internal static class CodexNativeQuotaPatch
         public string Scope { get { return Login.Scope; } }
         public int Generation { get { return Login.Generation; } }
         public Action<string> OnEvent;
+        public volatile Dictionary<string, object> MemberInterval;
+        public volatile string LatestUsageRequest;
         public readonly Queue<ConsoleRequest> PendingEvents = new Queue<ConsoleRequest>();
         private TcpClient client;
         private NetworkStream stream;
@@ -499,7 +501,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.27";
+    internal const string ProductVersion = "3.2.28";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -661,6 +663,7 @@ internal static class CodexNativeQuotaPatch
                         var retry = pendingUpload && connected ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
                         var reconnect = pendingUpload ? signal.Task : changed;
                         var sleep = last > checkedAt.AddMinutes(-30) ? Task.Delay(last.AddMinutes(30) - checkedAt) : changed;
+                        using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted, idle: true))
                         while (!changed.IsCompleted && CurrentLogin == login)
                         {
                             var ready = await Task.WhenAny(changed, files.Task, reconnect, retry, sleep);
@@ -1992,13 +1995,27 @@ internal static class CodexNativeQuotaPatch
             lock (Gate)
             {
                 var latest = DateTimeOffset.MinValue;
+                var upperBound = now.AddMinutes(5);
                 foreach (var log in Logs.Values)
                 {
-                    if (key != null && log.AccountKey != key || log.Entries.Count == 0) continue;
-                    var at = log.Entries[log.Entries.Count - 1].At;
-                    if (at > latest && at <= now.AddMinutes(5)) latest = at;
+                    if (key != null && log.AccountKey != key) continue;
+                    // Appended history and clock jumps can put older or invalid timestamps at EOF.
+                    foreach (var entry in log.Entries)
+                        if (entry.At > latest && entry.At <= upperBound) latest = entry.At;
                 }
                 return latest > now ? now : latest;
+            }
+        }
+
+        public static bool RefreshActivity(string root, DateTimeOffset now, string accountKey)
+        {
+            lock (Gate)
+            {
+                // A heartbeat racing idle cleanup must never reload a released or local-only index.
+                if (Root == null || LocalOnly || String.IsNullOrEmpty(accountKey) ||
+                    !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(root)) return false;
+                RefreshLogs(root, false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                return LastActivity(accountKey, now) >= now.AddMinutes(-3);
             }
         }
 
@@ -2006,7 +2023,7 @@ internal static class CodexNativeQuotaPatch
         {
             if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
             lock (Gate)
-                return accountKey != null && String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) &&
+                return !LocalOnly && !String.IsNullOrEmpty(accountKey) && String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) &&
                     LastActivity(accountKey, now) >= now.AddMinutes(-3);
         }
 
@@ -5152,7 +5169,28 @@ internal static class CodexNativeQuotaPatch
         var target = socket.Endpoint;
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
-        object saveFlag, refreshFlag;
+        object saveFlag, refreshFlag, cacheFlag;
+        var cacheOnly = range != null && range.TryGetValue("cacheOnly", out cacheFlag) && object.Equals(cacheFlag, true);
+        if (cacheOnly)
+        {
+            // Keep the panel's selected period and local totals. A presence tick must not reopen history.
+            var saved = socket.MemberInterval;
+            if (accountKey == null || saved == null) return;
+            QueuePageReply(socket, reply => {
+                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
+                var view = new Map(saved);
+                UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
+                    DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
+                    DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
+                    refresh: false, membersOnly: true);
+                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
+                view.Remove("local");
+                Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                    ") globalThis.__codexQuotaUpdateLocalUsage?.(" + Json.Serialize(new Map { { "interval", view } }) + "," + Json.Serialize(requestId) + ")");
+            });
+            return;
+        }
+        if (!sparkbar) socket.LatestUsageRequest = requestId;
         var savePlan = !sparkbar && range != null && range.TryGetValue("saveReferencePlan", out saveFlag) && saveFlag is bool && (bool)saveFlag;
         var refreshRef = !sparkbar && range != null && range.TryGetValue("refreshReference", out refreshFlag) && refreshFlag is bool && (bool)refreshFlag;
         var saveFailed = false;
@@ -5210,6 +5248,14 @@ internal static class CodexNativeQuotaPatch
                     interval["account"] = account;
                     Func<bool> active = () => CurrentLogin == socket.Login;
                     if (active()) pending = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active);
+                    if (socket.LatestUsageRequest == requestId)
+                    {
+                        var local = (Map)interval["local"];
+                        socket.MemberInterval = new Map {
+                            { "start", resolvedIntervalStart }, { "end", intervalEnd },
+                            { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
+                        };
+                    }
                     if (pending != null) reload = () => {
                         interval.Remove("group");
                         interval["account"] = account;
@@ -7517,16 +7563,16 @@ try {
             return !DateTimeOffset.TryParseExact(Str(cache, key), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at > now || (now - at).TotalSeconds >= seconds;
         }
-        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active, bool scheduled = false)
+        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active, bool scheduled = false, bool waking = false)
         {
             var now = DateTimeOffset.UtcNow;
             var intervalSeconds = SyncIntervalMinutes(cfg) * 60;
             var attemptCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Max(30, intervalSeconds - 5) : 60);
             var uploadCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Min(115, Math.Max(30, intervalSeconds - 5)) : 120);
             // Presence expires after 12 minutes. Long upload intervals still use a conditional GET
-            // every five minutes, without scanning local logs or moving the upload deadline.
+            // every five minutes without moving the upload deadline.
             var heartbeat = !manual && !Due(cache, "lastAttemptAt", now, attemptCooldown);
-            if (heartbeat && (!scheduled || intervalSeconds <= 300 || !Due(cache, "lastSyncAt", now, 295))) return;
+            if (heartbeat && !waking && (!scheduled || intervalSeconds <= 300 || !Due(cache, "lastSyncAt", now, 295))) return;
             if (!heartbeat) cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
             var persist = false;
             try
@@ -7535,8 +7581,9 @@ try {
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
                 var key = Un64(Secret(cfg, "groupKey"));
-                var localActivity = LocalUsage.IsRecentlyActive(logs, now, accountKey) ? "active" : "idle";
-                if (!heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown)))
+                var scan = !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
+                var localActivity = !scan && LocalUsage.RefreshActivity(logs, now, accountKey) ? "active" : "idle";
+                if (scan)
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
                     if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
@@ -7653,20 +7700,23 @@ try {
             private readonly string root, logs, key, account, path;
             private readonly Func<bool> active;
             private readonly int initialGraceMs;
+            private readonly bool idle;
             private readonly int? testIntervalMs;
             private readonly object gate = new object();
             private readonly Timer timer;
             private readonly Action reschedule;
-            private bool disposed;
+            private volatile bool disposed;
             private int networkFailures;
+            private bool waking;
 
-            public SyncScheduler(string root, string logs, string key, string account, Func<bool> active, int initialGraceMs, int? testIntervalMs)
+            public SyncScheduler(string root, string logs, string key, string account, Func<bool> active, int initialGraceMs, int? testIntervalMs, bool idle)
             {
                 this.root = root; this.logs = logs; this.key = key; this.account = account;
                 this.path = CachePath(root, account);
                 this.active = active;
                 this.initialGraceMs = Math.Max(10, initialGraceMs);
                 this.testIntervalMs = testIntervalMs;
+                this.idle = idle;
                 timer = new Timer(Tick, null, Timeout.Infinite, Timeout.Infinite);
                 reschedule = () => Arm(false);
                 lock (StoreGate) Schedulers[account] = reschedule;
@@ -7685,6 +7735,12 @@ try {
                     if (cfg == null || !object.Equals(cfg["enabled"], true)) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
                     var minutes = SyncIntervalMinutes(cfg);
                     if (minutes <= 0) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    if (idle)
+                    {
+                        var delay = initial ? initialGraceMs : (testIntervalMs ?? (networkFailures > 0 ? 600000 : 300000));
+                        timer.Change(delay, Timeout.Infinite);
+                        return;
+                    }
                     var intervalMs = testIntervalMs ?? (minutes * 60 * 1000);
                     var now = DateTimeOffset.UtcNow;
                     var delayMs = initial ? Math.Min(initialGraceMs, intervalMs) : intervalMs;
@@ -7705,6 +7761,12 @@ try {
                                 heartbeatMs = (int)Math.Max(heartbeatMs, 300000 - (now - last).TotalMilliseconds);
                             delayMs = Math.Min(delayMs, heartbeatMs);
                         }
+                        // A short session after sleep can finish before the next scheduled upload.
+                        if (initial && Str(Field(Field(cache, "presence") as Map, Str(cfg, "memberId")) as Map, "activity") == "idle")
+                        {
+                            waking = true;
+                            delayMs = Math.Min(delayMs, initialGraceMs);
+                        }
                         if (!initial && Str(cache, "lastError") != null)
                             delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(Math.Min(intervalMs, 300000),
                                 Math.Min(900000, 120000 << Math.Max(0, networkFailures - 1))));
@@ -7717,6 +7779,32 @@ try {
             private void Tick(object state)
             {
                 lock (gate) { if (disposed || !active()) return; }
+                if (idle)
+                {
+                    try
+                    {
+                        if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
+                        lock (Operation(path))
+                        {
+                            var cfg = Config(root, account);
+                            if (disposed || !active() || cfg == null || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return;
+                            // The relay touches presence before evaluating If-None-Match. "*" skips all snapshot bodies.
+                            string header;
+                            Request(GroupsUrl(cfg) + "/snapshots", "GET", Secret(cfg, "memberToken"), null, "*", "idle", out header);
+                            if (disposed || !active()) return;
+                            var cache = Cache(path, cfg);
+                            ApplyPresenceFromHeader(cache, header, DateTimeOffset.UtcNow);
+                            lock (StoreGate) Caches[path] = cache;
+                            networkFailures = 0;
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        if (networkFailures++ == 0) LogStartup("usage-idle-heartbeat-failed", 0, error);
+                    }
+                    finally { Arm(false); }
+                    return;
+                }
                 var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 lock (StoreGate)
                 {
@@ -7729,9 +7817,11 @@ try {
                     lock (Operation(path))
                     {
                         var current = Config(root, account);
-                        if (current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
+                        if (!disposed && current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
                         {
-                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active, scheduled: true);
+                            var announce = waking;
+                            waking = false;
+                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active, scheduled: true, waking: announce);
                             networkFailures = 0;
                         }
                     }
@@ -7767,10 +7857,10 @@ try {
                 }
             }
         }
-        public static IDisposable StartScheduler(string root, string logs, string key, Func<bool> active, int initialGraceMs = 15000, int? testIntervalMs = null)
+        public static IDisposable StartScheduler(string root, string logs, string key, Func<bool> active, int initialGraceMs = 15000, int? testIntervalMs = null, bool idle = false)
         {
             if (String.IsNullOrWhiteSpace(key)) return NoopDisposable.Instance;
-            return new SyncScheduler(root, logs, key, AccountHash(key), active, initialGraceMs, testIntervalMs);
+            return new SyncScheduler(root, logs, key, AccountHash(key), active, initialGraceMs, testIntervalMs, idle);
         }
         private static Task TriggerBackgroundSync(string root, string logs, string key, string account, string path, Map cfg, Map cache, Func<bool> active)
         {
@@ -7810,7 +7900,7 @@ try {
             }
             catch { return null; }
         }
-        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true)
+        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false)
         {
             Task pending = null;
             try
@@ -7822,6 +7912,7 @@ try {
                 var cache = Cache(path, cfg);
                 if (refresh) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
+                if (membersOnly) return pending;
                 var local = (Map)interval["account"];
                 if (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset")
                 {

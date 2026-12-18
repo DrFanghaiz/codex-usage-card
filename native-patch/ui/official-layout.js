@@ -387,6 +387,7 @@ export function createOfficialLayout(ui) {
       }
     });
     popup.addEventListener("toggle", () => {
+      ui.usage.scheduleMembers();
       // Native keyboard/pointer activation can finish opening after the microtask checkpoint.
       startOpen();
       trigger.setAttribute("aria-expanded", String(popup.matches(":popover-open")));

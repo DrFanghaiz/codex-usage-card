@@ -153,7 +153,29 @@ export function createLocalUsage(ui) {
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaUpdateLocalUsage;
   };
+  let memberTimer, memberRequestId;
+  const visibleMembers = () => document.visibilityState === "visible" && !ui.disposed &&
+    document.querySelector("#codex-quota-popover:popover-open #cq-local-usage:not([hidden]) .cq-local-result:not([hidden]) .cq-group-usage[open]");
+  const scheduleMembers = () => {
+    clearTimeout(memberTimer);
+    if (ui.disposed || document.visibilityState !== "visible" ||
+        !document.querySelector("#codex-quota-popover:popover-open .cq-group-usage[open]")) {
+      memberRequestId = null;
+      return;
+    }
+    memberTimer = setTimeout(() => {
+      scheduleMembers();
+      if (!visibleMembers() || localUsageTimer || localUsageRequestScope !== globalThis.__codexQuotaSessionScope) return;
+      const range = {...globalThis.__codexQuotaLocalUsageRange, cacheOnly:true};
+      delete range.saveReferencePlan;
+      delete range.refreshReference;
+      memberRequestId = `members-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
+      console.info("__codexQuotaLocalUsageRequest__", memberRequestId, JSON.stringify(range));
+    }, 60000);
+  };
+  document.addEventListener("visibilitychange", scheduleMembers);
   const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false, refreshReference = false) => {
+    memberRequestId = null;
     if(panel.cqPeriod!=="custom") {
       const end=new Date(), today=localDayIndex(localDate(end));
       const weekday=new Date(today*86400000).getUTCDay();
@@ -197,6 +219,13 @@ export function createLocalUsage(ui) {
     console.info("__codexQuotaLocalUsageRequest__", id, JSON.stringify(globalThis.__codexQuotaLocalUsageRange));
   };
   globalThis.__codexQuotaUpdateLocalUsage = (reply, requestId) => {
+    if (memberRequestId && requestId === memberRequestId) {
+      memberRequestId = null;
+      const fold = visibleMembers();
+      if (fold && localUsageRequestScope === globalThis.__codexQuotaSessionScope && reply?.interval?.group?.enabled)
+        fold.closest("#cq-local-usage").cqUpdateMembers(fold, reply.interval);
+      return;
+    }
     const previousSparkbar = sparkbar;
     sparkbarDays();
     if (sparkbar !== previousSparkbar) renderSparkbar();
@@ -675,6 +704,22 @@ export function createLocalUsage(ui) {
     renderSyncMembers(ui, {
       panel, result, foldStates, shares, hasBaselines, addText, row, used, accountAvailable, inset,
     });
+    panel.cqUpdateMembers = (fold, interval) => {
+      if (interval.start !== row.start || interval.end !== row.end || !fold.parentElement) return;
+      const staging = document.createElement("div");
+      renderSyncMembers(ui, {panel, result, foldStates:new Map([["cq-group-usage",true]]), shares:new Map(),
+        hasBaselines, addText, row:interval, used, accountAvailable, inset:staging});
+      if (!staging.firstElementChild) return;
+      const body = panel.querySelector(".cq-local-body");
+      const top = body.scrollTop;
+      const focused = fold.contains(document.activeElement) ? document.activeElement.className : null;
+      const next = staging.firstElementChild;
+      fold.replaceWith(next);
+      localDetailBodies(inset);
+      if (focused !== null) next.querySelector(focused === "cq-group-more" ? ".cq-group-more" : "summary")?.focus({preventScroll:true});
+      ui.layout.positionPopover();
+      body.scrollTop = top;
+    };
     if (!inset.childElementCount) rows.remove();
     localDetailBodies(result);
     reference.querySelector(".cq-local-weekly-reference").after(methods);
@@ -829,6 +874,7 @@ export function createLocalUsage(ui) {
       button.onclick=()=>choose(button.dataset.period);
     }
     installLocalDetails(panel);
+    panel.addEventListener("toggle", scheduleMembers, true);
     popup.append(panel);
     ui.layout.applyHostTheme(panel, ui.layout.getHostTheme());
     syncReleaseUI();
@@ -852,7 +898,11 @@ export function createLocalUsage(ui) {
     syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, sparkbarPlanKey,
     sparkbarDays, renderSparkbar, openLocalUsage,
     get sparkbar() { return sparkbar; },
-    resetLocalUsage,
+    resetLocalUsage, scheduleMembers,
+    stopMembers() {
+      clearTimeout(memberTimer);
+      document.removeEventListener("visibilitychange", scheduleMembers);
+    },
     resumeSparkbar() { sparkbarResetScope = null; },
     cancelSparkbarRequest() { sparkbarRequestId = null; },
   };

@@ -1,4 +1,4 @@
-import { releaseDate, compactLocalTokens, numberText, validLocalModels } from "./config.js";
+import { compactLocalTokens, numberText, validLocalModels } from "./config.js";
 import { localPercent } from "./pricing.js";
 
 export function renderSyncMembers(ui, {
@@ -8,7 +8,7 @@ export function renderSyncMembers(ui, {
   const {words} = ui.config;
   const {hideRefreshMessage, showBreakdownHint, move, toolIcon, animateLocalLayout} = ui.motion;
   const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
-  const {syncAge, syncPresence, syncPresenceLabel, appendPresenceDot} = ui.sync;
+  const {memberStatus, syncPresence, appendPresenceDot} = ui.sync;
 
   const group = row.group;
   if (!localOnly && group?.enabled === true && Array.isArray(group.members) && group.members.length &&
@@ -331,10 +331,10 @@ export function renderSyncMembers(ui, {
       const meta = addText("div", "cq-group-meta", "", entry);
       const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
       addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
-      const ageText = syncAge(member.updatedAt);
-      const age = addText("span", "", presence === "active" || presence === "online" ? syncPresenceLabel(presence) : ageText, meta);
+      const {text, title} = memberStatus(member);
+      const age = addText("span", "", text, meta);
       if (presence === "active" || presence === "online") age.dataset.presence = presence;
-      if (releaseDate(member.updatedAt)) age.title = presence ? `${syncPresenceLabel(presence)} · ${ageText}` : member.updatedAt;
+      if (title) age.title = title;
       age.toggleAttribute("data-cq-warning", member.stale === true && presence !== "active" && presence !== "online");
     }
     if (extraEntries.length) {
@@ -352,9 +352,10 @@ export function renderSyncMembers(ui, {
     }
     const notes = [];
     if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
-    if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人滞后`,
-      `${combined.staleMembers} stale member${combined.staleMembers === 1 ? "" : "s"}`));
+    if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人用量未更新`,
+      `Usage not updated: ${combined.staleMembers}`));
     if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), drawer).title =
-      words("成员数据按 5 分钟汇总", "Member usage aggregated in 5-min buckets");
+      words("成员用量按 5 分钟汇总。最后上传早于所选区间结束前 10 分钟或从未上传，计为未更新。在线仅表示收到心跳。",
+        "Usage is grouped into 5-minute buckets. Missing uploads or uploads over 10 minutes before the selected end count as outdated. Online status only confirms a heartbeat.");
   }
 }

@@ -315,6 +315,31 @@ $code += @'
                 Check(File.GetLastWriteTimeUtc(hbPath)==written,"Heartbeat skips snapshot upload and cache rewrite");
             }
         }
+        // Idle GET uses the wildcard validator even when no snapshot is cached.
+        var sleepRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"idle-presence")).FullName;
+        var sleepCfg=new Map(sourceConfig);sleepCfg["syncIntervalMinutes"]=2;
+        File.WriteAllText(Path.Combine(sleepRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,sleepCfg}}}}));
+        var sleepPath=Path.Combine(Directory.CreateDirectory(Path.Combine(sleepRoot,"sync-cache")).FullName,account+".json");
+        var sleepCache=new Map(sourceCache);sleepCache.Remove("presence");sleepCache.Remove("etag");
+        File.WriteAllText(sleepPath,Json.Serialize(sleepCache));
+        var originalWrite=File.GetLastWriteTimeUtc(sleepPath);
+        Func<Map> viewMembers=()=>{
+            var range=new Map{{"local",local}};
+            UsageSync.AttachInterval(sleepRoot,logsA,keyA,range,from,to,()=>true,refresh:false,membersOnly:true);
+            return (Map)range["group"];
+        };
+        LocalUsage.ReleaseIdle();
+        using(var sched=UsageSync.StartScheduler(sleepRoot,logsA,keyA,()=>true,initialGraceMs:30,idle:true)) {
+            Check(SpinWait.SpinUntil(()=>((IEnumerable<Map>)viewMembers()["members"]).Skip(1).First().ContainsKey("presence"),5000),
+                "Sleeping scheduler receives peer presence through a wildcard GET");
+            Check(File.GetLastWriteTimeUtc(sleepPath)==originalWrite && object.Equals(viewMembers()["lastSyncAt"],sleepCache["lastSyncAt"]) &&
+                LocalUsage.LastActivity(null,DateTimeOffset.UtcNow)==DateTimeOffset.MinValue,
+                "Idle heartbeat and panel refresh leave snapshot, history and sync time untouched");
+        }
+        using(var sched=UsageSync.StartScheduler(sleepRoot,logsA,keyA,()=>true,initialGraceMs:30)) {
+            Check(SpinWait.SpinUntil(()=>!object.Equals(viewMembers()["lastSyncAt"],sleepCache["lastSyncAt"]),5000),
+                "Waking after idle announces presence before the next scheduled upload");
+        }
         var inactiveRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler-inactive")).FullName;
         var activeCfg=new Map(sourceConfig);activeCfg["syncIntervalMinutes"]=5;
         File.WriteAllText(Path.Combine(inactiveRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,activeCfg}}}}));

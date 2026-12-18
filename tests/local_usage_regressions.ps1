@@ -175,6 +175,22 @@ public static class LocalUsageRegressions
         Check(probe(mine), "Completing a scoped token event wakes idle tracking");
         File.AppendAllText(mine, current);
         Check(!probe(mine), "A repeated token snapshot is not new activity");
+        Check(!LocalUsage.RefreshActivity(root, now, a) && LocalUsage.LastActivity(a, now) == DateTimeOffset.MinValue,
+            "An idle heartbeat leaves the released index unloaded");
+        LocalUsage.Prewarm(root);
+        var heartbeat = now.AddMinutes(6);
+        File.AppendAllText(mine, E(1, 3, C(180, 80, 19), C(30, 0, 4), "pro").Replace(Stamp(1, 3), heartbeat.ToString("o")));
+        Check(!LocalUsage.IsRecentlyActive(root, heartbeat, a) && LocalUsage.RefreshActivity(root, heartbeat, a) &&
+            !LocalUsage.IsRecentlyActive(root, heartbeat, b), "A heartbeat picks up unscanned usage only for the owner");
+        File.AppendAllText(mine, E(1, 4, C(200, 80, 21), C(20, 0, 2), "pro").Replace(Stamp(1, 4), heartbeat.AddMinutes(-45).ToString("o")));
+        Check(LocalUsage.RefreshActivity(root, heartbeat, a) && LocalUsage.LastActivity(a, heartbeat) == heartbeat,
+            "Out-of-order history cannot hide recent usage");
+        File.AppendAllText(mine, E(1, 5, C(220, 80, 23), C(20, 0, 2), "pro").Replace(Stamp(1, 5), heartbeat.AddDays(1).ToString("o")));
+        Check(LocalUsage.RefreshActivity(root, heartbeat, a) && !LocalUsage.IsRecentlyActive(root, heartbeat.AddMinutes(4), a) &&
+            LocalUsage.LastActivity(a, heartbeat.AddMinutes(4)) == heartbeat, "A future tail neither suppresses nor extends activity");
+        LocalUsage.Prewarm(root, true);
+        Check(!LocalUsage.RefreshActivity(root, heartbeat, a) && !LocalUsage.IsRecentlyActive(root, heartbeat, a),
+            "A heartbeat cannot use local-only logs or switch the index mode");
     }
 
     private static string TestIndexDirectory;

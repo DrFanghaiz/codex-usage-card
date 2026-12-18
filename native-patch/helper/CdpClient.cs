@@ -271,6 +271,8 @@ internal static partial class CodexNativeQuotaPatch
         public string Scope { get { return Login.Scope; } }
         public int Generation { get { return Login.Generation; } }
         public Action<string> OnEvent;
+        public volatile Dictionary<string, object> MemberInterval;
+        public volatile string LatestUsageRequest;
         public readonly Queue<ConsoleRequest> PendingEvents = new Queue<ConsoleRequest>();
         private TcpClient client;
         private NetworkStream stream;
