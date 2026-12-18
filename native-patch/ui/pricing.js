@@ -1,13 +1,52 @@
-import { decimalText } from "./config.js";
+import { compactLocalTokens, decimalText, validLocalModels } from "./config.js";
 
 const formatUsd = new Intl.NumberFormat(navigator.language,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol"}).format;
 export const localPercent = value => value>0 && value<.01 ? "<0.01" : decimalText(value);
 
 export const moneyText = value => value > 0 && value < .01 ? "<$0.01" : formatUsd(value);
 
+export function weeklyBasisText(words, estimate) {
+  const {basis, suspect} = estimate;
+  if (basis === "unverified") return words("缺少周期基准", "Cycle reference unavailable");
+  if (basis === "blocked") return words("基准偏差大 · 暂停估算", "Reference mismatch · Estimate paused");
+  const label = basis === "account" ? words("账号校准", "Account calibrated") :
+    basis === "mixed" ? words("账号校准 + 第三方", "Account + third party") :
+    basis === "cycle" ? words("第三方周期基准", "Third-party cycle reference") : "";
+  return suspect ? label + words(" · 第三方基准偏差大", " · Third-party mismatch") : label;
+}
+
+export function creditEstimateText(ui, models, partial) {
+  const {words} = ui.config;
+  const amounts = models.map(ui.pricing.creditEquivalent).filter(Number.isFinite);
+  if (!amounts.length) return words("未计价", "Not priced");
+  const total = amounts.reduce((sum, value) => sum + value, 0);
+  if (!total && amounts.length !== models.length) return words("未计价", "Not priced");
+  const amount = total > 0 && total < .01 ? "<0.01" : `≈ ${decimalText(total)}`;
+  return amount + (partial || amounts.length !== models.length ? words("（部分）", " (partial)") : "");
+}
+
+export function billingEstimate(ui, billing, total) {
+  const {words} = ui.config;
+  const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
+  const phases = [billing?.included, billing?.credits, billing?.unknown];
+  const tokens = rows => rows.reduce((sum, row) => sum + row.totalTokens, 0);
+  if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
+    return {text:words("计费数据不足", "Billing unavailable")};
+  const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel));
+  const parts = [];
+  if (included.length) {
+    const estimate = localQuotaEstimate(included);
+    const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
+    parts.push(words("套餐 ", "Plan ") + (estimate.range ? localEstimateText(estimate) + partial :
+      compactLocalTokens(tokens(included)).text + " tokens"));
+  }
+  if (credits.length) parts.push(creditEstimateText(ui, credits, false) + " Credits");
+  const pending = unknown.length ? words("待确认 ", "Unassigned ") + compactLocalTokens(tokens(unknown)).text + " tokens" : "";
+  return {text:parts.join(" · ") || pending || words("免计费", "Exempt"), pending:parts.length ? pending : ""};
+}
+
 export function createPricing() {
-  // Only the helper's matched public references can produce a weekly estimate.
-  let localUsageBaselines = new Map(), localApiBaselines = new Map();
+  let localMaps = [new Map(), new Map()];
   const proReferencePlans = ["pro100", "pro200", "pro500"];
   const savedReferencePlan = () => {
     const plan = globalThis.__codexQuotaReferencePlan;
@@ -111,16 +150,29 @@ export function createPricing() {
     return total;
   };
   const creditEquivalent = row => computeCreditEquivalent(row, Date.now());
-  const localQuotaEstimate = (models, baselines = localUsageBaselines, apiBaselines = localApiBaselines) => {
+  const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps) => {
     const exempt = models.filter(row => row.model === quotaExemptModel);
-    const anchors = ['gpt-6-astra', 'gpt-6.1-sol'].map(name => apiBaselines.get(name));
+    // Calibration belongs to one model. Never use it to extrapolate another model's allowance.
+    const proxyAnchor = name => !policy?.calibrated.has(name) && apiBaselines.get(name);
+    const anchors = ['gpt-6-astra', 'gpt-6.1-sol'].map(proxyAnchor);
     const fallback = anchors.every(value => Number.isFinite(value) && value > 0) ? [Math.max(...anchors), Math.min(...anchors)] : null;
     const accelerated = speedTierSummary(models);
     let counted = exempt.length, directCount = 0, excluded = 0, proxy = false, partial = false;
     let tokenTotal = 0, api = [0, 0], range = [0, 0];
     let hasToken = false, hasApi = false;
+    let calibrated = 0, suspect = false, blocked = false;
     for (const row of models) {
       if (row.model === quotaExemptModel) continue;
+      const matched = policy?.calibrated.has(row.model);
+      if (matched) calibrated++;
+      if (policy?.suspect.has(row.model)) {
+        suspect = true;
+        if (!matched) {
+          blocked = true;
+          excluded += row.totalTokens;
+          continue;
+        }
+      }
       const cost = apiEquivalent(row);
       const weightedTokens = rowTierSlices(row).reduce((sum, slice) =>
         sum + slice.totalTokens * speedMultiplier(row.model, slice.tier, "quota"), 0);
@@ -146,7 +198,7 @@ export function createPricing() {
       let tokenPct = null, basis = rules ? null : fallback;
       for (const {anchor, tokenScale, apiScale} of rules || []) {
         if (tokenScale && baselines.has(anchor)) tokenPct = weightedTokens / (baselines.get(anchor) * tokenScale) * 100;
-        const ref = apiBaselines.get(anchor);
+        const ref = proxyAnchor(anchor);
         if (ref) {
           const [low, high] = Array.isArray(apiScale) ? apiScale : [apiScale, apiScale];
           basis = [ref * high, ref * low];
@@ -168,8 +220,11 @@ export function createPricing() {
       partial ||= row.cacheWriteKnown === false;
     }
     const exemptOnly = exempt.length > 0 && exempt.length === models.length;
-    const estimated = directCount > 0 || proxy;
+    const estimated = !blocked && (directCount > 0 || proxy);
+    const basis = !policy || exemptOnly ? "" : policy.basis === "unverified" ? "unverified" :
+      blocked ? "blocked" : !calibrated ? "cycle" : calibrated === counted - exempt.length ? "account" : "mixed";
     return {
+      basis, suspect,
       token: estimated && hasToken ? tokenTotal : null,
       api: estimated && hasApi ? api : null,
       range: estimated || exemptOnly ? range : null,
@@ -197,7 +252,16 @@ export function createPricing() {
       if(entries.length>16 || !entries.every(([model,value])=>/^gpt-[a-z0-9.-]{1,60}$/.test(model) && Number.isFinite(value) && value>0 && value<limit)) return null;
       maps.push(new Map(entries));
     }
-    return maps;
+    if (reference.basis == null) return maps;
+    const validNames = names => Array.isArray(names) && names.every(name => typeof name === "string" && /^gpt-[a-z0-9.-]{1,60}$/.test(name));
+    const {basis, suspect = [], calibrated = []} = reference;
+    if (!["account", "cycle", "unverified"].includes(basis) || !validNames(suspect) || !validNames(calibrated)) return null;
+    if (basis === "unverified") return [new Map(), new Map(), {basis, suspect:new Set(), calibrated:new Set()}];
+    if (calibrated.some(name => basis !== "account" || !maps[1].has(name))) return null;
+    // Do not pair calibrated USD values with public token estimates.
+    for (const name of [...suspect, ...calibrated]) maps[0].delete(name);
+    for (const name of suspect) if (!calibrated.includes(name)) maps[1].delete(name);
+    return [...maps, {basis, suspect:new Set(suspect), calibrated:new Set(calibrated)}];
   };
   const usageReferenceBaselines = (reference, selectedPlan) => {
     if (!["ok","stale","snapshot"].includes(reference?.status) ||
@@ -217,13 +281,13 @@ export function createPricing() {
     localApiPriceCheckedAt, localApiPrices, speedMultiplier, rowTierSlices, speedTierSummary,
     apiEquivalent, apiEquivalentStandard, quotaExemptModel, localCreditRates, creditEquivalent,
     localQuotaEstimate, localEstimateText, referenceMaps, usageReferenceBaselines, turnPlan,
-    get localUsageBaselines() { return localUsageBaselines; },
-    get localApiBaselines() { return localApiBaselines; },
+    get localUsageBaselines() { return localMaps[0]; },
+    get localApiBaselines() { return localMaps[1]; },
     get localReferencePlan() { return localReferencePlan; },
     selectPlan(value) { localReferencePlan = value; },
     setBaselines(reference) {
-      [localUsageBaselines, localApiBaselines] = reference || [new Map(), new Map()];
-      return [localUsageBaselines, localApiBaselines];
+      localMaps = reference || [new Map(), new Map()];
+      return localMaps;
     },
   };
 }

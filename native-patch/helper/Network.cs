@@ -196,7 +196,7 @@ internal static partial class CodexNativeQuotaPatch
         var payload = new Dictionary<string, object> { { "planName", planName }, { "windows", windows } };
         if (CurrentLogin == login)
         {
-            var status = RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true);
+            var status = RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true, limitReached: limitReached);
             if (status != "saved") LogStartup("quota-history-" + status, 0);
         }
         return payload;

@@ -90,6 +90,17 @@ async function issueMember(groupId, label, createdAt) {
   return { member, receipt: { ok: true, groupId, memberId, label, createdAt, memberToken } };
 }
 
+// A dot is forbidden in client hashes, so even arbitrary legacy blobs cannot
+// collide with a paired snapshot. Keep the two ciphertexts in one atomic row.
+function unpackSnapshot(row) {
+  if (!row.contentHash.startsWith('p1.')) return row;
+  const separator = row.blob.indexOf(':');
+  return {
+    ...row, contentHash: row.contentHash.slice(3),
+    paidBlob: row.blob.slice(0, separator), blob: row.blob.slice(separator + 1),
+  };
+}
+
 export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlobBytes = 524288 }) {
   return async function handle(request) {
     try {
@@ -143,14 +154,25 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       const { memberId } = member;
       const activity = parseActivityHeader(request);
       if (upload) {
-        const { contentHash, blob } = await readObject(request, maxBlobBytes + 4096);
+        const { contentHash, blob, paidBlob } = await readObject(request, maxBlobBytes + 4096);
         if (typeof contentHash !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(contentHash)) {
           return fail(400, 'INVALID_CONTENT_HASH');
         }
         if (typeof blob !== 'string' || !blob) return fail(400, 'INVALID_BLOB');
-        if (encoder.encode(blob).byteLength > maxBlobBytes) return fail(413, 'PAYLOAD_TOO_LARGE');
+        const snapshot = { contentHash, blob, activity: activity ?? 'active' };
+        if (paidBlob !== undefined) {
+          if (typeof paidBlob !== 'string') return fail(400, 'INVALID_PAID_BLOB');
+          if (paidBlob.length > 128 * 1024) return fail(413, 'PAYLOAD_TOO_LARGE');
+          const cipher = /^e1\.[\w-]{22}\.([\w-]+)\.[\w-]{43}$/.exec(paidBlob)?.[1];
+          if (!cipher || cipher.length < 22 || cipher.length % 4 === 1 || Math.floor(cipher.length * 3 / 4) % 16) {
+            return fail(400, 'INVALID_PAID_BLOB');
+          }
+          snapshot.contentHash = 'p1.' + contentHash;
+          snapshot.blob = paidBlob + ':' + blob;
+        }
+        if (encoder.encode(blob).byteLength + (paidBlob?.length ?? 0) > maxBlobBytes) return fail(413, 'PAYLOAD_TOO_LARGE');
         const updatedAt = now();
-        if (!await store.putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity: activity ?? 'active' })) {
+        if (!await store.putSnapshot(groupId, memberId, { updatedAt, ...snapshot })) {
           return fail(403, 'FORBIDDEN');
         }
         return json(200, { ok: true, groupId, memberId, updatedAt, contentHash });
@@ -159,7 +181,7 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       const serverTime = now();
       const listed = await store.listSnapshots(groupId, memberId, { now: serverTime, activity });
       if (listed === null) return fail(403, 'FORBIDDEN');
-      const snapshots = Array.isArray(listed) ? listed : listed.snapshots;
+      const snapshots = (Array.isArray(listed) ? listed : listed.snapshots).map(unpackSnapshot);
       const presence = Array.isArray(listed) ? [] : (listed.presence ?? []);
       const lines = snapshots.map(row => `${row.memberId}:${row.updatedAt}:${row.contentHash}`).join('\n');
       const etag = '"' + (await hash(lines)).slice(0, 32) + '"';

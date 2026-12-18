@@ -1,4 +1,4 @@
-import { moneyText, localPercent } from "./pricing.js";
+import { moneyText, localPercent, weeklyBasisText } from "./pricing.js";
 import { compactLocalTokens, validLocalModels } from "./config.js";
 
 export function createTurns(ui) {
@@ -211,13 +211,13 @@ export function createTurns(ui) {
   const conversationCurrent = read => conversationTitle?.isConnected && conversationTitle.textContent===conversationTitleText &&
     (!read.transcript || read.transcript.getClientRects().length) &&
     [...read.anchors].every(([id,node])=>node.isConnected && node.dataset.contentSearchTurnKey===id);
-  const showConversationUsage = (read,data,baselines,apiBaselines) => {
+  const showConversationUsage = (read,data,baselines) => {
     if (conversationRead!==read || !conversationOutput.matches(":popover-open") || !conversationCurrent(read)) return;
     if (!data || !validLocalModels(data.models) || !data.models.length || !Number.isSafeInteger(data.eventCount) || data.eventCount<1 ||
         typeof data.partial!=="boolean" || !validLocalIssues(data.issues)) {showConversationUnavailable();return;}
     const tokens=data.models.reduce((sum,row)=>sum+row.totalTokens,0);
     if (!Number.isSafeInteger(tokens)) {showConversationUnavailable();return;}
-    const estimate=localQuotaEstimate(data.models,baselines,apiBaselines);
+    const estimate=localQuotaEstimate(data.models,baselines);
     const costs=data.models.map(apiEquivalent).filter(Boolean);
     const cost=costs.reduce((sum,row)=>[sum[0]+row[0],sum[1]+row[1]],[0,0]);
     const tokenText=compactLocalTokens(tokens,isChinese).text;
@@ -241,6 +241,12 @@ export function createTurns(ui) {
       readings.append(row);
     }
     conversationOutput.replaceChildren(readings);
+    const basis = weeklyBasisText(words, estimate);
+    if (basis) {
+      const note=document.createElement("p");
+      note.textContent=basis;
+      conversationOutput.append(note);
+    }
     if (data.partial || estimate.partial) {
       const note=document.createElement("p");
       note.textContent=data.partial ? words("统计不完整","Incomplete usage data") : words("估算不完整","Partial estimate");
@@ -290,9 +296,9 @@ export function createTurns(ui) {
     clearTimeout(turnRequestTimer);
     turnPending = null;
     delete globalThis.__codexQuotaTurnUsageQuery;
-    const [baselines, apiBaselines] = usageReferenceBaselines(payload?.reference, pending.plan) || [new Map(), new Map()];
+    const baselines = usageReferenceBaselines(payload?.reference, pending.plan) || [new Map(), new Map()];
     if (pending.conversation) {
-      showConversationUsage(pending.conversation,payload?.conversation,baselines,apiBaselines);
+      showConversationUsage(pending.conversation,payload?.conversation,baselines);
       scheduleTurnScan();
       return;
     }
@@ -321,15 +327,18 @@ export function createTurns(ui) {
       const input = row.models.reduce((sum,model)=>sum+model.inputTokens,0);
       const cached = row.models.reduce((sum,model)=>sum+model.cachedInputTokens,0);
       const cache = input ? words(`缓存命中 ${localPercent(cached/input*100)}%`,`Cache hit ${localPercent(cached/input*100)}%`) : "";
-      const title = [display.tokens,cache,api ? words(`${partialApi ? "部分 " : ""}API 等值 ≈ ${api}`,`${partialApi ? "Partial " : ""}API equivalent ≈ ${api}`) : display.api]
+      let title = [display.tokens,cache,api ? words(`${partialApi ? "部分 " : ""}API 等值 ≈ ${api}`,`${partialApi ? "Partial " : ""}API equivalent ≈ ${api}`) : display.api]
         .filter(Boolean).join(" · ") + "\n" + turnDescription;
       if (localOnly) {
         turnRows.set(id,{text:[tokenText,api].filter(Boolean).join(" · ")+localSuffix,display,title,retryAt});
         continue;
       }
-      const estimate = localQuotaEstimate(row.models, baselines, apiBaselines);
+      const estimate = localQuotaEstimate(row.models, baselines);
+      const basis = weeklyBasisText(words, estimate);
+      if (basis) title += " · " + basis;
       if (!estimate.range) {
-        turnRows.set(id, {text:words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
+        turnRows.set(id, {text:estimate.basis === "blocked" ? words("周基准异常","Weekly mismatch") :
+          words('周估算缺少基准','Weekly estimate needs reference'),display,title,retryAt,
           chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan});
       } else {
         const partial = row.partial || estimate.partial;

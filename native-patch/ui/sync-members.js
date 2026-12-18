@@ -1,5 +1,5 @@
 import { compactLocalTokens, numberText, validLocalModels } from "./config.js";
-import { localPercent } from "./pricing.js";
+import { billingEstimate, localPercent } from "./pricing.js";
 
 export function renderSyncMembers(ui, {
   panel, result, foldStates, shares, hasBaselines, addText, row, used, accountAvailable, inset,
@@ -16,13 +16,14 @@ export function renderSyncMembers(ui, {
     const {members, combined} = group;
     const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
     const total = tokens(combined.models);
-    const combinedQuota = localQuotaEstimate(combined.models);
-    const combinedEstimate = localEstimateText(combinedQuota);
+    const splitBilling = row.billing != null || members.some(member => member.billing != null);
+    const combinedQuota = splitBilling ? null : localQuotaEstimate(combined.models);
+    const combinedEstimate = splitBilling ? compactLocalTokens(total).text + " tokens" : localEstimateText(combinedQuota);
     const fold = addText("details", "cq-group-usage", "", inset);
     fold.open = foldStates.get("cq-group-usage") ?? false;
     const summary = addText("summary", "", "", fold);
     const label = addText("span", "", words(`成员 · ${members.length}`, `Members · ${members.length}`), summary);
-    if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
+    if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota?.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
     const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
     const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
     const unknownCount = members.filter(m => syncPresence(m.presence) === "unknown").length;
@@ -32,7 +33,7 @@ export function renderSyncMembers(ui, {
         ? words(`${activeCount} 台运行中 · ${onlineCount}/${members.length} 在线`, `${activeCount} running · ${onlineCount}/${members.length} online`)
         : words(`${onlineCount}/${members.length} 在线`, `${onlineCount}/${members.length} online`);
     if (unknownCount) summary.title += words(` · ${unknownCount} 台状态未知`, ` · ${unknownCount} unknown`);
-    const totalLabel=addText("span","cq-group-total",words("合计 ","Total ")+combinedEstimate,summary);
+    const totalLabel=addText("span","cq-group-total",splitBilling ? combinedEstimate : words("合计 ","Total ")+combinedEstimate,summary);
     totalLabel.append(toolIcon("chevron","cq-local-detail-arrow"));
     const drawer = addText("div", "cq-group-drawer", "", fold);
     const volumes = new Map();
@@ -276,8 +277,9 @@ export function renderSyncMembers(ui, {
       const name = addText("span", "", member.nickname, header);
       appendPresenceDot(name, presence);
       if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
-      addText("strong", "", member.eventCount === 0 ? words("无记录", "No records") :
-        localEstimateText(localQuotaEstimate(member.models)), header);
+      const split = splitBilling && count ? billingEstimate(ui, member.billing, count) : null;
+      addText("strong", split ? "cq-member-billing" : "", member.eventCount === 0 ? words("无记录", "No records") :
+        split?.text ?? localEstimateText(localQuotaEstimate(member.models)), header);
       const share = total ? count / total * 100 : 0;
       const track = addText("div", "cq-group-track", "", entry);
       const fill = addText("i", "", "", track);
@@ -308,7 +310,7 @@ export function renderSyncMembers(ui, {
           tailSegment.style.flexGrow = String(tailRows.reduce((sum, row) => sum + row.totalTokens, 0));
         }
         const tipItem = (row, includeEstimate) => {
-          const estimate = includeEstimate ? localQuotaEstimate([row]) : null;
+          const estimate = includeEstimate && !splitBilling ? localQuotaEstimate([row]) : null;
           return {
             color: tipColor(row.model),
             label: shortName(row.model),
@@ -338,6 +340,7 @@ export function renderSyncMembers(ui, {
       if (presence === "active" || presence === "online") age.dataset.presence = presence;
       if (title) age.title = title;
       age.toggleAttribute("data-cq-warning", member.stale === true && presence !== "active" && presence !== "online");
+      if (split?.pending) addText("span","cq-billing-pending",split.pending,entry);
     }
     if (extraEntries.length) {
       const moreBtn = addText("button", "cq-group-more",
@@ -357,7 +360,7 @@ export function renderSyncMembers(ui, {
     if (group.lastError === "LOCAL_USAGE_UNAVAILABLE") notes.push(ui.sync.syncError(group.lastError));
     else if (group.lastError) notes.push(words("同步失败，显示缓存", "Sync failed, showing cached data"));
     else if (history) notes.push(history);
-    if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
+    if (!splitBilling && accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
     if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人用量未更新`,
       `Usage not updated: ${combined.staleMembers}`));
     if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), drawer).title =

@@ -55,7 +55,8 @@ internal static partial class CodexNativeQuotaPatch
         private sealed class Sample
         {
             public DateTimeOffset At;
-            public double Used, Reset;
+            public double Used, Reset, ShortReset;
+            public bool? LimitReached;
             public string Segment;
         }
         private static readonly object Gate = new object();
@@ -94,6 +95,10 @@ internal static partial class CodexNativeQuotaPatch
             lock (Gate) if (ActiveScope == scope) Segment = Guid.NewGuid().ToString("N");
         }
 
+        // Read, CurrentCycle and SharedSamples share these immutable days under Gate.
+        // Open before reuse so an unreadable file still invalidates the measurement.
+        private sealed class HistoryDay { public long Size, Modified; public List<Sample> Rows; }
+        private static readonly Dictionary<string,HistoryDay> HistoryDays = new Dictionary<string,HistoryDay>();
         private static List<Sample> ReadFile(string path, out string error)
         {
             error = null;
@@ -102,6 +107,12 @@ internal static partial class CodexNativeQuotaPatch
             {
                 using (var reader = new StreamReader(path, Encoding.UTF8, true))
                 {
+                    var size = reader.BaseStream.Length;
+                    var modified = File.GetLastWriteTimeUtc(path).Ticks;
+                    HistoryDay cached;
+                    if (HistoryDays.TryGetValue(path, out cached) && cached.Size == size && cached.Modified == modified)
+                        return cached.Rows;
+                    HistoryDays.Remove(path);
                     string line;
                     while ((line = reader.ReadLine()) != null)
                     {
@@ -119,7 +130,16 @@ internal static partial class CodexNativeQuotaPatch
                             !NumberValue(row, "reset", out reset) || reset < 0 || segment.Length == 0 || segment.Length > 128 ||
                             (samples.Count > 0 && samples[samples.Count - 1].At >= at))
                         { error = "HISTORY_CORRUPT"; continue; }
-                        samples.Add(new Sample { At = at, Used = used, Reset = reset, Segment = segment });
+                        double shortReset;
+                        NumberValue(row, "shortReset", out shortReset);
+                        object reached;
+                        samples.Add(new Sample { At = at, Used = used, Reset = reset, Segment = segment, ShortReset = shortReset,
+                            LimitReached = row.TryGetValue("limitReached", out reached) && reached is bool ? (bool?)reached : null });
+                    }
+                    if (error == null && samples.Count <= 2048)
+                    {
+                        if (HistoryDays.Count >= 18) HistoryDays.Clear();
+                        HistoryDays[path] = new HistoryDay { Size = size, Modified = modified, Rows = samples };
                     }
                 }
             }
@@ -129,7 +149,8 @@ internal static partial class CodexNativeQuotaPatch
             return samples;
         }
 
-        public static string Record(string root, string accountKey, string scope, Dictionary<string, object> payload, DateTimeOffset now, bool observeClock = false)
+        public static string Record(string root, string accountKey, string scope, Dictionary<string, object> payload, DateTimeOffset now,
+            bool observeClock = false, bool? limitReached = null)
         {
             var windows = payload["windows"] as List<object>;
             if (windows == null) return "missing-windows";
@@ -178,8 +199,18 @@ internal static partial class CodexNativeQuotaPatch
                         Reset = Convert.ToDouble(weekly["resetAt"], CultureInfo.InvariantCulture), Segment = Segment };
                     Directory.CreateDirectory(folder);
                     var path = Path.Combine(folder, sample.At.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl");
-                    var bytes = new UTF8Encoding(false).GetBytes(Json.Serialize(new Dictionary<string, object> {
-                        { "at", sample.At.ToString("o", CultureInfo.InvariantCulture) }, { "used", sample.Used }, { "reset", sample.Reset }, { "segment", sample.Segment } }) + "\n");
+                    var record = new Dictionary<string, object> {
+                        { "at", sample.At.ToString("o", CultureInfo.InvariantCulture) }, { "used", sample.Used }, { "reset", sample.Reset }, { "segment", sample.Segment } };
+                    if (limitReached.HasValue) record["limitReached"] = limitReached.Value;
+                    foreach (var raw in windows)
+                    {
+                        var window = raw as Dictionary<string, object>;
+                        double used, reset;
+                        if (window != null && StringValue(window, "label") == "5h" && NumberValue(window, "usedPercent", out used) &&
+                            NumberValue(window, "resetAt", out reset) && reset > now.ToUnixTimeSeconds())
+                            record["shortReset"] = used >= 100 ? reset : -reset;
+                    }
+                    var bytes = new UTF8Encoding(false).GetBytes(Json.Serialize(record) + "\n");
                     using (var stream = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read))
                     {
                         if (stream.Length > 0)
@@ -255,7 +286,9 @@ internal static partial class CodexNativeQuotaPatch
             return false;
         }
 
-        public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now)
+        public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now,
+            Action<DateTimeOffset, double, double, double> observe = null, Action<DateTimeOffset, bool> observeLimit = null,
+            Action<long> observeBoundary = null)
         {
             var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
             var first = now.AddDays(-14);
@@ -265,6 +298,7 @@ internal static partial class CodexNativeQuotaPatch
                 int revision;
                 long boundary;
                 var folder = ClockFolder(Folder(root, accountKey), now.UtcTicks, out revision, out boundary);
+                if (observeBoundary != null) observeBoundary(boundary);
                 for (var date = first.UtcDateTime.Date; date <= now.UtcDateTime.Date; date = date.AddDays(1))
                 {
                     var path = Path.Combine(folder, date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) + ".jsonl");
@@ -285,6 +319,8 @@ internal static partial class CodexNativeQuotaPatch
             for (int i = 0; i < ordered.Count; i++)
             {
                 var sample = ordered[i];
+                if (observe != null) observe(sample.At, sample.Used, sample.Reset, sample.ShortReset);
+                if (observeLimit != null && sample.LimitReached.HasValue) observeLimit(sample.At, sample.LimitReached.Value);
                 if (sample.Reset <= (sample.At - epoch).TotalSeconds) { subCycles[i] = -1; continue; }
                 if (prevActive != null && (!SameDeadline(prevActive, sample, epoch) || IsMidCycleReset(prevActive, sample, epoch))) cycle++;
                 subCycles[i] = cycle;
@@ -312,7 +348,8 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         public static Dictionary<string, object> Read(string root, string accountKey, DateTimeOffset start, DateTimeOffset end,
-            IEnumerable<object[]> external = null)
+            IEnumerable<object[]> external = null, Action<DateTimeOffset, double, double, double> observe = null,
+            Action<DateTimeOffset, bool> observeLimit = null)
         {
             var result = new Dictionary<string, object> { { "requestedStartAt", start.ToString("o", CultureInfo.InvariantCulture) },
                 { "requestedEndAt", end.ToString("o", CultureInfo.InvariantCulture) },
@@ -375,6 +412,12 @@ internal static partial class CodexNativeQuotaPatch
                     }
                 }
                 if (selectedDamaged) { result["status"] = "unavailable"; return result; }
+                if ((observe != null || observeLimit != null) && !(bool)result["clockChanged"])
+                    foreach (var sample in samples)
+                    {
+                        if (observe != null) observe(sample.At, sample.Used, sample.Reset, sample.ShortReset);
+                        if (observeLimit != null && sample.LimitReached.HasValue) observeLimit(sample.At, sample.LimitReached.Value);
+                    }
                 if (external != null && !(bool)result["clockChanged"] && result["historyError"] == null)
                 {
                     var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);

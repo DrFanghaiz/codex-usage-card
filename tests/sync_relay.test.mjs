@@ -14,6 +14,7 @@ import worker from '../sync-relay/src/worker.js';
 const admin = 'test-admin';
 const accountHash = 'account_hash_for_tests';
 const sha256 = value => createHash('sha256').update(value).digest('hex');
+const envelope = seed => ['e1', ...[16, 32, 32].map(n => Buffer.alloc(n, seed).toString('base64url'))].join('.');
 
 function tempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'codex-relay-'));
@@ -162,6 +163,28 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(invites.filter(r => r.status === 409).length, 1);
     status(await call('DELETE', members + '/' + invites.find(r => r.status === 201).data.memberId, admin), 200);
     status(await call('POST', members, admin, {}), 201);
+  });
+
+  test(backend + ' returns encrypted paid ranges alongside the unchanged legacy snapshot and clears them on replacement', async t => {
+    const { call } = setup(t);
+    const owner = await newGroup(call);
+    const base = '/v1/groups/' + owner.groupId;
+    const peer = status(await call('POST', base + '/members', admin, {}), 201);
+    const put = data => call('PUT', base + '/snapshot', owner.memberToken, data);
+    const get = etag => call('GET', base + '/snapshots', peer.memberToken, undefined, etag ? { 'If-None-Match': etag } : {});
+    const payload = { contentHash: 'paired_hash', blob: envelope(1), paidBlob: envelope(2) };
+    const receipt = status(await put(payload), 200);
+    assert.equal(receipt.contentHash, payload.contentHash);
+    const first = status(await get(), 200);
+    assert.deepEqual(first.snapshots, [{ ...payload, memberId: owner.memberId, updatedAt: receipt.updatedAt }]);
+    assert.equal(first.etag, '"' + sha256([owner.memberId, receipt.updatedAt, payload.contentHash].join(':')).slice(0, 32) + '"');
+    status(await get(first.etag), 304);
+    status(await put({ ...payload, paidBlob: 'plaintext' }), 400);
+    status(await get(first.etag), 304);
+    const legacy = { contentHash: 'legacy_hash', blob: payload.paidBlob + ':' + payload.blob };
+    const replacement = status(await put(legacy), 200);
+    const updated = status(await get(first.etag), 200);
+    assert.deepEqual(updated.snapshots, [{ ...legacy, memberId: owner.memberId, updatedAt: replacement.updatedAt }]);
   });
 
   test(backend + ' isolates member writes, validates ETags, and removes revoked snapshots', async t => {
@@ -319,6 +342,23 @@ test('snapshot validation counts UTF-8 bytes and caps the entire request includi
   const request = new Request('https://relay.test' + path,
     { method: 'PUT', headers: { Authorization: 'Bearer ' + a.memberToken }, body: '{broken' });
   assert.equal((await handle(request)).status, 400);
+});
+
+test('paid range envelope has an independent size limit and shares the existing snapshot byte budget', async () => {
+  const store = createMemoryStore();
+  const paidBlob = envelope(3);
+  const options = { store, adminSecret: admin };
+  const call = client(createRelayHandler({ ...options, maxBlobBytes: paidBlob.length + 4 }));
+  const owner = await newGroup(call);
+  const path = '/v1/groups/' + owner.groupId + '/snapshot';
+  const content = { contentHash: 'test_hash', blob: '🚉', paidBlob };
+  status(await call('PUT', path, owner.memberToken, content), 200);
+  status(await call('PUT', path, owner.memberToken, { ...content, blob: '🚉x' }), 413);
+  for (const bad of [null, [], 123, '', 'e1.a.b.c', paidBlob + ':suffix', paidBlob.replace('e1.', 'e2.')]) {
+    status(await call('PUT', path, owner.memberToken, { ...content, paidBlob: bad }), 400);
+  }
+  const standard = client(createRelayHandler(options));
+  status(await standard('PUT', path, owner.memberToken, { ...content, paidBlob: 'e1.' + 'a'.repeat(128 * 1024) }), 413);
 });
 
 test('JSON persistence restores tokens, revocation, and the latest opaque snapshot', async t => {

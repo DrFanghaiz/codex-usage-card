@@ -18,6 +18,8 @@
 #cq-local-usage .cq-group-heading { align-items:center; font-size:10.5px; line-height:1.35; }
 #cq-local-usage .cq-group-heading > span { min-width:0; font-weight:500; overflow-wrap:anywhere; }
 #cq-local-usage .cq-group-heading strong { font-size:10.5px; font-weight:600; }
+#cq-local-usage .cq-group-heading:has(.cq-member-billing) { grid-template-columns:minmax(48%,1fr) minmax(0,auto); }
+#cq-local-usage .cq-member-billing { overflow-wrap:anywhere; text-wrap:balance; }
 #cq-local-usage .cq-group-member[data-empty] .cq-group-heading strong { color:var(--p-ink-3); font-size:10px; font-weight:450; }
 #cq-local-usage .cq-group-meta { font-size:9.5px; line-height:1.3; color:var(--p-ink-2); }
 #cq-local-usage .cq-group-member[data-empty] .cq-group-meta { color:var(--p-ink-3); }

@@ -27,6 +27,53 @@ test('group-free and disabled replies keep the original statistics and geometry'
   } finally { await close(page); }
 });
 
+test('billing keeps sampled account changes separate from plan, paid and unassigned member tokens', async () => {
+  for (const locale of ['zh-CN','en-US']) {
+    const page = await pageFor(officialPayload(), {width:252,height:850}, {locale});
+    try {
+      await page.clock.install({time:new Date('2026-12-18T15:01:20Z')});
+      await showLocalUsage(page);
+      const {range,id} = await localUsageRequest(page);
+      const model = (n, fast=false) => {
+        const counts = {inputTokens:n,cachedInputTokens:n,outputTokens:0,totalTokens:n};
+        return {model:'gpt-6.3-astra',...counts,...(fast ? {tiers:{fast:counts}} : {})};
+      };
+      const data = localUsagePayload(range,{models:[model(3e6)]});
+      data.reference.apiModels = {'gpt-6.3-astra':40};
+      const split = {included:[model(1e6)],credits:[model(1e6,true)],unknown:[model(1e6)]};
+      const end = Math.floor(Date.parse(range.intervalEnd)/1000);
+      const billing = data.interval.billing = {...split,firstAt:end-30,lastAt:end,balanceDrop:711.32,
+        state:'credits',stateAt:end,partial:true};
+      data.interval.account = {status:'ok',usedPercent:20,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+      const member = {nickname:'Workstation',memberId:'self',eventCount:3,isLocal:true,models:data.models,billing:split};
+      data.interval.group = {enabled:true,members:[member],combined:{models:data.models}};
+      await updateLocalUsage(page,data,id);
+      const zh = locale === 'zh-CN';
+      assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^3M\s*tokens$/);
+      assert.match(await page.locator('.cq-local-recent-account').innerText(),/\+20 pp/);
+      assert.match(await page.locator('.cq-local-billing').innerText(),/≈ 1% · ≈ 20 Credits/);
+      await page.locator('.cq-group-usage > summary').click();
+      assert.match(await page.locator('.cq-group-total').innerText(),/3M tokens/);
+      assert.match(await page.locator('.cq-member-billing').textContent(),/≈ 1% · ≈ 20 Credits/);
+      assert.equal(await page.locator('.cq-billing-pending').filter({hasText:'1M tokens'}).count(),2);
+      const balance = page.locator('.cq-billing-account');
+      await balance.locator('summary').click();
+      assert.match(await balance.innerText(),zh ? /净减 711\.32/ : /net −711\.32/);
+      assert.match(await balance.innerText(),zh ? /充值/ : /top-ups/);
+      assert.match(await balance.innerText(),zh ? /余额下降/ : /balance drop observed/);
+      assert.equal(await page.locator('.cq-local-result').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+      billing.balanceDrop = -50;
+      member.billing = {...split,credits:[{...model(1e6),model:'unknown'}]};
+      await updateLocalUsage(page,data,id);
+      assert.match(await balance.innerText(),zh ? /净增 50/ : /net \+50/);
+      assert.match(await page.locator('.cq-member-billing').textContent(),zh ? /未计价/ : /Not priced/);
+      billing.lastAt = end+1;
+      await updateLocalUsage(page,data,id);
+      assert.match(await balance.innerText(),zh ? /净变化未知/ : /net change unknown/);
+    } finally { await close(page); }
+  }
+});
+
 test('shared members reconcile real estimates, shares, freshness and sample bounds at native widths', async () => {
   for (const locale of ['zh-CN', 'en-US']) for (const dark of [false, true]) for (const width of [228, 260]) {
     const page = await pageFor(officialPayload(), {width:width + 24, height:850}, {locale});

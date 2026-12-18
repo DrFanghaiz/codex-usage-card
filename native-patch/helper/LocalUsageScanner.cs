@@ -305,13 +305,12 @@ internal static partial class CodexNativeQuotaPatch
                     return false;
             }
         }
-        private static bool TryWeeklyLogWindow(Dictionary<string, object> limits, string slot, DateTimeOffset at, out double used)
+        private static bool TryLogWindow(Dictionary<string, object> limits, string slot, DateTimeOffset at, out double used, out double minutes, out double reset)
         {
-            used = 0;
+            used = minutes = reset = 0;
             object raw;
             var window = limits.TryGetValue(slot, out raw) ? raw as Dictionary<string, object> : null;
-            double minutes, reset;
-            return window != null && Number(window, "window_minutes", out minutes) && minutes == 10080 &&
+            return window != null && Number(window, "window_minutes", out minutes) && (minutes == 10080 || minutes == 300) &&
                 Number(window, "used_percent", out used) && used >= 0 && used <= 100 &&
                 Number(window, "resets_at", out reset) && reset > at.ToUnixTimeSeconds();
         }
@@ -324,13 +323,23 @@ internal static partial class CodexNativeQuotaPatch
             var plan = StringValue(limits, "plan_type");
             if ((!String.IsNullOrEmpty(plan) && !IsSubscriptionPlan(plan)) ||
                 !Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase)) return;
-            double primary, secondary;
-            var hasPrimary = TryWeeklyLogWindow(limits, "primary", at, out primary);
-            var hasSecondary = TryWeeklyLogWindow(limits, "secondary", at, out secondary);
-            if (hasPrimary == hasSecondary) return;
-            var sample = new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = hasPrimary ? primary : secondary };
+            double primary, secondary, pm, sm, pr, sr;
+            var hasPrimary = TryLogWindow(limits, "primary", at, out primary, out pm, out pr);
+            var hasSecondary = TryLogWindow(limits, "secondary", at, out secondary, out sm, out sr);
+            if (!hasPrimary && !hasSecondary || hasPrimary && hasSecondary && pm == sm) return;
+            var sample = new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = Double.NaN, Balance = Double.NaN };
+            if (hasPrimary && pm == 10080) { sample.Used = primary; sample.Reset = pr; }
+            if (hasSecondary && sm == 10080) { sample.Used = secondary; sample.Reset = sr; }
+            if (hasPrimary && pm == 300) sample.ShortReset = primary >= 100 ? pr : -pr;
+            if (hasSecondary && sm == 300) sample.ShortReset = secondary >= 100 ? sr : -sr;
+            var credits = limits.TryGetValue("credits", out raw) ? raw as Dictionary<string, object> : null;
+            double balance;
+            if (log.AccountKey != null && credits != null && !(credits.TryGetValue("unlimited", out raw) && Object.Equals(raw, true)) &&
+                (Number(credits, "balance", out balance) || Double.TryParse(StringValue(credits, "balance"),
+                    NumberStyles.Float, CultureInfo.InvariantCulture, out balance)) && Math.Abs(balance) <= 9007199254740991L)
+                sample.Balance = balance;
             var samples = log.WeeklySamples ?? (log.WeeklySamples = new List<WeeklyLogSample>());
-            if (samples.Count == 0 || samples[samples.Count - 1].UtcTicks != sample.UtcTicks || samples[samples.Count - 1].Used != sample.Used)
+            if (samples.Count == 0 || !samples[samples.Count - 1].Equals(sample))
                 samples.Add(sample);
         }
         private static void ApplyServiceTier(Log log, byte tier, string timestamp)

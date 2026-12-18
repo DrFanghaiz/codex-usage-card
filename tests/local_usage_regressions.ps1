@@ -105,6 +105,100 @@ public static class LocalUsageRegressions
         try { Read(root,start,end); throw new Exception("Invalid date range accepted"); }
         catch(ArgumentException) { }
     }
+    private static void BillingChecks(string root)
+    {
+        var sessions=Dir(root,"sessions");
+        var file=Path.Combine(sessions,"a.jsonl");
+        var key=AccountFingerprint("billing-a");
+        var reset=DateTimeOffset.Parse(Stamp(2,59)).ToUnixTimeSeconds();
+        Func<string,string> meta=id=>Json.Serialize(new {type="session_meta",payload=new {
+            creator_account_id=id,account_scoped=true,id=id,model_provider="openai"}})+"\n"+Model("gpt-6.1-sol");
+        Func<int,int,int,object,string> point=(minute,week,shortUsed,balance)=>Json.Serialize(new {
+            type="event_msg",timestamp=Stamp(2,minute),payload=new {type="token_count",
+            info=new {total_token_usage=C(10*minute,2*minute,minute),last_token_usage=C(10,2,1)},
+            rate_limits=new {limit_id="codex",plan_type="pro",credits=new {balance=balance,has_credits=true,unlimited=false},
+            primary=new {used_percent=shortUsed,window_minutes=300,resets_at=reset},
+            secondary=new {used_percent=week,window_minutes=10080,resets_at=reset}}}})+"\n";
+        File.WriteAllText(file,meta("billing-a")+point(1,90,98,"1234.50")+point(2,91,99,1234.5)+
+            point(3,92,100,1234.5)+point(4,92,100,"1229.50")+point(5,92,100,1234.5)+point(6,92,100,1227.5));
+        File.WriteAllText(Path.Combine(sessions,"b.jsonl"),meta("billing-b")+point(7,99,0,555));
+        Func<int,int,Dictionary<string,object>> query=(start,end)=>(Dictionary<string,object>)LocalUsage.Read(root,
+            "2026-09-02","2026-09-02",DateTimeOffset.Parse(Stamp(2,58)),Stamp(2,start),Stamp(2,end),
+            accountKey:key,billing:new LocalUsage.Billing())["interval"];
+        var interval=query(0,7);
+        var bill=(Dictionary<string,object>)interval["billing"];
+        Func<string,long> sum=phase=>Total(new Dictionary<string,object>{{"models",bill[phase]}});
+        Check((double)bill["balanceDrop"]==7 && (string)bill["state"]=="capped" && sum("included")==22 &&
+            sum("credits")==0 && sum("unknown")==44 && Total((Dictionary<string,object>)interval["local"])==66,
+            "Isolated falls separated by a rebound cannot justify an entire 5h cap, and other accounts are excluded");
+        Check(!Json.Serialize(interval).Contains("1234.5") && !Json.Serialize(LocalUsage.ReadSyncBuckets(root,DateTimeOffset.Parse(Stamp(2,58)),key)).Contains("1227.5"),
+            "No raw credit balances leave the scanner");
+        bill=(Dictionary<string,object>)query(0,5)["billing"];
+        Check((string)bill["state"]=="capped" && sum("credits")==0 && (double)bill["balanceDrop"]==0,
+            "A transient debit with a full rebound alone cannot confirm credit usage");
+        var single=(Dictionary<string,object>)query(5,6)["billing"];
+        Check((double)single["balanceDrop"]==7,"Selected endpoints include the first balance without charging its tokens");
+        single=(Dictionary<string,object>)query(0,1)["billing"];
+        Check(single["balanceDrop"]==null && (string)single["state"]=="included","One sample is insufficient and credit availability is not use");
+        File.AppendAllText(file,point(7,100,0,1226)+point(8,100,0,1225)+point(9,1,0,1500)+point(10,2,0,1500));
+        bill=(Dictionary<string,object>)query(0,10)["billing"];
+        Check((double)bill["balanceDrop"]==-265.5 && (string)bill["state"]=="included" && sum("included")==33 &&
+            sum("credits")==33 && sum("unknown")==44,"Only consecutive capped falls count, paid reset returns to included, top-up is a net gain");
+        bill=(Dictionary<string,object>)query(7,8)["billing"];
+        Check(sum("credits")==0 && (double)bill["balanceDrop"]==1,"One fall cannot confirm a paid interval");
+        File.AppendAllText(file,point(11,100,0,null)+point(12,100,0,"not-a-number"));
+        bill=(Dictionary<string,object>)query(10,12)["billing"];
+        Check((string)bill["state"]=="capped" && bill["balanceDrop"]==null && sum("unknown")==22,"Cap without a balance change stays unassigned");
+        File.AppendAllText(file,point(13,100,0,1400)+point(31,100,0,1360)+point(32,100,0,1350)+
+            point(33,100,0,1340)+point(34,100,0,1340)+point(35,100,0,1340));
+        bill=(Dictionary<string,object>)query(12,35)["billing"];
+        Check(sum("credits")==22 && (double)bill["balanceDrop"]==60,
+            "Long gap before first debit and flat tail after the last debit remain unassigned");
+        Func<int,DateTimeOffset> time=m=>DateTimeOffset.Parse(Stamp(2,m));
+        var ranges=LocalUsage.PaidRanges(key,time(35));
+        Check(ranges.Length==2 && ranges[0].SequenceEqual(new[]{time(6).ToUnixTimeSeconds(),time(8).ToUnixTimeSeconds()}) &&
+            ranges[1].SequenceEqual(new[]{time(32).ToUnixTimeSeconds(),time(33).ToUnixTimeSeconds()}) &&
+            LocalUsage.PaidRanges(AccountFingerprint("billing-b"),time(35)).Length==0 &&
+            LocalUsage.PaidRanges(key,time(35).AddDays(15)).Length==0,
+            "Only supported timestamp pairs from the selected account and retention period are shared");
+        var upload=new LocalUsage.Billing();
+        upload.ObserveBoundary(time(9).UtcTicks);
+        upload.Observe(time(32),100,reset,0);
+        upload.ObserveLimit(time(32),false);
+        Check(LocalUsage.PaidRanges(key,time(35),upload).Length==0,
+            "Sender excludes pre-rollback logs and declines contradicted by official limit status");
+        File.AppendAllText(file,point(36,100,0,1360)+point(37,100,0,1359)+point(42,100,0,1359)+
+            point(46,100,0,1359)+point(48,100,0,1358));
+        bill=(Dictionary<string,object>)query(31,48)["billing"];
+        Check(sum("credits")==0 && (double)bill["balanceDrop"]==2,
+            "A full rebound undoes a transient hold and isolated declines across a flat interval cannot join");
+        var peer=new LocalUsage.Billing();
+        peer.ObservePaid(time(1).ToUnixTimeSeconds(),time(8).ToUnixTimeSeconds());
+        peer.ObservePaid(time(7).ToUnixTimeSeconds(),time(10).ToUnixTimeSeconds());
+        peer.ObservePaid(time(13).ToUnixTimeSeconds(),time(19).ToUnixTimeSeconds());
+        peer.ObservePaid(time(20).ToUnixTimeSeconds(),time(25).ToUnixTimeSeconds());
+        peer.Observe(time(5),100,reset,0);
+        peer.Observe(time(15),100,reset,0);
+        peer.ObserveLimit(time(15),false);
+        peer.Observe(time(22),0,reset+3600,0);
+        peer.Resolve(time(2),time(24));
+        Check(peer.Phase(time(2).UtcTicks,time(10).UtcTicks)==1 && peer.Phase(time(1).UtcTicks,time(2).UtcTicks)==2 &&
+            peer.Phase(time(12).UtcTicks,time(14).UtcTicks)==2 && peer.Phase(time(17).UtcTicks,time(18).UtcTicks)==2 &&
+            peer.Phase(time(20).UtcTicks,time(21).UtcTicks)==2 && peer.Summary["balanceDrop"]==null,
+            "Peer observations cover only supported ranges, cannot cross availability or resets, and never create a balance");
+        var expiry=new LocalUsage.Billing();
+        expiry.Observe(time(1),100,time(5).ToUnixTimeSeconds(),0);
+        expiry.ObservePaid(time(2).ToUnixTimeSeconds(),time(8).ToUnixTimeSeconds());
+        expiry.Resolve(time(1),time(10));
+        Check(expiry.Phase(time(3).UtcTicks,time(7).UtcTicks)==2 && (string)expiry.Summary["state"]=="unknown",
+            "Peer ranges never bridge an expired cap even when no post-reset sample is available");
+        var clock=new LocalUsage.Billing {ClockChanged=true};
+        clock.Observe(DateTimeOffset.Parse(Stamp(2,1)),98,reset,0);
+        clock.ObservePaid(time(1).ToUnixTimeSeconds(),time(5).ToUnixTimeSeconds());
+        clock.Resolve(DateTimeOffset.Parse(Stamp(2,0)),DateTimeOffset.Parse(Stamp(2,5)));
+        Check((string)clock.Summary["state"]=="unknown" && clock.Phase(time(2).UtcTicks,time(3).UtcTicks)==2,
+            "No billing inference across clock rollback");
+    }
     private static void AccountScope(string root)
     {
         var sessions = Dir(root, "sessions");
@@ -347,6 +441,7 @@ public static class LocalUsageRegressions
         bytes[bytes.Length-1]^=1; File.WriteAllBytes(indexPath,bytes);
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,"Corrupt index falls back to source logs");
+        BillingChecks(Dir(root,"billing-fixture"));
         AccountScope(Dir(root,"account-fixture"));
         PaginatedUsage(Dir(root,"page-fixture"));
         var archive=Dir(root,"archived_sessions");

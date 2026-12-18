@@ -14,7 +14,7 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 
 internal static partial class CodexNativeQuotaPatch
 {
-    private static class UsageSync
+    private static partial class UsageSync
     {
         private const string InvitePrefix = "codexbar-sync://v1/";
         private const int MaxPlaintext = 2 * 1024 * 1024;
@@ -128,6 +128,12 @@ internal static partial class CodexNativeQuotaPatch
         }
         internal static Map Decrypt(string blob, byte[] key, string group, string member, string account)
         {
+            var snapshot = OpenEnvelope(blob, key, group, member);
+            ValidateSnapshot(snapshot, account, member);
+            return snapshot;
+        }
+        private static Map OpenEnvelope(string blob, byte[] key, string group, string member)
+        {
             if (blob == null || blob.Length > 524288) throw new InvalidDataException();
             var parts = blob.Split('.');
             if (parts.Length != 4 || parts[0] != "e1") throw new InvalidDataException();
@@ -142,10 +148,32 @@ internal static partial class CodexNativeQuotaPatch
             using (var stream = new MemoryStream(decrypt.TransformFinalBlock(cipher, 0, cipher.Length)))
             using (var gzip = new System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress))
             {
-                var snapshot = Json.DeserializeObject(Utf8.GetString(ReadBounded(gzip, MaxPlaintext))) as Map;
-                ValidateSnapshot(snapshot, account, member);
-                return snapshot;
+                return Json.DeserializeObject(Utf8.GetString(ReadBounded(gzip, MaxPlaintext))) as Map;
             }
+        }
+        // Bind the optional encrypted time ranges to this exact snapshot. Legacy clients still read v3.
+        internal static void AttachPaid(Map peer, string blob, string paidBlob, byte[] key, string group, string member)
+        {
+            if (paidBlob == null) return;
+            if (paidBlob.Length > 131072 || paidBlob.Length + blob.Length > 524288) throw new InvalidDataException();
+            var extra = OpenEnvelope(paidBlob, key, group, member);
+            if (extra == null || Str(extra, "snapshot") != B64(DigestBlob(blob)) || !(Field(extra,"ranges") is object[]))
+                throw new InvalidDataException();
+            var ranges = ArrayField(extra,"ranges");
+            if (ranges.Length > 2000) throw new InvalidDataException();
+            long updated = Count(peer["updatedAt"]), previous = updated - 14 * 86400L;
+            foreach (var item in ranges)
+            {
+                var pair = item as object[];
+                if (pair == null || pair.Length != 2 || Count(pair[0]) < previous ||
+                    Count(pair[0]) >= Count(pair[1]) || Count(pair[1]) > updated) throw new InvalidDataException();
+                previous = Count(pair[1]);
+            }
+            peer["paidRanges"] = ranges;
+        }
+        internal static byte[] DigestBlob(string blob)
+        {
+            using (var sha = SHA256.Create()) return sha.ComputeHash(Utf8.GetBytes(blob));
         }
         private static long Count(object value)
         {
@@ -754,7 +782,9 @@ internal static partial class CodexNativeQuotaPatch
                     // Official quota samples are independent of token counts. Never send guessed
                     // or partial samples, or block a complete token upload on unreadable history.
                     string historyError = null;
-                    try { snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now); }
+                    var paidTimeline = new LocalUsage.Billing();
+                    try { snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now,
+                        paidTimeline.Observe, paidTimeline.ObserveLimit, paidTimeline.ObserveBoundary); }
                     catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is System.Security.SecurityException)
                     {
                         historyError = error.Message == "HISTORY_CORRUPT" ? "HISTORY_CORRUPT" : "HISTORY_READ_FAILED";
@@ -766,14 +796,24 @@ internal static partial class CodexNativeQuotaPatch
                         persist = true;
                     }
                     // Compare content independently of upload time and the random encryption IV.
+                    var paid = historyError == null ? LocalUsage.PaidRanges(accountKey, now, paidTimeline) : new long[0][];
+                    if (paid.Length != 0) snapshot["paidRanges"] = paid;
                     var hash = ContentHash(snapshot);
+                    snapshot.Remove("paidRanges");
                     if (hash != Str(cache, "lastUploadHash"))
                     {
                         snapshot["updatedAt"] = (long)(now - Epoch).TotalSeconds;
                         var blob = Encrypt(Json.Serialize(snapshot), key, group, member);
+                        var body = new Map { { "contentHash", hash }, { "blob", blob } };
+                        if (paid.Length != 0)
+                        {
+                            var extra = new Map { { "snapshot", B64(DigestBlob(blob)) }, { "ranges", paid } };
+                            var paidBlob = Encrypt(Json.Serialize(extra), key, group, member);
+                            if (blob.Length + paidBlob.Length <= 524288) body["paidBlob"] = paidBlob;
+                        }
                         CheckLogin(active);
                         cache["lastUploadAttemptAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-                        var sent = Request(url + "/snapshot", "PUT", token, new Map { { "contentHash", hash }, { "blob", blob } }, null, localActivity);
+                        var sent = Request(url + "/snapshot", "PUT", token, body, null, localActivity);
                         if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
                         cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
@@ -800,6 +840,7 @@ internal static partial class CodexNativeQuotaPatch
                         if (!SafeId(id) || !ids.Add(id)) throw new InvalidDataException();
                         if (id == member) continue;
                         var peer = Decrypt(Str(row, "blob"), key, group, id, account);
+                        AttachPaid(peer, Str(row,"blob"), Str(row,"paidBlob"), key, group, id);
                         peer["relayUpdatedAt"] = Stamp(row["updatedAt"]);
                         peers.Add(peer);
                     }
@@ -1078,7 +1119,7 @@ internal static partial class CodexNativeQuotaPatch
                 return pending;
             }
         }
-        public static object[][] PeerSamples(string root, string key)
+        public static object[][] PeerSamples(string root, string key, LocalUsage.Billing billing = null)
         {
             try
             {
@@ -1087,12 +1128,16 @@ internal static partial class CodexNativeQuotaPatch
                 var cfg = Config(root, account);
                 if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var cache = Cache(CachePath(root, account), cfg);
+                if (billing != null)
+                    foreach (var peer in Peers(cache).Where(AccountScopedSnapshot))
+                        foreach (object[] pair in ArrayField(peer, "paidRanges"))
+                            billing.ObservePaid(Count(pair[0]), Count(pair[1]));
                 var points = Peers(cache).SelectMany(p => ArrayField(p, "accountSamples")).Cast<object[]>().ToArray();
                 return points.Length > 0 ? points : null;
             }
             catch { return null; }
         }
-        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false)
+        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false, LocalUsage.Billing billing = null)
         {
             Task pending = null;
             try
@@ -1114,7 +1159,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                 }
                 else if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
-                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
+                interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key, billing);
                 if (membersOnly) return pending;
                 var local = (Map)interval["account"];
                 if (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset")
@@ -1213,7 +1258,7 @@ internal static partial class CodexNativeQuotaPatch
             return end <= now && (!DateTimeOffset.TryParseExact(stamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at < end.AddMinutes(-10));
         }
-        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null, string accountKey = null)
+        internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null, string accountKey = null, LocalUsage.Billing billing = null)
         {
             var now = DateTimeOffset.UtcNow;
             var fresh = PresenceFresh(cfg, cache, now);
@@ -1222,12 +1267,15 @@ internal static partial class CodexNativeQuotaPatch
             AttachPresence(self, cache, true, localActive, now, fresh);
             self["stale"] = false;
             foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
+            if (billing != null) self["billing"] = new Map { { "included", billing.Summary["included"] },
+                { "credits", billing.Summary["credits"] }, { "unknown", billing.Summary["unknown"] } };
             var members = new List<Map> { self };
             var from = (start - Epoch).TotalSeconds; var through = (end - Epoch).TotalSeconds;
             foreach (var peer in Peers(cache))
             {
                 var id = Str(peer,"memberId");
                 var stats = new Totals();
+                var split = billing == null ? null : new[] { new Totals(), new Totals(), new Totals() };
                 var scoped = AccountScopedSnapshot(peer);
                 var names = ArrayField(peer,"models");
                 // Legacy peers may have uploaded mixed-account totals. Their member identity and official samples remain usable.
@@ -1236,7 +1284,16 @@ internal static partial class CodexNativeQuotaPatch
                     var at = Count(row[0]);
                     if (at + 300 <= from || at >= through) continue;
                     var tier = row.Length >= 9 ? (int)Count(row[8]) : 0;
-                    stats.AddModel((string)names[Count(row[1])], Count(row[2]), Count(row[3]), Count(row[4]), Count(row[5]) == 1, Count(row[6]), tier);
+                    var model = (string)names[Count(row[1])];
+                    var input = Count(row[2]); var cached = Count(row[3]); var written = Count(row[4]);
+                    var writeKnown = Count(row[5]) == 1; var output = Count(row[6]);
+                    stats.AddModel(model, input, cached, written, writeKnown, output, tier);
+                    if (billing != null)
+                    {
+                        var ticks = Epoch.UtcTicks + at * TimeSpan.TicksPerSecond;
+                        var phase = billing.Phase(ticks, ticks + 300 * TimeSpan.TicksPerSecond - 1);
+                        split[phase].AddModel(model, input, cached, written, writeKnown, output, tier);
+                    }
                     stats.AddEvents(Count(row[7]), false);
                 }
                 var partial = !scoped || from < Count(peer["updatedAt"]) - 90 * 86400L;
@@ -1247,6 +1304,8 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 stats.AddEvents(0, partial);
                 var item = stats.Payload();
+                if (billing != null) item["billing"] = new Map { { "included", split[0].Payload()["models"] },
+                    { "credits", split[1].Payload()["models"] }, { "unknown", split[2].Payload()["models"] } };
                 item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
                 item["updatedAt"] = peer["relayUpdatedAt"];
                 item["stale"] = IsStale(Str(peer,"relayUpdatedAt"), end, now);

@@ -236,8 +236,22 @@ test('same-account login starts a fresh sparkbar read only after official sessio
  }finally{await close(page);}
 });
 
+test('sparkbar preserves usage but suppresses proxy percentages for a suspect model',async()=>{
+ const page=await sparkbarPage({footer:true,locale:'en-US'});try{
+  const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+  const data=sparkbarPayload(range,[0,0,0,0,1000000],'gpt-6.3-astra');
+  data.reference={status:'ok',planName:'plus',selectedPlan:'plus',basis:'cycle',suspect:['gpt-6.3-astra'],
+    models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000},apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200}};
+  await updateLocalUsage(page,data,id);
+  await page.locator('#codex-quota-trigger').hover();
+  const tip=await page.locator('#cq-refresh-message[data-cq-summary]').innerText();
+  assert.doesNotMatch(tip,/%/);
+  assert.match(tip,/Today 1M.*mismatch/s);
+ }finally{await close(page);}
+});
+
 test('6.3 Astra hover uses calibrated estimates and prefers direct references',async()=>{
- for(const [mixed,direct,expected] of [[false,false,'Today ≈ 0.28–0.37% · 1M'],[true,false,'Today ≈ 2.28–2.37% · 2M'],[false,true,'Today ≈ 1% · 1M']]){
+ for(const [mixed,direct,expected] of [[false,false,'Today 1M · Weekly equiv. ≈ 0.28–0.37%'],[true,false,'Today 2M · Weekly equiv. ≈ 2.28–2.37%'],[false,true,'Today 1M · Weekly equiv. ≈ 1%']]){
   const page=await sparkbarPage({footer:true,locale:'en-US'});try{
     const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
     const data=sparkbarPayload(range,[0,0,0,0,1000000],'gpt-6.3-astra');
@@ -268,10 +282,10 @@ test('sparkbar summary adds weekly estimates from matching references and refres
   const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
   await trigger.hover();
   await updateLocalUsage(page,{...sparkbarPayload(range,counts),reference:plus},id);
-  assert.deepEqual(await lines(),['Today ≈ 0.36% · 10.7M','≈ $21.40 · Last 5 days 30.7M']);
+  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.36%','≈ $21.40 · Last 5 days 30.7M']);
   const releaseId=await page.evaluate(()=>usageCalls.find(([name])=>name==='__codexQuotaReleaseRequest__')[1]);
   await replyRelease(page,releasePayload(),releaseId);
-  assert.deepEqual(await lines(),['Today ≈ 0.36% · 10.7M','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.36%','≈ $21.40 · Last 5 days 30.7M · Update available']);
   const box=await tip.boundingBox();
   assert.ok(box.x>=8 && box.x+box.width<=382);
 
@@ -299,7 +313,7 @@ test('sparkbar summary adds weekly estimates from matching references and refres
   await collapse(page);
   await page.locator('#chat').hover();
   await trigger.hover();
-  assert.deepEqual(await lines(),['Today ≈ 0.2% · 10.7M','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.2%','≈ $21.40 · Last 5 days 30.7M · Update available']);
   assert.equal((await sparkbarCalls(page)).length,2,'the panel supplied the new reference and calendar data');
  }finally{await close(page);}
 });

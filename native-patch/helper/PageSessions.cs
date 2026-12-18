@@ -337,10 +337,12 @@ internal static partial class CodexNativeQuotaPatch
             QueuePageReply(socket, reply => {
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 var view = new Map(saved);
+                var timeline = (LocalUsage.Billing)view["timeline"];
+                view.Remove("timeline");
                 UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
                     DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
                     DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
-                    refresh: true, membersOnly: true);
+                    refresh: true, membersOnly: true, billing: timeline);
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 view.Remove("local");
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
@@ -390,34 +392,54 @@ internal static partial class CodexNativeQuotaPatch
                         else cycle = null;
                     }
                 }
+                Map account = null;
+                List<LocalUsage.WeeklyLogSample> readings = null;
+                var billing = sparkbar || accountKey == null ? null : new LocalUsage.Billing();
+                if (billing != null) billing.OnReadings = samples => readings = samples;
+                if (billing != null) billing.LoadHistory = (from, to) => {
+                    account = RecentUsage.Read(root, accountKey, from, to, observe: billing.Observe, observeLimit: billing.ObserveLimit);
+                    billing.ClockChanged = (bool)account["clockChanged"];
+                    var peers = UsageSync.PeerSamples(root, accountKey, billing);
+                    if (peers != null) foreach (var row in peers)
+                    {
+                        var at = DateTimeOffset.FromUnixTimeSeconds(Convert.ToInt64(row[0]));
+                        if (at >= from && at <= to) billing.Observe(at, Convert.ToDouble(row[1]), Convert.ToDouble(row[2]), 0);
+                    }
+                };
                 payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
-                    localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey);
+                    localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey, billing: billing);
                 if (period == "cycle")
                     payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
-                if (accountKey != null) payload["reference"] = ModelDialReferences.Snapshot(planName, proTier);
+                if (accountKey != null)
+                {
+                    var reference = ModelDialReferences.Snapshot(planName, proTier);
+                    payload["reference"] = sparkbar ? UsageSync.PreviewReference(root,accountKey,reference,now.AddDays(-1).UtcTicks,now.UtcTicks) : reference;
+                }
                 if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
                 {
                     var interval = (Dictionary<string, object>)payload["interval"];
                     var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
                     var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
-                    var account = RecentUsage.Read(root, accountKey, from, to);
                     interval["account"] = account;
+                    payload["reference"] = UsageSync.IntervalReference(root,accountKey,(Map)payload["reference"],cycle,from,to,now,
+                        readings,billing,(Map)interval["local"],account);
+                    readings = null;
                     Func<bool> active = () => CurrentLogin == socket.Login;
-                    if (active()) pending = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active);
+                    if (active()) pending = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active, billing: billing);
                     if (socket.LatestUsageRequest == requestId)
                     {
                         var local = (Map)interval["local"];
                         socket.MemberInterval = new Map {
-                            { "start", resolvedIntervalStart }, { "end", intervalEnd },
+                            { "start", resolvedIntervalStart }, { "end", intervalEnd }, { "timeline", billing },
                             { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
                         };
                     }
                     if (pending != null) reload = () => {
                         interval.Remove("group");
                         interval["account"] = account;
-                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active, refresh: false);
+                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active, refresh: false, billing: billing);
                     };
                 }
             }
@@ -468,10 +490,18 @@ internal static partial class CodexNativeQuotaPatch
             try
             {
                 if ((ids == null) == (conversationIds == null)) throw new ArgumentException("Expected one usage scope");
-                payload = LocalUsage.Read(ConfigurationRoot(), "2022-01-01", null, DateTimeOffset.UtcNow, null, null, ids, conversationIds, localOnly);
+                payload = LocalUsage.Read(ConfigurationRoot(), "2022-01-01", null, DateTimeOffset.UtcNow, null, null, ids, conversationIds, localOnly, accountKey: socket.Login.AccountKey);
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
-                if (!localOnly) payload["reference"] = ModelDialReferences.Snapshot(planName, tier);
+                if (!localOnly)
+                {
+                    var bounds = conversationIds == null ? payload : payload["conversation"] as Map;
+                    var first = bounds != null && bounds.ContainsKey("firstUsageTicks") ? (long)bounds["firstUsageTicks"] : 0;
+                    var last = first > 0 ? (long)bounds["lastUsageTicks"] : 0;
+                    if (bounds != null) { bounds.Remove("firstUsageTicks"); bounds.Remove("lastUsageTicks"); }
+                    payload["reference"] = UsageSync.PreviewReference(AppDomain.CurrentDomain.BaseDirectory,socket.Login.AccountKey,
+                        ModelDialReferences.Snapshot(planName,tier),first,last);
+                }
             }
             catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
             catch { payload = new Dictionary<string, object> { { "errorCode", "LOCAL_USAGE_UNAVAILABLE" } }; }

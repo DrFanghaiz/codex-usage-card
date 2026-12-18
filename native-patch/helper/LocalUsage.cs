@@ -156,7 +156,239 @@ internal static partial class CodexNativeQuotaPatch
             public readonly HashSet<string> AbortedTurns = new HashSet<string>();
             public readonly Dictionary<string, TurnActivity> TurnActivities = new Dictionary<string, TurnActivity>();
         }
-        private struct WeeklyLogSample { public long UtcTicks; public double Used; }
+        // ShortReset encodes the 5h deadline: positive when capped, negative when available, zero when absent.
+        // Missing weekly readings and missing credit balances use NaN internally and never reach JSON.
+        public struct WeeklyLogSample { public long UtcTicks; public double Used, Reset, ShortReset, Balance; }
+        public static long[][] PaidRanges(string accountKey, DateTimeOffset now, Billing billing = null)
+        {
+            if (String.IsNullOrEmpty(accountKey)) return new long[0][];
+            var first = now.AddDays(-14);
+            if (billing == null) billing = new Billing();
+            if (billing.ClockBoundary > first.UtcTicks) first = new DateTimeOffset(billing.ClockBoundary, TimeSpan.Zero);
+            lock (Gate)
+            {
+                if (LocalOnly) return new long[0][];
+                foreach (var log in Logs.Values)
+                {
+                    if (log.AccountKey != accountKey || log.WeeklySamples == null) continue;
+                    foreach (var point in log.WeeklySamples)
+                        if (point.UtcTicks >= first.UtcTicks && point.UtcTicks <= now.UtcTicks) billing.Points.Add(point);
+                }
+            }
+            if (!billing.Points.Any(p => p.Used >= 100 || p.ShortReset > 0)) return new long[0][];
+            billing.Resolve(first, now);
+            return billing.ConfirmedRanges();
+        }
+        // One time line per account and selected interval. Only the compact ranges survive a panel refresh.
+        public sealed class Billing
+        {
+            public Action<DateTimeOffset, DateTimeOffset> LoadHistory;
+            public Action<List<WeeklyLogSample>> OnReadings { get; set; }
+            public List<WeeklyLogSample> Points = new List<WeeklyLogSample>();
+            public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
+            public bool ClockChanged { get; set; }
+            private sealed class Span { public long First, Last; public int Kind; }
+            private readonly List<Span> spans = new List<Span>();
+
+            private readonly List<Span> reported = new List<Span>();
+            private readonly Dictionary<long, bool> limits = new Dictionary<long, bool>();
+            private const long MaxGap = 2 * 300 * TimeSpan.TicksPerSecond;
+
+            public long ClockBoundary { get; private set; }
+            public void ObserveBoundary(long utcTicks) { ClockBoundary = utcTicks; }
+            public void ObserveLimit(DateTimeOffset at, bool reached) { limits[at.UtcTicks] = reached; }
+
+            public void ObservePaid(long startSeconds, long endSeconds)
+            {
+                if (endSeconds <= startSeconds) return;
+                reported.Add(new Span { First = DateTimeOffset.FromUnixTimeSeconds(startSeconds).UtcTicks,
+                    Last = DateTimeOffset.FromUnixTimeSeconds(endSeconds).UtcTicks, Kind = 1 });
+            }
+
+            public long[][] ConfirmedRanges()
+            {
+                // Round both endpoints inward. Only supported timestamps leave the device.
+                var result = new List<long[]>();
+                for (int i = spans.Count - 1; i >= 0 && result.Count < 2000; i--)
+                {
+                    var span = spans[i];
+                    if (span.Kind != 1) continue;
+                    long first = new DateTimeOffset(span.First, TimeSpan.Zero).ToUnixTimeSeconds();
+                    if (span.First % TimeSpan.TicksPerSecond != 0) first++;
+                    long last = new DateTimeOffset(span.Last, TimeSpan.Zero).ToUnixTimeSeconds();
+                    if (last > first) result.Add(new[] { first, last });
+                }
+                result.Reverse();
+                return result.ToArray();
+            }
+
+            private void MergePaid(DateTimeOffset start, DateTimeOffset end, List<long> barriers)
+            {
+                // Do not allow a peer span to bridge local evidence of an available window,
+                // a reset, a balance increase, or inconsistent observations.
+                var accepted = new List<Span>();
+                foreach (var range in reported)
+                {
+                    range.First = Math.Max(range.First, start.UtcTicks);
+                    range.Last = Math.Min(range.Last, end.UtcTicks);
+                    if (range.First >= range.Last || Phase(range.First, range.First) == 0) continue;
+                    int pos = barriers.BinarySearch(range.First);
+                    if (pos >= 0 || (~pos < barriers.Count && barriers[~pos] <= range.Last)) continue;
+                    accepted.Add(range);
+                }
+                reported.Clear();
+                if (accepted.Count == 0) return;
+                spans.AddRange(accepted);
+                spans.Sort((a,b) => a.First.CompareTo(b.First));
+                int n = 0;
+                for (int i = 0; i < spans.Count; i++)
+                {
+                    var range = spans[i];
+                    if (n > 0 && range.Kind == 1 && spans[n-1].Kind == 1 && range.First <= spans[n-1].Last)
+                        spans[n-1].Last = Math.Max(spans[n-1].Last, range.Last);
+                    else spans[n++] = range;
+                }
+                spans.RemoveRange(n, spans.Count - n);
+            }
+
+            public void Observe(DateTimeOffset at, double used, double reset, double shortReset)
+            {
+                if (reset <= at.ToUnixTimeSeconds()) return;
+                Points.Add(new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = used, Reset = reset,
+                    ShortReset = shortReset, Balance = Double.NaN });
+            }
+
+            // 0 = included, 1 = estimated credits, 2 = unresolved. A peer bucket must fit in its entirety.
+            public int Phase(long first, long last)
+            {
+                int lo = 0, hi = spans.Count;
+                while (lo < hi)
+                {
+                    int mid = lo + (hi - lo) / 2;
+                    if (spans[mid].Last < first) lo = mid + 1; else hi = mid;
+                }
+                return lo < spans.Count && spans[lo].First <= first && last <= spans[lo].Last ? spans[lo].Kind : 2;
+            }
+
+            public void Resolve(DateTimeOffset start, DateTimeOffset end)
+            {
+                if (ClockChanged) { Points.Clear(); reported.Clear(); }
+                var barriers = new List<long>();
+                Points.Sort((a,b) => a.UtcTicks.CompareTo(b.UtcTicks));
+                long? first = null, last = null, stateAt = null;
+                double opening = 0, closing = 0, shortReset = 0, deadline = 0;
+                bool conflict = false;
+                string state = "unknown";
+                Span current = null;
+                Span paid = null;
+                double beforeDecline = Double.NaN;
+                long lastBalance = 0;
+                for (int i = 0; i < Points.Count; )
+                {
+                    var p = Points[i++];
+                    bool mixed = false, balanceConflict = false;
+                    while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
+                    {
+                        var other = Points[i++];
+                        if (other.Reset > 0)
+                        {
+                            if (p.Reset > 0 && ((p.Used >= 100) != (other.Used >= 100) || Math.Abs(p.Reset - other.Reset) > 1)) mixed = true;
+                            p.Used = other.Used; p.Reset = other.Reset;
+                        }
+                        if (other.ShortReset != 0)
+                        {
+                            if (p.ShortReset * other.ShortReset < 0) mixed = true;
+                            p.ShortReset = other.ShortReset;
+                        }
+                        if (!Double.IsNaN(other.Balance))
+                        {
+                            if (!Double.IsNaN(p.Balance) && p.Balance != other.Balance) balanceConflict = true;
+                            p.Balance = other.Balance;
+                        }
+                    }
+                    var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
+                    if (p.ShortReset != 0) shortReset = p.ShortReset;
+                    if (balanceConflict) { conflict = true; p.Balance = Double.NaN; }
+                    var capped = p.Used >= 100 || shortReset > at;
+                    var until = p.Used >= 100 ? p.Reset : shortReset > at ? shortReset : p.Reset;
+                    // A weekly-only peer cannot confirm that an expired 5h cap actually reset.
+                    bool reached;
+                    if (limits.TryGetValue(p.UtcTicks, out reached) && capped != reached) mixed = true;
+                    var known = !mixed && (capped || (p.Reset > at && shortReset <= 0));
+                    var kind = !known ? 2 : capped ? 1 : 0;
+                    var reset = current != null && (deadline <= at || Math.Abs(deadline - until) > 1);
+                    var changed = current == null || current.Kind != kind || reset || p.UtcTicks - current.Last > MaxGap;
+                    var rising = lastBalance > 0 && p.Balance > closing;
+                    if (reported.Count > 0)
+                    {
+                        if (current != null && deadline > 0 && deadline <= at)
+                            barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)deadline).UtcTicks);
+                        if (kind != 1 || reset || rising || balanceConflict) barriers.Add(p.UtcTicks);
+                    }
+                    if (changed)
+                    {
+                        // A request reporting the first new reading may have straddled the change.
+                        if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
+                        current = new Span { First = p.UtcTicks + (current != null ? 1 : 0), Kind = kind };
+                    }
+                    current.Last = p.UtcTicks;
+                    deadline = until;
+                    // Require two distinct decreases while capped, and never charge the interval
+                    // before the first decrease or extrapolate beyond the latest one.
+                    if (paid != null && p.UtcTicks - Math.Max(paid.First, paid.Last) > MaxGap) paid = null;
+                    // A temporary hold can also be released in full after several downward readings.
+                    if (rising && !changed && paid != null && paid.Last > 0 && p.Balance == beforeDecline)
+                        spans.RemoveAt(spans.Count - 1);
+                    if (changed || rising || balanceConflict || p.UtcTicks - lastBalance > MaxGap)
+                    {
+                        paid = null;
+                        lastBalance = 0;
+                    }
+                    if (!Double.IsNaN(p.Balance))
+                    {
+                        if (first == null) { first = at; opening = p.Balance; }
+                        if (kind == 1 && lastBalance > 0 && p.Balance < closing)
+                        {
+                            if (paid == null)
+                            {
+                                beforeDecline = closing;
+                                paid = new Span { First = p.UtcTicks, Kind = 1 };
+                            }
+                            else
+                            {
+                                if (paid.Last == 0) spans.Add(paid);
+                                paid.Last = p.UtcTicks;
+                            }
+                        }
+                        lastBalance = p.UtcTicks;
+                        last = at; closing = p.Balance;
+                    }
+                    state = kind == 0 ? "included" : kind == 2 ? "unknown" :
+                        paid != null && paid.Last > 0 ? "credits" : "capped";
+                    stateAt = at;
+                }
+                if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
+                if (reported.Count > 0)
+                {
+                    if (deadline > 0 && deadline <= end.ToUnixTimeSeconds())
+                        barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)deadline).UtcTicks);
+                    MergePaid(start, end, barriers);
+                }
+                limits.Clear();
+                var paired = first.HasValue && last > first;
+                Summary["firstAt"] = first;
+                Summary["lastAt"] = last;
+                Summary["balanceDrop"] = paired ? (double?)Math.Round(opening - closing, 6) : null;
+                Summary["partial"] = !paired || conflict || first > start.ToUnixTimeSeconds() || last < end.ToUnixTimeSeconds();
+                Summary["stateAt"] = stateAt;
+                Summary["state"] = current == null || deadline <= end.ToUnixTimeSeconds() ||
+                    end.UtcTicks - current.Last > MaxGap ? "unknown" : state;
+                if (OnReadings != null) OnReadings(Points);
+                OnReadings = null;
+                Points = null;
+                LoadHistory = null;
+            }
+        }
         private sealed class TurnRecord { public string Root, Thread, Response, Key; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
         private sealed class ModelCounts
@@ -374,7 +606,7 @@ internal static partial class CodexNativeQuotaPatch
         }
         public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
             string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null,
-            bool syncBuckets = false, string accountKey = null)
+            bool syncBuckets = false, string accountKey = null, Billing billing = null)
         {
             TimeZoneInfo.ClearCachedData();
             var zone = syncBuckets && LocalZone != null ? LocalZone : TimeZoneInfo.Local;
@@ -408,6 +640,8 @@ internal static partial class CodexNativeQuotaPatch
                 intervalLast = TimeZoneInfo.ConvertTime(selectedEnd, zone).Date;
                 if (intervalFirst.Year < 2022) throw new ArgumentException("Invalid usage interval");
             }
+            if (!hasInterval || localOnly || accountKey == null) billing = null;
+            if (billing != null && billing.LoadHistory != null) billing.LoadHistory(selectedStart, selectedEnd);
             lock (Gate)
             {
                 root = Path.GetFullPath(root);
@@ -438,6 +672,8 @@ internal static partial class CodexNativeQuotaPatch
                         foreach (var sample in log.WeeklySamples)
                         {
                             if (sample.UtcTicks < startTicks || sample.UtcTicks > endTicks) continue;
+                            if (billing != null) billing.Points.Add(sample);
+                            if (Double.IsNaN(sample.Used)) continue;
                             firstObserved = Math.Min(firstObserved, sample.UtcTicks);
                             if (sample.UtcTicks > lastObserved)
                             {
@@ -452,6 +688,8 @@ internal static partial class CodexNativeQuotaPatch
                 if (conversationTurnIds != null) return ConversationPayload(conversationTurnIds, selected, present, queryIssues, history, inherited, snapshots);
                 var overall = new Bucket();
                 var intervalBucket = hasInterval ? new Bucket() : null;
+                var split = billing == null ? null : new[] { new Bucket(), new Bucket(), new Bucket() };
+                if (billing != null) billing.Resolve(selectedStart, selectedEnd);
                 var intervalDays = hasInterval ? new SortedDictionary<DateTime, Bucket>() : null;
                 var days = new SortedDictionary<DateTime, Bucket>();
                 var earliestDay = first.AddDays(-1).Ticks;
@@ -463,7 +701,12 @@ internal static partial class CodexNativeQuotaPatch
                     var entry = Timeline[i];
                     var inInterval = hasInterval && entry.At > selectedStart && entry.At <= selectedEnd;
                     var entryDay = TimeZoneInfo.ConvertTime(entry.At, zone).Date;
-                    if (inInterval) { intervalBucket.Add(entry); DayBucket(intervalDays, entryDay).Add(entry); }
+                    if (inInterval)
+                    {
+                        intervalBucket.Add(entry);
+                        DayBucket(intervalDays, entryDay).Add(entry);
+                        if (billing != null) split[billing.Phase(entry.At.UtcTicks, entry.At.UtcTicks)].Add(entry);
+                    }
                     if (!entry.Usage.WriteKnown && (inInterval || (entryDay >= first && entryDay <= last)))
                         queryIssues.Add(new Issue { Code = "CACHE_WRITE_UNRECORDED", Key = entry.Key,
                         Day = entryDay, At = entry.At, Missing = 0, AffectsTotals = false });
@@ -556,6 +799,15 @@ internal static partial class CodexNativeQuotaPatch
                             { "lastAt", new DateTimeOffset(lastObserved, TimeSpan.Zero).ToString("o", CultureInfo.InvariantCulture) },
                             { "latestUsedPercent", lastObservedUsed }
                         };
+                    }
+                    if (billing != null)
+                    {
+                        var summary = billing.Summary;
+                        summary["included"] = split[0].Payload()["models"];
+                        summary["credits"] = split[1].Payload()["models"];
+                        summary["unknown"] = split[2].Payload()["models"];
+                        if ((bool)local["partial"]) summary["partial"] = true;
+                        interval["billing"] = summary;
                     }
                     payload["interval"] = interval;
                 }
@@ -1155,9 +1407,12 @@ internal static partial class CodexNativeQuotaPatch
                 if (issue.RootTurn != null && wanted.Contains(issue.RootTurn) && issue.AffectsTotals)
                 { (summary ?? buckets[issue.RootTurn]).Add(issue); partial.Add(issue.RootTurn); }
             }
+            long firstUsage = Int64.MaxValue, lastUsage = 0;
             foreach (var entry in selected.Values)
             {
                 if (entry.RootTurn == null || !wanted.Contains(entry.RootTurn)) continue;
+                firstUsage = Math.Min(firstUsage,entry.At.UtcTicks);
+                lastUsage = Math.Max(lastUsage,entry.At.UtcTicks);
                 (summary ?? buckets[entry.RootTurn]).Add(entry);
                 if (counted != null) counted.Add(entry.RootTurn);
                 var key = entry.RootTurn + "/" + entry.Thread + "/" + entry.LastKey;
@@ -1170,6 +1425,7 @@ internal static partial class CodexNativeQuotaPatch
             if (summary != null)
             {
                 var total = summary.Payload();
+                total["firstUsageTicks"] = firstUsage; total["lastUsageTicks"] = lastUsage;
                 total["partial"] = incomplete || (bool)total["partial"] || partial.Count > 0 || aborted.Count > 0 ||
                     active.Count > 0 || counted.Count != wanted.Count || !wanted.IsSubsetOf(completed);
                 return total;
@@ -1186,7 +1442,7 @@ internal static partial class CodexNativeQuotaPatch
                 if ((started.Contains(id) && !completed.Contains(id)) || active.Contains(id)) row["partial"] = true;
                 turns.Add(row);
             }
-            return new Dictionary<string, object> { { "turns", turns } };
+            return new Dictionary<string, object> { { "turns", turns }, { "firstUsageTicks", firstUsage }, { "lastUsageTicks", lastUsage } };
         }
     }
 }

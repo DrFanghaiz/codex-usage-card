@@ -8,7 +8,8 @@ const {
 } = createRuntimeFixture();
 
 test('account sampling shows one compact readout and preserves missing and partial semantics',async()=>{
- const page=await pageFor(officialPayload(),{width:390,height:720},{deviceScaleFactor:1.25});try{
+ const page=await pageFor(officialPayload(),{width:390,height:720},{deviceScaleFactor:1.25,timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-12-19T00:00:30+08:00')});
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const data=localUsagePayload(range);
   const segment={startAt:range.intervalStart,endAt:range.intervalEnd,usedPercent:0};
@@ -51,7 +52,8 @@ test('account sampling shows one compact readout and preserves missing and parti
     assert.equal(lines,1,'token and API equivalents fit together');
   }
   const boundary=Date.parse(segment.startAt)+(Date.parse(segment.endAt)-Date.parse(segment.startAt))/2;
-  const segments=[{...segment,endAt:new Date(boundary-60000).toISOString(),usedPercent:3},{...segment,startAt:new Date(boundary+60000).toISOString(),usedPercent:2}];
+  const gap=Math.min(60000,(Date.parse(segment.endAt)-Date.parse(segment.startAt))/4);
+  const segments=[{...segment,endAt:new Date(boundary-gap).toISOString(),usedPercent:3},{...segment,startAt:new Date(boundary+gap).toISOString(),usedPercent:2}];
   data.interval.account={...sample,status:'partial',crossReset:true,resetAdjusted:true,usedPercent:5,segments};
   await updateLocalUsage(page,data,id);
   assert.equal(await row.innerText(),'实测 +5%');

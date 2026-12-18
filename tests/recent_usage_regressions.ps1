@@ -56,7 +56,29 @@ public static class RecentUsageRegressions
     }
     public static void Run() {
         var unknown=Read("empty",Now.AddDays(-1),Now);Check(unknown["usedPercent"]==null && (string)unknown["status"]=="insufficient_history" && !Directory.Exists(Folder("empty")),"Unknown stays unknown and reads do not create history");Pass("empty history is read-only and unavailable");
+        foreach(var offset in new[]{-10,0}) {
+            var windows=new List<object>{
+                new Dictionary<string,object>{{"label","Weekly"},{"usedPercent",70},{"resetAt",Reset}},
+                new Dictionary<string,object>{{"label","5h"},{"usedPercent",offset<0?100:1},{"resetAt",Reset-86400}}};
+            RecentUsage.Record(Root,Key("short"),"short",new Dictionary<string,object>{{"windows",windows}},Now.AddMinutes(offset),limitReached:offset<0);
+        }
+        var observedShort=new List<double>();
+        var capFlags=new List<bool>();
+        var shortHistory=RecentUsage.Read(Root,Key("short"),Now.AddMinutes(-10),Now,observe:(time,used,deadline,shortReset)=>observedShort.Add(shortReset),
+            observeLimit:(time,reached)=>capFlags.Add(reached));
+        var sharedFlags=new List<bool>();
+        long observedBoundary=-1;
+        var sharedShort=RecentUsage.SharedSamples(Root,Key("short"),Now,observeLimit:(time,reached)=>sharedFlags.Add(reached),
+            observeBoundary:value=>observedBoundary=value);
+        Check(sharedFlags.Count==2 && sharedFlags[0] && !sharedFlags[1] && observedBoundary==0,
+            "Upload can reuse full history evidence locally before downsampling weekly readings");
+        Check(capFlags.Count==2 && capFlags[0] && !capFlags[1] && observedShort.Count==2 && observedShort[0]==Reset-86400 && observedShort[1]==-(Reset-86400) &&
+            (double)shortHistory["usedPercent"]==0 && sharedShort.Length==2 && sharedShort[0].Length==3 &&
+            Convert.ToDouble(sharedShort[0][1])==70,"5h cap stays local and independent of weekly history");
+        Pass("5h cap and recovery are durable without changing the shared weekly schema");
         S("a",-180,1);S("a",-60,3);S("a",-10,5);S("a",0,6);
+        RecentUsage.Read(Root,Key("a"),Now.AddHours(-4),Now,observeLimit:(time,reached)=>capFlags.Add(reached));
+        Check(capFlags.Count==2,"Legacy weekly observations never fabricate a reached flag");
         var a=Read("a",Now.AddMinutes(-60),Now.AddMinutes(-10));Check((double)a["usedPercent"]==2 && (bool)a["fullWindow"],"Exact selected endpoints");Pass("precise arbitrary historical endpoints");
         Sample("precision","precision-session",Now.AddMinutes(-10).AddTicks(1),3,Reset);Sample("precision","precision-session",Now.AddTicks(-1),5,Reset);
         var precise=Read("precision",Now.AddMinutes(-10),Now);
@@ -171,7 +193,7 @@ public static class RecentUsageRegressions
         S("torn",-10,1);var prefix=File.ReadAllText(Day("torn",Now));File.AppendAllText(Day("torn",Now),"{partial",new UTF8Encoding(false));S("torn",0,2);
         var torn=File.ReadAllText(Day("torn",Now));Check(torn.StartsWith(prefix+"{partial\n") && torn.Contains("\"used\":2") && torn.EndsWith("\n"),"Append must preserve earlier bytes and separate torn tail");
         Check((string)Read("torn",Now.AddMinutes(-10),Now)["historyError"]=="HISTORY_CORRUPT","Torn record remains explicit");Pass("torn final records preserve old data and do not destroy the next append");
-        S("locked",-10,1);S("locked",0,2);using(var held=new FileStream(Day("locked",Now),FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {
+        S("locked",-10,1);S("locked",0,2);Check((double)Read("locked",Now.AddMinutes(-10),Now)["usedPercent"]==1,"Prime the history cache");using(var held=new FileStream(Day("locked",Now),FileMode.Open,FileAccess.ReadWrite,FileShare.None)) {
             var locked=Read("locked",Now.AddMinutes(-10),Now);Check((string)locked["historyError"]=="HISTORY_READ_FAILED" && locked["usedPercent"]==null,"Unreadable selected history");
         }Check((double)Read("locked",Now.AddMinutes(-10),Now)["usedPercent"]==1,"Read can recover after file unlock");Pass("read failures remain explicit and recoverable");
         Directory.CreateDirectory(Day("write",Now));S("write",-1,1);var write=Read("write",Now.AddMinutes(-10),Now);Check((string)write["historyError"]=="HISTORY_WRITE_FAILED" && (string)write["status"]=="unavailable","Storage failure cannot be fake success");

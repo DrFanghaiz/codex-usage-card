@@ -41,6 +41,17 @@
 #cq-local-usage .cq-local-recent-account strong[data-cq-measured] { color:inherit; font:inherit; }
 #cq-local-usage .cq-account-sampling > .cq-local-detail-body { padding:6px 0 0; }
 #cq-local-usage .cq-account-coverage { padding:6px 9px; border-radius:10px; background:var(--p-surface); }
+#cq-local-usage .cq-local-recent:has(.cq-billing-account):has(.cq-account-sampling) .cq-local-interval-range { padding-inline-end:84px; }
+#cq-local-usage .cq-local-billing { flex-basis:100%; overflow-wrap:anywhere; }
+#cq-local-usage .cq-weekly-basis { color:var(--p-ink-2); font-size:10.5px; line-height:15px; overflow-wrap:anywhere; }
+#cq-local-usage .cq-weekly-basis[data-cq-warning] { color:var(--cq-warning); }
+#cq-local-usage .cq-billing-pending { color:var(--p-ink-2); font-size:10px; line-height:1.35; }
+#cq-local-usage .cq-billing-pending + .cq-local-cost::before { content:"· "; }
+#cq-local-usage .cq-billing-account > summary {
+  display:flex; align-items:center; flex-wrap:wrap; gap:3px; min-height:17px; margin:3px 0 0; padding:0;
+  color:var(--p-accent-ink); font-size:10.5px; line-height:15px; font-weight:500;
+}
+#cq-local-usage .cq-billing-account .cq-account-coverage { margin-top:4px; overflow-wrap:anywhere; }
 #cq-local-usage .cq-local-placeholder { padding:13px 14px 11px; }
 
 /* Daily totals. Each rail uses the same scale within the visible page. */

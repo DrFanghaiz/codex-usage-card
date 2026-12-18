@@ -8,6 +8,51 @@ const {
   openReferences, sparkbarModel, pageFor,
 } = createRuntimeFixture();
 
+test('weekly estimates honor the account cycle, quarantine suspect models and preserve token and credit totals', async()=>{
+ for (const locale of ['zh-CN','en-US']) {
+  const page=await pageFor(officialPayload(),{width:252,height:850},{locale});
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page), zh=locale==='zh-CN';
+    const model='gpt-6.3-astra', included=sparkbarModel(1e6,model);
+    const data=localUsagePayload(range,{models:[sparkbarModel(2e6,model)]});
+    const split={included:[included],credits:[included],unknown:[]};
+    data.interval.billing=split;
+    const member={nickname:'Peer',memberId:'peer',eventCount:2,models:data.models,billing:split};
+    data.interval.group={enabled:true,members:[member],combined:{models:data.models}};
+    const reference=data.reference={planName:'plus',selectedPlan:'plus',basis:'cycle',status:'ok',
+      models:{[model]:5e6},apiModels:{[model]:800,'gpt-6.2-astra':50}};
+    const local=page.locator('.cq-local-billing'), peer=page.locator('.cq-member-billing'), note=page.locator('.cq-weekly-basis');
+    const render=()=>updateLocalUsage(page,data,id);
+    await render();
+    await page.locator('.cq-group-usage > summary').click();
+    assert.match(await local.innerText(),/≈ 1% · ≈ 200 Credits/);
+    assert.match(await note.innerText(),zh ? /第三方周期基准/ : /Third-party cycle reference/);
+    reference.suspect=[model];
+    await render();
+    for (const line of [local,peer]) assert.match(await line.innerText(),/1M tokens · ≈ 200 Credits/);
+    assert.match(await note.innerText(), zh ? /暂停估算/ : /Estimate paused/);
+    assert.equal(await page.locator('.cq-local-estimate-methods').isHidden(),true);
+    reference.basis='unverified';
+    delete reference.suspect;
+    await render();
+    assert.doesNotMatch(await local.innerText(),/%/);
+    assert.match(await note.innerText(),zh ? /缺少周期基准/ : /Cycle reference unavailable/);
+    Object.assign(reference,{basis:'account',suspect:[model],calibrated:[model],evidence:{[model]:{points:18,windows:3}}});
+    reference.apiModels[model]=1600;
+    await render();
+    for (const line of [local,peer]) assert.match(await line.innerText(),/≈ 0\.5% · ≈ 200 Credits/);
+    assert.match(await note.innerText(),zh ? /账号校准.*偏差/ : /Account calibrated.*mismatch/);
+    assert.equal(await page.locator('.cq-local-result').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+    await openReferences(page);
+    const row=page.locator('.cq-local-baselines dt').filter({hasText:'6.3'});
+    assert.match(await row.getAttribute('title'),/3.*18/);
+    assert.match(await row.innerText(),zh ? /校准/ : /Account/);
+    assert.doesNotMatch(await page.locator('.cq-local-baselines').innerText(),/5M/);
+  } finally { await close(page); }
+ }
+});
+
 test('weighted API estimates take precedence while retaining Token references, partial coverage and actual zero',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);

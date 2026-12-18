@@ -51,8 +51,8 @@ internal static partial class CodexNativeQuotaPatch
             IndexDue = IndexClock.ElapsedMilliseconds + delay;
             IndexTimer.Change(delay, Timeout.Infinite);
         }
-        // Tier change timestamps now record when the tier became active.
-        private const int IndexMagic = 0x35555143;
+        // Quota samples now include window deadlines and local credit balances.
+        private const int IndexMagic = 0x36555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -157,7 +157,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new TurnRecord();
                 Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
             }
-            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); }
+            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); Field(ref v.Reset); Field(ref v.ShortReset); Field(ref v.Balance); }
             private void Field(ref TierChange v) { Field(ref v.UtcTicks); Field(ref v.Tier); }
             public void FileSummary(Log log)
             {

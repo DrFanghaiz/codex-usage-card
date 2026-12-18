@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.3.1。
+以下安装命令对应 v3.3.2。
 
 ## 一键安装
 
@@ -24,7 +24,7 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.3.1/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.3.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -32,10 +32,24 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.3.1'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.3.2'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.3.2 套餐和 Credits 分账（必更）
+
+本次更新修复周额度估算偏高和 Credits 时段误判。升级说明与校验值见 [v3.3.2 发布记录](docs/releases/v3.3.2.md)。
+
+主数字显示所选区间的总 Tokens。周实测显示账号周额度已用比例的变化，单位为百分点。账号 Credits 显示本机在区间内采到的首末余额之差，展开可查看采样时间。充值、退款和其他产品的使用都会影响余额。核对实际扣费请查看官方消费明细。
+
+本机和成员共用当前查看设备上的计费时间线。控件结合该账号的本机日志、官方额度历史和已同步的周额度采样，分别估算套餐用量和额度用尽后的 Credits。仅达到上限，或仅持有 Credits，都不能证明发生了扣费。缺少证据、切换边界不明或跨越边界的五分钟记录保留在总量中，列为待确认。
+
+周额度估算按账号、套餐档位、模型和周期分别校准。打开用量面板时，控件检查所选时段。至少需要两段互不重叠、各增长 4 个百分点以上的完整单模型记录，且按同一基准回算时每段误差不超过 1 个百分点。混用模型、成员数据缺失、采样中断、额度用尽或跨重置的记录不用于校准。查看「本周期」可以检查更长时段。
+
+样本不足时沿用本机在该周期首次保存的第三方参考值。两段记录都显示同方向偏差超过 35% 时暂停对应模型的估算。缺失记录只能用于识别明显高估。已结束的周期缺少基准、或选区跨周期时，不用当前参考值补算。
+
+升级后会重建一次本地索引。达到上限后，至少连续两次观测到余额下降，才把第一次下降至末次下降之间的用量归为 Credits 估算。原始余额只保留在本机，不进入成员同步和用量导出。新版中继和控件可额外同步最近 14 天有证据的加密时段。请先升级中继，再升级各设备。旧客户端仍可读取用量，缺少时段证据时各设备的分账可能不同。
 
 ## 必更版本
 
