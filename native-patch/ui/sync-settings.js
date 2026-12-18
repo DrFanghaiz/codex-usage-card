@@ -13,17 +13,18 @@ export function createSyncSettings(ui) {
     return new Intl.RelativeTimeFormat(navigator.language).format(
       -Math.floor(minutes / (minutes < 1440 ? 60 : 1440)), minutes < 1440 ? "hour" : "day");
   };
-  const syncPresence = value => value === "active" || value === "online" || value === "offline" ? value : null;
+  const syncPresence = value => ["active", "online", "offline", "unknown"].includes(value) ? value : null;
   const syncPresenceLabel = state => state === "active" ? words("运行中", "Running")
     : state === "online" ? words("在线", "Online")
-    : state === "offline" ? words("离线", "Offline") : "";
+    : state === "offline" ? words("离线", "Offline")
+    : state === "unknown" ? words("状态未知", "Unknown") : "";
   const memberStatus = member => {
     const state = syncPresence(member.presence);
     if (!state) return {text:syncAge(member.updatedAt), title:releaseDate(member.updatedAt) ? member.updatedAt : ""};
-    const offline = state === "offline" && releaseDate(member.lastSeenAt);
-    const text = offline ? syncAge(member.lastSeenAt) : syncPresenceLabel(state);
+    const lastSeen = (state === "offline" || state === "unknown") && releaseDate(member.lastSeenAt) && syncAge(member.lastSeenAt);
+    const text = state === "offline" && lastSeen ? lastSeen : syncPresenceLabel(state);
     const title = [syncPresenceLabel(state)];
-    if (offline) title.push(words("最后在线 ", "Last seen ") + text);
+    if (lastSeen) title.push(words("最后在线 ", "Last seen ") + lastSeen);
     title.push(words("用量更新 ", "Usage updated ") + syncAge(member.updatedAt));
     return {text, title:title.join(" · ")};
   };
@@ -36,6 +37,8 @@ export function createSyncSettings(ui) {
     dot.setAttribute("aria-hidden", "true");
     parent.prepend(dot);
   };
+  const historyWarning = code => code === "HISTORY_CORRUPT" || code === "HISTORY_READ_FAILED"
+    ? words("官方额度历史暂不可用，用量仍可同步", "Official quota history unavailable. Usage can still sync.") : "";
   const syncError = code => {
     switch (code) {
       case "SYNC_ACCOUNT_REQUIRED": return words("请先登录 ChatGPT 账号", "Sign in to ChatGPT first");
@@ -45,6 +48,7 @@ export function createSyncSettings(ui) {
       case "SYNC_AUTH_FAILED": return words("密钥无效或已移出", "Invalid key or removed");
       case "SYNC_MEMBER_LIMIT": return words("成员数已达上限", "Member limit reached");
       case "SYNC_DISABLED": return words("同步已关闭", "Sync is off");
+      case "LOCAL_USAGE_UNAVAILABLE": return words("本机日志暂时无法读取，已保留上次用量", "Local logs unavailable. Previous usage retained.");
       case "SYNC_NETWORK_ERROR": case "REQUEST_TIMEOUT": case "TIMEOUT":
         return words("连接失败，请检查网络或代理", "Connection failed; check network");
       default: return words("同步失败", "Sync failed");
@@ -221,7 +225,9 @@ export function createSyncSettings(ui) {
         btn.prepend(toolIcon("refresh", "cq-sync-refresh"));
       };
       refresh(bottom, words("立即同步", "Sync"), "sync_now", false);
-      {
+      const history = historyWarning(data.historyError);
+      if (data.enabled && !data.lastError && history) add(controls, "p", history).setAttribute("data-cq-warning", "");
+      if (data.lastError !== "SYNC_AUTH_FAILED") {
         const isAdmin=data.role==="admin";
         const admin = add(controls, "section");
         admin.className = "cq-sync-admin";
@@ -331,6 +337,11 @@ export function createSyncSettings(ui) {
         if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
           settingsLayout(section, () => {
             feedback.textContent = syncError(data?.errorCode);
+            if (data?.errorCode === "SYNC_AUTH_FAILED") {
+              controls.querySelector(".cq-sync-admin")?.remove();
+              inviteCode = "";
+              syncChanged = true;
+            }
             for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
             for (const select of controls.querySelectorAll("select[data-confirmed]")) select.value = select.dataset.confirmed;
             skeleton.remove();
@@ -339,9 +350,10 @@ export function createSyncSettings(ui) {
           return;
         }
         feedback.textContent = "";
-        if (["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
+        if ((!data.enabled || data.lastError === "SYNC_AUTH_FAILED") && document.querySelector("#cq-local-usage .cq-group-usage") ||
+            ["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
         if (data.action === "create_invite") inviteCode = data.inviteCode;
-        else if (data.action === "revoke_member") inviteCode = "";
+        else if (data.action === "revoke_member" || data.lastError === "SYNC_AUTH_FAILED") inviteCode = "";
         animateLocalLayout(panel, () => render(data));
       };
       send({action:"status"});
@@ -363,6 +375,6 @@ export function createSyncSettings(ui) {
   };
 
   return {
-    syncAge, syncPresence, memberStatus, appendPresenceDot, createSyncSection, syncPresenceLabel,
+    syncAge, syncPresence, memberStatus, appendPresenceDot, createSyncSection, syncPresenceLabel, historyWarning, syncError,
   };
 }

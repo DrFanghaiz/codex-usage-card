@@ -215,6 +215,46 @@ internal static partial class CodexNativeQuotaPatch
                 (current.Used == 0 || (previous.Used - current.Used >= 20 && current.Used <= 10));
         }
 
+        // Interval usage and cycle selection must agree about stale peer readings.
+        private static bool ConflictsWithLocalResets(List<Sample> samples, List<Sample> peers, DateTimeOffset epoch)
+        {
+            Sample previous = null;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                var current = samples[i];
+                if (current.Reset <= (current.At - epoch).TotalSeconds) continue;
+                var before = previous;
+                previous = current;
+                if (before == null || (SameDeadline(before, current, epoch) && !IsMidCycleReset(before, current, epoch))) continue;
+
+                var peak = current.Used;
+                var last = current;
+                for (int j = i + 1; j < samples.Count; j++)
+                {
+                    var next = samples[j];
+                    if (next.Reset <= (next.At - epoch).TotalSeconds) continue;
+                    if (!SameDeadline(last, next, epoch) || IsMidCycleReset(last, next, epoch)) break;
+                    peak = Math.Max(peak, next.Used);
+                    last = next;
+                }
+                var sawLow = false;
+                foreach (var peer in peers)
+                {
+                    if (peer.At < current.At || peer.Reset <= (peer.At - epoch).TotalSeconds) continue;
+                    if (!SameDeadline(current, peer, epoch))
+                    {
+                        if (SameDeadline(before, peer, epoch)) return true;
+                        continue;
+                    }
+                    if ((peer.At - current.At).TotalSeconds < 300 && peer.Used > current.Used) return true;
+                    // An unconfirmed old high followed by a low local sample would invent another reset.
+                    if (peer.Used <= 10 && peer.Used < before.Used) sawLow = true;
+                    else if (!sawLow && peer.Used >= before.Used && peer.Used > peak) return true;
+                }
+            }
+            return false;
+        }
+
         public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now)
         {
             var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -346,26 +386,6 @@ internal static partial class CodexNativeQuotaPatch
                         extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
                     }
                     extList.Sort((a, b) => a.At.CompareTo(b.At));
-                    var localResets = new List<Tuple<Sample, Sample, double>>();
-                    Sample lp = null;
-                    for (int i = 0; i < samples.Count; i++)
-                    {
-                        var s = samples[i];
-                        if (s.Reset <= (s.At - origin).TotalSeconds) continue;
-                        if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin)))
-                        {
-                            var maxAfter = s.Used;
-                            for (int j = i + 1; j < samples.Count; j++)
-                            {
-                                var sj = samples[j];
-                                if (sj.Reset <= (sj.At - origin).TotalSeconds) continue;
-                                if (!SameDeadline(s, sj, origin) || IsMidCycleReset(s, sj, origin)) break;
-                                if (sj.Used > maxAfter) maxAfter = sj.Used;
-                            }
-                            localResets.Add(Tuple.Create(lp, s, maxAfter));
-                        }
-                        lp = s;
-                    }
                     var extResets = new List<Tuple<Sample, Sample>>();
                     Sample ep = null;
                     foreach (var s in extList)
@@ -374,24 +394,7 @@ internal static partial class CodexNativeQuotaPatch
                         if (ep != null && (!SameDeadline(ep, s, origin) || IsMidCycleReset(ep, s, origin))) extResets.Add(Tuple.Create(ep, s));
                         ep = s;
                     }
-                    var resetConflict = false;
-                    foreach (var lr in localResets)
-                    {
-                        var extSawPostReset = false;
-                        foreach (var es in extList)
-                        {
-                            if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
-                            if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
-                            if (SameDeadline(lr.Item2, es, origin))
-                            {
-                                var afterSec = (es.At - lr.Item2.At).TotalSeconds;
-                                if (afterSec < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
-                                if (es.Used <= 10 && es.Used < lr.Item1.Used) extSawPostReset = true;
-                                else if (!extSawPostReset && es.Used >= lr.Item1.Used && lr.Item3 < es.Used) { resetConflict = true; break; }
-                            }
-                        }
-                        if (resetConflict) break;
-                    }
+                    var resetConflict = ConflictsWithLocalResets(samples, extList, origin);
                     if (!resetConflict) foreach (var er in extResets)
                     {
                         foreach (var ls in samples)
@@ -557,26 +560,7 @@ internal static partial class CodexNativeQuotaPatch
                     extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
                 }
                 extList.Sort((a, b) => a.At.CompareTo(b.At));
-                var localResets = new List<Tuple<Sample, Sample>>();
-                Sample lp = null;
-                foreach (var s in samples)
-                {
-                    if (s.Reset <= (s.At - origin).TotalSeconds) continue;
-                    if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin))) localResets.Add(Tuple.Create(lp, s));
-                    lp = s;
-                }
-                var resetConflict = false;
-                foreach (var lr in localResets)
-                {
-                    foreach (var es in extList)
-                    {
-                        if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
-                        if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
-                        if (SameDeadline(lr.Item2, es, origin) && (es.At - lr.Item2.At).TotalSeconds < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
-                    }
-                    if (resetConflict) break;
-                }
-                if (!resetConflict)
+                if (!ConflictsWithLocalResets(samples, extList, origin))
                 {
                     var timeline = new SortedDictionary<DateTimeOffset, Sample>();
                     foreach (var s in samples) timeline[s.At] = s;

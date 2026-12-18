@@ -340,7 +340,7 @@ internal static partial class CodexNativeQuotaPatch
                 UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
                     DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
                     DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
-                    refresh: false, membersOnly: true);
+                    refresh: true, membersOnly: true);
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 view.Remove("local");
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +

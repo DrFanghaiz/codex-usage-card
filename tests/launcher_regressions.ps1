@@ -56,6 +56,7 @@ public static class LauncherRegressions
     private static string ConfigurationRoot() { throw new Exception("Explicit launcher accessed usage configuration"); }
     private static class LocalUsage { public static void Prewarm(string root) { throw new Exception("Explicit launcher prewarmed usage"); } }
     private static Task MainAsync() { throw new Exception("Explicit launcher entered the background service"); }
+    private static Task RunUpdateChecksAsync(string root) { throw new Exception("Explicit launcher started update checks"); }
     private static class ModelDialReferences { public static Task RunAsync(string root) { throw new Exception("Explicit launcher started reference checks"); } }
     private sealed class OfficialShortcutMonitor : IDisposable
     {

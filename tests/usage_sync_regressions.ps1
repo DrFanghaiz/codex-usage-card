@@ -8,7 +8,12 @@ $code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
     (Get-HelperModuleSection CdpClient 'Page URL') +
     (Get-HelperModuleSection RecentUsage 'Account history') +
     (Get-HelperModuleSection Network 'Network settings')
+# Inject only the network state and a counter at the real HTTP request boundary.
+$code = $code.Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'connected')
+$code = $code.Replace('presenceHeader = null;', 'Interlocked.Increment(ref requests); if (method == "PUT") Interlocked.Increment(ref uploads); presenceHeader = null;')
 $code += @'
+    static volatile bool connected = true;
+    static int requests, uploads;
     const int IoDeadlineMilliseconds = 15000;
     static Map MigrateNetworkSettings() { throw new Exception("Test network settings missing"); }
     static int backgroundErrors;
@@ -270,7 +275,9 @@ $code += @'
             var during=Task.Run(status);
             Check(during.Wait(1500) && (bool)during.Result["ok"],"Settings status remains responsive during network I/O");
             Check(SpinWait.SpinUntil(()=>object.Equals(status()["lastError"],"REQUEST_TIMEOUT"),20000),"Fifteen-second whole-response timeout");
-            Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Timeout preserves cached peers");
+            var timedOut=((IEnumerable<Map>)attach()["members"]).ToArray();
+            Check(timedOut.Length==2 && timedOut.All(m=>(string)m["presence"]=="unknown"),
+                "Timeout preserves cached peers but cannot claim they are online");
         } finally { listener.Stop(); }
         // Periodic background scheduler respects cadence (0 = on-open only, >0 = periodic auto sync) and dynamic rescheduling.
         var schedRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler")).FullName;
@@ -294,14 +301,15 @@ $code += @'
             Check(object.Equals(updated["ok"],true) && Convert.ToInt32(updated["syncIntervalMinutes"])==2,"Cadence update succeeds");
             Check(SpinWait.SpinUntil(()=>(string)schedStatus()["lastSyncAt"]!=stale,5000) && schedStatus()["lastError"]==null,"Enabling periodic cadence reschedules and syncs in background without opening popup");
         }
-        foreach(var minutes in new[]{15,30}) {
+        foreach(var minutes in new[]{5,15,30}) {
             var hbRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"heartbeat-"+minutes)).FullName;
             var hbCfg=new Map(sourceConfig);hbCfg["syncIntervalMinutes"]=minutes;
             File.WriteAllText(Path.Combine(hbRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,hbCfg}}}}));
             var hbPath=Path.Combine(Directory.CreateDirectory(Path.Combine(hbRoot,"sync-cache")).FullName,account+".json");
             var hbCache=new Map(sourceCache);
-            hbCache["lastAttemptAt"]=hbCache["lastSyncAt"]=stale;
+            hbCache["lastProbeAt"]=hbCache["lastAttemptAt"]=hbCache["lastSyncAt"]=DateTimeOffset.UtcNow.AddSeconds(-125).ToString("o");
             hbCache.Remove("lastScannedAt");
+            hbCache.Remove("presence"); // Exercise the regular activity probe without a forced wake-up.
             if(minutes==15) hbCache["lastUploadAt"]=DateTimeOffset.UtcNow.AddDays(-4).ToString("o");
             else hbCache.Remove("lastUploadAt");
             File.WriteAllText(hbPath,Json.Serialize(hbCache));
@@ -309,10 +317,35 @@ $code += @'
             Check(UsageSync.FlushBeforeIdle(hbRoot,logsA,keyA,DateTimeOffset.UtcNow.AddDays(-3),()=>true,false)==(minutes==15),
                 "Old activity is queued only when newer than a known successful upload");
             Func<Map> hbStatus=()=>UsageSync.Handle(hbRoot,"",keyA,new Map{{"action","status"}},()=>true);
-            using(var sched=UsageSync.StartScheduler(hbRoot,Path.Combine(hbRoot,"nonexistent-log-root"),keyA,()=>true,initialGraceMs:30)) {
-                Check(SpinWait.SpinUntil(()=>(string)hbStatus()["lastSyncAt"]!=stale,5000) && hbStatus()["lastError"]==null,
-                    "Long cadence refreshes presence before expiry");
-                Check(File.GetLastWriteTimeUtc(hbPath)==written,"Heartbeat skips snapshot upload and cache rewrite");
+            var hbBefore=hbStatus()["lastSyncAt"];
+            var hbLogs=Path.Combine(hbRoot,"logs");
+            if(minutes==5) {
+                var sessions=Directory.CreateDirectory(Path.Combine(hbLogs,"sessions")).FullName;
+                LocalUsage.Prewarm(hbLogs);
+                var prior=File.ReadAllLines(Path.Combine(logsA,"sessions","PRIVATE-FILENAME.jsonl"));
+                File.WriteAllLines(Path.Combine(sessions,"brief.jsonl"),
+                    new[]{prior[0],prior[1],Event(DateTimeOffset.UtcNow.AddSeconds(-100),10,1)},new UTF8Encoding(false));
+            }
+            var uploadCount=uploads;
+            using(var sched=UsageSync.StartScheduler(hbRoot,hbLogs,keyA,()=>true,initialGraceMs:30)) {
+                Check(SpinWait.SpinUntil(()=>!object.Equals(hbStatus()["lastSyncAt"],hbBefore),5000) && hbStatus()["lastError"]==null,
+                    "A short session gets a presence probe within two minutes even on long upload intervals");
+                Check(File.GetLastWriteTimeUtc(hbPath)==written && uploads==uploadCount,"Heartbeat skips snapshot upload and cache rewrite");
+                if(minutes==5) {
+                    var seen=((Map[])Act("B","sync_now")["members"]).Single(m=>!(bool)m["isLocal"]);
+                    Check((string)seen["presence"]=="active","A remote peer observes the short session during upload cooldown");
+                    LocalUsage.ReleaseIdle();
+                    var panel=Directory.CreateDirectory(Path.Combine(baseRoot,"on-open-panel")).FullName;
+                    var panelCfg=new Map(sourceConfig);panelCfg["syncIntervalMinutes"]=0;
+                    File.WriteAllText(Path.Combine(panel,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,panelCfg}}}}));
+                    var panelCache=new Map(sourceCache);panelCache["lastSyncAt"]=stale;
+                    File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(panel,"sync-cache")).FullName,account+".json"),Json.Serialize(panelCache));
+                    UsageSync.AttachInterval(panel,hbLogs,keyA,new Map{{"local",local}},from,to,()=>true,membersOnly:true);
+                    Check(LocalUsage.LastActivity(null,DateTimeOffset.UtcNow)==DateTimeOffset.MinValue && uploads==uploadCount,
+                        "On-open panel does not reload the released index or upload");
+                    seen=((Map[])Act("B","sync_now")["members"]).Single(m=>!(bool)m["isLocal"]);
+                    Check((string)seen["presence"]=="online","Panel pull explicitly clears the old active state on the relay");
+                }
             }
         }
         // Idle GET uses the wildcard validator even when no snapshot is cached.
@@ -320,7 +353,7 @@ $code += @'
         var sleepCfg=new Map(sourceConfig);sleepCfg["syncIntervalMinutes"]=2;
         File.WriteAllText(Path.Combine(sleepRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,sleepCfg}}}}));
         var sleepPath=Path.Combine(Directory.CreateDirectory(Path.Combine(sleepRoot,"sync-cache")).FullName,account+".json");
-        var sleepCache=new Map(sourceCache);sleepCache.Remove("presence");sleepCache.Remove("etag");
+        var sleepCache=new Map(sourceCache);sleepCache.Remove("presence");sleepCache.Remove("etag");sleepCache["lastSyncAt"]=stale;
         File.WriteAllText(sleepPath,Json.Serialize(sleepCache));
         var originalWrite=File.GetLastWriteTimeUtc(sleepPath);
         Func<Map> viewMembers=()=>{
@@ -336,8 +369,28 @@ $code += @'
                 LocalUsage.LastActivity(null,DateTimeOffset.UtcNow)==DateTimeOffset.MinValue,
                 "Idle heartbeat and panel refresh leave snapshot, history and sync time untouched");
         }
+        Func<Map> refreshMembers=()=>{
+            var range=new Map{{"local",local}};
+            UsageSync.AttachInterval(sleepRoot,logsA,keyA,range,from,to,()=>true,membersOnly:true);
+            return (Map)range["group"];
+        };
+        int pullsBefore=requests,putsBefore=uploads;
+        connected=false;
+        Check(((IEnumerable<Map>)refreshMembers()["members"]).All(m=>(string)m["presence"]=="unknown") &&
+            requests==pullsBefore,"Offline panel uses unknown for both peers and self and skips network");
+        connected=true;
+        var fresh=refreshMembers();
+        var freshCache=Cache("idle-presence");
+        Check(!object.Equals(fresh["lastSyncAt"],stale) && ((IEnumerable<Map>)fresh["members"]).Count()==2 &&
+            freshCache.ContainsKey("etag") && object.Equals(freshCache["lastAttemptAt"],sleepCache["lastAttemptAt"]) &&
+            object.Equals(freshCache["lastProbeAt"],sleepCache["lastProbeAt"]) &&
+            object.Equals(freshCache["lastScannedAt"],sleepCache["lastScannedAt"]) &&
+            LocalUsage.LastActivity(null,DateTimeOffset.UtcNow)==DateTimeOffset.MinValue,
+            "Panel pulls fresh snapshots during sleep without changing upload cadence or loading logs");
+        Check(object.Equals(refreshMembers()["lastSyncAt"],fresh["lastSyncAt"]) &&
+            uploads==putsBefore && requests==pullsBefore+1,"Only one GET and no PUT for repeated panel refreshes");
         using(var sched=UsageSync.StartScheduler(sleepRoot,logsA,keyA,()=>true,initialGraceMs:30)) {
-            Check(SpinWait.SpinUntil(()=>!object.Equals(viewMembers()["lastSyncAt"],sleepCache["lastSyncAt"]),5000),
+            Check(SpinWait.SpinUntil(()=>!object.Equals(viewMembers()["lastSyncAt"],fresh["lastSyncAt"]),5000),
                 "Waking after idle announces presence before the next scheduled upload");
         }
         var inactiveRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler-inactive")).FullName;
@@ -350,6 +403,102 @@ $code += @'
             Thread.Sleep(180);
             Check((string)UsageSync.Handle(inactiveRoot,"",keyA,new Map{{"action","status"}},()=>true)["lastSyncAt"]==stale,"Inactive session never runs scheduled sync");
         }
+    }
+    static void HistoricalSync(DateTimeOffset from) {
+        // Simulate upgrading a helper that has a successful upload but no local bucket digest.
+        var bucket=from.AddDays(-3);
+        Logs("old", "gpt-6-sol", 20, bucket);
+        Act("old","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","old"}});
+        var invitation=Act("old","create_invite",new Map{{"label","reader"}});
+        var legacy=Cache("old");
+        legacy.Remove("lastBucketHash");
+        var root=Directory.CreateDirectory(Path.Combine(baseRoot,"upgrade")).FullName;
+        var logs=Path.Combine(baseRoot,"old","logs");
+        var path=Path.Combine(Directory.CreateDirectory(Path.Combine(root,"sync-cache")).FullName,account+".json");
+        File.WriteAllText(path,Json.Serialize(legacy));
+        File.Copy(Path.Combine(baseRoot,"old","sync-config.json"),Path.Combine(root,"sync-config.json"));
+        var last=bucket.AddSeconds(51);
+        var puts=uploads;
+        Func<bool,bool> flush=online=>UsageSync.FlushBeforeIdle(root,logs,keyA,last,()=>true,online);
+        Check(!flush(true) && Cache("upgrade").ContainsKey("lastBucketHash") && uploads==puts,
+            "First upgraded scan persists the missing digest without uploading unchanged content");
+        var write=File.GetLastWriteTimeUtc(path);
+        var count=requests;
+        Check(!flush(true) && requests==count && File.GetLastWriteTimeUtc(path)==write,
+            "Old identical buckets do not cause another network request or cache write");
+        var dir=Path.Combine(logs,"sessions");
+        var prior=File.ReadAllLines(Path.Combine(dir,"PRIVATE-FILENAME.jsonl"));
+        File.WriteAllLines(Path.Combine(dir,"late.jsonl"),new[]{
+            prior[0].Replace("PRIVATE-THREAD","LATE-THREAD").Replace("PRIVATE-SESSION","LATE-SESSION"),
+            prior[1].Replace("PRIVATE-TURN","LATE-TURN"),Event(bucket.AddDays(-1),10,1)},new UTF8Encoding(false));
+        LocalUsage.ReleaseIdle();
+        Check(flush(false) && requests==count && File.GetLastWriteTimeUtc(path)==write,
+            "An older event discovered offline stays pending despite an unchanged newest timestamp");
+        Check(!flush(true) && uploads==puts+1 && !flush(false),
+            "Reconnect uploads recovered history exactly once");
+        var sent = uploads;
+        Act("reader","join_invite",new Map{{"inviteCode",invitation["inviteCode"]}});
+        Check(uploads==sent,"A new device without a Codex root downloads peers without uploading a fake zero");
+        var peer=(Map)((object[])Cache("reader")["peers"]).Single();
+        var rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+        Check(rows.Length==2 && rows.Sum(row=>Convert.ToInt64(row[2]))==50 &&
+            rows.Sum(row=>Convert.ToInt64(row[7]))==3,
+            "Reader decrypts original plus delayed historical usage without duplication");
+        var good=Cache("upgrade");
+        var missing=Path.Combine(root,"logs");
+        var gets=requests;
+        Act("upgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        Check(requests==gets+1 && uploads==sent && UsageSync.FlushBeforeIdle(root,missing,keyA,last,()=>true,true),
+            "A missing source directory preserves the previous upload, pulls peers and leaves a retry pending");
+        Check(!flush(true) && uploads==sent && Act("upgrade","status")["lastError"]==null,
+            "An identical successful scan clears a read failure without re-uploading");
+        var delayed=Path.Combine(dir,"late.jsonl");
+        LocalUsage.ReleaseIdle();
+        using(var locked=File.Open(delayed,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            var failed=UsageSync.Handle(root,logs,keyA,new Map{{"action","sync_now"}},()=>true);
+            Check(object.Equals(failed["errorCode"],"LOCAL_USAGE_UNAVAILABLE") &&
+                flush(true) && UsageSync.FlushBeforeIdle(root,logs,keyA,DateTimeOffset.UtcNow,()=>true,true),
+                "A locked session blocks both historical and recent uploads until it can be read");
+            var kept=Cache("upgrade");
+            Check(uploads==sent && new[]{"lastUploadHash","lastBucketHash","lastUploadAt"}.All(k=>object.Equals(kept[k],good[k])),
+                "Failed reads cannot replace a complete snapshot or commit a partial digest");
+        }
+        File.AppendAllText(delayed,Event(bucket.AddDays(-1).AddSeconds(20),10,2)+"\n");
+        Check(!flush(true) && uploads==sent+1 && !flush(false),"Unlocked history uploads once on retry");
+        Act("reader","sync_now");
+        peer=(Map)((object[])Cache("reader")["peers"]).Single();
+        rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+        Check(rows.Sum(row=>Convert.ToInt64(row[2]))==60 && rows.Sum(row=>Convert.ToInt64(row[7]))==4,
+            "Reader sees both original and recovered usage after the lock is released");
+
+        Sample("upgrade",from,7,(long)(from.AddDays(3)-Epoch).TotalSeconds);
+        var history=Directory.GetFiles(Path.Combine(root,"account-usage-history"),"*.jsonl",SearchOption.AllDirectories).Single();
+        var original=File.ReadAllBytes(history);
+        File.AppendAllText(history,"{broken\n");
+        File.AppendAllText(delayed,Event(bucket.AddDays(-1).AddSeconds(40),10,3)+"\n");
+        gets=requests;
+        Check(!flush(true) && requests==gets+2 && uploads==sent+2,
+            "Corrupt quota history cannot block a recovered usage upload or peer download");
+        var status=Act("upgrade","status");
+        Check(status["lastError"]==null && object.Equals(status["historyError"],"HISTORY_CORRUPT"),
+            "Official history has its own diagnostic independent of successful token sync");
+        Act("reader","sync_now");
+        peer=(Map)((object[])Cache("reader")["peers"]).Single();
+        rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+        Check(rows.Sum(row=>Convert.ToInt64(row[2]))==70 && ((object[])peer["accountSamples"]).Length==0,
+            "Reader receives exact tokens and no guessed or partial quota samples");
+        File.WriteAllBytes(history,original);
+        using(var locked=File.Open(history,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            Check(!flush(true) && uploads==sent+2 && object.Equals(Act("upgrade","status")["historyError"],"HISTORY_READ_FAILED"),
+                "A quota file lock changes the diagnostic but does not repeat an identical upload");
+        }
+        Check(!flush(true) && uploads==sent+3 && Act("upgrade","status")["historyError"]==null && !flush(false),
+            "Once restored, real quota samples sync even with unchanged token buckets");
+        Act("reader","sync_now");
+        peer=(Map)((object[])Cache("reader")["peers"]).Single();
+        Check(((object[])peer["accountSamples"]).Length==1,"Reader receives the restored sample");
     }
     static void Run(string[] args) {
         baseRoot=args[0];url=args[1];admin=args[2];
@@ -366,7 +515,9 @@ $code += @'
         Check(!(bool)Act("A","status")["configured"],"Fresh account unconfigured");
         Act("A","status",key:"",error:"SYNC_ACCOUNT_REQUIRED");
         Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","incorrect"},{"nickname","A"}},error:"SYNC_AUTH_FAILED");
+        Directory.CreateDirectory(Path.Combine(baseRoot,"A","logs"));
         var owner=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret","  "+admin+"  "},{"nickname","   "}});
+        Check(uploads==1,"A readable empty source is a valid zero snapshot");
         Check((string)owner["role"]=="admin" && (bool)owner["enabled"] && (string)owner["nickname"]=="Owner" && Convert.ToInt32(owner["syncIntervalMinutes"])==5 && owner["lastSyncAt"]!=null && owner["lastError"]==null,"Created owner trims secret, defaults blank nickname, defaults 5-minute cadence, and runs initial sync");
         var other=Act("A","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","Other"}},keyOther);
         Check((string)other["groupId"]!=(string)owner["groupId"] && (string)Act("A","status")["memberId"]==(string)owner["memberId"],"Account A/B isolated and A restored");
@@ -437,6 +588,16 @@ $code += @'
         var presenceMembers=((IEnumerable<Map>)groupWithPresence["members"]).ToArray();
         Check((string)presenceMembers[0]["presence"]=="online" || (string)presenceMembers[0]["presence"]=="active","Local device reports online/active presence");
         Check((string)presenceMembers[1]["presence"]=="online" || (string)presenceMembers[1]["presence"]=="active","Recently synced peer reports online/active presence");
+        var busyCache=new Map(next);busyCache["lastError"]="LOCAL_USAGE_UNAVAILABLE";
+        var busy=UsageSync.BuildGroupPayload(config,busyCache,(Map)Interval("A",from,to)["local"],from,to);
+        Check(object.Equals(((IEnumerable<Map>)busy["members"]).ElementAt(1)["presence"],presenceMembers[1]["presence"]),
+            "Local scan failure does not hide a fresh peer heartbeat");
+        var expiredCache=new Map(next);
+        expiredCache["presenceReceivedAt"]=DateTimeOffset.UtcNow.AddMinutes(-13).ToString("o");
+        var expired=UsageSync.BuildGroupPayload(config,expiredCache,(Map)Interval("A",from,to)["local"],from,to);
+        Check(((IEnumerable<Map>)expired["members"]).All(m=>(string)m["presence"]=="unknown") &&
+            object.Equals(((IEnumerable<Map>)expired["members"]).First()["lastSeenAt"],presenceMembers[0]["lastSeenAt"]),
+            "Expired cached presence is unknown without inventing a fresh local timestamp");
         var legacyCache=new Map(next);legacyCache.Remove("presence");
         var legacyGroup=UsageSync.BuildGroupPayload(config,legacyCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
         Check(!((IEnumerable<Map>)legacyGroup["members"]).Skip(1).First().ContainsKey("presence"),"Legacy relay cache omits peer presence instead of fake offline");
@@ -453,6 +614,7 @@ $code += @'
         var activeEdgeGroup=UsageSync.BuildGroupPayload(config,activeEdgeCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
         Check((string)((IEnumerable<Map>)activeEdgeGroup["members"]).Skip(1).First()["presence"]=="active","5-minute cadence peer at 400s remains active within 420s cutoff");
         BackgroundChecks(config,cache,from,to);
+        HistoricalSync(from);
         var aLogs=Path.Combine(aRoot,"logs");
         var tail=DateTimeOffset.UtcNow;
         Check(!UsageSync.FlushBeforeIdle(aRoot,aLogs,keyA,tail,()=>false,false),"Account change cancels idle flush");
@@ -511,6 +673,20 @@ $code += @'
         var alwaysSamples=(Map)((object[])Cache("B")["peers"])[0];
         Check(alwaysSamples.ContainsKey("accountSamples") && ((object[])alwaysSamples["accountSamples"]).Length>0,"Always-on sharing keeps samples on wire");
         Act("A","revoke_member",new Map{{"memberId",member["memberId"]}});
+        var br=Path.Combine(baseRoot,"B");
+        var requestsBefore=requests;
+        using(var idle=UsageSync.StartScheduler(br,Path.Combine(br,"logs"),keyA,()=>true,initialGraceMs:30,testIntervalMs:60,idle:true)) {
+            Check(SpinWait.SpinUntil(()=>object.Equals(UsageSync.Handle(br,"",keyA,new Map{{"action","status"}},()=>true)["lastError"],"SYNC_AUTH_FAILED"),5000),
+                "Sleeping member discovers revocation");
+            var evicted=Cache("B");
+            Check(!new[]{"peers","presence","etag","roster"}.Any(k=>evicted.ContainsKey(k)) &&
+                ((Map[])Act("B","status")["members"]).Length==1 && UsageSync.PeerSamples(br,keyA)==null,
+                "Idle revocation drops persisted peers, presence, roster and shared samples");
+            Check(!UsageSync.FlushBeforeIdle(br,Path.Combine(br,"logs"),keyA,DateTimeOffset.UtcNow,()=>true,true),
+                "Revoked account cannot trigger an idle upload");
+            Thread.Sleep(260);
+            Check(requests==requestsBefore+1,"Revoked scheduler stops retrying");
+        }
         var revoked=Act("B","sync_now",error:"SYNC_AUTH_FAILED");
         Check((string)revoked["lastError"]=="SYNC_AUTH_FAILED","Revocation reported to member");
         Act("A","sync_now");

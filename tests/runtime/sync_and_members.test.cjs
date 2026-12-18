@@ -532,6 +532,13 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await syncReply(page, {action:'sync_now'}, {...saved,lastError:'SYNC_DISABLED'});
     assert.match(await section.innerText(), /Sync is off/);
     await click('Sync');
+    await syncReply(page, {action:'sync_now'}, {ok:false,errorCode:'LOCAL_USAGE_UNAVAILABLE'});
+    assert.match(await section.innerText(), /Local logs unavailable\. Previous usage retained\./);
+    await click('Sync');
+    await syncReply(page, {action:'sync_now'}, {...saved,historyError:'HISTORY_READ_FAILED'});
+    assert.match(await section.innerText(), /Official quota history unavailable\. Usage can still sync\./);
+    assert.equal(await section.locator('.cq-sync-dot[data-state=on]').count(),1);
+    await click('Sync');
     await syncReply(page, {action:'sync_now'}, {...saved,lastError:'private server detail'});
     assert.match(await section.innerText(), /Sync failed/);
     assert.doesNotMatch(await section.innerText(), /private server detail/);
@@ -621,11 +628,13 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     await syncReply(page,{action:'status'},{...syncOn,members:[
       {...syncSelf,presence:'active'},
       {memberId:'peer-online',nickname:'Peer Online',isLocal:false,updatedAt:new Date().toISOString(),presence:'online'},
-      {memberId:'peer-offline',nickname:'Peer Offline',isLocal:false,updatedAt:new Date(Date.now()-3600000).toISOString(),presence:'offline'}
+      {memberId:'peer-offline',nickname:'Peer Offline',isLocal:false,updatedAt:new Date(Date.now()-3600000).toISOString(),presence:'offline'},
+      {memberId:'peer-unknown',nickname:'Peer Unknown',isLocal:false,updatedAt:new Date().toISOString(),presence:'unknown'}
     ]});
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=active]').count(),1);
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=online]').count(),1);
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=offline]').count(),1);
+    assert.equal(await page.locator('.cq-sync-member small').last().textContent(),'Unknown');
     assert.ok(await page.locator('.cq-sync').evaluate(el => el.scrollWidth <= el.clientWidth));
     const section = page.locator('.cq-sync'), more = section.locator('.cq-sync-more');
     await more.locator('summary').click();
@@ -649,6 +658,10 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     await page.emulateMedia({reducedMotion:'reduce'});
     await section.getByRole('button',{name:'Refresh members'}).click();
     assert.equal(await section.locator('[data-action=list_members] svg').evaluate(svg => getComputedStyle(svg).animationName),'none');
+    await syncReply(page,{action:'list_members'},{ok:false,errorCode:'SYNC_AUTH_FAILED'});
+    assert.equal(await section.locator('.cq-sync-admin').count(),0);
+    assert.match(await section.innerText(),/Invalid key or removed/);
+    assert.equal(await section.locator('.cq-sync-leave').count(),1);
     await page.locator('#cq-settings header button').click();
     assert.equal(await page.locator('.cq-sync-invite-bar').count(),0);
   } finally { await close(page); }
@@ -793,6 +806,7 @@ test('open members refresh cached presence without changing applied dates or pol
     const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
     const peer = {nickname:'Peer', memberId:'other', models:data.models, eventCount:3, presence:'offline',
       lastSeenAt:new Date(Date.now()-1200000).toISOString(), updatedAt:new Date(Date.now()-3600000).toISOString()};
+    data.interval.account = {status:'ok', usedPercent:2.75, sampledStartAt:range.intervalStart, sampledEndAt:range.intervalEnd};
     data.interval.group = {enabled:true, members:[peer], combined:{models:data.models, eventCount:3}};
     await updateLocalUsage(page, data, id);
     const fold = page.locator('.cq-group-usage');
@@ -811,10 +825,17 @@ test('open members refresh cached presence without changing applied dates or pol
     const refreshed = await localUsageRequest(page);
     assert.deepEqual(await page.evaluate(()=>cacheQueries), [{...range,cacheOnly:true}]);
     assert.deepEqual(refreshed.range,range);
+    const key = fold.locator('.cq-group-legend button[data-model]:visible').first();
+    await key.focus();
+    const model = await key.getAttribute('data-model');
     peer.presence = 'active';
     const {start,end,group} = data.interval;
+    group.historyError = 'HISTORY_CORRUPT';
     await updateLocalUsage(page, {interval:{start,end,group}}, refreshed.id);
+    assert.match(await fold.innerText(),/官方额度历史暂不可用，用量仍可同步/);
+    delete group.historyError;
     assert.match(await fold.innerText(),/运行中/);
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.model), model);
     await fold.locator('summary').click();
     await settle(page);
     await page.clock.fastForward(61000);
@@ -831,5 +852,55 @@ test('open members refresh cached presence without changing applied dates or pol
     await settle(page);
     await page.clock.fastForward(61000);
     assert.equal(await page.evaluate(()=>cacheQueries.length),3);
+    await fold.locator('.cq-group-track').focus();
+    peer.presence = 'unknown';
+    group.lastError = 'SYNC_NETWORK_ERROR';
+    await updateLocalUsage(page, {interval:{start,end,group}}, (await localUsageRequest(page)).id);
+    assert.equal(await page.evaluate(() => document.activeElement.querySelector('i')?.dataset.member), 'other');
+    assert.match(await fold.locator('summary').getAttribute('title'), /1 台状态未知/);
+    const status = fold.locator('.cq-group-meta > span').last();
+    assert.equal(await status.innerText(),'状态未知');
+    assert.match(await status.getAttribute('title'), /状态未知 · 最后在线 .* · 用量更新/);
+    assert.match(await fold.innerText(),/同步失败，显示缓存/);
+    assert.doesNotMatch(await fold.innerText(),/官方额度历史暂不可用/);
+    await page.clock.fastForward(61000);
+    group.lastError = 'LOCAL_USAGE_UNAVAILABLE';
+    peer.presence = 'active';
+    await updateLocalUsage(page, {interval:{start,end,group}}, (await localUsageRequest(page)).id);
+    assert.match(await fold.innerText(),/本机日志暂时无法读取/);
+    assert.doesNotMatch(await fold.innerText(),/同步失败，显示缓存/);
+    assert.equal(await status.innerText(),'运行中');
+    await page.clock.fastForward(61000);
+    await updateLocalUsage(page, {interval:{start,end}}, (await localUsageRequest(page)).id);
+    assert.equal(await fold.count(),0);
+    assert.equal(await page.locator('.cq-account-sampling').count(),1);
+    assert.equal(await page.locator('.cq-local-refresh:focus').count(),1);
+    assert.equal(await page.locator('.cq-local-usage-details').count(),1);
+    await page.clock.fastForward(61000);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),5);
+  } finally { await close(page); }
+});
+
+test('paused or revoked sync removes cached members even when a stale member list is attached', async () => {
+  const page = await pageFor();
+  try {
+    await page.clock.install();
+    await showLocalUsage(page);
+    for (const change of [{enabled:false},{lastError:'SYNC_AUTH_FAILED'}]) {
+      const {range,id} = await localUsageRequest(page), data = localUsagePayload(range);
+      data.interval.account = {status:'ok',usedPercent:2.75,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd,mergedFromSync:true};
+      const peer = {nickname:'Peer',memberId:'other',models:data.models,eventCount:3,presence:'active'};
+      data.interval.group = {enabled:true,members:[peer],combined:{models:data.models,eventCount:3}};
+      await updateLocalUsage(page,data,id);
+      assert.equal(await page.locator('.cq-account-sampling').count(),1);
+      await page.locator('.cq-group-usage summary').click();
+      await settle(page);
+      await page.clock.fastForward(61000);
+      Object.assign(data.interval.group,change);
+      await updateLocalUsage(page,{interval:data.interval},(await localUsageRequest(page)).id);
+      assert.equal(await page.locator('.cq-group-usage').count(),0);
+      assert.equal(await page.locator('.cq-account-sampling').count(),0);
+      await page.locator('.cq-local-refresh').click();
+    }
   } finally { await close(page); }
 });

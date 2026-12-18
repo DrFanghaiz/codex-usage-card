@@ -11,7 +11,7 @@ export function renderSyncMembers(ui, {
   const {memberStatus, syncPresence, appendPresenceDot} = ui.sync;
 
   const group = row.group;
-  if (!localOnly && group?.enabled === true && Array.isArray(group.members) && group.members.length &&
+  if (!localOnly && group?.enabled === true && group.lastError !== "SYNC_AUTH_FAILED" && Array.isArray(group.members) && group.members.length &&
       validLocalModels(group.combined?.models) && group.members.every(member => validLocalModels(member?.models))) {
     const {members, combined} = group;
     const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
@@ -25,11 +25,13 @@ export function renderSyncMembers(ui, {
     if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
     const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
     const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
-    appendPresenceDot(label, activeCount ? "active" : onlineCount ? "online" : "offline");
+    const unknownCount = members.filter(m => syncPresence(m.presence) === "unknown").length;
+    appendPresenceDot(label, activeCount ? "active" : onlineCount ? "online" : unknownCount ? "unknown" : "offline");
     if (members.some(m => syncPresence(m.presence)))
       summary.title = activeCount
         ? words(`${activeCount} 台运行中 · ${onlineCount}/${members.length} 在线`, `${activeCount} running · ${onlineCount}/${members.length} online`)
         : words(`${onlineCount}/${members.length} 在线`, `${onlineCount}/${members.length} online`);
+    if (unknownCount) summary.title += words(` · ${unknownCount} 台状态未知`, ` · ${unknownCount} unknown`);
     const totalLabel=addText("span","cq-group-total",words("合计 ","Total ")+combinedEstimate,summary);
     totalLabel.append(toolIcon("chevron","cq-local-detail-arrow"));
     const drawer = addText("div", "cq-group-drawer", "", fold);
@@ -351,6 +353,10 @@ export function renderSyncMembers(ui, {
       });
     }
     const notes = [];
+    const history = ui.sync.historyWarning(group.historyError);
+    if (group.lastError === "LOCAL_USAGE_UNAVAILABLE") notes.push(ui.sync.syncError(group.lastError));
+    else if (group.lastError) notes.push(words("同步失败，显示缓存", "Sync failed, showing cached data"));
+    else if (history) notes.push(history);
     if (accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
     if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人用量未更新`,
       `Usage not updated: ${combined.staleMembers}`));

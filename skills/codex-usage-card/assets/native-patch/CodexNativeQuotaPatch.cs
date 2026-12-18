@@ -501,7 +501,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.3.0";
+    internal const string ProductVersion = "3.3.1";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -551,10 +551,14 @@ internal static class CodexNativeQuotaPatch
     #endregion
 
     #region Update checks
+    private static readonly SemaphoreSlim UpdateDeadlineChanged = new SemaphoreSlim(0);
+
     private static Dictionary<string, object> CheckForUpdates(string root, bool force)
     {
         string requiredTarget;
         var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
+        // A manual check can shorten the persisted retry window even if the page closes.
+        if (force) UpdateDeadlineChanged.Release();
         if (requiredTarget != null)
             SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
         return payload;
@@ -566,7 +570,7 @@ internal static class CodexNativeQuotaPatch
         var delay = TimeSpan.FromSeconds(15);
         while (true)
         {
-            await Task.Delay(delay);
+            await UpdateDeadlineChanged.WaitAsync(delay);
             delay = TimeSpan.FromMinutes(15);
             try
             {
@@ -680,14 +684,14 @@ internal static class CodexNativeQuotaPatch
                             watcher.Error += (sender, e) => enqueue(null);
                             watcher.EnableRaisingEvents = true;
                         }
-                        LocalUsage.Prewarm(root, login.AccountKey == null);
+                        var scanComplete = LocalUsage.Prewarm(root, login.AccountKey == null);
                         var probe = LocalUsage.ActivityProbe(root, login.AccountKey);
                         var checkedAt = DateTimeOffset.UtcNow;
                         last = LocalUsage.LastActivity(login.AccountKey, checkedAt);
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
                         bool pendingUpload;
-                        try { pendingUpload = UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
+                        try { pendingUpload = scanComplete && UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
                         catch (Exception error)
                         {
                             LogStartup("usage-sync-idle-failed", 0, error);
@@ -696,21 +700,14 @@ internal static class CodexNativeQuotaPatch
                         if (!pendingUpload) Volatile.Write(ref wake, null);
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
-                        var retry = pendingUpload && connected ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
+                        // Closing an exclusive log handle need not raise a watcher event, even offline.
+                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
                         var reconnect = pendingUpload ? signal.Task : changed;
-                        var sleep = last > checkedAt.AddMinutes(-30) ? Task.Delay(last.AddMinutes(30) - checkedAt) : changed;
                         using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted, idle: true))
                         while (!changed.IsCompleted && CurrentLogin == login)
                         {
-                            var ready = await Task.WhenAny(changed, files.Task, reconnect, retry, sleep);
+                            var ready = await Task.WhenAny(changed, files.Task, reconnect, retry);
                             if (ready == changed || ready == reconnect || ready == retry) break;
-                            if (ready == sleep)
-                            {
-                                LocalUsage.ReleaseIdle(); // A manual query may have rebuilt the index.
-                                LogStartup("usage-sleep", 0);
-                                sleep = changed;
-                                continue;
-                            }
                             await Task.WhenAny(changed, Task.Delay(1500));
                             if (changed.IsCompleted) break;
                             List<string> batch;
@@ -1276,6 +1273,9 @@ internal static class CodexNativeQuotaPatch
             public long PendingTierTicks, ActiveTierTicks;
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
+            public Entry PendingRecord;
+            public int RecordLine;
+            public bool Compacted;
             public int Line;
             public Issue Tail;
             public List<WeeklyLogSample> WeeklySamples;
@@ -1408,8 +1408,13 @@ internal static class CodexNativeQuotaPatch
         private static Entry[] Timeline;
         private static int BucketStart, BucketEnd;
         private static Dictionary<string, object> BucketRows;
+        // Manual queries may reload the index long after the activity watcher went to sleep.
+        private static bool Idle;
+        private const int ManualCacheMs = 120000;
+        private static long ManualCacheDue;
+        private static readonly Timer ManualCacheTimer = new Timer(_ => ReleaseCache(true), null, Timeout.Infinite, Timeout.Infinite);
 
-        public static void Prewarm(string root, bool localOnly = false)
+        public static bool Prewarm(string root, bool localOnly = false)
         {
             var thread = Thread.CurrentThread;
             var priority = thread.Priority;
@@ -1417,9 +1422,14 @@ internal static class CodexNativeQuotaPatch
             {
                 thread.Priority = ThreadPriority.BelowNormal;
                 // Warm only the file index. The first real query determines the account and range.
-                if (Directory.Exists(root)) lock (Gate)
+                if (!Directory.Exists(root)) { ReleaseIdle(); return false; }
+                lock (Gate)
                 {
-                    RefreshLogs(Path.GetFullPath(root), localOnly, new System.Collections.Concurrent.ConcurrentBag<string>());
+                    Idle = false;
+                    ManualCacheTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+                    RefreshLogs(Path.GetFullPath(root), localOnly, errors);
+                    return errors.IsEmpty;
                 }
             }
             finally { thread.Priority = priority; }
@@ -1427,8 +1437,20 @@ internal static class CodexNativeQuotaPatch
 
         public static void ReleaseIdle()
         {
+            ReleaseCache(false);
+        }
+
+        private static void ReleaseCache(bool timed)
+        {
             lock (Gate)
             {
+                if (timed)
+                {
+                    if (!Idle || Root == null) return;
+                    var remaining = ManualCacheDue - IndexClock.ElapsedMilliseconds;
+                    if (remaining > 0) { ManualCacheTimer.Change((int)remaining, Timeout.Infinite); return; }
+                }
+                Idle = true;
                 if (Root == null) return;
                 FinishIndexSession();
                 Root = null;
@@ -1527,6 +1549,8 @@ internal static class CodexNativeQuotaPatch
                 LocalZone = zone;
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
                 var present = RefreshLogs(root, localOnly, readErrors);
+                // A PUT replaces the entire remote snapshot. Never publish a partial filesystem scan.
+                if (syncBuckets && !readErrors.IsEmpty) throw new IOException("Usage logs unavailable");
                 if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
                     Merge(present, accountKey);
                 var selected = Selected;
@@ -1684,7 +1708,7 @@ internal static class CodexNativeQuotaPatch
             return full.Length > Path.GetPathRoot(full).Length
                 ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : full;
         }
-        private static List<string> SupplementalSessionRoots(string root)
+        private static List<string> SupplementalSessionRoots(string root, System.Collections.Concurrent.ConcurrentBag<string> errors = null)
         {
             var extra = new List<string>();
             var home = SupplementalProfileHomeOverride;
@@ -1712,8 +1736,8 @@ internal static class CodexNativeQuotaPatch
                     extra.Add(profile.FullName);
                 }
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (IOException) { if (errors != null) errors.Add(profiles); }
+            catch (UnauthorizedAccessException) { if (errors != null) errors.Add(profiles); }
             return extra;
         }
         private static bool IsUnderSupplemental(string path, List<string> supplementalRoots)
@@ -1729,7 +1753,7 @@ internal static class CodexNativeQuotaPatch
         {
             var contents = new Dictionary<string, FileSystemInfo[]>(StringComparer.OrdinalIgnoreCase);
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var supplementalRoots = SupplementalSessionRoots(root);
+            var supplementalRoots = SupplementalSessionRoots(root, errors);
             var activeSeeds = new List<string> { Path.Combine(root, "sessions") };
             var archivedSeeds = new List<string> { Path.Combine(root, "archived_sessions") };
             foreach (var profileRoot in supplementalRoots)
@@ -1794,6 +1818,11 @@ internal static class CodexNativeQuotaPatch
         // Caller holds Gate across the scan and any subsequent use of Logs.
         private static HashSet<string> RefreshLogs(string root, bool localOnly, System.Collections.Concurrent.ConcurrentBag<string> readErrors)
         {
+            if (Idle)
+            {
+                ManualCacheDue = IndexClock.ElapsedMilliseconds + ManualCacheMs;
+                ManualCacheTimer.Change(ManualCacheMs, Timeout.Infinite);
+            }
             var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
             if (reload)
             {
@@ -1853,7 +1882,6 @@ internal static class CodexNativeQuotaPatch
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                logs.Add(log);
                 if (accountKey != null && log.AccountKey != accountKey)
                 {
                     if (log.AccountKey == null)
@@ -1861,6 +1889,8 @@ internal static class CodexNativeQuotaPatch
                             queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
                     continue;
                 }
+                // Baseline, replay and tier evidence must have the same owner as the selected usage.
+                logs.Add(log);
                 if (log.Thread != null)
                 {
                     if (log.Subagent && log.Parent != null && log.Thread != log.Parent && !threadParents.ContainsKey(log.Thread))
@@ -1911,7 +1941,6 @@ internal static class CodexNativeQuotaPatch
             var selected = new Dictionary<string, Entry>(entryCount);
             foreach (var log in logs)
             {
-                if (accountKey != null && log.AccountKey != accountKey) continue;
                 foreach (var entry in log.Entries)
                 {
                     if (accountKey != null && history.ContainsKey(entry.Key)) continue;
@@ -1984,6 +2013,7 @@ internal static class CodexNativeQuotaPatch
                 Offset = log.Offset, Length = log.Length, Anchor = log.Anchor, AnchorHashed = log.AnchorHashed,
                 Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
                 Provider = log.Provider, AccountKey = log.AccountKey, Previous = log.Previous, Line = log.Line,
+                PendingRecord = log.PendingRecord, RecordLine = log.RecordLine, Compacted = log.Compacted,
                 CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
                 SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
                 Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
@@ -2020,8 +2050,10 @@ internal static class CodexNativeQuotaPatch
                     Update(file, log);
                     cursors[path] = ActivityCursor(log);
                     var now = DateTimeOffset.UtcNow;
+                    // Backdated appends can change a sync bucket without changing LastActivity.
+                    var since = key == null ? now.AddMinutes(-10) : now.AddDays(-90);
                     return (key == null || log.AccountKey == key) &&
-                        log.Entries.Any(e => e.At > now.AddMinutes(-10) && e.At <= now.AddMinutes(5));
+                        log.Entries.Any(e => e.At > since && e.At <= now.AddMinutes(5));
                 }
             };
         }
@@ -2068,8 +2100,7 @@ internal static class CodexNativeQuotaPatch
             var through = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
             {
-                if (!Directory.Exists(root)) return new Dictionary<string, object> {
-                    { "models", new List<string>() }, { "buckets", new List<long[]>() }, { "partialDays", new string[0] } };
+                if (!Directory.Exists(root)) throw new DirectoryNotFoundException();
                 var zone = LocalZone ?? TimeZoneInfo.Local;
                 return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: accountKey == null && String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly,
@@ -2340,7 +2371,7 @@ internal static class CodexNativeQuotaPatch
             IndexTimer.Change(delay, Timeout.Infinite);
         }
         // Tier change timestamps now record when the tier became active.
-        private const int IndexMagic = 0x34555143;
+        private const int IndexMagic = 0x35555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -2458,6 +2489,8 @@ internal static class CodexNativeQuotaPatch
                 Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.InTurn); Field(ref log.TurnSawToken);
                 Field(ref log.PendingTier); Field(ref log.ActiveTier); Field(ref log.PendingTierTicks); Field(ref log.ActiveTierTicks);
                 Field(ref log.MetadataAt); Field(ref log.Previous);
+                var pending = log.PendingRecord != null; Field(ref pending);
+                if (pending) { Field(ref log.PendingRecord); Field(ref log.RecordLine); Field(ref log.Compacted); }
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
                 Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
                 Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
@@ -2618,11 +2651,21 @@ internal static class CodexNativeQuotaPatch
             using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
             {
                 // A complete JSON record read at EOF can change if a writer continues that line.
-                reset = file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
+                reset = file.Length < log.Offset ||
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log);
                 if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
                 log.Updating = true;
+                if (!reset && log.CompleteTokenTail && file.Length > log.Offset)
+                {
+                    // The final event was already counted. A separately flushed newline
+                    // only terminates it; any other continuation needs a fresh parse.
+                    input.Seek(log.Offset, SeekOrigin.Begin);
+                    var next = input.ReadByte();
+                    if (next == '\r') next = input.ReadByte();
+                    if (next == '\n') { log.Offset = input.Position; log.CompleteTokenTail = false; }
+                    else reset = true;
+                }
                 if (reset)
                 {
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
@@ -2631,6 +2674,8 @@ internal static class CodexNativeQuotaPatch
                     log.WeeklySamples = null;
                     log.TierChanges = null;
                     log.AccountKey = null;
+                    log.PendingRecord = null;
+                    log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
                 log.Tail = null;
@@ -2940,10 +2985,11 @@ internal static class CodexNativeQuotaPatch
             else if (changes.Count == 0 || changes[changes.Count - 1].Tier != change.Tier)
                 changes.Add(change);
         }
-        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|compacted|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
-            if (record == null && !UsageMarker.IsMatch(line)) return;
+            if (log.PendingRecord != null && log.Line != log.RecordLine + 1) log.PendingRecord = null;
+            if (record == null && log.PendingRecord == null && !UsageMarker.IsMatch(line)) return;
             try
             {
                 var root = record ?? Parser.DeserializeObject(line) as Dictionary<string, object>;
@@ -2953,6 +2999,26 @@ internal static class CodexNativeQuotaPatch
                 if (data == null) return;
                 var type = StringValue(root, "type");
                 var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
+                Entry compression = null;
+                if (log.PendingRecord != null)
+                {
+                    // Only the marker and Codex's context restoration records can bridge the
+                    // response and the first post-compaction snapshot, even across file appends.
+                    if (!log.Compacted && type == "compacted")
+                    {
+                        log.Compacted = true;
+                        log.RecordLine = log.Line;
+                        return;
+                    }
+                    if (log.Compacted && (type == "world_state" || type == "turn_context" ||
+                        (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")))
+                        log.RecordLine = log.Line;
+                    else
+                    {
+                        if (log.Compacted) compression = log.PendingRecord;
+                        log.PendingRecord = null;
+                    }
+                }
                 if (type == "session_meta")
                 {
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
@@ -2965,12 +3031,13 @@ internal static class CodexNativeQuotaPatch
                         }
                         return;
                     }
-                    if (log.Line == 1 && data.TryGetValue("account_scoped", out raw) && object.Equals(raw, true))
-                    {
-                        var creator = StringValue(data, "creator_account_id");
-                        if (!String.IsNullOrWhiteSpace(creator)) log.AccountKey = AccountFingerprint(creator);
-                    }
                     log.Provider = StringValue(data, "model_provider");
+                    // Paginated rollouts can omit account_scoped while retaining the original creator.
+                    var creator = data.TryGetValue("creator_account_id", out raw) ? raw as string : null;
+                    var scoped = data.TryGetValue("account_scoped", out raw) ? object.Equals(raw, true) : log.Provider == "openai";
+                    var owner = scoped && !String.IsNullOrWhiteSpace(creator) ? AccountFingerprint(creator) : null;
+                    if (log.Line == 1) log.AccountKey = owner;
+                    else if (log.AccountKey != owner) log.AccountKey = null;
                     if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
                     DateTimeOffset created;
                     log.MetadataAt = DateTimeOffset.TryParse(StringValue(data, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out created) ? (DateTimeOffset?)created : null;
@@ -3065,12 +3132,28 @@ internal static class CodexNativeQuotaPatch
                 }
                 if (type == "token_usage_record")
                 {
+                    log.PendingRecord = null;
+                    log.Compacted = false;
                     var rootTurn = StringValue(data, "root_turn_id");
                     var thread = StringValue(data, "thread_id");
-                    var response = StringValue(data, "response_id");
+                    var response = data.TryGetValue("response_id", out raw) ? raw as string : null;
                     var usage = Counts.Parse(data.TryGetValue("usage", out raw) ? raw : null);
-                    if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrEmpty(response) && response.Length <= 200 && usage != null)
-                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response))), Key = usage.Key });
+                    if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrWhiteSpace(response) && response.Length <= 200 && usage != null)
+                    {
+                        var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
+                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
+                        DateTimeOffset at;
+                        if (!replayedHistory && thread == log.Thread && log.Previous != null && usage.Total > 0 &&
+                            DateTimeOffset.TryParse(StringValue(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
+                        {
+                            var model = StringValue(data, "model");
+                            log.RecordLine = log.Line;
+                            log.PendingRecord = new Entry { At = at.ToUniversalTime(), Key = "compaction/" + digest, Usage = usage,
+                                Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : log.Model,
+                                Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
+                                ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks };
+                        }
+                    }
                     else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
                     return;
                 }
@@ -3101,7 +3184,20 @@ internal static class CodexNativeQuotaPatch
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
-                if (previous != null && total.SameTokens(previous)) return;
+                if (previous != null && total.SameTokens(previous))
+                {
+                    // Compression can leave the cumulative counters unchanged. The reported last
+                    // total may be the new context length, so check actual input/output instead.
+                    bool ignored;
+                    if (compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
+                        (LocalOnly || OfficialEvent(log, data, out ignored)) &&
+                        !log.TurnRecords.Take(log.TurnRecords.Count - 1).Any(r => compression.Key.EndsWith(r.Response, StringComparison.Ordinal)))
+                    {
+                        log.Entries.Add(compression);
+                        log.TurnSawToken = true;
+                    }
+                    return;
+                }
                 var hasBaseline = previous != null && total.Input >= previous.Input && total.Cached >= previous.Cached && total.Output >= previous.Output;
                 Counts delta;
                 if (hasBaseline)
@@ -5218,7 +5314,7 @@ internal static class CodexNativeQuotaPatch
                 UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
                     DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
                     DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
-                    refresh: false, membersOnly: true);
+                    refresh: true, membersOnly: true);
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 view.Remove("local");
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
@@ -5804,6 +5900,46 @@ internal static class CodexNativeQuotaPatch
                 (current.Used == 0 || (previous.Used - current.Used >= 20 && current.Used <= 10));
         }
 
+        // Interval usage and cycle selection must agree about stale peer readings.
+        private static bool ConflictsWithLocalResets(List<Sample> samples, List<Sample> peers, DateTimeOffset epoch)
+        {
+            Sample previous = null;
+            for (int i = 0; i < samples.Count; i++)
+            {
+                var current = samples[i];
+                if (current.Reset <= (current.At - epoch).TotalSeconds) continue;
+                var before = previous;
+                previous = current;
+                if (before == null || (SameDeadline(before, current, epoch) && !IsMidCycleReset(before, current, epoch))) continue;
+
+                var peak = current.Used;
+                var last = current;
+                for (int j = i + 1; j < samples.Count; j++)
+                {
+                    var next = samples[j];
+                    if (next.Reset <= (next.At - epoch).TotalSeconds) continue;
+                    if (!SameDeadline(last, next, epoch) || IsMidCycleReset(last, next, epoch)) break;
+                    peak = Math.Max(peak, next.Used);
+                    last = next;
+                }
+                var sawLow = false;
+                foreach (var peer in peers)
+                {
+                    if (peer.At < current.At || peer.Reset <= (peer.At - epoch).TotalSeconds) continue;
+                    if (!SameDeadline(current, peer, epoch))
+                    {
+                        if (SameDeadline(before, peer, epoch)) return true;
+                        continue;
+                    }
+                    if ((peer.At - current.At).TotalSeconds < 300 && peer.Used > current.Used) return true;
+                    // An unconfirmed old high followed by a low local sample would invent another reset.
+                    if (peer.Used <= 10 && peer.Used < before.Used) sawLow = true;
+                    else if (!sawLow && peer.Used >= before.Used && peer.Used > peak) return true;
+                }
+            }
+            return false;
+        }
+
         public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now)
         {
             var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -5935,26 +6071,6 @@ internal static class CodexNativeQuotaPatch
                         extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
                     }
                     extList.Sort((a, b) => a.At.CompareTo(b.At));
-                    var localResets = new List<Tuple<Sample, Sample, double>>();
-                    Sample lp = null;
-                    for (int i = 0; i < samples.Count; i++)
-                    {
-                        var s = samples[i];
-                        if (s.Reset <= (s.At - origin).TotalSeconds) continue;
-                        if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin)))
-                        {
-                            var maxAfter = s.Used;
-                            for (int j = i + 1; j < samples.Count; j++)
-                            {
-                                var sj = samples[j];
-                                if (sj.Reset <= (sj.At - origin).TotalSeconds) continue;
-                                if (!SameDeadline(s, sj, origin) || IsMidCycleReset(s, sj, origin)) break;
-                                if (sj.Used > maxAfter) maxAfter = sj.Used;
-                            }
-                            localResets.Add(Tuple.Create(lp, s, maxAfter));
-                        }
-                        lp = s;
-                    }
                     var extResets = new List<Tuple<Sample, Sample>>();
                     Sample ep = null;
                     foreach (var s in extList)
@@ -5963,24 +6079,7 @@ internal static class CodexNativeQuotaPatch
                         if (ep != null && (!SameDeadline(ep, s, origin) || IsMidCycleReset(ep, s, origin))) extResets.Add(Tuple.Create(ep, s));
                         ep = s;
                     }
-                    var resetConflict = false;
-                    foreach (var lr in localResets)
-                    {
-                        var extSawPostReset = false;
-                        foreach (var es in extList)
-                        {
-                            if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
-                            if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
-                            if (SameDeadline(lr.Item2, es, origin))
-                            {
-                                var afterSec = (es.At - lr.Item2.At).TotalSeconds;
-                                if (afterSec < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
-                                if (es.Used <= 10 && es.Used < lr.Item1.Used) extSawPostReset = true;
-                                else if (!extSawPostReset && es.Used >= lr.Item1.Used && lr.Item3 < es.Used) { resetConflict = true; break; }
-                            }
-                        }
-                        if (resetConflict) break;
-                    }
+                    var resetConflict = ConflictsWithLocalResets(samples, extList, origin);
                     if (!resetConflict) foreach (var er in extResets)
                     {
                         foreach (var ls in samples)
@@ -6146,26 +6245,7 @@ internal static class CodexNativeQuotaPatch
                     extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
                 }
                 extList.Sort((a, b) => a.At.CompareTo(b.At));
-                var localResets = new List<Tuple<Sample, Sample>>();
-                Sample lp = null;
-                foreach (var s in samples)
-                {
-                    if (s.Reset <= (s.At - origin).TotalSeconds) continue;
-                    if (lp != null && (!SameDeadline(lp, s, origin) || IsMidCycleReset(lp, s, origin))) localResets.Add(Tuple.Create(lp, s));
-                    lp = s;
-                }
-                var resetConflict = false;
-                foreach (var lr in localResets)
-                {
-                    foreach (var es in extList)
-                    {
-                        if (es.At < lr.Item2.At || es.Reset <= (es.At - origin).TotalSeconds) continue;
-                        if (!SameDeadline(lr.Item2, es, origin) && SameDeadline(lr.Item1, es, origin)) { resetConflict = true; break; }
-                        if (SameDeadline(lr.Item2, es, origin) && (es.At - lr.Item2.At).TotalSeconds < 300 && es.Used > lr.Item2.Used) { resetConflict = true; break; }
-                    }
-                    if (resetConflict) break;
-                }
-                if (!resetConflict)
+                if (!ConflictsWithLocalResets(samples, extList, origin))
                 {
                     var timeline = new SortedDictionary<DateTimeOffset, Sample>();
                     foreach (var s in samples) timeline[s.At] = s;
@@ -6366,16 +6446,29 @@ internal static class CodexNativeQuotaPatch
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
             using (deadline.Token.Register(request.Abort))
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
             {
-                if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Release request failed");
-                var buffer = new char[4096]; var text = new StringBuilder(); int count;
-                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                var text = new StringBuilder();
+                try
                 {
-                    if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
-                    text.Append(buffer, 0, count);
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    {
+                        if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Release request failed");
+                        var buffer = new char[4096]; int count;
+                        while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
+                            text.Append(buffer, 0, count);
+                        }
+                    }
                 }
+                catch (IOException error)
+                {
+                    // An aborted response stream can surface as an I/O error instead of a WebException.
+                    throw new WebException("Release response interrupted", error,
+                        deadline.IsCancellationRequested ? WebExceptionStatus.Timeout : WebExceptionStatus.ReceiveFailure, null);
+                }
+                if (deadline.IsCancellationRequested) throw new WebException("Release request timed out", WebExceptionStatus.Timeout);
                 return Json.DeserializeObject(text.ToString()) as Dictionary<string, object>;
             }
         }
@@ -6428,8 +6521,20 @@ internal static class CodexNativeQuotaPatch
                         }
                         catch (WebException error)
                         {
-                            if (error.Response != null || (error.Status != WebExceptionStatus.NameResolutionFailure &&
-                                error.Status != WebExceptionStatus.ConnectFailure && error.Status != WebExceptionStatus.Timeout)) throw;
+                            if (error.Response != null) { error.Response.Dispose(); throw; }
+                            switch (error.Status)
+                            {
+                                case WebExceptionStatus.NameResolutionFailure:
+                                case WebExceptionStatus.ProxyNameResolutionFailure:
+                                case WebExceptionStatus.ConnectFailure:
+                                case WebExceptionStatus.ConnectionClosed:
+                                case WebExceptionStatus.SendFailure:
+                                case WebExceptionStatus.ReceiveFailure:
+                                case WebExceptionStatus.Timeout:
+                                case WebExceptionStatus.RequestCanceled:
+                                    break;
+                                default: throw;
+                            }
                             var offline = new Dictionary<string, object>(state);
                             offline["errorCode"] = "UPDATE_OFFLINE";
                             Save(path, offline); state = offline;
@@ -6438,7 +6543,7 @@ internal static class CodexNativeQuotaPatch
                 }
                 catch (Exception error)
                 {
-                    if (!(error is WebException || error is IOException || error is UnauthorizedAccessException ||
+                    if (!(error is WebException || error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
                         error is ArgumentException || error is FormatException || error is InvalidOperationException || error is CryptographicException ||
                         error is System.Security.SecurityException || error is NetworkConfigurationException)) throw;
                     state["errorCode"] = "UPDATE_CHECK_FAILED";
@@ -7332,6 +7437,7 @@ try {
         {
             if (entries == null) return;
             cache["presence"] = entries;
+            cache["presenceReceivedAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
             if (serverTimeMs != null)
             {
                 try
@@ -7382,20 +7488,27 @@ try {
             }
             catch { /* Ignore malformed optional presence headers from third-party proxies or legacy relays. */ }
         }
-        private static void AttachPresence(Map item, Map cache, bool isLocal, bool localActive, DateTimeOffset now)
+        private static bool PresenceFresh(Map cfg, Map cache, DateTimeOffset now)
+        {
+            // A failed local scan can still have a successful relay GET and fresh peer presence.
+            var error = Str(cache, "lastError");
+            return object.Equals(Field(cfg, "enabled"), true) && (error == null || error == "LOCAL_USAGE_UNAVAILABLE") &&
+                !Due(cache, "presenceReceivedAt", now, 720) &&
+                System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+        }
+        private static void AttachPresence(Map item, Map cache, bool isLocal, bool localActive, DateTimeOffset now, bool fresh)
         {
             var id = Str(item, "memberId");
-            if (isLocal)
-            {
-                item["presence"] = localActive ? "active" : "online";
-                item["lastSeenAt"] = now.ToString("o", CultureInfo.InvariantCulture);
-                return;
-            }
             var map = Field(cache, "presence") as Map;
-            if (map == null) return;
+            if (map == null && !isLocal) return;
             var entry = id == null ? null : Field(map, id) as Map;
             var seen = Str(entry, "lastSeenAt");
             item["lastSeenAt"] = seen;
+            if (!fresh || (isLocal && seen == null))
+            {
+                item["presence"] = "unknown";
+                return;
+            }
             DateTimeOffset at;
             if (seen == null || !DateTimeOffset.TryParseExact(seen, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
             {
@@ -7406,7 +7519,8 @@ try {
             if (cache != null) NumberValue(cache, "presenceSkewSeconds", out skew);
             var ageSeconds = (now.AddSeconds(skew) - at).TotalSeconds;
             if (ageSeconds >= -300 && ageSeconds <= 720)
-                item["presence"] = Str(entry, "activity") == "active" && ageSeconds <= 420 ? "active" : "online";
+                item["presence"] = (isLocal ? localActive : Str(entry, "activity") == "active" && ageSeconds <= 420)
+                    ? "active" : "online";
             else
                 item["presence"] = "offline";
         }
@@ -7416,29 +7530,31 @@ try {
             if (cfg != null)
             {
                 var now = DateTimeOffset.UtcNow;
-                var localActive = LocalUsage.IsRecentlyActive(logs, now, accountKey);
+                var fresh = PresenceFresh(cfg, cache, now);
+                var localActive = fresh && LocalUsage.IsRecentlyActive(logs, now, accountKey);
                 var local = Str(cfg, "memberId");
                 foreach (Map m in ArrayField(cache, "roster"))
                 {
                     var copy = new Map(m);
-                    if (Field(copy, "revokedAt") == null) AttachPresence(copy, cache, Str(copy, "memberId") == local, localActive, now);
+                    if (Field(copy, "revokedAt") == null) AttachPresence(copy, cache, Str(copy, "memberId") == local, localActive, now, fresh);
                     members[Str(copy, "memberId")] = copy;
                 }
                 foreach (var p in Peers(cache))
                 {
                     var peerItem = Member(Str(p, "memberId"), Str(p, "nickname"), false, p["relayUpdatedAt"]);
-                    AttachPresence(peerItem, cache, false, localActive, now);
+                    AttachPresence(peerItem, cache, false, localActive, now, fresh);
                     members[Str(p, "memberId")] = peerItem;
                 }
                 var selfItem = Member(local, Str(cfg, "nickname"), true, Field(cache, "lastUploadAt"));
-                AttachPresence(selfItem, cache, true, localActive, now);
+                AttachPresence(selfItem, cache, true, localActive, now, fresh);
                 members[local] = selfItem;
             }
             return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
-                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "members", members.Values.ToArray() } };
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") },
+                { "historyError", Str(cache,"historyError") }, { "members", members.Values.ToArray() } };
         }
         private static string GroupsUrl(Map cfg)
         {
@@ -7557,7 +7673,7 @@ try {
                                             presence[id] = new Map { { "lastSeenAt", Stamp(Field(m, "lastSeenAt")) }, { "activity", NormalizeActivity(Field(m, "activity")) } };
                                     }
                                 }
-                                if (hasPresenceField) cache["presence"] = presence;
+                                if (hasPresenceField) StorePresence(cache, presence, Field(list, "serverTime"), DateTimeOffset.UtcNow);
                                 cache["roster"] = members.ToArray();
                                 var valid = new HashSet<string>(members.Where(m => m["revokedAt"] == null).Select(m => Str(m, "memberId")));
                                 cache["peers"] = Peers(cache).Where(p => valid.Contains(Str(p, "memberId"))).ToArray();
@@ -7596,38 +7712,90 @@ try {
             return !DateTimeOffset.TryParseExact(Str(cache, key), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ||
                 at > now || (now - at).TotalSeconds >= seconds;
         }
-        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active, bool scheduled = false, bool waking = false)
+        private static string ContentHash(Map snapshot)
         {
+            using (var sha = SHA256.Create())
+                return BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(Json.Serialize(snapshot)))).Replace("-", "").ToLowerInvariant();
+        }
+        private static void Sync(string root, string logs, string accountKey, string account, string path, Map cfg, Map cache, bool manual, Func<bool> active,
+            bool scheduled = false, bool waking = false, bool membersOnly = false, bool idle = false, Map buckets = null, string bucketHash = null)
+        {
+            if (!manual && Str(cache, "lastError") == "SYNC_AUTH_FAILED") return;
             var now = DateTimeOffset.UtcNow;
             var intervalSeconds = SyncIntervalMinutes(cfg) * 60;
             var attemptCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Max(30, intervalSeconds - 5) : 60);
             var uploadCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Min(115, Math.Max(30, intervalSeconds - 5)) : 120);
-            // Presence expires after 12 minutes. Long upload intervals still use a conditional GET
-            // every five minutes without moving the upload deadline.
+            // Activity is detectable for three minutes. Probe every two without moving the upload deadline.
             var heartbeat = !manual && !Due(cache, "lastAttemptAt", now, attemptCooldown);
-            if (heartbeat && !waking && (!scheduled || intervalSeconds <= 300 || !Due(cache, "lastSyncAt", now, 295))) return;
-            if (!heartbeat) cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            if (membersOnly)
+            {
+                if (!Due(cache, "lastPanelAttemptAt", now, 60) || !Due(cache, "lastSyncAt", now, 60)) return;
+                cache["lastPanelAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            }
+            else if (!idle)
+            {
+                if (heartbeat && !waking && (!scheduled || intervalSeconds <= 120 || !Due(cache, "lastProbeAt", now, 115))) return;
+                if (!heartbeat) cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+                cache["lastProbeAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            }
             var persist = false;
             try
             {
                 CheckLogin(active);
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
-                var key = Un64(Secret(cfg, "groupKey"));
-                var scan = !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
-                var localActivity = !scan && LocalUsage.RefreshActivity(logs, now, accountKey) ? "active" : "idle";
-                if (scan)
+                string presenceHeader;
+                if (idle)
                 {
-                    var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
+                    // A wildcard touches presence without downloading snapshots or advancing lastSyncAt.
+                    Request(url + "/snapshots", "GET", token, null, "*", "idle", out presenceHeader);
+                    ApplyPresenceFromHeader(cache, presenceHeader, DateTimeOffset.UtcNow);
+                    if (Str(cache, "lastError") != null && Str(cache, "lastError") != "LOCAL_USAGE_UNAVAILABLE")
+                    { cache["lastError"] = null; persist = true; }
+                    return;
+                }
+                var key = Un64(Secret(cfg, "groupKey"));
+                var scan = !membersOnly && !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
+                // A missing activity header would keep renewing an old "active" state on every panel pull.
+                var recentlyActive = membersOnly ? LocalUsage.IsRecentlyActive(logs, now, accountKey)
+                    : !scan && LocalUsage.RefreshActivity(logs, now, accountKey);
+                var localActivity = recentlyActive ? "active" : "idle";
+                // A snapshot replaces all previous buckets. A failed scan must still allow
+                // peer downloads, but cannot establish a new local upload checkpoint.
+                var snapshot = buckets;
+                var unavailable = false;
+                if (scan && snapshot == null)
+                {
+                    try { snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey); }
+                    catch (IOException error)
+                    {
+                        // A newly joined device may have no Codex directory yet.
+                        unavailable = !(error is DirectoryNotFoundException) || Str(cache, "lastUploadHash") != null;
+                    }
+                }
+                if (snapshot != null)
+                {
+                    bucketHash = bucketHash ?? ContentHash(snapshot);
                     if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
-                    snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now);
+                    // Official quota samples are independent of token counts. Never send guessed
+                    // or partial samples, or block a complete token upload on unreadable history.
+                    string historyError = null;
+                    try { snapshot["accountSamples"] = RecentUsage.SharedSamples(root, accountKey, now); }
+                    catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is System.Security.SecurityException)
+                    {
+                        historyError = error.Message == "HISTORY_CORRUPT" ? "HISTORY_CORRUPT" : "HISTORY_READ_FAILED";
+                        snapshot["accountSamples"] = new object[0][];
+                    }
+                    if (historyError != Str(cache, "historyError"))
+                    {
+                        cache["historyError"] = historyError;
+                        persist = true;
+                    }
                     // Compare content independently of upload time and the random encryption IV.
-                    string hash;
-                    using (var sha = SHA256.Create())
-                        hash = BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(Json.Serialize(snapshot)))).Replace("-", "").ToLowerInvariant();
+                    var hash = ContentHash(snapshot);
                     if (hash != Str(cache, "lastUploadHash"))
                     {
                         snapshot["updatedAt"] = (long)(now - Epoch).TotalSeconds;
@@ -7640,10 +7808,11 @@ try {
                         cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
                         persist = true;
                     }
+                    if (bucketHash != Str(cache, "lastBucketHash")) persist = true;
+                    cache["lastBucketHash"] = bucketHash;
                     cache["lastScannedAt"] = now.ToString("o", CultureInfo.InvariantCulture);
                 }
                 CheckLogin(active);
-                string presenceHeader;
                 var pulled = Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"), localActivity, out presenceHeader);
                 var receivedAt = DateTimeOffset.UtcNow;
                 if (pulled != null)
@@ -7673,9 +7842,13 @@ try {
                 {
                     ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
                 }
-                if (Str(cache, "lastError") != null) persist = true;
+                if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE");
                 cache["lastSyncAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
-                cache["lastError"] = null;
+                if (scan || Str(cache, "lastError") != "LOCAL_USAGE_UNAVAILABLE")
+                {
+                    if (Str(cache, "lastError") != null) persist = true;
+                    cache["lastError"] = null;
+                }
             }
             catch (Exception e)
             {
@@ -7683,7 +7856,10 @@ try {
                 if (Str(cache, "lastError") != code) persist = true;
                 cache["lastError"] = code;
                 if (code == "SYNC_AUTH_FAILED")
-                { cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag"); cache.Remove("presence"); }
+                {
+                    cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag");
+                    cache.Remove("presence"); cache.Remove("presenceReceivedAt"); cache.Remove("presenceSkewSeconds");
+                }
                 throw;
             }
             finally
@@ -7695,7 +7871,7 @@ try {
         }
         public static bool FlushBeforeIdle(string root, string logs, string key, DateTimeOffset last, Func<bool> active, bool online)
         {
-            if (String.IsNullOrEmpty(key) || last == DateTimeOffset.MinValue || !active() || !Directory.Exists(logs)) return false;
+            if (String.IsNullOrEmpty(key) || last == DateTimeOffset.MinValue || !active()) return false;
             var account = AccountHash(key);
             var path = CachePath(root, account);
             lock (Operation(path))
@@ -7703,23 +7879,38 @@ try {
                 var cfg = Config(root, account);
                 if (cfg == null || !active() || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return false;
                 var cache = Cache(path, cfg);
+                if (Str(cache, "lastError") == "SYNC_AUTH_FAILED") return false;
                 DateTimeOffset scanned;
+                Map buckets = null;
+                string bucketHash = null;
                 if (DateTimeOffset.TryParseExact(Str(cache, "lastScannedAt") ?? Str(cache, "lastUploadAt"), "o",
                     CultureInfo.InvariantCulture, DateTimeStyles.None, out scanned))
                 {
-                    if (last <= scanned) return false;
+                    if (last <= scanned)
+                    {
+                        // Old events can arrive late or be recovered by a parser upgrade.
+                        try { buckets = LocalUsage.ReadSyncBuckets(logs, DateTimeOffset.UtcNow, key); }
+                        catch (IOException error)
+                        {
+                            LogStartup("usage-sync-idle-read-failed", 0, error);
+                            return true;
+                        }
+                        bucketHash = ContentHash(buckets);
+                        if (bucketHash == Str(cache, "lastBucketHash") && Str(cache, "lastError") != "LOCAL_USAGE_UNAVAILABLE" &&
+                            Str(cache, "historyError") == null) return false;
+                    }
                 }
                 else if (last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
                 if (!online) return true;
                 try
                 {
-                    Sync(root, logs, key, account, path, cfg, cache, true, active);
+                    Sync(root, logs, key, account, path, cfg, cache, true, active, buckets: buckets, bucketHash: bucketHash);
                     return false;
                 }
                 catch (SyncError e)
                 {
                     LogStartup("usage-sync-idle-failed", 0, e);
-                    return e.Code == "SYNC_NETWORK_ERROR" || e.Code == "REQUEST_TIMEOUT";
+                    return e.Code == "SYNC_NETWORK_ERROR" || e.Code == "REQUEST_TIMEOUT" || e.Code == "LOCAL_USAGE_UNAVAILABLE";
                 }
             }
         }
@@ -7768,6 +7959,10 @@ try {
                     if (cfg == null || !object.Equals(cfg["enabled"], true)) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
                     var minutes = SyncIntervalMinutes(cfg);
                     if (minutes <= 0) { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
+                    Map cache;
+                    try { cache = Cache(path, cfg); }
+                    catch { timer.Change(testIntervalMs ?? 120000, Timeout.Infinite); return; }
+                    if (Str(cache, "lastError") == "SYNC_AUTH_FAILED") { timer.Change(Timeout.Infinite, Timeout.Infinite); return; }
                     if (idle)
                     {
                         var delay = initial ? initialGraceMs : (testIntervalMs ?? (networkFailures > 0 ? 600000 : 300000));
@@ -7779,7 +7974,6 @@ try {
                     var delayMs = initial ? Math.Min(initialGraceMs, intervalMs) : intervalMs;
                     try
                     {
-                        var cache = Cache(path, cfg);
                         DateTimeOffset last;
                         if (DateTimeOffset.TryParseExact(Str(cache, "lastAttemptAt"), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) && last <= now)
                         {
@@ -7787,11 +7981,11 @@ try {
                             delayMs = remaining <= 0 ? (initial ? Math.Min(initialGraceMs, intervalMs) : (testIntervalMs ?? 1000))
                                 : (int)Math.Min(int.MaxValue, remaining);
                         }
-                        if (minutes > 5 && !testIntervalMs.HasValue)
+                        if (minutes > 2 && !testIntervalMs.HasValue)
                         {
                             var heartbeatMs = initial ? initialGraceMs : 1000;
-                            if (DateTimeOffset.TryParseExact(Str(cache, "lastSyncAt"), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) && last <= now)
-                                heartbeatMs = (int)Math.Max(heartbeatMs, 300000 - (now - last).TotalMilliseconds);
+                            if (DateTimeOffset.TryParseExact(Str(cache, "lastProbeAt"), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) && last <= now)
+                                heartbeatMs = (int)Math.Max(heartbeatMs, 120000 - (now - last).TotalMilliseconds);
                             delayMs = Math.Min(delayMs, heartbeatMs);
                         }
                         // A short session after sleep can finish before the next scheduled upload.
@@ -7821,13 +8015,7 @@ try {
                         {
                             var cfg = Config(root, account);
                             if (disposed || !active() || cfg == null || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return;
-                            // The relay touches presence before evaluating If-None-Match. "*" skips all snapshot bodies.
-                            string header;
-                            Request(GroupsUrl(cfg) + "/snapshots", "GET", Secret(cfg, "memberToken"), null, "*", "idle", out header);
-                            if (disposed || !active()) return;
-                            var cache = Cache(path, cfg);
-                            ApplyPresenceFromHeader(cache, header, DateTimeOffset.UtcNow);
-                            lock (StoreGate) Caches[path] = cache;
+                            Sync(root, logs, key, account, path, cfg, Cache(path, cfg), false, active, idle: true);
                             networkFailures = 0;
                         }
                     }
@@ -7901,7 +8089,7 @@ try {
             {
                 Task pending;
                 if (Background.TryGetValue(path, out pending)) return pending;
-                if (!Due(cache, "lastAttemptAt", DateTimeOffset.UtcNow, 60)) return null;
+                if (Str(cache, "lastError") == "SYNC_AUTH_FAILED" || !Due(cache, "lastAttemptAt", DateTimeOffset.UtcNow, 60)) return null;
                 pending = Task.Run(() => {
                     try
                     {
@@ -7943,7 +8131,18 @@ try {
                 if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var path = CachePath(root, account);
                 var cache = Cache(path, cfg);
-                if (refresh) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
+                if (refresh && membersOnly && System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+                {
+                    lock (Operation(path))
+                    {
+                        cfg = Config(root, account);
+                        if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return null;
+                        cache = Cache(path, cfg);
+                        try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
+                        catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
+                    }
+                }
+                else if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 if (membersOnly) return pending;
                 var local = (Map)interval["account"];
@@ -8046,9 +8245,10 @@ try {
         internal static Map BuildGroupPayload(Map cfg, Map cache, Map local, DateTimeOffset start, DateTimeOffset end, string logs = null, string accountKey = null)
         {
             var now = DateTimeOffset.UtcNow;
-            var localActive = LocalUsage.IsRecentlyActive(logs, now, accountKey);
+            var fresh = PresenceFresh(cfg, cache, now);
+            var localActive = fresh && LocalUsage.IsRecentlyActive(logs, now, accountKey);
             var self = Member(Str(cfg,"memberId"), Str(cfg,"nickname"), true, Field(cache,"lastUploadAt"));
-            AttachPresence(self, cache, true, localActive, now);
+            AttachPresence(self, cache, true, localActive, now, fresh);
             self["stale"] = false;
             foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
             var members = new List<Map> { self };
@@ -8079,7 +8279,7 @@ try {
                 item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
                 item["updatedAt"] = peer["relayUpdatedAt"];
                 item["stale"] = IsStale(Str(peer,"relayUpdatedAt"), end, now);
-                AttachPresence(item, cache, false, localActive, now);
+                AttachPresence(item, cache, false, localActive, now, fresh);
                 members.Add(item);
             }
             var known = new HashSet<string>(members.Select(m => Str(m, "memberId")));
@@ -8089,7 +8289,7 @@ try {
                 var waiting = new Map(m);
                 waiting["stale"] = IsStale(Str(m,"updatedAt"), end, now);
                 waiting["partial"] = true; waiting["eventCount"] = 0; waiting["models"] = new Map[0];
-                AttachPresence(waiting, cache, false, localActive, now);
+                AttachPresence(waiting, cache, false, localActive, now, fresh);
                 members.Add(waiting);
             }
             var combined = new Totals();
@@ -8102,7 +8302,8 @@ try {
             var totals = combined.Payload();
             totals["staleMembers"] = members.Count(m => (bool)m["stale"]);
             return new Map { { "enabled", true }, { "groupId", cfg["groupId"] }, { "selfMemberId", cfg["memberId"] },
-                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "bucketSeconds", 300 },
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") },
+                { "historyError", Str(cache,"historyError") }, { "bucketSeconds", 300 },
                 { "members", members }, { "combined", totals } };
         }
     }

@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.3.0";
+    internal const string ProductVersion = "3.3.1";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -65,10 +65,14 @@ internal static partial class CodexNativeQuotaPatch
     #endregion
 
     #region Update checks
+    private static readonly SemaphoreSlim UpdateDeadlineChanged = new SemaphoreSlim(0);
+
     private static Dictionary<string, object> CheckForUpdates(string root, bool force)
     {
         string requiredTarget;
         var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
+        // A manual check can shorten the persisted retry window even if the page closes.
+        if (force) UpdateDeadlineChanged.Release();
         if (requiredTarget != null)
             SelfUpdates.QueueRequired(root, requiredTarget, ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch);
         return payload;
@@ -80,7 +84,7 @@ internal static partial class CodexNativeQuotaPatch
         var delay = TimeSpan.FromSeconds(15);
         while (true)
         {
-            await Task.Delay(delay);
+            await UpdateDeadlineChanged.WaitAsync(delay);
             delay = TimeSpan.FromMinutes(15);
             try
             {
@@ -194,14 +198,14 @@ internal static partial class CodexNativeQuotaPatch
                             watcher.Error += (sender, e) => enqueue(null);
                             watcher.EnableRaisingEvents = true;
                         }
-                        LocalUsage.Prewarm(root, login.AccountKey == null);
+                        var scanComplete = LocalUsage.Prewarm(root, login.AccountKey == null);
                         var probe = LocalUsage.ActivityProbe(root, login.AccountKey);
                         var checkedAt = DateTimeOffset.UtcNow;
                         last = LocalUsage.LastActivity(login.AccountKey, checkedAt);
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
                         bool pendingUpload;
-                        try { pendingUpload = UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
+                        try { pendingUpload = scanComplete && UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
                         catch (Exception error)
                         {
                             LogStartup("usage-sync-idle-failed", 0, error);
@@ -210,21 +214,14 @@ internal static partial class CodexNativeQuotaPatch
                         if (!pendingUpload) Volatile.Write(ref wake, null);
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
-                        var retry = pendingUpload && connected ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
+                        // Closing an exclusive log handle need not raise a watcher event, even offline.
+                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
                         var reconnect = pendingUpload ? signal.Task : changed;
-                        var sleep = last > checkedAt.AddMinutes(-30) ? Task.Delay(last.AddMinutes(30) - checkedAt) : changed;
                         using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted, idle: true))
                         while (!changed.IsCompleted && CurrentLogin == login)
                         {
-                            var ready = await Task.WhenAny(changed, files.Task, reconnect, retry, sleep);
+                            var ready = await Task.WhenAny(changed, files.Task, reconnect, retry);
                             if (ready == changed || ready == reconnect || ready == retry) break;
-                            if (ready == sleep)
-                            {
-                                LocalUsage.ReleaseIdle(); // A manual query may have rebuilt the index.
-                                LogStartup("usage-sleep", 0);
-                                sleep = changed;
-                                continue;
-                            }
                             await Task.WhenAny(changed, Task.Delay(1500));
                             if (changed.IsCompleted) break;
                             List<string> batch;

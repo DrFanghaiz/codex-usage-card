@@ -21,11 +21,21 @@ internal static partial class CodexNativeQuotaPatch
             using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
             {
                 // A complete JSON record read at EOF can change if a writer continues that line.
-                reset = file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
+                reset = file.Length < log.Offset ||
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log);
                 if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
                 log.Updating = true;
+                if (!reset && log.CompleteTokenTail && file.Length > log.Offset)
+                {
+                    // The final event was already counted. A separately flushed newline
+                    // only terminates it; any other continuation needs a fresh parse.
+                    input.Seek(log.Offset, SeekOrigin.Begin);
+                    var next = input.ReadByte();
+                    if (next == '\r') next = input.ReadByte();
+                    if (next == '\n') { log.Offset = input.Position; log.CompleteTokenTail = false; }
+                    else reset = true;
+                }
                 if (reset)
                 {
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
@@ -34,6 +44,8 @@ internal static partial class CodexNativeQuotaPatch
                     log.WeeklySamples = null;
                     log.TierChanges = null;
                     log.AccountKey = null;
+                    log.PendingRecord = null;
+                    log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
                 log.Tail = null;
@@ -343,10 +355,11 @@ internal static partial class CodexNativeQuotaPatch
             else if (changes.Count == 0 || changes[changes.Count - 1].Tier != change.Tier)
                 changes.Add(change);
         }
-        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|compacted|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
-            if (record == null && !UsageMarker.IsMatch(line)) return;
+            if (log.PendingRecord != null && log.Line != log.RecordLine + 1) log.PendingRecord = null;
+            if (record == null && log.PendingRecord == null && !UsageMarker.IsMatch(line)) return;
             try
             {
                 var root = record ?? Parser.DeserializeObject(line) as Dictionary<string, object>;
@@ -356,6 +369,26 @@ internal static partial class CodexNativeQuotaPatch
                 if (data == null) return;
                 var type = StringValue(root, "type");
                 var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
+                Entry compression = null;
+                if (log.PendingRecord != null)
+                {
+                    // Only the marker and Codex's context restoration records can bridge the
+                    // response and the first post-compaction snapshot, even across file appends.
+                    if (!log.Compacted && type == "compacted")
+                    {
+                        log.Compacted = true;
+                        log.RecordLine = log.Line;
+                        return;
+                    }
+                    if (log.Compacted && (type == "world_state" || type == "turn_context" ||
+                        (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")))
+                        log.RecordLine = log.Line;
+                    else
+                    {
+                        if (log.Compacted) compression = log.PendingRecord;
+                        log.PendingRecord = null;
+                    }
+                }
                 if (type == "session_meta")
                 {
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
@@ -368,12 +401,13 @@ internal static partial class CodexNativeQuotaPatch
                         }
                         return;
                     }
-                    if (log.Line == 1 && data.TryGetValue("account_scoped", out raw) && object.Equals(raw, true))
-                    {
-                        var creator = StringValue(data, "creator_account_id");
-                        if (!String.IsNullOrWhiteSpace(creator)) log.AccountKey = AccountFingerprint(creator);
-                    }
                     log.Provider = StringValue(data, "model_provider");
+                    // Paginated rollouts can omit account_scoped while retaining the original creator.
+                    var creator = data.TryGetValue("creator_account_id", out raw) ? raw as string : null;
+                    var scoped = data.TryGetValue("account_scoped", out raw) ? object.Equals(raw, true) : log.Provider == "openai";
+                    var owner = scoped && !String.IsNullOrWhiteSpace(creator) ? AccountFingerprint(creator) : null;
+                    if (log.Line == 1) log.AccountKey = owner;
+                    else if (log.AccountKey != owner) log.AccountKey = null;
                     if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
                     DateTimeOffset created;
                     log.MetadataAt = DateTimeOffset.TryParse(StringValue(data, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out created) ? (DateTimeOffset?)created : null;
@@ -468,12 +502,28 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (type == "token_usage_record")
                 {
+                    log.PendingRecord = null;
+                    log.Compacted = false;
                     var rootTurn = StringValue(data, "root_turn_id");
                     var thread = StringValue(data, "thread_id");
-                    var response = StringValue(data, "response_id");
+                    var response = data.TryGetValue("response_id", out raw) ? raw as string : null;
                     var usage = Counts.Parse(data.TryGetValue("usage", out raw) ? raw : null);
-                    if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrEmpty(response) && response.Length <= 200 && usage != null)
-                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response))), Key = usage.Key });
+                    if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrWhiteSpace(response) && response.Length <= 200 && usage != null)
+                    {
+                        var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
+                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
+                        DateTimeOffset at;
+                        if (!replayedHistory && thread == log.Thread && log.Previous != null && usage.Total > 0 &&
+                            DateTimeOffset.TryParse(StringValue(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
+                        {
+                            var model = StringValue(data, "model");
+                            log.RecordLine = log.Line;
+                            log.PendingRecord = new Entry { At = at.ToUniversalTime(), Key = "compaction/" + digest, Usage = usage,
+                                Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : log.Model,
+                                Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
+                                ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks };
+                        }
+                    }
                     else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
                     return;
                 }
@@ -504,7 +554,20 @@ internal static partial class CodexNativeQuotaPatch
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
-                if (previous != null && total.SameTokens(previous)) return;
+                if (previous != null && total.SameTokens(previous))
+                {
+                    // Compression can leave the cumulative counters unchanged. The reported last
+                    // total may be the new context length, so check actual input/output instead.
+                    bool ignored;
+                    if (compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
+                        (LocalOnly || OfficialEvent(log, data, out ignored)) &&
+                        !log.TurnRecords.Take(log.TurnRecords.Count - 1).Any(r => compression.Key.EndsWith(r.Response, StringComparison.Ordinal)))
+                    {
+                        log.Entries.Add(compression);
+                        log.TurnSawToken = true;
+                    }
+                    return;
+                }
                 var hasBaseline = previous != null && total.Input >= previous.Input && total.Cached >= previous.Cached && total.Output >= previous.Output;
                 Counts delta;
                 if (hasBaseline)

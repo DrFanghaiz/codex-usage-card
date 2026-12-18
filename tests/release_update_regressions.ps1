@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
 $methods = Get-HelperModuleBody ReleaseUpdates
 $loop = Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Update checks'
-$methods += $loop.Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('Task.Delay(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
+$methods += $loop.Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('UpdateDeadlineChanged.WaitAsync(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $installer = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\install.ps1')
 $installVersion = [regex]::Match($installer, '\$releaseTag = ''v([^'']+)''').Groups[1].Value
@@ -41,17 +41,20 @@ public static class ReleaseUpdateRegressions
     private static DateTimeOffset Clock;
     private static bool Online;
     private static Func<Dictionary<string,object>> BackgroundFetch;
-    private static TaskCompletionSource<bool> timer;
+    private static volatile int waits;
     private static TimeSpan delaySeen;
     private static Task Advance(TimeSpan delay) {
+        var timer = UpdateDeadlineChanged.WaitAsync(delay);
         delaySeen = delay;
-        timer = new TaskCompletionSource<bool>();
-        return timer.Task;
+        waits++;
+        return timer;
     }
     private static void Tick(TimeSpan expected) {
         Check(delaySeen == expected, "Unexpected background check delay: " + delaySeen);
         Clock += delaySeen;
-        timer.SetResult(true);
+        var seen = waits;
+        UpdateDeadlineChanged.Release();
+        Check(SpinWait.SpinUntil(()=>waits>seen,3000),"Background timer did not rearm");
     }
     private static int errors, queued;
     private static void LogStartup(string stage, int pid, Exception e) { errors++; }
@@ -105,6 +108,18 @@ public static class ReleaseUpdateRegressions
         Tick(TimeSpan.FromHours(1));
         Check(backgroundCalls==3 && queued==1 && errors==0 && !loop.IsCompleted,"Optional updates remain manual");
         Console.WriteLine("PASS headless startup, offline recovery, required install, shared window cooldown and optional release");
+        Clock=Clock.AddMinutes(1);
+        var beforeManual=waits;
+        BackgroundFetch=()=>{backgroundCalls++;throw new WebException("deadline",WebExceptionStatus.RequestCanceled);};
+        var manual=CheckForUpdates(unattended,true);
+        Check((string)manual["errorCode"]=="UPDATE_OFFLINE" && SpinWait.SpinUntil(()=>waits>beforeManual,3000) &&
+            delaySeen==TimeSpan.FromMinutes(15) && backgroundCalls==4,"Manual deadline promptly reschedules background without another fetch");
+        BackgroundFetch=()=>{backgroundCalls++;return Release("broken");};
+        Tick(TimeSpan.FromMinutes(15));
+        var malformed=CheckForUpdates(unattended,false);
+        Check(backgroundCalls==5 && queued==1 && errors==0 && (string)malformed["errorCode"]=="UPDATE_CHECK_FAILED" &&
+            (string)malformed["latestVersion"]=="99.1.0","Malformed release keeps last success and cannot install");
+        Console.WriteLine("PASS manual timeout reschedules background, invalid release preserves cache");
         string requiredTarget;
         ReleaseUpdates.Check(requiredRoot, now, () => marked, false, out requiredTarget);
         Check(requiredTarget == "99.0.0", "Fresh marked stable release schedules automatic installation");
@@ -132,6 +147,14 @@ public static class ReleaseUpdateRegressions
         var failedCalls=calls;ReleaseUpdates.Check(root,now.AddDays(2).AddMinutes(59),fetch);Check(calls==failedCalls,"Failures cannot bypass hourly limit");
         Console.WriteLine("PASS failure cache and no fake latest");
         var offline = Path.Combine(root,"offline"); Directory.CreateDirectory(offline);
+        foreach (var reason in new[] { WebExceptionStatus.ProxyNameResolutionFailure, WebExceptionStatus.ConnectionClosed,
+            WebExceptionStatus.SendFailure, WebExceptionStatus.ReceiveFailure, WebExceptionStatus.NameResolutionFailure })
+        {
+            var folder=Directory.CreateDirectory(Path.Combine(offline,reason.ToString()));
+            var retry=ReleaseUpdates.Check(folder.FullName,now,()=>{throw new WebException("connection interrupted",reason);});
+            Check((string)retry["errorCode"]=="UPDATE_OFFLINE" && (string)retry["nextCheckAt"]==now.AddMinutes(15).ToString("o"),
+                "Connection failure retries at fifteen minutes: "+reason);
+        }
         var attempts = 0;
         var offlineState = ReleaseUpdates.Check(offline,now,()=>{attempts++;throw new WebException("fixture disconnected",WebExceptionStatus.ConnectFailure);});
         Check((string)offlineState["errorCode"]=="UPDATE_OFFLINE" && (string)offlineState["nextCheckAt"]==now.AddMinutes(15).ToString("o"),"Offline retry is short and durable");
@@ -176,10 +199,12 @@ public static class ReleaseUpdateRegressions
             var reader=new StreamReader(stream);while(!String.IsNullOrEmpty(reader.ReadLine())){}
             var head=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{");stream.Write(head,0,head.Length);stream.Flush();Thread.Sleep(900);
         }});
-        bool timedOut=false;var clock=System.Diagnostics.Stopwatch.StartNew();
-        try {ReleaseUpdates.Fetch();}catch(WebException){timedOut=true;}catch(IOException){timedOut=true;}
+        var slow=Directory.CreateDirectory(Path.Combine(root,"slow-body")).FullName;
+        var clock=System.Diagnostics.Stopwatch.StartNew();
+        try {state=ReleaseUpdates.Check(slow,now,ReleaseUpdates.Fetch);}
         finally {server.Wait();listener.Stop();}
-        Check(timedOut && clock.ElapsedMilliseconds<2000,"Whole response deadline aborts stalled bodies");
+        Check((string)state["errorCode"]=="UPDATE_OFFLINE" && (string)state["nextCheckAt"]==now.AddMinutes(15).ToString("o") &&
+              clock.ElapsedMilliseconds<2000,"Whole response deadline aborts stalled bodies and retries in 15 minutes");
         Console.WriteLine("PASS whole-body HTTP deadline");
     }
     private static string TestEndpoint;

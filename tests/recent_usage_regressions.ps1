@@ -202,6 +202,23 @@ public static class RecentUsageRegressions
         var guardedCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,stalePeer);
         Check(guardedCycle!=null && (string)guardedCycle["kind"]=="in_cycle" && (string)guardedCycle["startAt"]==Now.AddHours(-2).ToString("o"),
             "Stale peer sample right after in-cycle reset cannot shift cycle start");
+        stalePeer[0][0]=Now.AddHours(-2).AddMinutes(5).ToUnixTimeSeconds();
+        var delayedCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,stalePeer);
+        Check((string)delayedCycle["startAt"]==Now.AddHours(-2).ToString("o"),
+            "A peer still reporting the pre-reset high five minutes later cannot erase an hour of the cycle");
+        var nextResetPts=new object[][]{
+            new object[]{Now.AddMinutes(-50).ToUnixTimeSeconds(),6,cycReset},
+            new object[]{Now.AddMinutes(-30).ToUnixTimeSeconds(),92,cycReset},
+            new object[]{Now.AddMinutes(-10).ToUnixTimeSeconds(),0,cycReset}
+        };
+        var nextCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,nextResetPts);
+        Check((string)nextCycle["startAt"]==Now.AddMinutes(-10).ToString("o"),
+            "A peer confirming the low then a fresh rise and reset can establish another cycle");
+        Sample("cyc-card","s1",Now.AddMinutes(-30),92,cycReset);
+        Sample("cyc-card","s1",Now.AddMinutes(-10),0,cycReset);
+        var localNext=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,stalePeer);
+        Check((string)localNext["startAt"]==Now.AddMinutes(-10).ToString("o"),
+            "A genuine second local reset is retained even with a lagging peer");
         var peerResetPts=new object[][]{
             new object[]{(long)(Now.AddHours(-4)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds,70,cycReset},
             new object[]{(long)(Now.AddHours(-3)-new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero)).TotalSeconds,0,cycReset}

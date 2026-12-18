@@ -123,16 +123,29 @@ internal static partial class CodexNativeQuotaPatch
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
             using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
             using (deadline.Token.Register(request.Abort))
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
             {
-                if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Release request failed");
-                var buffer = new char[4096]; var text = new StringBuilder(); int count;
-                while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                var text = new StringBuilder();
+                try
                 {
-                    if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
-                    text.Append(buffer, 0, count);
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    {
+                        if (response.StatusCode != HttpStatusCode.OK) throw new InvalidDataException("Release request failed");
+                        var buffer = new char[4096]; int count;
+                        while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
+                            text.Append(buffer, 0, count);
+                        }
+                    }
                 }
+                catch (IOException error)
+                {
+                    // An aborted response stream can surface as an I/O error instead of a WebException.
+                    throw new WebException("Release response interrupted", error,
+                        deadline.IsCancellationRequested ? WebExceptionStatus.Timeout : WebExceptionStatus.ReceiveFailure, null);
+                }
+                if (deadline.IsCancellationRequested) throw new WebException("Release request timed out", WebExceptionStatus.Timeout);
                 return Json.DeserializeObject(text.ToString()) as Dictionary<string, object>;
             }
         }
@@ -185,8 +198,20 @@ internal static partial class CodexNativeQuotaPatch
                         }
                         catch (WebException error)
                         {
-                            if (error.Response != null || (error.Status != WebExceptionStatus.NameResolutionFailure &&
-                                error.Status != WebExceptionStatus.ConnectFailure && error.Status != WebExceptionStatus.Timeout)) throw;
+                            if (error.Response != null) { error.Response.Dispose(); throw; }
+                            switch (error.Status)
+                            {
+                                case WebExceptionStatus.NameResolutionFailure:
+                                case WebExceptionStatus.ProxyNameResolutionFailure:
+                                case WebExceptionStatus.ConnectFailure:
+                                case WebExceptionStatus.ConnectionClosed:
+                                case WebExceptionStatus.SendFailure:
+                                case WebExceptionStatus.ReceiveFailure:
+                                case WebExceptionStatus.Timeout:
+                                case WebExceptionStatus.RequestCanceled:
+                                    break;
+                                default: throw;
+                            }
                             var offline = new Dictionary<string, object>(state);
                             offline["errorCode"] = "UPDATE_OFFLINE";
                             Save(path, offline); state = offline;
@@ -195,7 +220,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 catch (Exception error)
                 {
-                    if (!(error is WebException || error is IOException || error is UnauthorizedAccessException ||
+                    if (!(error is WebException || error is IOException || error is InvalidDataException || error is UnauthorizedAccessException ||
                         error is ArgumentException || error is FormatException || error is InvalidOperationException || error is CryptographicException ||
                         error is System.Security.SecurityException || error is NetworkConfigurationException)) throw;
                     state["errorCode"] = "UPDATE_CHECK_FAILED";

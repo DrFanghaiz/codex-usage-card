@@ -222,7 +222,7 @@ export function createLocalUsage(ui) {
     if (memberRequestId && requestId === memberRequestId) {
       memberRequestId = null;
       const fold = visibleMembers();
-      if (fold && localUsageRequestScope === globalThis.__codexQuotaSessionScope && reply?.interval?.group?.enabled)
+      if (fold && localUsageRequestScope === globalThis.__codexQuotaSessionScope && reply?.interval)
         fold.closest("#cq-local-usage").cqUpdateMembers(fold, reply.interval);
       return;
     }
@@ -709,16 +709,34 @@ export function createLocalUsage(ui) {
       const staging = document.createElement("div");
       renderSyncMembers(ui, {panel, result, foldStates:new Map([["cq-group-usage",true]]), shares:new Map(),
         hasBaselines, addText, row:interval, used, accountAvailable, inset:staging});
-      if (!staging.firstElementChild) return;
       const body = panel.querySelector(".cq-local-body");
       const top = body.scrollTop;
-      const focused = fold.contains(document.activeElement) ? document.activeElement.className : null;
+      const focused = fold.contains(document.activeElement) ? document.activeElement : null;
       const next = staging.firstElementChild;
-      fold.replaceWith(next);
-      localDetailBodies(inset);
-      if (focused !== null) next.querySelector(focused === "cq-group-more" ? ".cq-group-more" : "summary")?.focus({preventScroll:true});
+      ui.motion.hideRefreshMessage(fold);
+      if (next) {
+        fold.replaceWith(next);
+        localDetailBodies(inset);
+      } else {
+        fold.remove();
+        if (account?.mergedFromSync === true) recent.querySelector(".cq-account-sampling")?.remove();
+        if (!inset.childElementCount) rows.remove();
+        scheduleMembers();
+      }
       ui.layout.positionPopover();
       body.scrollTop = top;
+      if (!focused) return;
+      let target;
+      if (!next) target = panel.querySelector(".cq-local-refresh");
+      else if (focused.matches(".cq-group-track")) {
+        const member = focused.firstElementChild.dataset.member;
+        target = next.querySelector(`.cq-group-track[tabindex] > i[data-member="${CSS.escape(member)}"]`)?.parentElement;
+      } else if (focused.dataset.model) {
+        target = next.querySelector(`button[data-model="${CSS.escape(focused.dataset.model)}"]:not([hidden])`)
+          || next.querySelector(".cq-group-legend-more:not([hidden])");
+      } else if (focused.matches(".cq-group-legend-more,.cq-group-more")) target = next.querySelector("." + focused.className);
+      if (next && (!target || target.closest("[hidden]"))) target = next.querySelector("summary");
+      target.focus({preventScroll:true});
     };
     if (!inset.childElementCount) rows.remove();
     localDetailBodies(result);

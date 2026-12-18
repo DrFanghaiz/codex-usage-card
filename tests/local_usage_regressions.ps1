@@ -193,6 +193,121 @@ public static class LocalUsageRegressions
             "A heartbeat cannot use local-only logs or switch the index mode");
     }
 
+    private static void PaginatedUsage(string root)
+    {
+        var owner = AccountFingerprint("fixture-owner");
+        var sessions = Dir(root, "sessions");
+        var page = Path.Combine(sessions,"page.jsonl");
+        var header = Json.Serialize(new {type="session_meta",payload=new {id="continued",model_provider="openai",
+            creator_account_id="fixture-owner",history_mode="paginated",history_base=123}}) + "\n" + Model("gpt-6.3-astra");
+        Func<int,long,string> events = (count, tokens) => {
+            var lines = new StringBuilder();
+            long previous = 0;
+            for (int i=1;i<=count;i++)
+            {
+                var sum = tokens*i/count;
+                lines.Append(E(1,i%50,C(sum-i,0,i),C(sum-previous-1,0,1),"pro"));
+                previous = sum;
+            }
+            return lines.ToString();
+        };
+        File.WriteAllText(page,header+events(515,122603148));
+        File.WriteAllText(Path.Combine(sessions,"other.jsonl"),header.Replace("continued","other")
+            .Replace("\"history_base\":123","\"account_scoped\":true")+events(225,21389446));
+        var now = DateTimeOffset.Parse(Stamp(2,0));
+        Func<Dictionary<string,object>> read = () => LocalUsage.Read(root,"2026-09-01","2026-09-02",now,accountKey:owner);
+        var before = read();
+        Check(Total(before)==143992594 && (int)before["eventCount"]==740 && !(bool)before["partial"],
+            "Paginated creator-owned and explicitly scoped events both count");
+        Check(Total(LocalUsage.Read(root,"2026-09-01","2026-09-02",now,accountKey:AccountFingerprint("different")))==0,
+            "A login switch never borrows another creator's paginated usage");
+        Func<string,int,long,string> record = (id, minute, amount) => Json.Serialize(new {type="token_usage_record",timestamp=Stamp(1,minute),
+            payload=new {thread_id="continued",root_turn_id="root",response_id=id,usage=C(amount-10,5,10),model="gpt-6.3-astra"}})+"\n";
+        var compact = "{\"type\":\"compacted\",\"payload\":{}}\n";
+        var settings = "{\"type\":\"world_state\",\"payload\":{}}\n" + Model("gpt-6.3-astra") +
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"thread_settings_applied\"}}\n";
+        var zero = C(0,0,0); zero["total_tokens"]=34000;
+        var unchanged = E(1,55,C(122603148-515,0,515),zero,"pro");
+        File.AppendAllText(page,record("one",51,380583)+compact+settings+unchanged+record("two",52,382397));
+        Check(Total(read())==144373177,"A pending record alone is not additional consumption");
+        var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        typeof(LocalUsage).GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        File.AppendAllText(page,compact+unchanged);
+        var result = read();
+        Check(Total(result)==144755574 && (int)result["eventCount"]==742,
+            "Restoring the index between the response and compaction marker preserves exact usage");
+        var rows = (List<long[]>)LocalUsage.ReadSyncBuckets(root,now,owner)["buckets"];
+        Check(rows.Sum(r=>r[2]+r[6])==144755574 && rows.Sum(r=>r[7])==742,"Local and sync totals agree including both compactions");
+        File.Copy(page,Path.Combine(Dir(root,"archived_sessions"),"copy.jsonl"));
+        File.AppendAllText(page,record("two",52,382397)+compact+unchanged+
+            record("api",53,100)+compact+unchanged.Replace("\"pro\"","\"api\"")+
+            record("wrong",53,100).Replace("continued","other")+compact+unchanged+
+            record("unrelated",53,100)+Model("other")+compact+unchanged+
+            record("no-marker",53,100)+unchanged);
+        Check(Total(read())==144755574,"Archive copies, repeated responses, API, unrelated and unmarked events add nothing");
+        File.AppendAllText(page,record("included",54,100)+compact+E(1,56,C(122603148-515+90,5,525),C(90,5,10),"pro"));
+        File.AppendAllText(page,record("included",54,100)+compact+E(1,56,C(122603148-515+90,5,525),zero,"pro"));
+        Check(Total(read())==144755674,"An advancing cumulative counter already includes its own increment");
+        var untrusted = header.Replace("continued","invalid");
+        var extra = events(1,57);
+        File.WriteAllText(Path.Combine(sessions,"null.jsonl"),untrusted.Replace("\"history_base\":123","\"account_scoped\":null")+extra);
+        File.WriteAllText(Path.Combine(sessions,"string.jsonl"),untrusted.Replace("\"history_base\":123","\"account_scoped\":\"true\"")+extra);
+        File.WriteAllText(Path.Combine(sessions,"mixed.jsonl"),untrusted+extra+untrusted.Replace("fixture-owner","another"));
+        File.WriteAllText(Path.Combine(sessions,"provider.jsonl"),untrusted.Replace("openai","custom")+extra);
+        File.WriteAllText(Path.Combine(sessions,"api.jsonl"),untrusted+extra.Replace("\"pro\"","\"api\""));
+        Check(Total(read())==144755674 && IssueCount(read(),"ACCOUNT_UNCONFIRMED")>0,
+            "Null, malformed, conflicting and non-subscription ownership never enters sync totals");
+        var index = Path.Combine(TestIndexDirectory,"local-usage-index.v1.bin");
+        typeof(LocalUsage).GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        using (var f=File.OpenWrite(index)) f.Write(BitConverter.GetBytes(0x34555143),0,4);
+        var version = typeof(LocalUsage).GetField("ScanVersion",flags);
+        long scan = (long)version.GetValue(null);
+        Check(Total(read())==144755674 && (long)version.GetValue(null)>scan,"Previous ownership indexes force a clean source rescan");
+        var probe = LocalUsage.ActivityProbe(root,owner);
+        LocalUsage.ReleaseIdle();
+        var stamp = DateTimeOffset.UtcNow;
+        File.AppendAllText(page,E(1,57,C(122603148-515+180,10,535),C(90,5,10),"pro").Replace(Stamp(1,57),stamp.AddHours(-2).ToString("o")));
+        Check(probe(page) && !probe(page),"Delayed usage rechecks sync once even outside the active window");
+        read();
+        Check(!LocalUsage.IsRecentlyActive(root,stamp,owner),"Delayed history does not advertise current activity");
+        var due = typeof(LocalUsage).GetField("ManualCacheDue",flags);
+        var release = typeof(LocalUsage).GetMethod("ReleaseCache",flags);
+        var loaded = typeof(LocalUsage).GetField("Root",flags);
+        release.Invoke(null,new object[]{true});
+        Check(loaded.GetValue(null)!=null,"An old callback cannot release a recent query");
+        due.SetValue(null,0L); release.Invoke(null,new object[]{true});
+        Check(loaded.GetValue(null)==null,"A manual query while idle releases its index after inactivity");
+        LocalUsage.Prewarm(root);
+        release.Invoke(null,new object[]{true});
+        Check(loaded.GetValue(null)!=null,"A stale idle timer cannot evict the active index");
+        var live = LocalUsage.ActivityProbe(root,owner);
+        var liveAt = stamp.ToString("o");
+        File.AppendAllText(page,record("live",58,100).Replace(Stamp(1,58),liveAt));
+        Check(!live(page),"A response awaiting its confirmation cannot wake usage tracking");
+        File.AppendAllText(page,compact+settings);
+        Check(!live(page),"Compaction waits for the subscription confirmation after restoring context");
+        File.AppendAllText(page,E(1,59,C(122603148-515+180,10,535),zero,"pro").Replace(Stamp(1,59),liveAt));
+        Check(live(page),"A creator-owned paginated compaction wakes even when written in three blocks");
+        LocalUsage.Prewarm(root);
+        Check(LocalUsage.IsRecentlyActive(root,stamp,owner),"Confirmed paginated usage keeps the background scheduler active");
+        var fresh = LocalUsage.ActivityProbe(root,owner);
+        var final = E(1,59,C(122603148-515+270,15,545),C(90,5,10),"pro").Replace(Stamp(1,59),liveAt);
+        File.AppendAllText(page,final.TrimEnd('\n'));
+        Check(fresh(page),"A complete snapshot at EOF wakes the watcher");
+        File.AppendAllText(page,"\r\n");
+        Check(!fresh(page),"Finishing a known snapshot with a delayed CRLF must not reload history");
+        using (var held = File.Open(page,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            Check(!LocalUsage.Prewarm(root),"A busy session cannot be mistaken for a complete scan");
+            Check(IssueCount(read(),"FILE_UNREADABLE")>0,"A manual query discloses unreadable sessions");
+            try { LocalUsage.ReadSyncBuckets(root,now,owner); throw new Exception("Incomplete scan was allowed to replace peer data"); }
+            catch (IOException) {}
+        }
+        Check(LocalUsage.Prewarm(root),"Releasing a session lock restores a complete scan");
+    }
+
     private static string TestIndexDirectory;
     public static void Run(string root)
     {
@@ -233,6 +348,7 @@ public static class LocalUsageRegressions
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,"Corrupt index falls back to source logs");
         AccountScope(Dir(root,"account-fixture"));
+        PaginatedUsage(Dir(root,"page-fixture"));
         var archive=Dir(root,"archived_sessions");
         File.WriteAllText(Path.Combine(archive,"copy.jsonl"),text,new UTF8Encoding(false));
         Check(Total(Read(root))==180,"Archived copies are deduplicated");
@@ -389,6 +505,13 @@ public static class LocalUsageRegressions
         Check(Total(result)==170 && !(bool)result["partial"],"Exact same-session predecessor resolves continued-log baseline without adding inherited totals");
         File.WriteAllText(Path.Combine(continuationSessions,"second.jsonl"),metaSame.Replace("same-session","other-session")+Model("gpt-6-astra")+E(2,27,CW(150,30,50,20),CW(50,10,20,10),"pro"),new UTF8Encoding(false));
         Check((bool)Read(continuation)["partial"],"Matching counts from an unrelated session never resolve missing history");
+        var segment = Json.Serialize(new {type="session_meta",payload=new {model_provider="openai",session_id="same-session",
+            id="segmented",creator_account_id="page-owner",history_mode="paginated",
+            history_base=new {thread_id="segmented",end_ordinal_exclusive=9,end_byte_offset=8192}}})+"\n";
+        File.WriteAllText(Path.Combine(continuationSessions,"first.jsonl"),segment.Replace("page-owner","another-owner")+Model("gpt-6-astra")+E(1,27,CW(100,20,30,10),CW(100,20,30,10),"pro"));
+        File.WriteAllText(Path.Combine(continuationSessions,"second.jsonl"),segment+Model("gpt-6-astra")+E(2,27,CW(150,30,50,20),CW(50,10,20,10),"pro"));
+        result=LocalUsage.Read(continuation,"2026-09-01","2026-09-02",DateTimeOffset.UtcNow,accountKey:AccountFingerprint("page-owner"));
+        Check(Total(result)==60 && IssueCount(result,"BASELINE_MISSING")==1,"An earlier segment owned by another account cannot certify missing history");
         var duplicates=Dir(root,"duplicates");var duplicateSessions=Dir(duplicates,"sessions");
         File.WriteAllText(Path.Combine(duplicateSessions,"unknown.jsonl"),Meta("openai")+Model("gpt-6-astra")+eventWithoutPlan,new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(duplicateSessions,"known.jsonl"),Meta("openai")+Model("gpt-6-astra")+OfficialWithoutPlan(eventWithoutPlan),new UTF8Encoding(false));

@@ -20,7 +20,8 @@ $network = (Get-HelperModuleBody Network).
 $logging = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Startup logging').
     Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'TestRoot')
 $production = $login + $network + $logging +
-    (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Background refresh').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'TestOnline') +
+    (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Background refresh').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'TestOnline').
+        Replace('Task.Delay(TimeSpan.FromMinutes(15))', 'Task.Delay(100)') +
     (Get-HelperModuleSection JsonHelpers 'Value readers') +
     (Get-HelperModuleSection CdpClient 'Target discovery','Page URL','Command transport') +
     (Get-HelperModuleSection PageSessions 'Page sessions','Reply queue','Console requests','Quota and network replies','Diagnosis payload') +
@@ -98,7 +99,8 @@ public static class NativeHelperRegressions
         public static DateTimeOffset LastActivity(string key, DateTimeOffset now) { return Idle ? now.AddHours(-1) : now; }
         public static IEnumerable<string> ActivityRoots(string root) { yield return TestNetworkRoot; }
         public static void ReleaseIdle() { Releases++; }
-        public static void Prewarm(string root, bool localOnly) { Scans++; }
+        public static bool Blocked;
+        public static bool Prewarm(string root, bool localOnly) { Scans++; return !Blocked; }
     }
     private static bool FetchLimited;
     private static string FetchError;
@@ -715,6 +717,18 @@ public static class NativeHelperRegressions
             stop.SetResult(true);
             Check(background.Wait(2000), "Woken service exits on login change");
         }
+        LocalUsage.Idle = LocalUsage.Blocked = true;
+        TestOnline = false;
+        stop = new TaskCompletionSource<bool>();
+        var initialScans = LocalUsage.Scans;
+        background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
+        LocalUsage.Blocked = false;
+        Check(SpinWait.SpinUntil(() => LocalUsage.Scans >= initialScans + 4, 3000),
+            "Unreadable history is rechecked without a file change or network connection");
+        stop.SetResult(true);
+        Check(background.Wait(2000), "Offline scan retry respects login cancellation");
+        LocalUsage.Idle = false;
+        TestOnline = true;
         File.Delete(Path.Combine(TestNetworkRoot, "wake.jsonl"));
         File.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard", "startup.log"));
         Directory.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard"));

@@ -38,6 +38,7 @@
   width:5px; height:5px; margin-inline-end:5px; background:var(--p-ink-3); --cq-presence-glow:var(--p-green-glow);
 }
 :is(#cq-local-usage,#cq-settings,#codex-quota-popover[data-cq-dark]) .cq-presence-dot[data-presence=active] { background:var(--p-green); }
+:is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=unknown] { background:transparent; outline:1px solid currentColor; outline-offset:-1px; }
 :is(#cq-local-usage,#cq-settings,#codex-quota-popover[data-cq-dark]) .cq-presence-dot[data-presence=online] {
   background:color-mix(in srgb,var(--p-green) 52%,var(--p-bg));
 }

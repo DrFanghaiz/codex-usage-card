@@ -52,7 +52,7 @@ internal static partial class CodexNativeQuotaPatch
             IndexTimer.Change(delay, Timeout.Infinite);
         }
         // Tier change timestamps now record when the tier became active.
-        private const int IndexMagic = 0x34555143;
+        private const int IndexMagic = 0x35555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -170,6 +170,8 @@ internal static partial class CodexNativeQuotaPatch
                 Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.InTurn); Field(ref log.TurnSawToken);
                 Field(ref log.PendingTier); Field(ref log.ActiveTier); Field(ref log.PendingTierTicks); Field(ref log.ActiveTierTicks);
                 Field(ref log.MetadataAt); Field(ref log.Previous);
+                var pending = log.PendingRecord != null; Field(ref pending);
+                if (pending) { Field(ref log.PendingRecord); Field(ref log.RecordLine); Field(ref log.Compacted); }
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
                 Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
                 Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);

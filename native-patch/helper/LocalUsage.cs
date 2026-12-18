@@ -139,6 +139,9 @@ internal static partial class CodexNativeQuotaPatch
             public long PendingTierTicks, ActiveTierTicks;
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
+            public Entry PendingRecord;
+            public int RecordLine;
+            public bool Compacted;
             public int Line;
             public Issue Tail;
             public List<WeeklyLogSample> WeeklySamples;
@@ -271,8 +274,13 @@ internal static partial class CodexNativeQuotaPatch
         private static Entry[] Timeline;
         private static int BucketStart, BucketEnd;
         private static Dictionary<string, object> BucketRows;
+        // Manual queries may reload the index long after the activity watcher went to sleep.
+        private static bool Idle;
+        private const int ManualCacheMs = 120000;
+        private static long ManualCacheDue;
+        private static readonly Timer ManualCacheTimer = new Timer(_ => ReleaseCache(true), null, Timeout.Infinite, Timeout.Infinite);
 
-        public static void Prewarm(string root, bool localOnly = false)
+        public static bool Prewarm(string root, bool localOnly = false)
         {
             var thread = Thread.CurrentThread;
             var priority = thread.Priority;
@@ -280,9 +288,14 @@ internal static partial class CodexNativeQuotaPatch
             {
                 thread.Priority = ThreadPriority.BelowNormal;
                 // Warm only the file index. The first real query determines the account and range.
-                if (Directory.Exists(root)) lock (Gate)
+                if (!Directory.Exists(root)) { ReleaseIdle(); return false; }
+                lock (Gate)
                 {
-                    RefreshLogs(Path.GetFullPath(root), localOnly, new System.Collections.Concurrent.ConcurrentBag<string>());
+                    Idle = false;
+                    ManualCacheTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
+                    RefreshLogs(Path.GetFullPath(root), localOnly, errors);
+                    return errors.IsEmpty;
                 }
             }
             finally { thread.Priority = priority; }
@@ -290,8 +303,20 @@ internal static partial class CodexNativeQuotaPatch
 
         public static void ReleaseIdle()
         {
+            ReleaseCache(false);
+        }
+
+        private static void ReleaseCache(bool timed)
+        {
             lock (Gate)
             {
+                if (timed)
+                {
+                    if (!Idle || Root == null) return;
+                    var remaining = ManualCacheDue - IndexClock.ElapsedMilliseconds;
+                    if (remaining > 0) { ManualCacheTimer.Change((int)remaining, Timeout.Infinite); return; }
+                }
+                Idle = true;
                 if (Root == null) return;
                 FinishIndexSession();
                 Root = null;
@@ -390,6 +415,8 @@ internal static partial class CodexNativeQuotaPatch
                 LocalZone = zone;
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
                 var present = RefreshLogs(root, localOnly, readErrors);
+                // A PUT replaces the entire remote snapshot. Never publish a partial filesystem scan.
+                if (syncBuckets && !readErrors.IsEmpty) throw new IOException("Usage logs unavailable");
                 if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
                     Merge(present, accountKey);
                 var selected = Selected;
@@ -547,7 +574,7 @@ internal static partial class CodexNativeQuotaPatch
             return full.Length > Path.GetPathRoot(full).Length
                 ? full.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) : full;
         }
-        private static List<string> SupplementalSessionRoots(string root)
+        private static List<string> SupplementalSessionRoots(string root, System.Collections.Concurrent.ConcurrentBag<string> errors = null)
         {
             var extra = new List<string>();
             var home = SupplementalProfileHomeOverride;
@@ -575,8 +602,8 @@ internal static partial class CodexNativeQuotaPatch
                     extra.Add(profile.FullName);
                 }
             }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            catch (IOException) { if (errors != null) errors.Add(profiles); }
+            catch (UnauthorizedAccessException) { if (errors != null) errors.Add(profiles); }
             return extra;
         }
         private static bool IsUnderSupplemental(string path, List<string> supplementalRoots)
@@ -592,7 +619,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             var contents = new Dictionary<string, FileSystemInfo[]>(StringComparer.OrdinalIgnoreCase);
             var failures = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var supplementalRoots = SupplementalSessionRoots(root);
+            var supplementalRoots = SupplementalSessionRoots(root, errors);
             var activeSeeds = new List<string> { Path.Combine(root, "sessions") };
             var archivedSeeds = new List<string> { Path.Combine(root, "archived_sessions") };
             foreach (var profileRoot in supplementalRoots)
@@ -657,6 +684,11 @@ internal static partial class CodexNativeQuotaPatch
         // Caller holds Gate across the scan and any subsequent use of Logs.
         private static HashSet<string> RefreshLogs(string root, bool localOnly, System.Collections.Concurrent.ConcurrentBag<string> readErrors)
         {
+            if (Idle)
+            {
+                ManualCacheDue = IndexClock.ElapsedMilliseconds + ManualCacheMs;
+                ManualCacheTimer.Change(ManualCacheMs, Timeout.Infinite);
+            }
             var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
             if (reload)
             {
@@ -716,7 +748,6 @@ internal static partial class CodexNativeQuotaPatch
             {
                 Log log;
                 if (!Logs.TryGetValue(file, out log)) continue;
-                logs.Add(log);
                 if (accountKey != null && log.AccountKey != accountKey)
                 {
                     if (log.AccountKey == null)
@@ -724,6 +755,8 @@ internal static partial class CodexNativeQuotaPatch
                             queryIssues.Add(new Issue { Code = "ACCOUNT_UNCONFIRMED", Key = entry.Key, Day = entry.At.UtcDateTime.Date, At = entry.At });
                     continue;
                 }
+                // Baseline, replay and tier evidence must have the same owner as the selected usage.
+                logs.Add(log);
                 if (log.Thread != null)
                 {
                     if (log.Subagent && log.Parent != null && log.Thread != log.Parent && !threadParents.ContainsKey(log.Thread))
@@ -774,7 +807,6 @@ internal static partial class CodexNativeQuotaPatch
             var selected = new Dictionary<string, Entry>(entryCount);
             foreach (var log in logs)
             {
-                if (accountKey != null && log.AccountKey != accountKey) continue;
                 foreach (var entry in log.Entries)
                 {
                     if (accountKey != null && history.ContainsKey(entry.Key)) continue;
@@ -847,6 +879,7 @@ internal static partial class CodexNativeQuotaPatch
                 Offset = log.Offset, Length = log.Length, Anchor = log.Anchor, AnchorHashed = log.AnchorHashed,
                 Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
                 Provider = log.Provider, AccountKey = log.AccountKey, Previous = log.Previous, Line = log.Line,
+                PendingRecord = log.PendingRecord, RecordLine = log.RecordLine, Compacted = log.Compacted,
                 CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
                 SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
                 Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
@@ -883,8 +916,10 @@ internal static partial class CodexNativeQuotaPatch
                     Update(file, log);
                     cursors[path] = ActivityCursor(log);
                     var now = DateTimeOffset.UtcNow;
+                    // Backdated appends can change a sync bucket without changing LastActivity.
+                    var since = key == null ? now.AddMinutes(-10) : now.AddDays(-90);
                     return (key == null || log.AccountKey == key) &&
-                        log.Entries.Any(e => e.At > now.AddMinutes(-10) && e.At <= now.AddMinutes(5));
+                        log.Entries.Any(e => e.At > since && e.At <= now.AddMinutes(5));
                 }
             };
         }
@@ -931,8 +966,7 @@ internal static partial class CodexNativeQuotaPatch
             var through = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
             {
-                if (!Directory.Exists(root)) return new Dictionary<string, object> {
-                    { "models", new List<string>() }, { "buckets", new List<long[]>() }, { "partialDays", new string[0] } };
+                if (!Directory.Exists(root)) throw new DirectoryNotFoundException();
                 var zone = LocalZone ?? TimeZoneInfo.Local;
                 return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: accountKey == null && String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly,
