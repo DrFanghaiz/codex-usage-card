@@ -24,4 +24,4 @@ Codex Windows 客户端中的本机用量浮层，帮助用户在所选时间范
 
 视觉和交互规范见 [DESIGN.md](DESIGN.md)，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)，早期历史设计/审计归档位于 [docs/archive/](docs/archive/)。
 
-当前发布版本为 v3.2.25。安装方式见 [发布记录](docs/releases/v3.2.25.md)。
+当前发布版本为 v3.2.26。安装方式见 [发布记录](docs/releases/v3.2.26.md)。

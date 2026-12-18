@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.Serialization.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Xml;
 
@@ -58,8 +60,85 @@ internal static partial class CodexNativeQuotaPatch
         return parent;
     }
 
+    // Only the default Codex home is managed by the per-user CC Switch state.
+    private static string SwitchStatePath()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        return String.Equals(ConfigurationRoot(), Path.Combine(home, ".codex"), StringComparison.OrdinalIgnoreCase)
+            ? Path.Combine(home, ".cc-switch", "live-state.json") : null;
+    }
+
+    private static bool SwitchTakesOver(string path)
+    {
+        if (!File.Exists(path)) return false;
+        Dictionary<string, object> state;
+        try { state = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path)); }
+        catch (ArgumentException) { return true; } // A partial rewrite must not reuse old credentials.
+        object item;
+        if (state == null || !state.TryGetValue("apps", out item)) return true;
+        var apps = item as Dictionary<string, object>;
+        if (apps == null) return true;
+        if (!apps.TryGetValue("codex", out item)) return false;
+        var codex = item as Dictionary<string, object>;
+        return codex == null || StringValue(codex, "mode") != "direct";
+    }
+
+    private static FileSystemWatcher WatchSwitchConfiguration(Action close)
+    {
+        var path = SwitchStatePath();
+        if (path == null) return null;
+        var folder = Path.GetDirectoryName(path);
+        var exists = Directory.Exists(folder);
+        var watcher = new FileSystemWatcher(exists ? folder : Path.GetDirectoryName(folder),
+            Path.GetFileName(exists ? path : folder));
+        Action restart = () => { InvalidateLogin(); close(); };
+        watcher.Changed += (sender, args) => restart();
+        watcher.Created += (sender, args) => restart();
+        watcher.Deleted += (sender, args) => restart();
+        watcher.Renamed += (sender, args) => restart();
+        watcher.Error += (sender, args) => restart();
+        try
+        {
+            watcher.EnableRaisingEvents = true;
+            var login = CurrentLogin;
+            if (exists != Directory.Exists(folder) || !TryLoadLoginConfiguration(true) || CurrentLogin != login)
+                restart();
+            return watcher;
+        }
+        catch { watcher.Dispose(); throw; }
+    }
+
+    private static bool UsesCustomProvider(string path)
+    {
+        if (!File.Exists(path)) return false;
+        string profile = null, provider = "openai";
+        var selected = true;
+        foreach (var raw in File.ReadLines(path))
+        {
+            var line = raw.TrimStart();
+            if (line.StartsWith("[", StringComparison.Ordinal))
+            {
+                var section = Regex.Match(line, @"^\[\s*profiles\s*\.\s*['""]?([^'""\]\s]+)['""]?\s*\]");
+                selected = profile != null && section.Success && section.Groups[1].Value == profile;
+                continue;
+            }
+            if (!selected) continue;
+            var setting = Regex.Match(line, @"^['""]?(profile|model_provider|openai_base_url|chatgpt_base_url)['""]?\s*=\s*['""]([^'""]+)['""]");
+            if (!setting.Success) continue;
+            var key = setting.Groups[1].Value;
+            var value = setting.Groups[2].Value;
+            if (key == "profile") profile = value;
+            else if (key == "model_provider") provider = value;
+            else if (value.TrimEnd('/') != (key == "openai_base_url" ? "https://api.openai.com/v1" : "https://chatgpt.com/backend-api"))
+                return true;
+        }
+        return provider != "openai";
+    }
+
     private static OfficialConfiguration LoadOfficialConfiguration()
     {
+        if (SwitchTakesOver(SwitchStatePath()) || UsesCustomProvider(Path.Combine(ConfigurationRoot(), "config.toml")))
+            return null;
         var path = Path.Combine(ConfigurationRoot(), "auth.json");
         if (!File.Exists(path)) return null;
         byte[] bytes;
@@ -261,7 +340,8 @@ internal static partial class CodexNativeQuotaPatch
         foreach (var path in new[] { change.FullPath, renamed == null ? null : renamed.OldFullPath })
         {
             var name = Path.GetFileName(path);
-            if (String.Equals(name, "auth.json", StringComparison.OrdinalIgnoreCase)) return true;
+            if (String.Equals(name, "auth.json", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(name, "config.toml", StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;
     }

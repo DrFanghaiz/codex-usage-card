@@ -20,6 +20,7 @@ $network = (Get-HelperModuleBody Network).
 $logging = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Startup logging').
     Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'TestRoot')
 $production = $login + $network + $logging +
+    (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Background refresh').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'TestOnline') +
     (Get-HelperModuleSection JsonHelpers 'Value readers') +
     (Get-HelperModuleSection CdpClient 'Target discovery','Page URL','Command transport') +
     (Get-HelperModuleSection PageSessions 'Page sessions','Reply queue','Console requests','Quota and network replies','Diagnosis payload') +
@@ -76,6 +77,21 @@ public static class NativeHelperRegressions
         set { CurrentLogin = new LoginSession(CurrentLogin.Scope, CurrentLogin.AccountKey, value); }
     }
     private static int FetchCount;
+    private static bool TestOnline = true;
+    private static class UsageSync
+    {
+        public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active) { return new MemoryStream(); }
+    }
+    private static class LocalUsage
+    {
+        public static int Scans;
+        public static bool Idle;
+        public static int Releases;
+        public static DateTimeOffset LastActivity(string key, DateTimeOffset now) { return Idle ? now.AddHours(-1) : now; }
+        public static IEnumerable<string> ActivityRoots(string root) { yield return TestNetworkRoot; }
+        public static void ReleaseIdle() { Releases++; }
+        public static void Prewarm(string root, bool localOnly) { Scans++; }
+    }
     private static bool FetchLimited;
     private static string FetchError;
     private static int FetchStatus;
@@ -223,7 +239,7 @@ public static class NativeHelperRegressions
         ReleasePages.Wait();
     }
     private sealed class CdpTarget { public string Type, Title, Url, WebSocketDebuggerUrl; }
-    private static class ModelDialReferences { public static void Wake() { } }
+    private static class ModelDialReferences { public static bool Paused; public static void Wake() { } }
     private sealed class CodexProcessInfo { public int ProcessId; }
     private static CodexProcessInfo[] FindCodexRootProcesses() { return new[] { new CodexProcessInfo { ProcessId = 42 } }; }
     private static string TestListener { get { return (TestIPv6 ? "[::1]:" : "127.0.0.1:") + TestPort; } }
@@ -263,6 +279,11 @@ public static class NativeHelperRegressions
                     } }
                 }));
                 File.WriteAllText(Path.Combine(path, "config.toml"), "model_provider=\"synthetic\"\n[model_providers.synthetic]\nbase_url=\"https://" + name + ".example.invalid\"\n");
+                Environment.SetEnvironmentVariable("CODEX_HOME", path);
+                Check(LoadOfficialConfigurationReal() == null, "Custom providers must not revive retained official tokens");
+                File.WriteAllText(Path.Combine(path, "config.toml"), "profile='work'\n[profiles.work]\nmodel_provider = 'proxy'\n");
+                Check(LoadOfficialConfigurationReal() == null, "Selected proxy profile disables official requests");
+                File.WriteAllText(Path.Combine(path, "config.toml"), "model_provider='openai'\n[profiles.unused]\nmodel_provider='proxy'\n");
             }
             foreach (var path in new[] { configured, configured + Path.DirectorySeparatorChar })
             {
@@ -312,6 +333,29 @@ public static class NativeHelperRegressions
                 Check(ConfigurationRoot() == fallback && LoadOfficialConfigurationReal().AccountId == "default-account",
                     "Unset or blank CODEX_HOME must retain the default root");
             }
+            var cc = Directory.CreateDirectory(Path.Combine(TestRoot, ".cc-switch")).FullName;
+            var state = Path.Combine(cc, "live-state.json");
+            try
+            {
+                File.WriteAllText(state, "{\"apps\":{\"codex\":{\"mode\":\"direct\"}}}");
+                Check(LoadOfficialConfigurationReal() != null, "Direct mode accepts official login");
+                ThrowLoginError = false;
+                LoginAvailable = true;
+                using (var signal = new ManualResetEventSlim())
+                using (var watcher = WatchSwitchConfiguration(() => signal.Set()))
+                {
+                    File.WriteAllText(state, "{\"apps\":{\"codex\":{\"mode\":\"proxy\"}}}");
+                    Check(signal.Wait(2000) && LoadOfficialConfigurationReal() == null, "Takeover wakes watcher and suppresses stale credentials");
+                }
+                Environment.SetEnvironmentVariable("CODEX_HOME", configured);
+                Check(LoadOfficialConfigurationReal() != null, "Custom homes are independent of default CC Switch state");
+            }
+            finally
+            {
+                ThrowLoginError = true;
+                File.Delete(state);
+                Directory.Delete(cc);
+            }
         }
         finally
         {
@@ -357,7 +401,7 @@ public static class NativeHelperRegressions
             var oldPath = Path.Combine(TestRoot, names[0]);
             var newPath = Path.Combine(TestRoot, names[1]);
             File.WriteAllText(oldPath, "synthetic");
-            var unrelated = Array.IndexOf(names, "auth.json") < 0;
+            var unrelated = Array.IndexOf(names, "auth.json") < 0 && Array.IndexOf(names, "config.toml") < 0;
             var calls = 0;
             var generation = SessionGeneration;
             LoginAvailable = active;
@@ -624,6 +668,41 @@ public static class NativeHelperRegressions
         Check(TargetFromEvent(targetEvent.Replace("app://-/index.html", "https://example.com"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unrelated target ignored");
         Check(TargetFromEvent(targetEvent.Replace("ABC123", "../unsafe"), "ws://127.0.0.1:123/devtools/page/first") == null, "Unsafe target ID ignored");
         LoginFingerprint = AccountFingerprint(LoadOfficialConfiguration().AccountId);
+        TestRoot = TestUserProfile = TestNetworkRoot;
+        var stop = new TaskCompletionSource<bool>();
+        var background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
+        Check(LocalUsage.Scans == 1 && FetchCount == 1, "No desktop: scan and fetch quota");
+        stop.SetResult(true);
+        Check(background.Wait(2000), "Login changes interrupt the background delay");
+        CachedPayloadExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-2);
+        SharedPayload(SessionScope, SessionGeneration, true);
+        Check(FetchCount == 1, "Background reuses a recent desktop sample");
+        CachedPayloadExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-5);
+        SharedPayload(SessionScope, SessionGeneration, true);
+        Check(FetchCount == 2, "Stale desktop sample cannot suppress background history");
+        FetchCount = 1;
+        TestOnline = false;
+        CachedPayloadExpiresAt = DateTimeOffset.MinValue;
+        stop = new TaskCompletionSource<bool>();
+        background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
+        stop.SetResult(true);
+        Check(background.Wait(2000) && LocalUsage.Scans == 2 && FetchCount == 1, "Offline still scans without quota requests");
+        TestOnline = true;
+        Directory.CreateDirectory(TestNetworkRoot);
+        LocalUsage.Idle = true;
+        stop = new TaskCompletionSource<bool>();
+        background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
+        Check(LocalUsage.Releases >= 1 && FetchCount == 1, "Sleeping releases cache and suspends quota");
+        LocalUsage.Idle = false;
+        File.WriteAllText(Path.Combine(TestNetworkRoot, "wake.jsonl"), "synthetic");
+        Check(SpinWait.SpinUntil(() => FetchCount == 2, 5000), "New session wakes background quota");
+        stop.SetResult(true);
+        Check(background.Wait(2000), "Woken service exits on login change");
+        File.Delete(Path.Combine(TestNetworkRoot, "wake.jsonl"));
+        File.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard", "startup.log"));
+        Directory.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard"));
+        CachedPayloadExpiresAt = DateTimeOffset.MinValue;
+        FetchCount = 0;
         var fetches = new List<Task>();
         for (int i = 0; i < 8; i++) fetches.Add(Task.Run(() => Check((int)SharedPayload(SessionScope, SessionGeneration)["value"] == 42, "Shared fetch result")));
         Task.WaitAll(fetches.ToArray());

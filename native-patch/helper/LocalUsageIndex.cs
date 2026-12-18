@@ -208,6 +208,7 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         private static readonly object IndexWriteGate = new object();
+        private static bool IndexPending;
         private static void SaveIndex()
         {
             lock (IndexWriteGate)
@@ -216,7 +217,13 @@ internal static partial class CodexNativeQuotaPatch
                 try
                 {
                     string root; bool mode; long version; Log[] logs;
-                    lock (Gate) { root = Root; mode = LocalOnly; version = ScanVersion; logs = Logs.Values.ToArray(); }
+                    lock (Gate)
+                    {
+                        // A timer callback may already be queued when idle cleanup disarms it.
+                        if (Root == null) return;
+                        IndexPending = false;
+                        root = Root; mode = LocalOnly; version = ScanVersion; logs = Logs.Values.ToArray();
+                    }
                     using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     using (var w = new BinaryWriter(stream))
                     {

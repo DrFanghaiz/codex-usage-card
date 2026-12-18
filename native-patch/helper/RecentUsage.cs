@@ -129,17 +129,17 @@ internal static partial class CodexNativeQuotaPatch
             return samples;
         }
 
-        public static void Record(string root, string accountKey, string scope, Dictionary<string, object> payload, DateTimeOffset now, bool observeClock = false)
+        public static string Record(string root, string accountKey, string scope, Dictionary<string, object> payload, DateTimeOffset now, bool observeClock = false)
         {
             var windows = payload["windows"] as List<object>;
-            if (windows == null) return;
+            if (windows == null) return "missing-windows";
             Dictionary<string, object> weekly = null;
             foreach (var raw in windows)
             {
                 var window = raw as Dictionary<string, object>;
                 if (window != null && StringValue(window, "label") == "Weekly") { weekly = window; break; }
             }
-            if (weekly == null) return;
+            if (weekly == null) return "missing-weekly";
             var account = Folder(root, accountKey);
             lock (Gate)
             {
@@ -160,16 +160,16 @@ internal static partial class CodexNativeQuotaPatch
                             {
                                 string ignored;
                                 var saved = ReadFile(files[index], out ignored);
-                                if (ignored == "HISTORY_READ_FAILED") { WriteFailures.Add(account); Segment = Guid.NewGuid().ToString("N"); return; }
+                                if (ignored == "HISTORY_READ_FAILED") { WriteFailures.Add(account); Segment = Guid.NewGuid().ToString("N"); return "read-failed"; }
                                 if (saved.Count > 0) latest = saved[saved.Count - 1];
                             }
                         }
                         Latest[folder] = latest;
                     }
-                    if (latest != null && latest.At == now) return;
+                    if (latest != null && latest.At == now) return "duplicate";
                     if ((latest != null && latest.At > now) || boundary > now.UtcTicks)
                     {
-                        if (!observeClock) return;
+                        if (!observeClock) return "clock";
                         Latest.Remove(folder);
                         Segment = Guid.NewGuid().ToString("N");
                         folder = Path.Combine(account, String.Format(CultureInfo.InvariantCulture, "clock-{0:D8}-{1:D19}", revision + 1, now.UtcTicks));
@@ -193,10 +193,12 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     Latest[folder] = sample;
                     WriteFailures.Remove(account);
+                    return "saved";
                 }
                 catch (IOException) { WriteFailures.Add(account); Segment = Guid.NewGuid().ToString("N"); }
                 catch (UnauthorizedAccessException) { WriteFailures.Add(account); Segment = Guid.NewGuid().ToString("N"); }
                 catch (System.Security.SecurityException) { WriteFailures.Add(account); Segment = Guid.NewGuid().ToString("N"); }
+                return "write-failed";
             }
         }
 

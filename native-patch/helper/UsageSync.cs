@@ -768,6 +768,7 @@ internal static partial class CodexNativeQuotaPatch
             private readonly Timer timer;
             private readonly Action reschedule;
             private bool disposed;
+            private int networkFailures;
 
             public SyncScheduler(string root, string logs, string key, string account, Func<bool> active, int initialGraceMs, int? testIntervalMs)
             {
@@ -808,7 +809,8 @@ internal static partial class CodexNativeQuotaPatch
                                 : (int)Math.Min(int.MaxValue, remaining);
                         }
                         if (!initial && Str(cache, "lastError") != null)
-                            delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(intervalMs, 120000));
+                            delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(intervalMs,
+                                Math.Min(900000, 120000 << Math.Max(0, networkFailures - 1))));
                     }
                     catch { delayMs = Math.Max(delayMs, testIntervalMs ?? (initial ? initialGraceMs : 120000)); }
                     timer.Change(Math.Max(10, delayMs), Timeout.Infinite);
@@ -825,10 +827,19 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         var current = Config(root, account);
                         if (current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
+                        {
                             Sync(root, logs, key, account, path, current, Cache(path, current), false, active, scheduled: true);
+                            networkFailures = 0;
+                        }
                     }
                 }
-                catch (Exception e) { LogStartup("usage-sync-scheduled-failed", 0, e); }
+                catch (Exception e)
+                {
+                    var code = ErrorCode(e);
+                    if (code == "SYNC_NETWORK_ERROR" || code == "REQUEST_TIMEOUT")
+                        networkFailures = Math.Min(4, networkFailures + 1);
+                    LogStartup("usage-sync-scheduled-failed", 0, e);
+                }
                 finally
                 {
                     lock (StoreGate) Background.Remove(path);

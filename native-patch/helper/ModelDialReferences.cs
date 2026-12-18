@@ -688,6 +688,7 @@ internal static partial class CodexNativeQuotaPatch
             throw new InvalidDataException("ModelDial redirect limit exceeded");
         }
 
+        public static volatile bool Paused = true;
         public static async Task RunAsync(string root)
         {
             var forceNext = false;
@@ -695,6 +696,17 @@ internal static partial class CodexNativeQuotaPatch
             {
                 try
                 {
+                    if (Paused)
+                    {
+                        using (var idle = new CancellationTokenSource())
+                        {
+                            lock (Gate) wakeSignal = idle;
+                            try { if (Paused) await Task.Delay(Timeout.Infinite, idle.Token); }
+                            catch (TaskCanceledException) { }
+                            finally { lock (Gate) if (ReferenceEquals(wakeSignal, idle)) wakeSignal = null; }
+                        }
+                        continue;
+                    }
                     var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: forceNext);
                     forceNext = false;
                     var next = DateTimeOffset.Parse((string)state["nextCheckAt"], CultureInfo.InvariantCulture);

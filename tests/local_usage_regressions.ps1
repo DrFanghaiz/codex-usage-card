@@ -132,7 +132,7 @@ public static class LocalUsageRegressions
         typeof(LocalUsage).GetMethod("SaveIndex", flags).Invoke(null, null);
         Check(!Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin"))).Contains("synthetic-account-a"),
             "The ownership index stores only a fingerprint of the account ID");
-        typeof(LocalUsage).GetField("Root", flags).SetValue(null, null);
+        LocalUsage.ReleaseIdle();
         LocalUsage.Prewarm(root);
         Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:b)) == 50 &&
             Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
@@ -812,9 +812,12 @@ public static class LocalUsageRegressions
         verify("cold");
         var scanVersion = localType.GetField("ScanVersion", flags);
         var coldVersion = (long)scanVersion.GetValue(null);
-        localType.GetMethod("SaveIndex", flags).Invoke(null, null);
-        localType.GetField("Root", flags).SetValue(null, null);
-        verify("index-reload");
+        LocalUsage.ReleaseIdle();
+        LocalUsage.ReleaseIdle();
+        Check(localType.GetField("Timeline", flags).GetValue(null) == null &&
+            ((System.Collections.IDictionary)localType.GetField("Logs", flags).GetValue(null)).Count == 0,
+            "Idle cleanup releases merged usage and parsed logs");
+        verify("idle-index-reload");
         Check((long)scanVersion.GetValue(null) == coldVersion, "Tier assertions after index reload used persisted entries");
         // The previous index stored declaration timestamps for tier changes.
         var idxFile = Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin");

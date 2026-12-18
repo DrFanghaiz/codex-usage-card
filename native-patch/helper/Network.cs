@@ -43,7 +43,7 @@ internal static partial class CodexNativeQuotaPatch
         return watcher;
     }
 
-    private static Dictionary<string, object> SharedPayload(string scope, int generation)
+    private static Dictionary<string, object> SharedPayload(string scope, int generation, bool background = false)
     {
         // ponytail: one fetch lock per helper; split by account only if concurrent accounts are supported.
         lock (PayloadGate)
@@ -54,7 +54,9 @@ internal static partial class CodexNativeQuotaPatch
             var networkStamp = NetworkStamp();
             ResetNetworkCooldown(networkStamp, now);
             if (CachedPayloadScope != scope || CachedPayloadGeneration != generation) ConsecutivePayloadFailures = 0;
-            if (!(CachedPayload != null && CachedPayloadScope == scope && now < CachedPayloadExpiresAt &&
+            if (!(CachedPayload != null && CachedPayloadScope == scope &&
+                (now < CachedPayloadExpiresAt || (background && StringValue(CachedPayload, "errorCode") == "" &&
+                    now < CachedPayloadExpiresAt.AddSeconds(295))) &&
                 (CachedPayloadGeneration == generation || CachedServerCooldown)))
             {
                 Dictionary<string, object> payload;
@@ -192,7 +194,11 @@ internal static partial class CodexNativeQuotaPatch
         if (primary != null) windows.Add(primary);
         if (secondary != null) windows.Add(secondary);
         var payload = new Dictionary<string, object> { { "planName", planName }, { "windows", windows } };
-        if (CurrentLogin == login) RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true);
+        if (CurrentLogin == login)
+        {
+            var status = RecentUsage.Record(AppDomain.CurrentDomain.BaseDirectory, AccountFingerprint(official.AccountId), login.Scope, payload, DateTimeOffset.UtcNow, observeClock: true);
+            if (status != "saved") LogStartup("quota-history-" + status, 0);
+        }
         return payload;
     }
 

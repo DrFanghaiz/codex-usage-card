@@ -2,16 +2,23 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.2.25。
+以下安装命令对应 v3.2.26。
 
 ## 一键安装
 
-支持 Windows 11、Windows 自带的 PowerShell 5.1 和 PowerShell 7。需要能够正常启动的 Codex 桌面端。
+支持 Windows 11、Windows 自带的 PowerShell 5.1 和 PowerShell 7。安装和显示控件需要能够正常启动的 Codex 桌面端。
+
+安装后，Helper 随 Windows 用户登录启动，无需打开 Codex 桌面端。T3 Code、Codex CLI 等写入受支持目录的日志沿用原有账号和来源校验。
+
+- 有新用量时，后台每 5 分钟更新本地索引并检查官方额度。最近 5 分钟内已有成功的桌面端采样时，后台复用该结果。只有包含周额度的官方成功响应才会写入实测历史，缺失时段不补造。
+- 连续 10 分钟没有可归属的新增用量，暂停后台采样和定时同步，释放日志缓存。30 分钟后停止定时唤醒，保留会话和配置监听。写入新的会话日志会触发重新检查。桌面端打开时仍可按需查询。
+- 启用合用同步后，活跃期间按设置的 2、5、15 或 30 分钟间隔同步。“仅打开时”不启动定时同步。无可用网络接口时保留本地统计，网络恢复后在活跃期按原设置同步。接口可用但服务不可达时分别退避重试，不依赖特定 VPN 进程。
+- 切换登录时重新检查 `auth.json` 和 `config.toml`。使用默认 Codex 目录时也监听 CC Switch 的 `live-state.json`。检测到代理接管或自定义提供方时，仅保留本地模式，停用官方额度请求与账号同步。代理内部未反映到本机的上游切号无法识别。
 
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.25/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.2.26/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -19,7 +26,7 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.25'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.2.26'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
@@ -33,6 +40,11 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ```
 
 v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。Codex 窗口可见时自动检查，正常每小时一次。旧版客户端仍可通过卡片手动升级。要撤回尚未被设备接收的必更指令，从发布页删除 `codex-usage-card.required-update.txt` 附件。
+
+## v3.2.26 独立后台统计与智能休眠（必更）
+
+- 支持在 Codex 桌面端关闭时统计和同步用量，空闲时释放缓存。改进官方额度历史采样与 CC Switch 切号识别。
+- 安装命令及校验值见 [v3.2.26 发布记录](docs/releases/v3.2.26.md)。
 
 ## v3.2.25 周基准更新修复与性能优化
 
@@ -268,7 +280,7 @@ v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安
 - **本机统计与参考周额度估算**：
   - 仅在本地读取 `sessions` 与 `archived_sessions` 日志并按累计增量与子代理继承指纹去重，会话正文与原始日志绝不上传；支持按当前登录账号隔离统计、逐条回复与对话累计用量估算、按日与模型下钻以及摘要复制 / CSV / JSON 导出。
   - 周额度估算采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)（Plus 自动匹配，Pro `$100 / $200 / $500` 按账号保存在本机），分别计算 Token 与 API 等值双口径范围；无直接基准的模型按明确标注的间接锚点换算，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)。
-  - 账号实测仅记录原有官方成功响应至安装目录 `native-patch/account-usage-history/<匿名账号摘要>/UTC日期.jsonl`，绝不增加额外官方请求，支持周自动重置、官方提前重置与同周期重置卡自动切段，时钟回拨自动另起一段。
+  - 账号实测仅记录桌面或后台的官方成功响应至安装目录 `native-patch/account-usage-history/<匿名账号摘要>/UTC日期.jsonl`，支持周自动重置、官方提前重置与同周期重置卡自动切段，时钟回拨自动另起一段。
 - **端到端加密合用同步与在线状态**：同一账号成员可通过管理员邀请码加入合用组，仅同步加密的当前账号用量汇总与设备在线状态；支持后台定时同步与成员横条模型分段展示。
 - **网络连接与代理**：额度请求由独立 Helper 发出（不共享 Electron 网络会话），支持系统网络与 DPAPI 加密的 HTTP 代理（HTTPS 目标走 CONNECT），可在设置页切换或使用 `scripts/configure_network.ps1` 管理。
 - **安全与权限边界**：不读取、记录或上传 API Key；不修改或读取 `WindowsApps` 内的 Codex 安装目录；部署与自动恢复严格核验精确进程身份，保护已打开的 Codex 会话。

@@ -272,7 +272,7 @@ internal static partial class CodexNativeQuotaPatch
         private static int BucketStart, BucketEnd;
         private static Dictionary<string, object> BucketRows;
 
-        public static void Prewarm(string root)
+        public static void Prewarm(string root, bool localOnly = false)
         {
             var thread = Thread.CurrentThread;
             var priority = thread.Priority;
@@ -282,10 +282,35 @@ internal static partial class CodexNativeQuotaPatch
                 // Warm only the file index. The first real query determines the account and range.
                 if (Directory.Exists(root)) lock (Gate)
                 {
-                    if (Root == null) RefreshLogs(Path.GetFullPath(root), false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                    RefreshLogs(Path.GetFullPath(root), localOnly, new System.Collections.Concurrent.ConcurrentBag<string>());
                 }
             }
             finally { thread.Priority = priority; }
+        }
+
+        public static void ReleaseIdle()
+        {
+            // Use the writer's lock order. Flush only the last debounced scan before dropping its data.
+            lock (IndexWriteGate)
+            lock (Gate)
+            {
+                if (Root == null) return;
+                IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                if (IndexPending) SaveIndex();
+                Root = null;
+                Logs.Clear();
+                ScanDirectories = new string[0];
+                MergedVersion = -1;
+                MergedAccountKey = null;
+                Selected = null;
+                History = null;
+                Inherited = null;
+                Snapshots = null;
+                Issues = null;
+                Timeline = null;
+                BucketRows = null;
+            }
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
         }
 
         private static string OriginalEventKey(Dictionary<string, string> history, string key)
@@ -670,7 +695,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (Logs.TryGetValue(path, out failed) && failed.Updating)
                 { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
             }
-            if (changed != 0) { ScanVersion++; IndexTimer.Change(400, Timeout.Infinite); }
+            if (changed != 0) { ScanVersion++; IndexPending = true; IndexTimer.Change(400, Timeout.Infinite); }
             return present;
         }
 
@@ -795,19 +820,42 @@ internal static partial class CodexNativeQuotaPatch
             }
             return entry.WithTier(bestTier, bestTicks);
         }
+        public static IEnumerable<string> ActivityRoots(string root)
+        {
+            if (Directory.Exists(root)) yield return root;
+            if (!String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("CODEX_HOME"))) yield break;
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!String.Equals(root, Path.Combine(home, ".codex"), StringComparison.OrdinalIgnoreCase)) yield break;
+            var path = home;
+            foreach (var name in new[] { ".ageaf", "codex", "profiles" })
+            {
+                path = Path.Combine(path, name);
+                if (!Directory.Exists(path) || IsReparsePoint(new DirectoryInfo(path))) yield break;
+            }
+            yield return path;
+        }
+
+        public static DateTimeOffset LastActivity(string key, DateTimeOffset now)
+        {
+            lock (Gate)
+            {
+                var latest = DateTimeOffset.MinValue;
+                foreach (var log in Logs.Values)
+                {
+                    if (key != null && log.AccountKey != key || log.Entries.Count == 0) continue;
+                    var at = log.Entries[log.Entries.Count - 1].At;
+                    if (at > latest && at <= now.AddMinutes(5)) latest = at;
+                }
+                return latest > now ? now : latest;
+            }
+        }
+
         public static bool IsRecentlyActive(string root, DateTimeOffset now, string accountKey)
         {
             if (String.IsNullOrEmpty(root) || !Directory.Exists(root)) return false;
-            var cutoffUtc = now.ToUniversalTime().AddMinutes(-3);
-            var upperUtc = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
-            {
-                if (accountKey != null)
-                    return String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) && Logs.Values.Any(log =>
-                        log.AccountKey == accountKey && log.Entries.Count != 0 &&
-                        log.Entries[log.Entries.Count - 1].At >= cutoffUtc && log.Entries[log.Entries.Count - 1].At <= upperUtc);
-            }
-            return false;
+                return accountKey != null && String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) &&
+                    LastActivity(accountKey, now) >= now.AddMinutes(-3);
         }
 
         public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now, string accountKey = null)
