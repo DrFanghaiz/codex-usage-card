@@ -204,9 +204,10 @@ $code += @'
         cache["lastUploadAt"]=DateTimeOffset.UtcNow.ToString("o");
         File.WriteAllText(path,Json.Serialize(cache));
         var local=new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}};
+        Task pending=null;
         Func<Map> attach=()=> {
             var range=new Map{{"local",local},{"account",new Map{{"status","ok"}}}};
-            UsageSync.AttachInterval(root,Path.Combine(root,"nonexistent-log-root"),keyA,range,from,to,()=>true);
+            pending=UsageSync.AttachInterval(root,Path.Combine(root,"nonexistent-log-root"),keyA,range,from,to,()=>true);
             return (Map)range["group"];
         };
         var peer=(Map)((object[])cache["peers"])[0];var originalTime=peer["relayUpdatedAt"];
@@ -248,6 +249,10 @@ $code += @'
         Func<Map> status=()=>UsageSync.Handle(root,"",keyA,new Map{{"action","status"}},()=>true);
         Check(SpinWait.SpinUntil(()=>(string)status()["lastSyncAt"]!=old,5000) && status()["lastError"]==null,"Due pull with upload still in cooldown skips log scan");
         var at=(string)status()["lastSyncAt"];
+        Check(pending!=null && pending.Wait(2000),"Panel can await the first pull without delaying cached results");
+        var refreshed=new Map{{"local",local},{"account",new Map{{"status","ok"}}}};
+        Check(UsageSync.AttachInterval(root,"",keyA,refreshed,from,to,()=>true,refresh:false)==null &&
+            (string)((Map)refreshed["group"])["lastSyncAt"]==at,"Second panel response sees the new cache without another pull");
         attach();Thread.Sleep(100);
         Check((string)status()["lastSyncAt"]==at,"Recent pull is throttled");
         var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
@@ -259,6 +264,9 @@ $code += @'
             var reply=Task.Run(attach);
             Check(reply.Wait(3000) && ((IEnumerable<Map>)reply.Result["members"]).Count()==2,"Interval never waits for relay response");
             Check(SpinWait.SpinUntil(()=>listener.Pending(),5000),"Background request reached stalled relay");
+            var firstPull=pending;
+            attach();
+            Check(firstPull!=null && !firstPull.IsCompleted && ReferenceEquals(firstPull,pending),"Concurrent views share the pending refresh");
             var during=Task.Run(status);
             Check(during.Wait(1500) && (bool)during.Result["ok"],"Settings status remains responsive during network I/O");
             Check(SpinWait.SpinUntil(()=>object.Equals(status()["lastError"],"REQUEST_TIMEOUT"),20000),"Fifteen-second whole-response timeout");
@@ -277,12 +285,35 @@ $code += @'
         File.WriteAllText(schedCachePath,Json.Serialize(schedCache));
         Func<Map> schedStatus=()=>UsageSync.Handle(schedRoot,"",keyA,new Map{{"action","status"}},()=>true);
         Check(Convert.ToInt32(schedStatus()["syncIntervalMinutes"])==0,"On-open cadence persisted");
+        var logsA=Path.Combine(baseRoot,"A","logs");
+        Check(!UsageSync.FlushBeforeIdle(schedRoot,logsA,keyA,DateTimeOffset.UtcNow,()=>true,false),"On-open cadence does not queue a final upload");
         using(var sched=UsageSync.StartScheduler(schedRoot,Path.Combine(schedRoot,"nonexistent-log-root"),keyA,()=>true,initialGraceMs:50,testIntervalMs:80)) {
             Thread.Sleep(220);
             Check((string)schedStatus()["lastSyncAt"]==stale,"On-open cadence does not fire background timer");
             var updated=UsageSync.Handle(schedRoot,"",keyA,new Map{{"action","update_settings"},{"syncIntervalMinutes",2}},()=>true);
             Check(object.Equals(updated["ok"],true) && Convert.ToInt32(updated["syncIntervalMinutes"])==2,"Cadence update succeeds");
             Check(SpinWait.SpinUntil(()=>(string)schedStatus()["lastSyncAt"]!=stale,5000) && schedStatus()["lastError"]==null,"Enabling periodic cadence reschedules and syncs in background without opening popup");
+        }
+        foreach(var minutes in new[]{15,30}) {
+            var hbRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"heartbeat-"+minutes)).FullName;
+            var hbCfg=new Map(sourceConfig);hbCfg["syncIntervalMinutes"]=minutes;
+            File.WriteAllText(Path.Combine(hbRoot,"sync-config.json"),Json.Serialize(new Map{{"version",1},{"accounts",new Map{{account,hbCfg}}}}));
+            var hbPath=Path.Combine(Directory.CreateDirectory(Path.Combine(hbRoot,"sync-cache")).FullName,account+".json");
+            var hbCache=new Map(sourceCache);
+            hbCache["lastAttemptAt"]=hbCache["lastSyncAt"]=stale;
+            hbCache.Remove("lastScannedAt");
+            if(minutes==15) hbCache["lastUploadAt"]=DateTimeOffset.UtcNow.AddDays(-4).ToString("o");
+            else hbCache.Remove("lastUploadAt");
+            File.WriteAllText(hbPath,Json.Serialize(hbCache));
+            var written=File.GetLastWriteTimeUtc(hbPath);
+            Check(UsageSync.FlushBeforeIdle(hbRoot,logsA,keyA,DateTimeOffset.UtcNow.AddDays(-3),()=>true,false)==(minutes==15),
+                "Old activity is queued only when newer than a known successful upload");
+            Func<Map> hbStatus=()=>UsageSync.Handle(hbRoot,"",keyA,new Map{{"action","status"}},()=>true);
+            using(var sched=UsageSync.StartScheduler(hbRoot,Path.Combine(hbRoot,"nonexistent-log-root"),keyA,()=>true,initialGraceMs:30)) {
+                Check(SpinWait.SpinUntil(()=>(string)hbStatus()["lastSyncAt"]!=stale,5000) && hbStatus()["lastError"]==null,
+                    "Long cadence refreshes presence before expiry");
+                Check(File.GetLastWriteTimeUtc(hbPath)==written,"Heartbeat skips snapshot upload and cache rewrite");
+            }
         }
         var inactiveRoot=Directory.CreateDirectory(Path.Combine(baseRoot,"scheduler-inactive")).FullName;
         var activeCfg=new Map(sourceConfig);activeCfg["syncIntervalMinutes"]=5;
@@ -368,7 +399,12 @@ $code += @'
         try { using(var response=(HttpWebResponse)req.GetResponse()) Check((int)response.StatusCode==304,"Live ETag response"); }
         catch(WebException e) { using(var response=e.Response as HttpWebResponse) Check(response!=null && (int)response.StatusCode==304,"Live ETag 304"); }
         var hash=(string)cache["lastUploadHash"];var uploaded=(string)cache["lastUploadAt"];
+        var aRoot=Path.Combine(baseRoot,"A");
+        var aPath=Path.Combine(aRoot,"sync-cache",account+".json");
+        var written=File.GetLastWriteTimeUtc(aPath);
         System.Threading.Thread.Sleep(1050);Act("A","sync_now");
+        Check(File.GetLastWriteTimeUtc(aPath)==written && !object.Equals(Act("A","status")["lastSyncAt"],cache["lastSyncAt"]),
+            "304 advances in-memory freshness without rewriting the snapshot cache");
         var next=Cache("A");
         Check((string)next["lastUploadHash"]==hash && (string)next["lastUploadAt"]==uploaded && (string)next["etag"]==(string)cache["etag"] && ((object[])next["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
         Check(next.ContainsKey("presence"),"304 response updates piggybacked presence map");
@@ -392,6 +428,12 @@ $code += @'
         var activeEdgeGroup=UsageSync.BuildGroupPayload(config,activeEdgeCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
         Check((string)((IEnumerable<Map>)activeEdgeGroup["members"]).Skip(1).First()["presence"]=="active","5-minute cadence peer at 400s remains active within 420s cutoff");
         BackgroundChecks(config,cache,from,to);
+        var aLogs=Path.Combine(aRoot,"logs");
+        var tail=DateTimeOffset.UtcNow;
+        Check(!UsageSync.FlushBeforeIdle(aRoot,aLogs,keyA,tail,()=>false,false),"Account change cancels idle flush");
+        Check(UsageSync.FlushBeforeIdle(aRoot,aLogs,keyA,tail,()=>true,false),"Offline tail queued before idle");
+        Check(!UsageSync.FlushBeforeIdle(aRoot,aLogs,keyA,tail,()=>true,true) &&
+            !UsageSync.FlushBeforeIdle(aRoot,aLogs,keyA,tail,()=>true,false),"Online retry drains tail once");
         var corrections=new object[][] {new object[]{(long)(from-Epoch).TotalSeconds,50,reset},new object[]{(long)(to-Epoch).TotalSeconds,15,reset}};
         Check((string)RecentUsage.Read(Path.Combine(baseRoot,"A"),keyA,from,to,corrections)["status"]=="counter_decreased","Peer merge preserves counter corrections");
         Sample("clock",from.AddMinutes(-20),1,reset); Sample("clock",to.AddMinutes(1),25,reset);

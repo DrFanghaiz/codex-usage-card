@@ -137,6 +137,44 @@ public static class LocalUsageRegressions
         Check(Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:b)) == 50 &&
             Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a)) == 110,
             "First scoped query after index prewarm uses only the requested account");
+        var path = Path.Combine(TestIndexDirectory, "local-usage-index.v1.bin");
+        var before = File.ReadAllBytes(path);
+        File.AppendAllText(Path.Combine(sessions, "a.jsonl"), E(1, 1, C(130, 80, 12), C(30, 0, 2), "pro"));
+        Func<long> accountTotal = () => Total(LocalUsage.Read(root, "2026-09-01", "2026-09-02", now, accountKey:a));
+        Check(accountTotal() == 142, "Only the changed session contributes new usage");
+        LocalUsage.ReleaseIdle();
+        Check(File.ReadAllBytes(path).SequenceEqual(before) && accountTotal() == 142,
+            "A rapid wake replays uncheckpointed changes without forcing another idle write");
+        typeof(LocalUsage).GetMethod("SaveIndex", flags).Invoke(null, null);
+        var after = File.ReadAllBytes(path);
+        Check(after.Length > before.Length && after.Length < 2 * before.Length && after.Take(before.Length).SequenceEqual(before),
+            "A checkpoint appends only the changed session");
+        LocalUsage.Prewarm(root, true);
+        typeof(LocalUsage).GetMethod("SaveIndex", flags).Invoke(null, null);
+        Check(File.Exists(Path.Combine(TestIndexDirectory, "local-usage-index.local.v1.bin")) && File.ReadAllBytes(path).SequenceEqual(after),
+            "Local-only checkpoints preserve the official index");
+        var version = typeof(LocalUsage).GetField("ScanVersion", flags);
+        long scan = (long)version.GetValue(null);
+        Check(accountTotal() == 142 && (long)version.GetValue(null) == scan,
+            "Switching back hydrates only the newest session frame without rescanning");
+        LocalUsage.ReleaseIdle();
+        File.WriteAllBytes(path, after.Take(after.Length - 1).ToArray());
+        Check(accountTotal() == 142, "Interrupted checkpoint recovers from the source logs");
+        LocalUsage.ReleaseIdle();
+        using (var busy = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Check(accountTotal() == 142, "A busy index does not block startup or change usage totals");
+        var probe = LocalUsage.ActivityProbe(root, a);
+        LocalUsage.ReleaseIdle();
+        var current = E(1, 2, C(150, 80, 15), C(20, 0, 3), "pro").Replace(Stamp(1, 2), DateTimeOffset.UtcNow.ToString("o"));
+        var mine = Path.Combine(sessions, "a.jsonl");
+        var other = Path.Combine(sessions, "b.jsonl");
+        File.AppendAllText(other, current);
+        File.AppendAllText(mine, Model("gpt-6.1-sol") + current.Substring(0, 24));
+        Check(!probe(other) && !probe(mine), "Other accounts and partial lines do not wake idle tracking");
+        File.AppendAllText(mine, current.Substring(24));
+        Check(probe(mine), "Completing a scoped token event wakes idle tracking");
+        File.AppendAllText(mine, current);
+        Check(!probe(mine), "A repeated token snapshot is not new activity");
     }
 
     private static string TestIndexDirectory;

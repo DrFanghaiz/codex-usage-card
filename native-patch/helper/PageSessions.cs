@@ -340,7 +340,9 @@ internal static partial class CodexNativeQuotaPatch
             }
             catch { saveFailed = true; }
         }
-        Task.Run(() => {
+        Task.Run(async () => {
+            Task pending = null;
+            Action reload = null;
             Dictionary<string, object> payload;
             try
             {
@@ -379,9 +381,15 @@ internal static partial class CodexNativeQuotaPatch
                     var interval = (Dictionary<string, object>)payload["interval"];
                     var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
                     var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
-                    interval["account"] = RecentUsage.Read(root, accountKey, from, to);
-                    if (CurrentLogin == socket.Login)
-                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, () => CurrentLogin == socket.Login);
+                    var account = RecentUsage.Read(root, accountKey, from, to);
+                    interval["account"] = account;
+                    Func<bool> active = () => CurrentLogin == socket.Login;
+                    if (active()) pending = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active);
+                    if (pending != null) reload = () => {
+                        interval.Remove("group");
+                        interval["account"] = account;
+                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active, refresh: false);
+                    };
                 }
             }
             catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
@@ -391,13 +399,24 @@ internal static partial class CodexNativeQuotaPatch
             if (CurrentLogin != socket.Login) return;
             try
             {
-                // The disk scan and its reply use a separate CDP connection, leaving official requests responsive.
-                using (var reply = new CdpSocket(target))
+                // Send cached data immediately. The page rejects replies for superseded requests.
+                Action publish = () => {
+                    using (var reply = new CdpSocket(target))
+                    {
+                        reply.Connect();
+                        if (CurrentLogin != socket.Login) return;
+                        Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                            " && typeof globalThis.__codexQuotaUpdateLocalUsage==='function') globalThis.__codexQuotaUpdateLocalUsage(" +
+                            Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                    }
+                };
+                publish();
+                if (pending != null)
                 {
-                    reply.Connect();
-                    Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
-                        " && typeof globalThis.__codexQuotaUpdateLocalUsage==='function') globalThis.__codexQuotaUpdateLocalUsage(" +
-                        Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                    await pending;
+                    if (CurrentLogin != socket.Login) return;
+                    reload();
+                    publish();
                 }
             }
             catch { /* The requesting page may have closed; no disk data or error detail leaves the helper. */ }

@@ -9,8 +9,48 @@ internal static partial class CodexNativeQuotaPatch
 {
     private static partial class LocalUsage
     {
-        private static readonly string IndexPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "local-usage-index.v1.bin");
-        private static readonly Timer IndexTimer = new Timer(_ => SaveIndex(), null, Timeout.Infinite, Timeout.Infinite);
+        private static string IndexPath { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+            LocalOnly ? "local-usage-index.local.v1.bin" : "local-usage-index.v1.bin"); } }
+        private const int IndexIntervalMs = 10 * 60 * 1000;
+        private static readonly System.Diagnostics.Stopwatch IndexClock = System.Diagnostics.Stopwatch.StartNew();
+        private static readonly long[] IdleWriteLimits = new long[2];
+        private static readonly string[] IdleRoots = new string[2];
+        private static long NextIdleWrite
+        {
+            get
+            {
+                int mode = LocalOnly ? 1 : 0;
+                return String.Equals(Root, IdleRoots[mode], StringComparison.OrdinalIgnoreCase) ? IdleWriteLimits[mode] : 0;
+            }
+        }
+        private static long IndexBytes, IndexDue;
+        private static bool IndexPending, RebuildIndex;
+        private static readonly Timer IndexTimer = new Timer(_ => {
+            lock (Gate)
+            {
+                if (!IndexPending) return;
+                // Ignore a callback queued before a mode switch or idle cleanup.
+                var remaining = IndexDue - IndexClock.ElapsedMilliseconds;
+                if (remaining > 0) IndexTimer.Change((int)remaining, Timeout.Infinite);
+                else SaveIndex();
+            }
+        }, null, Timeout.Infinite, Timeout.Infinite);
+
+        private static void FinishIndexSession()
+        {
+            // Rapid mode switches or brief wakes must not force a write each time.
+            // Uncheckpointed tails remain in the source logs and are replayed on load.
+            if (IndexPending && IndexClock.ElapsedMilliseconds >= NextIdleWrite) SaveIndex();
+            IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            IndexPending = false;
+        }
+
+        private static void ScheduleIndexWrite(int delay)
+        {
+            IndexPending = true;
+            IndexDue = IndexClock.ElapsedMilliseconds + delay;
+            IndexTimer.Change(delay, Timeout.Infinite);
+        }
         // Tier change timestamps now record when the tier became active.
         private const int IndexMagic = 0x34555143;
 
@@ -163,20 +203,29 @@ internal static partial class CodexNativeQuotaPatch
         {
             try
             {
+                IndexBytes = 0;
+                RebuildIndex = true;
                 var bytes = File.ReadAllBytes(IndexPath);
                 using (var stream = new MemoryStream(bytes, false))
                 using (var r = new BinaryReader(stream))
                 {
                     if (r.ReadInt32() != IndexMagic || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
-                    var frames = new List<ArraySegment<byte>>();
+                    // The first field of every frame is its interned file ID. Only the latest
+                    // frame for a session is needed, even after many incremental checkpoints.
+                    var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
                     while (stream.Position < stream.Length)
                     {
                         var length = r.ReadInt32();
                         if (length <= 0 || length > stream.Length-stream.Position-32) throw new InvalidDataException();
                         stream.Position += 32;
-                        frames.Add(new ArraySegment<byte>(bytes, (int)stream.Position, length));
-                        stream.Position += length;
+                        var offset = (int)stream.Position;
+                        if (r.ReadInt32() != 0) throw new InvalidDataException();
+                        var id = r.ReadString();
+                        if (id.Length != 44 || stream.Position > offset + length) throw new InvalidDataException();
+                        latest[id] = new ArraySegment<byte>(bytes, offset, length);
+                        stream.Position = offset + length;
                     }
+                    var frames = latest.Values.ToList();
                     frames.Sort((a,b) => b.Count.CompareTo(a.Count));
                     var hydrated = new Log[frames.Count];
                     System.Threading.Tasks.Parallel.For(0, frames.Count, ScanOptions, i => {
@@ -193,6 +242,8 @@ internal static partial class CodexNativeQuotaPatch
                         }
                     });
                     foreach (var log in hydrated) indexed.Add(log.FileId, log);
+                    IndexBytes = bytes.Length;
+                    RebuildIndex = false;
                 }
             }
             catch (AggregateException error)
@@ -207,50 +258,59 @@ internal static partial class CodexNativeQuotaPatch
             catch (UnauthorizedAccessException) { indexed.Clear(); }
         }
 
-        private static readonly object IndexWriteGate = new object();
-        private static bool IndexPending;
+        // All index mutations are serialized with RefreshLogs and ReleaseIdle.
         private static void SaveIndex()
         {
-            lock (IndexWriteGate)
+            lock (Gate)
             {
-                var tmp = IndexPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                if (!IndexPending || Root == null) return;
+                IndexPending = false;
+                IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                var path = IndexPath;
+                string tmp = null;
+                IdleRoots[LocalOnly ? 1 : 0] = Root;
+                IdleWriteLimits[LocalOnly ? 1 : 0] = IndexClock.ElapsedMilliseconds + IndexIntervalMs;
                 try
                 {
-                    string root; bool mode; long version; Log[] logs;
-                    lock (Gate)
-                    {
-                        // A timer callback may already be queued when idle cleanup disarms it.
-                        if (Root == null) return;
-                        IndexPending = false;
-                        root = Root; mode = LocalOnly; version = ScanVersion; logs = Logs.Values.ToArray();
-                    }
-                    using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    var file = new FileInfo(path);
+                    // Compact stale frames once they exceed the space occupied by live entries.
+                    var replace = RebuildIndex || !file.Exists || file.Length != IndexBytes ||
+                        IndexBytes > 2 * Logs.Values.Sum(log => (long)log.FrameLength + 36);
+                    var logs = Logs.Values.Where(log => log.Anchor != null && (replace || log.IndexDirty)).ToArray();
+                    if (replace) tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    using (var stream = new FileStream(replace ? tmp : path, replace ? FileMode.CreateNew : FileMode.Append, FileAccess.Write, FileShare.None))
                     using (var w = new BinaryWriter(stream))
                     {
-                        w.Write(IndexMagic); w.Write(PathId(root + (mode ? "\0local" : "\0account")));
+                        if (replace) { w.Write(IndexMagic); w.Write(PathId(Root + (LocalOnly ? "\0local" : "\0account"))); }
                         using (var frame = new MemoryStream(logs.Length == 0 ? 0 : logs.Max(log => log.FrameLength)))
                         using (var output = new BinaryWriter(frame))
                         foreach (var log in logs)
                         {
-                            lock (Gate)
-                            {
-                                if (version != ScanVersion || root != Root || mode != LocalOnly) return;
-                                if (log.Anchor == null) continue;
-                                frame.SetLength(0);
-                                new IndexCodec(output, log.StringCount).FileSummary(log);
-                                output.Flush();
-                            }
+                            frame.SetLength(0);
+                            new IndexCodec(output, log.StringCount).FileSummary(log);
+                            output.Flush();
                             w.Write((int)frame.Length);
                             w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));
                             w.Write(frame.GetBuffer(), 0, (int)frame.Length);
                         }
                     }
-                    if (File.Exists(IndexPath)) File.Replace(tmp, IndexPath, null);
-                    else File.Move(tmp, IndexPath);
+                    if (replace)
+                    {
+                        if (file.Exists) File.Replace(tmp, path, null);
+                        else File.Move(tmp, path);
+                    }
+                    IndexBytes = new FileInfo(path).Length;
+                    RebuildIndex = false;
+                    foreach (var log in logs) log.IndexDirty = false;
                 }
-                catch (IOException) { /* An optional index may live in a read-only or busy installation. */ }
-                catch (UnauthorizedAccessException) { }
-                finally { try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+                catch (IOException)
+                {
+                    // A partial append invalidates the optional cache, never the source logs.
+                    RebuildIndex = true;
+                    ScheduleIndexWrite(IndexIntervalMs);
+                }
+                catch (UnauthorizedAccessException) { RebuildIndex = true; ScheduleIndexWrite(IndexIntervalMs); }
+                finally { try { if (tmp != null) File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
             }
         }
     }

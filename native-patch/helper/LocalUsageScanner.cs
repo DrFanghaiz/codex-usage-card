@@ -16,33 +16,35 @@ internal static partial class CodexNativeQuotaPatch
             var previousTail = log.Tail;
             var previousOffset = log.Offset;
             var same = log.Length == file.Length && log.Written == file.LastWriteTimeUtc && log.Created == file.CreationTimeUtc;
-            // A complete JSON record read at EOF can change if a writer continues that line.
-            var reset = file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
-                !AnchorMatches(path, log) || (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
-                (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc);
-            if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
-            log.Updating = true;
-            if (reset)
+            bool reset;
+            // Share one handle for identity verification and appended bytes, with no 4 KB read-ahead on a 64-byte check.
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
             {
-                log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
-                log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
-                log.WeeklySamples = null;
-                log.TierChanges = null;
-                log.AccountKey = null;
-                log.CompleteTokenTail = false;
-            }
-            log.Tail = null;
-            log.Length = file.Length;
-            log.Created = file.CreationTimeUtc;
-            log.Written = file.LastWriteTimeUtc;
-            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-            {
+                // A complete JSON record read at EOF can change if a writer continues that line.
+                reset = file.Length < log.Offset || (log.CompleteTokenTail && file.Length != log.Offset) ||
+                    (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
+                    (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log);
+                if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
+                log.Updating = true;
+                if (reset)
+                {
+                    log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
+                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                    log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
+                    log.WeeklySamples = null;
+                    log.TierChanges = null;
+                    log.AccountKey = null;
+                    log.CompleteTokenTail = false;
+                }
+                log.Tail = null;
+                log.Length = file.Length;
+                log.Created = file.CreationTimeUtc;
+                log.Written = file.LastWriteTimeUtc;
                 input.Seek(log.Offset, SeekOrigin.Begin);
                 var buffer = new byte[65536];
                 using (var line = new MemoryStream())
                 {
-                    int read;
+                    int read, finalBlockSize = 0;
                     long position = log.Offset;
                     var oversized = false;
                     var skipped = false;
@@ -52,6 +54,7 @@ internal static partial class CodexNativeQuotaPatch
                     string oversizedPrefix = null;
                     while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
+                        finalBlockSize = read;
                         var index = 0;
                         while (index < read)
                         {
@@ -126,28 +129,34 @@ internal static partial class CodexNativeQuotaPatch
                     log.Length = Math.Max(log.Length, position);
                     log.AnchorHashed = false;
                     log.Anchor = new byte[(int)Math.Min(64, log.Offset)];
-                    input.Seek(log.Offset - log.Anchor.Length, SeekOrigin.Begin);
-                    if (input.Read(log.Anchor, 0, log.Anchor.Length) != log.Anchor.Length) throw new IOException("Usage file changed during scan");
+                    var anchorStart = log.Offset - log.Anchor.Length;
+                    var blockStart = position - finalBlockSize;
+                    if (anchorStart >= blockStart)
+                    {
+                        if (input.Length < log.Offset) throw new IOException("Usage file changed during scan");
+                        Buffer.BlockCopy(buffer, (int)(anchorStart - blockStart), log.Anchor, 0, log.Anchor.Length);
+                    }
+                    else
+                    {
+                        input.Seek(anchorStart, SeekOrigin.Begin);
+                        if (input.Read(log.Anchor, 0, log.Anchor.Length) != log.Anchor.Length) throw new IOException("Usage file changed during scan");
+                    }
                 }
             }
             log.Updating = false;
             return !same || reset || previousOffset != log.Offset || !SameTail(previousTail, log.Tail);
         }
-        private static bool AnchorMatches(string path, Log log)
+        private static bool AnchorMatches(FileStream file, Log log)
         {
             if (log.Anchor == null || log.Offset == 0) return true;
-            using (var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
-            {
-                if (file.Length < log.Offset) return false;
-                var tail = new byte[Math.Min(64, log.Offset)];
-                file.Seek(log.Offset - tail.Length, SeekOrigin.Begin);
-                if (file.Read(tail, 0, tail.Length) != tail.Length) return false;
-                if (!log.AnchorHashed) return tail.SequenceEqual(log.Anchor);
-                if (!Digest(tail).SequenceEqual(log.Anchor)) return false;
-                log.Anchor = tail;
-                log.AnchorHashed = false;
-                return true;
-            }
+            var tail = new byte[Math.Min(64, log.Offset)];
+            file.Seek(log.Offset - tail.Length, SeekOrigin.Begin);
+            if (file.Read(tail, 0, tail.Length) != tail.Length) return false;
+            if (!log.AnchorHashed) return tail.SequenceEqual(log.Anchor);
+            if (!Digest(tail).SequenceEqual(log.Anchor)) return false;
+            log.Anchor = tail;
+            log.AnchorHashed = false;
+            return true;
         }
         private static bool SameTail(Issue a, Issue b)
         {

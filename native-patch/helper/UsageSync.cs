@@ -25,7 +25,7 @@ internal static partial class CodexNativeQuotaPatch
         private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
         private static readonly object StoreGate = new object();
         private static readonly Dictionary<string, object> Operations = new Dictionary<string, object>();
-        private static readonly HashSet<string> Background = new HashSet<string>();
+        private static readonly Dictionary<string, Task> Background = new Dictionary<string, Task>();
         private static readonly Dictionary<string, Map> Caches = new Dictionary<string, Map>();
         private static readonly Dictionary<string, Action> Schedulers = new Dictionary<string, Action>(StringComparer.Ordinal);
 
@@ -289,7 +289,7 @@ internal static partial class CodexNativeQuotaPatch
                         throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
                     }
                 }
-                catch (IOException) when (deadline.IsCancellationRequested) { throw new SyncError("REQUEST_TIMEOUT"); }
+                catch (IOException) { throw new SyncError(deadline.IsCancellationRequested ? "REQUEST_TIMEOUT" : "SYNC_NETWORK_ERROR"); }
             }
         }
         private static string Stamp(object milliseconds)
@@ -678,8 +678,12 @@ internal static partial class CodexNativeQuotaPatch
             var intervalSeconds = SyncIntervalMinutes(cfg) * 60;
             var attemptCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Max(30, intervalSeconds - 5) : 60);
             var uploadCooldown = manual ? 0 : (scheduled && intervalSeconds > 0 ? Math.Min(115, Math.Max(30, intervalSeconds - 5)) : 120);
-            if (!manual && !Due(cache, "lastAttemptAt", now, attemptCooldown)) return;
-            cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            // Presence expires after 12 minutes. Long upload intervals still use a conditional GET
+            // every five minutes, without scanning local logs or moving the upload deadline.
+            var heartbeat = !manual && !Due(cache, "lastAttemptAt", now, attemptCooldown);
+            if (heartbeat && (!scheduled || intervalSeconds <= 300 || !Due(cache, "lastSyncAt", now, 295))) return;
+            if (!heartbeat) cache["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+            var persist = false;
             try
             {
                 CheckLogin(active);
@@ -687,7 +691,7 @@ internal static partial class CodexNativeQuotaPatch
                 var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
                 var key = Un64(Secret(cfg, "groupKey"));
                 var localActivity = LocalUsage.IsRecentlyActive(logs, now, accountKey) ? "active" : "idle";
-                if (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown))
+                if (!heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown)))
                 {
                     var snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey);
                     if (LocalUsage.IsRecentlyActive(logs, now, accountKey)) localActivity = "active";
@@ -709,7 +713,9 @@ internal static partial class CodexNativeQuotaPatch
                         if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
                         cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
+                        persist = true;
                     }
+                    cache["lastScannedAt"] = now.ToString("o", CultureInfo.InvariantCulture);
                 }
                 CheckLogin(active);
                 string presenceHeader;
@@ -736,22 +742,61 @@ internal static partial class CodexNativeQuotaPatch
                     cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
                     cache["peers"] = peers.ToArray(); cache["etag"] = etag;
                     ApplyPresenceFromBody(cache, pulled, receivedAt);
+                    persist = true;
                 }
                 else
                 {
                     ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
                 }
+                if (Str(cache, "lastError") != null) persist = true;
                 cache["lastSyncAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
                 cache["lastError"] = null;
             }
             catch (Exception e)
             {
-                cache["lastError"] = ErrorCode(e);
-                if (Str(cache, "lastError") == "SYNC_AUTH_FAILED")
+                var code = ErrorCode(e);
+                if (Str(cache, "lastError") != code) persist = true;
+                cache["lastError"] = code;
+                if (code == "SYNC_AUTH_FAILED")
                 { cache.Remove("peers"); cache.Remove("roster"); cache.Remove("etag"); cache.Remove("presence"); }
                 throw;
             }
-            finally { SaveCache(path, cache); }
+            finally
+            {
+                // Presence and timing changes on 304 only need to live for this process.
+                if (persist) SaveCache(path, cache);
+                else lock (StoreGate) Caches[path] = new Map(cache);
+            }
+        }
+        public static bool FlushBeforeIdle(string root, string logs, string key, DateTimeOffset last, Func<bool> active, bool online)
+        {
+            if (String.IsNullOrEmpty(key) || last == DateTimeOffset.MinValue || !active() || !Directory.Exists(logs)) return false;
+            var account = AccountHash(key);
+            var path = CachePath(root, account);
+            lock (Operation(path))
+            {
+                var cfg = Config(root, account);
+                if (cfg == null || !active() || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return false;
+                var cache = Cache(path, cfg);
+                DateTimeOffset scanned;
+                if (DateTimeOffset.TryParseExact(Str(cache, "lastScannedAt") ?? Str(cache, "lastUploadAt"), "o",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out scanned))
+                {
+                    if (last <= scanned) return false;
+                }
+                else if (last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
+                if (!online) return true;
+                try
+                {
+                    Sync(root, logs, key, account, path, cfg, cache, true, active);
+                    return false;
+                }
+                catch (SyncError e)
+                {
+                    LogStartup("usage-sync-idle-failed", 0, e);
+                    return e.Code == "SYNC_NETWORK_ERROR" || e.Code == "REQUEST_TIMEOUT";
+                }
+            }
         }
         private sealed class NoopDisposable : IDisposable
         {
@@ -808,8 +853,15 @@ internal static partial class CodexNativeQuotaPatch
                             delayMs = remaining <= 0 ? (initial ? Math.Min(initialGraceMs, intervalMs) : (testIntervalMs ?? 1000))
                                 : (int)Math.Min(int.MaxValue, remaining);
                         }
+                        if (minutes > 5 && !testIntervalMs.HasValue)
+                        {
+                            var heartbeatMs = initial ? initialGraceMs : 1000;
+                            if (DateTimeOffset.TryParseExact(Str(cache, "lastSyncAt"), "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out last) && last <= now)
+                                heartbeatMs = (int)Math.Max(heartbeatMs, 300000 - (now - last).TotalMilliseconds);
+                            delayMs = Math.Min(delayMs, heartbeatMs);
+                        }
                         if (!initial && Str(cache, "lastError") != null)
-                            delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(intervalMs,
+                            delayMs = Math.Max(delayMs, testIntervalMs ?? Math.Max(Math.Min(intervalMs, 300000),
                                 Math.Min(900000, 120000 << Math.Max(0, networkFailures - 1))));
                     }
                     catch { delayMs = Math.Max(delayMs, testIntervalMs ?? (initial ? initialGraceMs : 120000)); }
@@ -820,7 +872,13 @@ internal static partial class CodexNativeQuotaPatch
             private void Tick(object state)
             {
                 lock (gate) { if (disposed || !active()) return; }
-                lock (StoreGate) if (!Background.Add(path)) { Arm(false); return; }
+                var finished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                lock (StoreGate)
+                {
+                    if (!Background.ContainsKey(path)) Background.Add(path, finished.Task);
+                    else finished = null;
+                }
+                if (finished == null) { Arm(false); return; }
                 try
                 {
                     lock (Operation(path))
@@ -843,6 +901,7 @@ internal static partial class CodexNativeQuotaPatch
                 finally
                 {
                     lock (StoreGate) Background.Remove(path);
+                    finished.SetResult(true);
                     Arm(false);
                 }
             }
@@ -868,23 +927,29 @@ internal static partial class CodexNativeQuotaPatch
             if (String.IsNullOrWhiteSpace(key)) return NoopDisposable.Instance;
             return new SyncScheduler(root, logs, key, AccountHash(key), active, initialGraceMs, testIntervalMs);
         }
-        private static void TriggerBackgroundSync(string root, string logs, string key, string account, string path, Map cfg, Map cache, Func<bool> active)
+        private static Task TriggerBackgroundSync(string root, string logs, string key, string account, string path, Map cfg, Map cache, Func<bool> active)
         {
-            if (!Due(cache, "lastAttemptAt", DateTimeOffset.UtcNow, 60)) return;
-            lock (StoreGate) if (!Background.Add(path)) return;
-            Task.Run(() => {
-                try
-                {
-                    lock (Operation(path))
+            lock (StoreGate)
+            {
+                Task pending;
+                if (Background.TryGetValue(path, out pending)) return pending;
+                if (!Due(cache, "lastAttemptAt", DateTimeOffset.UtcNow, 60)) return null;
+                pending = Task.Run(() => {
+                    try
                     {
-                        var current = Config(root, account);
-                        if (current != null && active() && object.Equals(current["enabled"], true) && Str(current,"memberId") == Str(cfg,"memberId"))
-                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active);
+                        lock (Operation(path))
+                        {
+                            var current = Config(root, account);
+                            if (current != null && active() && object.Equals(current["enabled"], true) && Str(current,"memberId") == Str(cfg,"memberId"))
+                                Sync(root, logs, key, account, path, current, Cache(path, current), false, active);
+                        }
                     }
-                }
-                catch (Exception e) { LogStartup("usage-sync-failed", 0, e); }
-                finally { lock (StoreGate) Background.Remove(path); }
-            });
+                    catch (Exception e) { LogStartup("usage-sync-failed", 0, e); }
+                    finally { lock (StoreGate) Background.Remove(path); }
+                });
+                Background.Add(path, pending);
+                return pending;
+            }
         }
         public static object[][] PeerSamples(string root, string key)
         {
@@ -900,22 +965,23 @@ internal static partial class CodexNativeQuotaPatch
             }
             catch { return null; }
         }
-        public static void AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active)
+        public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true)
         {
+            Task pending = null;
             try
             {
                 var account = AccountHash(key);
                 var cfg = Config(root, account);
-                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var path = CachePath(root, account);
                 var cache = Cache(path, cfg);
-                TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
+                if (refresh) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key);
                 var local = (Map)interval["account"];
                 if (Str(local,"status") == "partial" || Str(local,"status") == "insufficient_history" || Str(local,"status") == "reset")
                 {
                     var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
-                    if (points.Length == 0) return;
+                    if (points.Length == 0) return pending;
                     var merged = RecentUsage.Read(root, key, start, end, points);
                     if (merged["usedPercent"] != null && (local["usedPercent"] == null ||
                         (double)merged["coveredSeconds"] > (double)local["coveredSeconds"] || (bool)merged["fullWindow"] && !(bool)local["fullWindow"]))
@@ -923,6 +989,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
             }
             catch (Exception e) { interval["group"] = new Map { { "enabled", true }, { "lastError", ErrorCode(e) } }; }
+            return pending;
         }
         private sealed class Totals
         {

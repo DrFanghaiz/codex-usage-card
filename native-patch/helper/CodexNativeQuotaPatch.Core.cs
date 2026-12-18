@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.2.26";
+    internal const string ProductVersion = "3.2.27";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -134,38 +134,72 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         if (scheduler != null) { scheduler.Dispose(); scheduler = null; }
                         ModelDialReferences.Paused = true;
-                        Volatile.Write(ref wake, null);
+                        var dirty = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        var files = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        Action<string> enqueue = name => {
+                            lock (dirty) { dirty.Add(name); files.TrySetResult(true); }
+                        };
                         // Arm before releasing the index, then close the scan-to-watch gap.
                         foreach (var path in LocalUsage.ActivityRoots(root))
                         {
                             var watcher = new FileSystemWatcher(path, "*.jsonl") {
-                                IncludeSubdirectories = true, NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName
+                                // CLI clients can append for hours without closing the log or updating LastWrite.
+                                IncludeSubdirectories = true, NotifyFilter = NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.FileName
                             };
                             watchers.Add(watcher);
                             FileSystemEventHandler written = (sender, e) => {
                                 if (path != root || e.Name.StartsWith("sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
                                     e.Name.StartsWith("archived_sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                                    signal.TrySetResult(true);
+                                    enqueue(e.FullPath);
                             };
                             watcher.Created += written;
                             watcher.Changed += written;
                             watcher.Renamed += (sender, e) => written(sender, e);
-                            watcher.Error += (sender, e) => signal.TrySetResult(true);
+                            watcher.Error += (sender, e) => enqueue(null);
                             watcher.EnableRaisingEvents = true;
                         }
                         LocalUsage.Prewarm(root, login.AccountKey == null);
-                        if (LocalUsage.LastActivity(login.AccountKey, DateTimeOffset.UtcNow) > now.AddMinutes(-10)) continue;
+                        var probe = LocalUsage.ActivityProbe(root, login.AccountKey);
+                        var checkedAt = DateTimeOffset.UtcNow;
+                        last = LocalUsage.LastActivity(login.AccountKey, checkedAt);
+                        if (last > checkedAt.AddMinutes(-10)) continue;
+                        var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+                        bool pendingUpload;
+                        try { pendingUpload = UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
+                        catch (Exception error)
+                        {
+                            LogStartup("usage-sync-idle-failed", 0, error);
+                            pendingUpload = true;
+                        }
+                        if (!pendingUpload) Volatile.Write(ref wake, null);
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
-                        if (last > now.AddMinutes(-30))
-                            await Task.WhenAny(changed, signal.Task, Task.Delay(last.AddMinutes(30) - now));
-                        if (!changed.IsCompleted && !signal.Task.IsCompleted)
+                        var retry = pendingUpload && connected ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
+                        var reconnect = pendingUpload ? signal.Task : changed;
+                        var sleep = last > checkedAt.AddMinutes(-30) ? Task.Delay(last.AddMinutes(30) - checkedAt) : changed;
+                        while (!changed.IsCompleted && CurrentLogin == login)
                         {
-                            LocalUsage.ReleaseIdle(); // A manual statistics query may have rebuilt the index.
-                            LogStartup("usage-sleep", 0);
-                            await Task.WhenAny(changed, signal.Task);
+                            var ready = await Task.WhenAny(changed, files.Task, reconnect, retry, sleep);
+                            if (ready == changed || ready == reconnect || ready == retry) break;
+                            if (ready == sleep)
+                            {
+                                LocalUsage.ReleaseIdle(); // A manual query may have rebuilt the index.
+                                LogStartup("usage-sleep", 0);
+                                sleep = changed;
+                                continue;
+                            }
+                            await Task.WhenAny(changed, Task.Delay(1500));
+                            if (changed.IsCompleted) break;
+                            List<string> batch;
+                            lock (dirty)
+                            {
+                                batch = new List<string>(dirty);
+                                dirty.Clear();
+                                files = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                            }
+                            // Watcher overflow requires a full rescan. Otherwise inspect only changed logs.
+                            if (batch.Exists(path => path == null || probe(path))) break;
                         }
-                        if (!changed.IsCompleted) await Task.WhenAny(changed, Task.Delay(1500));
                         continue;
                     }
                     if (changed.IsCompleted || CurrentLogin != login) break;

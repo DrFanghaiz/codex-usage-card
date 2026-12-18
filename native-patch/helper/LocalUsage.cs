@@ -129,7 +129,7 @@ internal static partial class CodexNativeQuotaPatch
             public long Offset, Length;
             // Last encoded sizes are allocation hints only. They are not part of the index schema.
             public int FrameLength, StringCount;
-            public bool AnchorHashed, Updating;
+            public bool AnchorHashed, Updating, IndexDirty;
             public byte[] Anchor;
             public DateTime Written, Created;
             public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
@@ -290,13 +290,10 @@ internal static partial class CodexNativeQuotaPatch
 
         public static void ReleaseIdle()
         {
-            // Use the writer's lock order. Flush only the last debounced scan before dropping its data.
-            lock (IndexWriteGate)
             lock (Gate)
             {
                 if (Root == null) return;
-                IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
-                if (IndexPending) SaveIndex();
+                FinishIndexSession();
                 Root = null;
                 Logs.Clear();
                 ScanDirectories = new string[0];
@@ -661,7 +658,11 @@ internal static partial class CodexNativeQuotaPatch
         private static HashSet<string> RefreshLogs(string root, bool localOnly, System.Collections.Concurrent.ConcurrentBag<string> readErrors)
         {
             var reload = !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || LocalOnly != localOnly;
-            if (reload) { Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1; }
+            if (reload)
+            {
+                FinishIndexSession();
+                Logs.Clear(); ScanDirectories = new string[0]; Root = root; LocalOnly = localOnly; MergedVersion = -1;
+            }
             var files = new List<FileInfo>();
             var indexed = reload ? new Dictionary<string, Log>(StringComparer.Ordinal) : null;
             if (reload)
@@ -676,16 +677,16 @@ internal static partial class CodexNativeQuotaPatch
                 var id = PathId(file.FullName);
                 Log log;
                 if (indexed != null && indexed.TryGetValue(id, out log)) indexed.Remove(id);
-                else { log = new Log { FileId = id }; changed = 1; }
+                else { log = new Log { FileId = id, IndexDirty = true }; changed = 1; }
                 log.FileKey = file.FullName;
                 Logs.Add(file.FullName, log);
             }
-            if (indexed != null && indexed.Count != 0) changed = 1;
+            if (indexed != null && indexed.Count != 0) { RebuildIndex = true; changed = 1; }
             foreach (var removed in Logs.Keys.Where(path => !present.Contains(path)).ToArray())
-            { Logs.Remove(removed); changed = 1; }
+            { Logs.Remove(removed); RebuildIndex = true; changed = 1; }
             System.Threading.Tasks.Parallel.ForEach(files, ScanOptions, file => {
                 var log = Logs[file.FullName];
-                try { if (Update(file, log)) Interlocked.Exchange(ref changed, 1); }
+                try { if (Update(file, log)) { log.IndexDirty = true; Interlocked.Exchange(ref changed, 1); } }
                 catch (IOException) { readErrors.Add(file.FullName); }
                 catch (UnauthorizedAccessException) { readErrors.Add(file.FullName); }
             });
@@ -695,7 +696,11 @@ internal static partial class CodexNativeQuotaPatch
                 if (Logs.TryGetValue(path, out failed) && failed.Updating)
                 { Logs[path] = new Log { FileKey = path, FileId = failed.FileId }; changed = 1; }
             }
-            if (changed != 0) { ScanVersion++; IndexPending = true; IndexTimer.Change(400, Timeout.Infinite); }
+            if (changed != 0)
+            {
+                ScanVersion++;
+                if (!IndexPending) ScheduleIndexWrite(IndexBytes == 0 && IndexClock.ElapsedMilliseconds >= NextIdleWrite ? 1000 : IndexIntervalMs);
+            }
             return present;
         }
 
@@ -833,6 +838,55 @@ internal static partial class CodexNativeQuotaPatch
                 if (!Directory.Exists(path) || IsReparsePoint(new DirectoryInfo(path))) yield break;
             }
             yield return path;
+        }
+
+        // Retain only scanner state across sleep. Never retain history or advance the durable index here.
+        private static Log ActivityCursor(Log log)
+        {
+            return new Log {
+                Offset = log.Offset, Length = log.Length, Anchor = log.Anchor, AnchorHashed = log.AnchorHashed,
+                Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
+                Provider = log.Provider, AccountKey = log.AccountKey, Previous = log.Previous, Line = log.Line,
+                CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
+                SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
+                Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
+                RootTurn = log.RootTurn, CurrentTurn = log.CurrentTurn, InTurn = log.InTurn, TurnSawToken = log.TurnSawToken
+            };
+        }
+
+        public static Func<string, bool> ActivityProbe(string root, string key)
+        {
+            Dictionary<string, Log> cursors;
+            lock (Gate) cursors = Logs.ToDictionary(pair => pair.Key, pair => ActivityCursor(pair.Value), Logs.Comparer);
+            var prefix = NormalizeDirectoryPath(root) + Path.DirectorySeparatorChar;
+            return path => {
+                var file = new FileInfo(path);
+                if (!file.Exists) return false;
+                if (!path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    // A profile watcher also sees non-session files. Apply the same link exclusions as ListFiles.
+                    if (IsReparsePoint(file)) return false;
+                    var profile = SupplementalSessionRoots(root).FirstOrDefault(p =>
+                        path.StartsWith(p + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+                    if (profile == null) return false;
+                    var relative = path.Substring(profile.Length + 1);
+                    if (!relative.StartsWith("sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) &&
+                        !relative.StartsWith("archived_sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return false;
+                    for (var dir = file.Directory; !dir.FullName.Equals(profile, StringComparison.OrdinalIgnoreCase); dir = dir.Parent)
+                        if (IsReparsePoint(dir)) return false;
+                }
+                lock (Gate)
+                {
+                    if (LocalOnly != (key == null)) return true;
+                    Log log;
+                    if (!cursors.TryGetValue(path, out log)) log = new Log { FileKey = path, FileId = PathId(path) };
+                    Update(file, log);
+                    cursors[path] = ActivityCursor(log);
+                    var now = DateTimeOffset.UtcNow;
+                    return (key == null || log.AccountKey == key) &&
+                        log.Entries.Any(e => e.At > now.AddMinutes(-10) && e.At <= now.AddMinutes(5));
+                }
+            };
         }
 
         public static DateTimeOffset LastActivity(string key, DateTimeOffset now)

@@ -80,6 +80,7 @@ public static class NativeHelperRegressions
     private static bool TestOnline = true;
     private static class UsageSync
     {
+        public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online) { return false; }
         public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active) { return new MemoryStream(); }
     }
     private static class LocalUsage
@@ -87,6 +88,8 @@ public static class NativeHelperRegressions
         public static int Scans;
         public static bool Idle;
         public static int Releases;
+        public static int Probes;
+        public static Func<string, bool> ActivityProbe(string root, string key) { return path => { var active = !Idle; Interlocked.Increment(ref Probes); return active; }; }
         public static DateTimeOffset LastActivity(string key, DateTimeOffset now) { return Idle ? now.AddHours(-1) : now; }
         public static IEnumerable<string> ActivityRoots(string root) { yield return TestNetworkRoot; }
         public static void ReleaseIdle() { Releases++; }
@@ -689,15 +692,24 @@ public static class NativeHelperRegressions
         Check(background.Wait(2000) && LocalUsage.Scans == 2 && FetchCount == 1, "Offline still scans without quota requests");
         TestOnline = true;
         Directory.CreateDirectory(TestNetworkRoot);
-        LocalUsage.Idle = true;
-        stop = new TaskCompletionSource<bool>();
-        background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
-        Check(LocalUsage.Releases >= 1 && FetchCount == 1, "Sleeping releases cache and suspends quota");
-        LocalUsage.Idle = false;
-        File.WriteAllText(Path.Combine(TestNetworkRoot, "wake.jsonl"), "synthetic");
-        Check(SpinWait.SpinUntil(() => FetchCount == 2, 5000), "New session wakes background quota");
-        stop.SetResult(true);
-        Check(background.Wait(2000), "Woken service exits on login change");
+        using (var stream = new FileStream(Path.Combine(TestNetworkRoot, "wake.jsonl"), FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite))
+        {
+            LocalUsage.Idle = true;
+            stop = new TaskCompletionSource<bool>();
+            background = RefreshBackgroundAsync(CurrentLogin, stop.Task);
+            Check(LocalUsage.Releases >= 1 && FetchCount == 1, "Sleeping releases cache and suspends quota");
+            var scans = LocalUsage.Scans;
+            stream.WriteByte(10);
+            stream.Flush(true);
+            Check(SpinWait.SpinUntil(() => LocalUsage.Probes > 0, 5000) && LocalUsage.Scans == scans && FetchCount == 1,
+                "Unrelated append probes only the changed file without reloading history");
+            LocalUsage.Idle = false;
+            stream.WriteByte(10);
+            stream.Flush(true);
+            Check(SpinWait.SpinUntil(() => FetchCount == 2, 5000), "Append to an open session wakes background quota");
+            stop.SetResult(true);
+            Check(background.Wait(2000), "Woken service exits on login change");
+        }
         File.Delete(Path.Combine(TestNetworkRoot, "wake.jsonl"));
         File.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard", "startup.log"));
         Directory.Delete(Path.Combine(TestNetworkRoot, "CodexUsageCard"));
