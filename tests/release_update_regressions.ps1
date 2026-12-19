@@ -121,6 +121,28 @@ public static class ReleaseUpdateRegressions
             (string)malformed["latestVersion"]=="99.1.0","Malformed release keeps last success and cannot install");
         Console.WriteLine("PASS manual timeout reschedules background, invalid release preserves cache");
         string requiredTarget;
+        BackgroundFetch=()=>{backgroundCalls++;return Release("99.0.0");};
+        Tick(TimeSpan.FromHours(1));
+        var seen=waits;
+        foreach(var text in new[]{null, "", "v99.0.0", "99.0.0-rc", "99.0.0,100.0.0", "https://example.com", "1.0.0", ProductVersion})
+            NotifyUpdateHint(text);
+        Check(waits==seen && updateHintPending==0 && backgroundCalls==6,"Only newer stable version numbers may wake checks");
+        Clock=Clock.AddMinutes(2);
+        NotifyUpdateHint("99.0.0");
+        Check(SpinWait.SpinUntil(()=>waits>seen,3000) && backgroundCalls==7 && queued==1,
+            "Heartbeat bypasses hourly delay, but GitHub optional release cannot install");
+        seen=waits;
+        Clock=Clock.AddMinutes(2);
+        for(int i=0;i<32;i++)NotifyUpdateHint("99.1."+i);
+        Check(updateHintPending==0 && waits==seen && backgroundCalls==7,"Changing relay versions cannot repeatedly wake the scheduler");
+        BackgroundFetch=()=>{backgroundCalls++;return marked;};
+        ReleaseUpdates.Check(unattended,Clock,BackgroundFetch,false,out requiredTarget,true);
+        Check(requiredTarget==null && backgroundCalls==7,"Rate limit survives scheduler restart");
+        Clock=Clock.AddMinutes(13);
+        NotifyUpdateHint("100.0.0");
+        Check(SpinWait.SpinUntil(()=>waits>seen,3000) && queued==2 && backgroundCalls==8 && delaySeen==TimeSpan.FromHours(1),
+            "A fresh marker on the same release installs only the GitHub-confirmed target, not a relay-supplied version");
+        Console.WriteLine("PASS heartbeat immediate recheck, optional release, persistent rate limit and GitHub-only confirmation");
         ReleaseUpdates.Check(requiredRoot, now, () => marked, false, out requiredTarget);
         Check(requiredTarget == "99.0.0", "Fresh marked stable release schedules automatic installation");
         ReleaseUpdates.Check(requiredRoot, now.AddMinutes(59), () => marked, false, out requiredTarget);

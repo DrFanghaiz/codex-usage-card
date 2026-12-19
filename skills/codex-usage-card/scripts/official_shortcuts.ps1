@@ -126,7 +126,7 @@ namespace CodexUsageCard {
 function Get-CodexOfficialAppId {
   $package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1
   if (-not $package) { return $null }
-  $apps = @((Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop).Package.Applications.Application | Where-Object { $_.Executable -and $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' })
+  $apps = @((Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop).Package.Applications.Application | Where-Object { $_.Executable -and -not $_.Parameters -and $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' })
   if ($apps.Count -ne 1) { throw 'Registered Codex application is ambiguous; official shortcuts were not changed.' }
   return $package.PackageFamilyName + '!' + $apps[0].Id
 }

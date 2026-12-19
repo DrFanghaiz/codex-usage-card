@@ -35,7 +35,7 @@ class NativeHelperTests(unittest.TestCase):
         self.assertIn("if (!ObservedCodexRoots.Add(root.Identity)) return", NATIVE_SOURCE)
         self.assertIn("RelaunchWithRemoteDebugging(root)", NATIVE_SOURCE)
         self.assertIn('StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase)', NATIVE_SOURCE)
-        self.assertIn('Regex.IsMatch(commandLine, "(?:^|\\\\s)--type="', NATIVE_SOURCE)
+        self.assertIn(r'Regex.IsMatch(commandLine, "(?:^|\\s)--(?:type=|open-skydive(?:\\s|$))"', NATIVE_SOURCE)
         self.assertIn('args[0] == "--launch"', NATIVE_SOURCE)
         self.assertLess(NATIVE_SOURCE.index("if (launchRequested)"), NATIVE_SOURCE.index('Local\\CodexUsageCard.Helper'))
         self.assertIn("--remote-debugging-address=127.0.0.1", NATIVE_SOURCE)

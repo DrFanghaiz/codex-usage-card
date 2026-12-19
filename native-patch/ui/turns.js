@@ -6,7 +6,7 @@ export function createTurns(ui) {
   const {isChinese, words, validLocalIssues} = ui.config;
   const {applyHostTheme, getHostTheme, themeAttributes} = ui.layout;
   const {toolIcon} = ui.motion;
-  const {apiEquivalent, localQuotaEstimate, localEstimateText, usageReferenceBaselines, turnPlan} = ui.pricing;
+  const {apiPricing, localQuotaEstimate, localEstimateText, usageReferenceBaselines, turnPlan} = ui.pricing;
   const {openSettings} = ui.settings;
 
   // Native duration and previous-message summaries share the same turn key.
@@ -187,7 +187,7 @@ export function createTurns(ui) {
   const storeUnavailableTurn = id => {
     // A missing record may still be flushing. Retry once while the turn remains visible.
     const retryAt = turnRows.get(id)?.unavailable ? Infinity : Date.now() + 30000;
-    turnRows.set(id,{...turnUnavailable(),unavailable:true,retryAt});
+    turnRows.set(id,{...turnUnavailable(),unavailable:true,retryAt,referenceRetries:turnRows.get(id)?.referenceRetries});
   };
   const showConversationUnavailable = () => {
     setConversationSummary();
@@ -218,16 +218,16 @@ export function createTurns(ui) {
     const tokens=data.models.reduce((sum,row)=>sum+row.totalTokens,0);
     if (!Number.isSafeInteger(tokens)) {showConversationUnavailable();return;}
     const estimate=localQuotaEstimate(data.models,baselines);
-    const costs=data.models.map(apiEquivalent).filter(Boolean);
-    const cost=costs.reduce((sum,row)=>[sum[0]+row[0],sum[1]+row[1]],[0,0]);
-    const tokenText=compactLocalTokens(tokens,isChinese).text;
+    const {cost,partial:apiPartial}=apiPricing(data.models);
+    const tokenText=(data.partial ? "≥ " : "")+compactLocalTokens(tokens,isChinese).text;
     const range=estimate.range ? localEstimateText(estimate) : "";
     const fields=[];
-    if(range) fields.push([estimate.proxy ? words("间接周额度等值","Proxy weekly equiv.") : words("全量周额度等值","Full weekly equiv."),range,"cq-conversation-estimate"]);
+    if(range) fields.push([data.partial || estimate.partial ? words("部分周额度等值","Partial weekly equiv.") :
+      estimate.proxy ? words("间接周额度等值","Proxy weekly equiv.") : words("全量周额度等值","Full weekly equiv."),range,"cq-conversation-estimate"]);
     fields.push(["Token",tokenText,""]);
-    if(costs.length) {
+    if(cost) {
       const equivalent=moneyText(cost[0])+(cost[1]>cost[0] ? `–${moneyText(cost[1])}` : "");
-      const partialPrice=costs.length!==data.models.length || data.models.some(row=>row.cacheWriteKnown===false);
+      const partialPrice=data.partial || apiPartial;
       const priceLabel=partialPrice ? words("部分 API 等值","Partial API equivalent") : words("API 等值","API equivalent");
       fields.push([priceLabel,`≈ ${equivalent}`,""]);
     }
@@ -248,12 +248,12 @@ export function createTurns(ui) {
       note.textContent=basis;
       conversationOutput.append(note);
     }
-    if (data.partial || estimate.partial) {
+    if (data.partial || estimate.partial && !estimate.blocked) {
       const note=document.createElement("p");
       note.textContent=data.partial ? words("统计不完整","Incomplete usage data") : words("估算不完整","Partial estimate");
       conversationOutput.append(note);
     }
-    setConversationSummary(range && !estimate.partial ? words("周等值 ","Weekly equiv. ")+range : `${tokenText} token`);
+    setConversationSummary(range && !data.partial && !estimate.partial ? words("周等值 ","Weekly equiv. ")+range : `${tokenText} token`);
   };
   const scanTurns = () => {
     if (!turnInstalled || document.visibilityState === 'hidden') return;
@@ -316,11 +316,10 @@ export function createTurns(ui) {
         continue;
       }
       const tokens = row.models.reduce((sum,model)=>sum+model.totalTokens,0);
-      const prices = row.models.map(apiEquivalent).filter(Boolean);
-      const [low,high] = prices.reduce(([low,high],price)=>[low+price[0],high+price[1]],[0,0]);
-      const api = prices.length ? moneyText(low)+(high>low ? " – "+moneyText(high) : "") : "";
+      const {cost, partial:apiPartial} = apiPricing(row.models);
+      const api = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : "";
       const tokenText = `${compactLocalTokens(tokens,isChinese).text} token`;
-      const partialApi = row.partial || prices.length!==row.models.length || row.models.some(model=>model.cacheWriteKnown===false);
+      const partialApi = row.partial || apiPartial;
       const running = row.status === 'running';
       const localSuffix = running ? words(" · 进行中"," · In progress") : partialApi ? words(" · 部分"," · Partial") : "";
       const display = {tokens:tokenText+(running ? localSuffix : row.partial ? words(" · 部分"," · Partial") : ""),
@@ -334,17 +333,28 @@ export function createTurns(ui) {
         turnRows.set(id,{text:[tokenText,api].filter(Boolean).join(" · ")+localSuffix,display,title,retryAt});
         continue;
       }
-      const estimate = localQuotaEstimate(row.models, baselines);
+      const turnBaselines = row.reference ? usageReferenceBaselines(row.reference, pending.plan) : baselines;
+      const estimate = localQuotaEstimate(row.models, turnBaselines || [new Map(), new Map()]);
       const basis = weeklyBasisText(words, estimate);
       if (basis) title += " · " + basis;
       if (!estimate.range) {
+        const reference = row.reference ?? payload?.reference;
+        const chooseReference = globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan;
+        // Completed turns can arrive before the first background calibration.
+        // Allow one startup retry and one after the five-minute background scan.
+        const retries = turnRows.get(id)?.referenceRetries ?? 0;
+        const retryReference = !running && !chooseReference && retries < 2 &&
+          (reference?.basis === "unverified" || reference?.status === "unavailable");
         turnRows.set(id, {text:estimate.basis === "blocked" ? words("周基准异常","Weekly mismatch") :
-          words('周等值缺少基准','Weekly equivalent needs reference'),display,title,retryAt,
-          chooseReference: globalThis.__codexQuotaOfficialPayload?.planName === 'pro' && !pending.plan});
+          words('周等值缺少基准','Weekly equivalent needs reference'),display,title,chooseReference,
+          referenceRetries:retryReference ? retries + 1 : retries,
+          retryAt:retryReference ? Date.now() + (retries ? 300000 : 30000) : retryAt});
       } else {
         const partial = row.partial || estimate.partial;
-        const state = row.status === 'running' ? words('进行中','In progress') : partial ? words('不完整','Partial') : '';
-        const text = `${estimate.proxy ? words('间接周等值','Proxy weekly equiv.') : words('全量周等值','Full weekly equiv.')} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
+        const state = running ? words('进行中','In progress') : '';
+        const label = partial ? words('部分周等值','Partial weekly equiv.') :
+          estimate.proxy ? words('间接周等值','Proxy weekly equiv.') : words('全量周等值','Full weekly equiv.');
+        const text = `${label} ${localEstimateText(estimate)}${state ? ` · ${state}` : ''}`;
         const speedParts = [];
         if (estimate.accelerated?.ultrafastTokens) speedParts.push("Ultrafast");
         if (estimate.accelerated?.fastTokens) speedParts.push("Fast");

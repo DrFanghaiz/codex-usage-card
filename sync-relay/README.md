@@ -2,6 +2,24 @@
 
 客户端在本地加密用量快照，中继只保存每位成员最近一次上传的 `blob`。两种部署方式提供相同的 v1 API，服务本身没有第三方 npm 运行时依赖。
 
+## 防止旧快照覆盖新用量
+
+`GET /v1/groups/{groupId}/snapshots` 的 200 响应包含 `conditionalWrites: true`。客户端向 `PUT /v1/groups/{groupId}/snapshot` 提交 `expectedHash` 时，中继只在该成员当前的 `contentHash` 与之相符时写入。首次上传传 `null`，只允许新建。若其他客户端已抢先更新，中继返回 HTTP 412，保留当前快照、在线状态和扫描回执。客户端应重新拉取并核对用量后再上传。旧客户端省略该字段时仍按原方式写入。
+
+## 扫描时间
+
+新版客户端在快照 GET 请求中可选发送 X-Codex-Scan。中继通过在线状态转发，兼容 200 和 304，快照 ETag 不变。客户端验证该记录与组、成员及加密快照的绑定。普通心跳不能代替扫描。中继为每份新凭证保留首次收件时间，重复心跳不会推进该时间。D1 自动补充 members.scan_receipt 和 members.scan_received_at 两列，旧客户端可继续使用。
+
+## 首次上传中断后的恢复
+
+首次上传前，客户端可随时间戳为零的 `X-Codex-Scan` 发送 `X-Codex-Join`，其中包含不超过 8192 个字符的加密恢复信息。中继将两者一起保存，后续心跳或重复加入不会覆盖。仅该成员本人的快照 GET 200 响应可带回 `joinBlob`，恢复时应省略 `If-None-Match`。首次成功上传或撤销成员时清除恢复信息。D1 自动补充 `members.join_blob` 列。
+
+## 心跳中的必更提示
+
+新版客户端请求 `GET /v1/groups/{groupId}/snapshots` 时附带 `X-Codex-Update-Hint: 1`。中继仅向固定的 GitHub 公开发布地址读取必更标记，不转发成员凭据和用量。每个运行实例按需缓存结果 60 秒，并发请求共用一次查询。查询超时（2 秒）、标记缺失或格式异常时照常同步，省略提示。
+
+成功时，200 和 304 响应均可附带 `X-Codex-Required-Version`。该值不参与 ETag，也不授权安装。无需修改数据库或配置新密钥。旧客户端不请求提示。
+
 ## Cloudflare Workers + D1 快速部署
 
 准备一个已登录 Wrangler 的 Cloudflare 账号和密码管理器生成的随机管理员密钥。小组可从免费套餐开始，实际用量受平台配额限制。[D1 入门](https://developers.cloudflare.com/d1/get-started/)

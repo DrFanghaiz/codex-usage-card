@@ -1,0 +1,783 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using Map = System.Collections.Generic.Dictionary<string, object>;
+
+internal static partial class CodexNativeQuotaPatch
+{
+    private static partial class UsageSync
+    {
+        private static volatile string lastHistoryScan;
+        // Only accessed under ReferenceGate. Use the machine's calendar consistently
+        // in the scheduler and the panel, regardless of the selected display zone.
+        private sealed class MeterDay
+        {
+            public int Day;
+            public long Start, Reset, First, Last;
+            public string Model;
+            public bool Recovered;
+            public double Points, Cost, LowerCost, UpperCost, EffectivePoints, EffectiveCost;
+            public MeterDay Copy() { return (MeterDay)MemberwiseClone(); }
+        }
+        private sealed class Forecast
+        {
+            public int Day, Days;
+            public long Start, Reset, At;
+            public string Model;
+            public double Points, Recent, History, Dial, Weekly;
+            public double RecentWeight, HistoryWeight, DialWeight;
+            // Local experiment only. RollingSelection never reads these rates.
+            public Dictionary<string,double> FixedWeekly;
+        }
+        private sealed class RollingBook
+        {
+            public string Zone;
+            // Older multi-tier ledgers did not record switch boundaries. Keep
+            // the measured totals separate from work after the first known switch.
+            public List<MeterDay> MigratedDays = new List<MeterDay>();
+            public List<MeterDay> MigratedHoldouts = new List<MeterDay>();
+            public List<MeterDay> Days = new List<MeterDay>();
+            public List<Forecast> Forecasts = new List<Forecast>();
+            public List<MeterDay> Holdouts = new List<MeterDay>();
+            // Only intervals whose original roster is no longer available need
+            // a reversible veto. Live intervals are rebuilt from source.
+            public List<MeterDay> SuspendedDays = new List<MeterDay>();
+            public List<MeterDay> SuspendedHoldouts = new List<MeterDay>();
+            public string ComparedOn;
+            public Map Comparison = new Map();
+            // Read-only prior predictions from installations that pinned 20x separately.
+            [System.Web.Script.Serialization.ScriptIgnore]
+            public RollingBook Prior;
+        }
+        private static RollingBook book;
+        private static string bookPath;
+        private static bool SameCycle(Forecast f, long start, long reset)
+        {
+            // Old ledgers only recorded the timestamp of the pin.
+            return Math.Abs(f.Reset-reset)<=1 && (f.Start==0
+                ? f.At>=Epoch.UtcTicks+start*TimeSpan.TicksPerSecond
+                : Math.Abs(f.Start-start)<=1);
+        }
+        private static int CalendarDay(long utcTicks)
+        {
+            return (int)(new DateTime(utcTicks, DateTimeKind.Utc).ToLocalTime().Ticks / TimeSpan.TicksPerDay);
+        }
+
+        private sealed class ClosedPeriod
+        {
+            public Trial Trial;
+            public List<LocalUsage.WeeklyLogSample> Samples;
+            public LocalUsage.Billing Billing;
+            public List<Charge> Rows;
+            public HashSet<string> Partial;
+            public long Reset;
+        }
+
+        private static bool TryReadClosedPeriods(string root,string logs,string key,PeerView view,
+            DateTimeOffset from,DateTimeOffset until,DateTimeOffset now,List<PlanChange> changes,string plan,out List<ClosedPeriod> periods)
+        {
+            periods=null;
+            var cycles=RecentUsage.ClosedCycles(root,key,from,until,now);
+            if (cycles==null) return false;
+            periods=new List<ClosedPeriod>();
+            foreach (var cycle in cycles)
+            {
+                if (cycle.Count<2) continue;
+                var first=cycle[0].At;
+                var last=cycle.Last().At;
+                long reset=Convert.ToInt64(cycle.Last().Reset);
+                var billing=new LocalUsage.Billing();
+                string segment=null;
+                foreach (var p in cycle)
+                {
+                    if (segment!=null && segment!=p.Segment) billing.SegmentStarts.Add(p.At.UtcTicks);
+                    segment=p.Segment;
+                    billing.Observe(p.At,p.Used,p.Reset,p.ShortReset);
+                    if (p.LimitReached.HasValue) billing.ObserveLimit(p.At,p.LimitReached.Value);
+                }
+                var trial=new Trial { Official=billing.Points.ToList(), Complete=true };
+                ScopePlan(trial,billing,changes,plan);
+                view.AddEvidence(billing,first,last);
+                var partial=new HashSet<string>(ArrayField(view.CacheData,"heldDays").Cast<string>());
+                var rows=LocalUsage.CalibrationRows(logs,key,first,last,billing,partial);
+                if (rows==null) return false;
+                var samples=billing.Points;
+                billing.Resolve(first,last);
+                trial.Through=MergeCharges(rows,view.Members,partial,first.UtcTicks,last.UtcTicks,ref trial.Complete);
+                if (!trial.Complete) return false;
+                periods.Add(new ClosedPeriod { Trial=trial, Samples=samples, Billing=billing, Rows=rows, Partial=partial, Reset=reset });
+            }
+            return true;
+        }
+
+        private static HashSet<long> CutSlots(List<Charge> rows)
+        {
+            var cut=new HashSet<long>();
+            foreach (var row in rows) if (row.End>row.Start) cut.Add(row.Start/(300*TimeSpan.TicksPerSecond));
+            return cut;
+        }
+
+        private static bool ConflictingReading(LocalUsage.WeeklyLogSample p, LocalUsage.Billing billing, long reset)
+        {
+            return billing.Conflicts.Contains(p.UtcTicks) || p.Used>=100 ||
+                p.ShortReset>(p.UtcTicks-Epoch.UtcTicks)/TimeSpan.TicksPerSecond ||
+                (p.Reset>0 && Math.Abs(p.Reset-reset)>1);
+        }
+
+        private static bool InvalidSavedDay(MeterDay d, LocalUsage.Billing billing, List<LocalUsage.WeeklyLogSample> points, bool weeklyOnly)
+        {
+            // Match DailyWork's (First, Last] rule even after the original
+            // contributors have left and we can no longer recompute their cost.
+            if (billing.SegmentStarts.Any(t=>t>d.First && t<=d.Last)) return true;
+            // A late cap before the opening reading can change the entire run.
+            if (!weeklyOnly && billing.Phase(d.First+1,d.Last)!=0) return true;
+            int lo=0, hi=points.Count;
+            while (lo<hi)
+            {
+                int mid=(lo+hi)/2;
+                if (points[mid].UtcTicks<d.First) lo=mid+1;
+                else hi=mid;
+            }
+            for (; lo<points.Count && points[lo].UtcTicks<=d.Last; lo++)
+                if (ConflictingReading(points[lo],billing,d.Reset)) return true;
+            return false;
+        }
+
+        private static bool ContinuesRun(LocalUsage.WeeklyLogSample previous, LocalUsage.WeeklyLogSample point, long reset)
+        {
+            return point.Used>=previous.Used && point.Used<100 && Math.Abs(point.Reset-reset)<=1 &&
+                point.UtcTicks-previous.UtcTicks<=2*TimeSpan.TicksPerHour;
+        }
+
+        private static bool MissingUsage(HashSet<string> partialDays, long first, long last)
+        {
+            if (partialDays.Count==0) return false;
+            for (var day=new DateTime(first).Date; day.Ticks<=last; day=day.AddDays(1))
+                if (partialDays.Contains(day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))) return true;
+            return false;
+        }
+
+        private static bool InvalidFrozenInterval(MeterDay d, ClosedPeriod period, bool weeklyOnly, bool suspended)
+        {
+            var billing=period.Billing;
+            if (billing.OverlapsPaid(d.First+1,d.Last) || billing.ReportedPaid(d.First+1,d.Last) ||
+                InvalidSavedDay(d,billing,period.Samples,weeklyOnly)) return true;
+            if (MissingUsage(period.Partial,d.First,d.Last)) return true;
+
+            // A scan that spans the saved run must still prove its measured delta.
+            // Log and peer readings can veto the run but cannot replace official endpoints.
+            var official=period.Trial.Official;
+            if (official[0].UtcTicks<=d.First && official.Last().UtcTicks>=d.Last)
+            {
+                int first=0, stop=official.Count;
+                while (first<stop)
+                {
+                    int mid=(first+stop)/2;
+                    if (official[mid].UtcTicks<d.First) first=mid+1;
+                    else stop=mid;
+                }
+                var a=official[first];
+                if (a.UtcTicks!=d.First || !(a.Used>=0 && a.Used<100) || Math.Abs(a.Reset-period.Reset)>1) return true;
+                int last=first;
+                while (last+1<official.Count && official[last+1].UtcTicks<=d.Last)
+                {
+                    if (!ContinuesRun(official[last],official[last+1],period.Reset)) return true;
+                    last++;
+                }
+                // An active interval can lose a redundant final plateau reading.
+                // Reinstating a suspended interval requires both original endpoints.
+                if (suspended && official[last].UtcTicks!=d.Last ||
+                    d.Last-official[last].UtcTicks>2*TimeSpan.TicksPerHour ||
+                    Math.Abs(official[last].Used-a.Used-d.Points)>1e-9) return true;
+            }
+
+            // Surviving charges are a lower bound, never a replacement total.
+            // Allow missing peers but reject impossible totals or model shares.
+            var rows=period.Rows;
+            int lo=0, hi=rows.Count;
+            while (lo<hi)
+            {
+                int mid=(lo+hi)/2;
+                if (rows[mid].Start<=d.First-300*TimeSpan.TicksPerSecond) lo=mid+1;
+                else hi=mid;
+            }
+            double visible=0, minority=0, edges=0, minorityEdges=0;
+            for (; lo<rows.Count && rows[lo].Start<=d.Last; lo++)
+            {
+                var r=rows[lo];
+                if (r.End<=d.First) continue;
+                if (!(r.Cost>=0) || r.LegacyBucket && !weeklyOnly) return true;
+                if (r.Start<=d.First || r.End>d.Last)
+                {
+                    edges+=r.Cost;
+                    if (r.Model!=d.Model) minorityEdges+=r.Cost;
+                    continue;
+                }
+                visible+=r.Cost;
+                if (r.Model!=d.Model) minority+=r.Cost;
+            }
+            // A wider range would invalidate the saved midpoint and weight.
+            // Holdouts have zero edge allowance. Use DailyWork's worst-case mix.
+            return visible>d.LowerCost+1e-9 || edges>d.UpperCost-d.LowerCost+1e-9 ||
+                d.LowerCost-minority+1e-9<.95*(d.LowerCost+minorityEdges);
+        }
+
+        // Each segment contributes one difference. Use only official endpoints,
+        // preferring clean inner endpoints. Bounded costs are training-only.
+        private static List<MeterDay> DailyWork(Trial trial, List<LocalUsage.WeeklyLogSample> samples,
+            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, long reset, bool weeklyOnly, int today,
+            HashSet<long> cut, List<MeterDay> migrated, Dictionary<int,long> after = null)
+        {
+            var days = new List<MeterDay>();
+            const long slot = 300 * TimeSpan.TicksPerSecond;
+            var official = trial.Official;
+            int gap = 0, cursor = 0, sample = 0;
+            for (int i = 0; i < official.Count; )
+            {
+                var a = official[i++];
+                int day = CalendarDay(a.UtcTicks);
+                if (day > today || a.UtcTicks>trial.Through) break;
+                long saved;
+                if (after!=null && (!after.TryGetValue(day,out saved) || a.UtcTicks<=saved)) continue;
+                if (a.UtcTicks<trial.MembershipFrom) continue;
+                // A pre-switch ledger establishes the candidate interval only.
+                // Recompute measurements with the same checks as new observations.
+                MeterDay prior=null;
+                if (trial.Owns!=null && !trial.Owns(a.UtcTicks))
+                {
+                    if (a.UtcTicks>=trial.KnownFrom) continue;
+                    prior=migrated.FirstOrDefault(d=>d.First==a.UtcTicks && d.Day==day &&
+                        Math.Abs(d.Reset-reset)<=1 && d.Last<trial.KnownFrom && d.Last<=trial.Through);
+                    if (prior==null) continue;
+                }
+                if (!(a.Used >= 0 && a.Used < 100) || Math.Abs(a.Reset-reset)>1) continue;
+                while (gap < billing.SegmentStarts.Count && billing.SegmentStarts[gap] <= a.UtcTicks) gap++;
+                int first = i-1;
+                var z = a;
+                while (i < official.Count)
+                {
+                    var p = official[i];
+                    if (p.UtcTicks>trial.Through || prior!=null && p.UtcTicks>prior.Last ||
+                        CalendarDay(p.UtcTicks) != day || (gap < billing.SegmentStarts.Count && billing.SegmentStarts[gap] <= p.UtcTicks) ||
+                        !ContinuesRun(official[i-1],p,reset)) break;
+                    // A new included span starts one tick after its opening reading.
+                    // Close the previous run before a gap and try p as the next opener.
+                    if (!weeklyOnly && billing.Phase(a.UtcTicks+1,p.UtcTicks)!=0) break;
+                    z = p;
+                    i++;
+                }
+                int left=first, right=i-1;
+                while (left<=right && cut.Contains(official[left].UtcTicks/slot)) left++;
+                while (right>=left && cut.Contains(official[right].UtcTicks/slot)) right--;
+                if (left<right && official[right].Used-official[left].Used>=2)
+                {
+                    a=official[left];
+                    z=official[right];
+                }
+                else if (after!=null) continue;
+                if (prior!=null && (a.UtcTicks!=prior.First || z.UtcTicks!=prior.Last)) continue;
+                double points = z.Used-a.Used;
+                if (points < 2 || z.UtcTicks > trial.Through || billing.OverlapsPaid(a.UtcTicks+1,z.UtcTicks) ||
+                    billing.ReportedPaid(a.UtcTicks+1,z.UtcTicks)) continue;
+                if (MissingUsage(partialDays,a.UtcTicks,z.UtcTicks)) continue;
+                bool valid = true;
+                // Only the weekly-only Pro case can infer plan usage between sparse
+                // official samples. A 5h limit needs continuous evidence as well.
+                while (sample < samples.Count && samples[sample].UtcTicks < a.UtcTicks) sample++;
+                for (int j=sample; j<samples.Count && samples[j].UtcTicks<=z.UtcTicks; j++)
+                {
+                    if (ConflictingReading(samples[j],billing,reset)) { valid=false; break; }
+                }
+                if (!valid) continue;
+                var costs = new Dictionary<string,double>();
+                var edges = new Dictionary<string,double>();
+                while (cursor < rows.Count && rows[cursor].End <= a.UtcTicks) cursor++;
+                for (int j=cursor; j<rows.Count && rows[j].Start<=z.UtcTicks; j++)
+                {
+                    var row = rows[j];
+                    if (row.End <= a.UtcTicks) continue;
+                    bool edge=row.Start<=a.UtcTicks || row.End>z.UtcTicks;
+                    // Only work inside the checked interval can contribute. For older
+                    // senders the same weekly-only inference applies to that portion.
+                    if (!(row.Cost>=0) || (row.LegacyBucket && !weeklyOnly) || (edge && after!=null))
+                    { valid=false; break; }
+                    var target=edge ? edges : costs;
+                    double value;
+                    target.TryGetValue(row.Model,out value);
+                    target[row.Model]=value+row.Cost;
+                }
+                if (!valid || costs.Count == 0) continue;
+                double total = costs.Values.Sum();
+                var main = costs.OrderByDescending(k=>k.Value).First();
+                // Attribute a near-single-model workload only to its dominant model.
+                // The minor models never acquire its coefficient.
+                // Worst case: every minority edge is included and every main edge is outside.
+                double minority=edges.Where(e=>e.Key!=main.Key).Sum(e=>e.Value);
+                if (total <= 0 || main.Value < .95*(total+minority)) continue;
+                double uncertain=edges.Values.Sum();
+                // Old aggregate intervals can enclose another plan's work. Do
+                // not absorb it when the original cost bounds cannot be matched.
+                if (prior!=null && (prior.Model!=main.Key || Math.Abs(total-prior.LowerCost)>1e-9 ||
+                    Math.Abs(total+uncertain-prior.UpperCost)>1e-9)) continue;
+                // Edge buckets can contribute anything from zero to their full cost.
+                // Never infer the distribution of different models inside a bucket.
+                double midpoint=total+uncertain/2;
+                double radius=uncertain/(2*midpoint);
+                if (radius>.10) continue;
+                double weight=uncertain>0 ? .5-2.5*radius : 1;
+                // Save each checked run separately. Later evidence in an idle
+                // gap must not invalidate either run, or affect the day's score.
+                days.Add(new MeterDay {
+                    Day=day, Reset=reset, Model=main.Key, First=a.UtcTicks, Last=z.UtcTicks,
+                    LowerCost=total, UpperCost=total+uncertain, Cost=midpoint, Points=points,
+                    EffectiveCost=midpoint*weight, EffectivePoints=points*weight
+                });
+            }
+            return days;
+        }
+
+        // Keep the original intervals on disk. Only combine disjoint
+        // (First, Last] intervals for the daily fit and its out-of-sample score.
+        private static IEnumerable<MeterDay> CombineDayParts(IEnumerable<MeterDay> rows)
+        {
+            foreach (var group in rows.GroupBy(d=>new { d.Day, d.Model }))
+            {
+                MeterDay total=null;
+                foreach (var d in group.OrderBy(d=>d.First))
+                {
+                    if (total==null || total.Start==0 || Math.Abs(total.Start-d.Start)>1 ||
+                        Math.Abs(total.Reset-d.Reset)>1 || total.Last<=total.First ||
+                        d.First<total.Last || d.Last<=d.First)
+                    {
+                        if (total!=null) yield return total;
+                        total=d.Copy();
+                        continue;
+                    }
+                    total.Last=d.Last;
+                    total.Points+=d.Points;
+                    total.Cost+=d.Cost;
+                    total.LowerCost+=d.LowerCost;
+                    total.UpperCost+=d.UpperCost;
+                    total.EffectivePoints+=d.EffectivePoints;
+                    total.EffectiveCost+=d.EffectiveCost;
+                }
+                if (total!=null) yield return total;
+            }
+        }
+
+        // Score each source against disjoint days using only forecasts saved
+        // before the first reading. Overlapping three-day fits are never votes.
+        private static double Reliability(List<MeterDay> days, Dictionary<int,Forecast> forecasts, Func<Forecast,double> rate)
+        {
+            double error=0, points=0;
+            int high=0, low=0;
+            foreach (var day in days)
+            {
+                Forecast f;
+                if (!forecasts.TryGetValue(day.Day,out f) || f==null || rate(f)<=0) continue;
+                double delta=day.Cost*100/rate(f)-day.Points;
+                // Ignore one percentage point of endpoint quantization.
+                error+=Math.Max(0,Math.Abs(delta)-1);
+                points+=day.Points;
+                if (delta>Math.Max(1,day.Points*.35)) high++;
+                if (delta< -Math.Max(1,day.Points*.35)) low++;
+            }
+            if (high>=2 || low>=2) return 0;
+            return points>0 ? 1/(1+5*error/points) : 1;
+        }
+
+        private static double WeightedMedian(List<MeterDay> days,Func<MeterDay,double> value)
+        {
+            // Cap leverage at one minimum fit's worth of evidence per day.
+            double remaining=days.Sum(d=>Math.Min(8,d.EffectivePoints))/2;
+            foreach (var d in days.OrderBy(value))
+            {
+                remaining-=Math.Min(8,d.EffectivePoints);
+                if (remaining<=0) return value(d);
+            }
+            throw new InvalidOperationException("Empty calibration sample");
+        }
+
+        private static List<MeterDay> Inliers(List<MeterDay> days)
+        {
+            if (days.Count<3) return days;
+            // Log ratios treat a doubling and a halving symmetrically.
+            Func<MeterDay,double> rate=d=>Math.Log(d.EffectiveCost/d.EffectivePoints);
+            double center=WeightedMedian(days,rate);
+            Func<MeterDay,double> deviation=d=>Math.Abs(rate(d)-center);
+            double mad=WeightedMedian(days,deviation);
+            double limit=Math.Max(Math.Log(1.5),Math.Min(Math.Log(2),3*1.4826*mad));
+            return days.Where(d=>deviation(d)<=limit+1e-12).ToList();
+        }
+
+        private static Forecast Predict(string model, List<MeterDay> days, List<MeterDay> holdouts, int today, long start, long reset, long now, double dial,bool compareDays=true)
+        {
+            var f = new Forecast { Model=model, Day=today, Start=start, Reset=reset, At=now, Dial=dial };
+            // Fix the three denominators together, before any usage being scored.
+            // No expansion, historical blend or external quote in these controls.
+            if (compareDays) for (int width=3; width<=5; width++)
+            {
+                var sample=days.Where(d=>d.Day>=today-width).ToList();
+                double points=sample.Sum(d=>d.EffectivePoints);
+                if (sample.Count<2 || points<8) continue;
+                if (f.FixedWeekly==null) f.FixedWeekly=new Dictionary<string,double>();
+                f.FixedWeekly[width.ToString(CultureInfo.InvariantCulture)]=sample.Sum(d=>d.EffectiveCost)*100/points;
+            }
+            days=Inliers(days);
+            int length=3;
+            while (length<7 && (days.Where(d=>d.Day>=today-length).Sum(d=>d.EffectivePoints)<10 ||
+                days.Count(d=>d.Day>=today-length)<2)) length++;
+            var recent=days.Where(d=>d.Day>=today-length).ToList();
+            var history=days.Where(d=>d.Day<today-length).ToList();
+            var scored=holdouts.Where(d=>d.Model==model && d.Day>=today-14 && d.Day<today)
+                .GroupBy(d=>d.Day).Select(g=>g.OrderByDescending(d=>d.Points).First()).ToList();
+            var forecasts=scored.ToDictionary(d=>d.Day,d=>book.Forecasts.LastOrDefault(p=>
+                p.Model==model && p.Day==d.Day && SameCycle(p,d.Start,d.Reset) && p.At<d.First));
+            var prior=days.Where(d=>d.Day>=today-14).ToList();
+            // Combine predicted percentage points, not denominators. A shallow
+            // history starts with less influence than a mature 60:35:5 blend.
+            double rp=recent.Sum(d=>d.EffectivePoints), hp=history.Sum(d=>d.EffectivePoints);
+            if (recent.Count>=2 && rp>=8)
+            {
+                f.Recent=recent.Sum(d=>d.EffectiveCost)*100/rp;
+                f.RecentWeight=.60*Math.Min(1,rp/20)*Reliability(scored,forecasts,p=>p.Recent);
+            }
+            if (history.Count>=2 && hp>=10)
+            {
+                f.History=history.Sum(d=>d.EffectiveCost)*100/hp;
+                f.HistoryWeight=.35*Math.Min(1,hp/40)*Reliability(scored,forecasts,p=>p.History);
+            }
+            if (dial>0 && prior.Count(d=>d.LowerCost*100/dial-d.Points>Math.Max(1,d.Points*.35))<2 &&
+                prior.Count(d=>d.Points-d.UpperCost*100/dial>Math.Max(1,d.Points*.35))<2)
+            {
+                double local=f.RecentWeight+f.HistoryWeight;
+                // External-only is a cold start, never a substitute for a suspended fit.
+                if (local>0 || (f.Recent==0 && f.History==0))
+                    f.DialWeight=(local>0 ? local/19 : .05)*Reliability(scored,forecasts,p=>p.Dial);
+            }
+            double sum=f.RecentWeight+f.HistoryWeight+f.DialWeight;
+            if (sum==0) return f;
+            f.RecentWeight/=sum; f.HistoryWeight/=sum; f.DialWeight/=sum;
+            double k=(f.RecentWeight>0?f.RecentWeight/f.Recent:0)+(f.HistoryWeight>0?f.HistoryWeight/f.History:0)+
+                (f.DialWeight>0?f.DialWeight/f.Dial:0);
+            if (k>1e-9) f.Weekly=1/k;
+            if (f.RecentWeight==0 && f.HistoryWeight==0) return f;
+            // Restrict both tests to the days that actually contributed to the fit.
+            // A rejected outlier or a zero-weight window cannot re-enter a refit.
+            var contributors=f.RecentWeight==0 ? history : f.HistoryWeight==0 ? recent : days;
+            f.Days=contributors.Count;
+            f.Points=(f.RecentWeight>0?rp:0)+(f.HistoryWeight>0?hp:0);
+            // The same two-day validity test applies to each leave-one-out estimate.
+            bool unstable=f.Days==2 &&
+                contributors.Max(d=>d.EffectiveCost/d.EffectivePoints)>2*contributors.Min(d=>d.EffectiveCost/d.EffectivePoints);
+            if (compareDays && f.Days>2)
+            {
+                foreach (var omitted in contributors)
+                {
+                    var alternate=Predict(model,contributors.Where(d=>d!=omitted).ToList(),holdouts,today,start,reset,now,dial,false);
+                    if (alternate.Days==0 || alternate.Weekly<=0) continue;
+                    // Both the weekly capacity and the percentage per unit must be stable.
+                    if (Math.Max(alternate.Weekly,f.Weekly)>1.25*Math.Min(alternate.Weekly,f.Weekly))
+                    { unstable=true; break; }
+                }
+            }
+            if (unstable)
+            {
+                f.Weekly=0;
+                f.RecentWeight=f.HistoryWeight=f.DialWeight=0;
+            }
+            return f;
+        }
+
+        // Rebuild from paired, closed days. Upload corrections replace outcomes,
+        // never predictions. A reset day can contribute at most one vote per model.
+        private static Map CompareWindows(RollingBook ledger, int today)
+        {
+            var comparison=new Map();
+            var pairs=from d in CombineDayParts(ledger.Holdouts)
+                      where d.Day>=today-14 && d.Day<today
+                      join f in ledger.Forecasts on new {d.Model,d.Day} equals new {f.Model,f.Day}
+                      where f.FixedWeekly!=null && f.FixedWeekly.Count==3 && f.At<d.First && SameCycle(f,d.Start,d.Reset)
+                      select new {Actual=d, Rates=f.FixedWeekly};
+            foreach (var model in pairs.GroupBy(p=>p.Actual.Model))
+            {
+                var matched=model.GroupBy(p=>p.Actual.Day).Select(g=>g.OrderByDescending(p=>p.Actual.Points).First()).ToList();
+                int different=matched.Count(p=>p.Rates.Values.Max()-p.Rates.Values.Min()>1e-9);
+                var windows=new Map();
+                double sum=0;
+                foreach (var key in new[]{"3","4","5"})
+                {
+                    var errors=matched.Select(p=>p.Actual.Cost*100/p.Rates[key]-p.Actual.Points).ToArray();
+                    double mae=errors.Average(e=>Math.Abs(e));
+                    windows[key]=new Map { ["maePp"]=mae, ["biasPp"]=errors.Average() };
+                    // A one-point floor reflects the resolution of the readings.
+                    sum+=1/(1+mae);
+                }
+                if (different>0)
+                    foreach (Map stats in windows.Values) stats["weight"]=1/(1+(double)stats["maePp"])/sum;
+                comparison[model.Key]=new Map { ["pairedDays"]=matched.Count, ["differentDays"]=different,
+                    ["points"]=matched.Sum(p=>p.Actual.Points), ["windows"]=windows };
+            }
+            return comparison;
+        }
+
+        private static void AddObservations(Trial trial,List<LocalUsage.WeeklyLogSample> samples,LocalUsage.Billing billing,
+            List<Charge> rows,HashSet<string> partialDays,long reset,long cycleStart,bool plus,int today,bool recovered,
+            List<Forecast> forecasts,List<MeterDay> retained,List<MeterDay> holdouts,
+            List<MeterDay> migratedDays,List<MeterDay> migratedHoldouts)
+        {
+            var cut=CutSlots(rows);
+            bool weeklyOnly=!plus && !samples.Any(p=>p.ShortReset!=0);
+            var fresh=DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedDays);
+            foreach (var d in fresh) { d.Start=cycleStart; d.Recovered=recovered; }
+            retained.AddRange(fresh);
+            // A closed period may start at its first surviving reading, after the
+            // original pin. Never score across a mid-cycle reset with the same deadline.
+            var paired=forecasts.Where(f=>f.Day<=today && (recovered ?
+                Math.Abs(f.Reset-reset)<=1 && f.At>=trial.Official.First().UtcTicks && f.At<trial.Through :
+                SameCycle(f,cycleStart,reset))).ToList();
+            // Most models share one save time per date. Only split the
+            // pass when a model joined later, e.g. after a feed retry.
+            var batches=paired.GroupBy(f=>f.Day).SelectMany(day=>day.GroupBy(f=>f.At)
+                .Select((pins,index)=>new {index,day=day.Key,pins})).GroupBy(item=>item.index);
+            foreach (var batch in batches)
+            {
+                var pins=batch.ToDictionary(item=>item.day,item=>item.pins);
+                var after=pins.ToDictionary(pair=>pair.Key,pair=>pair.Value.Key);
+                foreach (var d in DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedHoldouts,after))
+                {
+                    var pin=pins[d.Day].FirstOrDefault(f=>f.Model==d.Model);
+                    if (pin==null) continue;
+                    d.Start=pin.Start==0 ? cycleStart : pin.Start;
+                    holdouts.Add(d);
+                }
+            }
+        }
+
+        private static Map RollingReference(string dir, Map original, HashSet<string> suspect, DateTimeOffset start,
+            DateTimeOffset now, DateTimeOffset from, long reset, Trial trial, List<LocalUsage.WeeklyLogSample> samples,
+            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans)
+        {
+            var legacyPath=Path.Combine(dir,"rolling-legacy-v1.json");
+            var path=Str(original,"referenceKind")=="legacy20x" && Field(original,"provisional")==null ?
+                legacyPath : Path.Combine(dir,"rolling-v1.json");
+            var zone=TimeZoneInfo.Local.Id;
+            if (bookPath!=path || book==null || book.Zone!=zone)
+            {
+                var stored=File.Exists(path)?Json.Deserialize<RollingBook>(File.ReadAllText(path,Utf8)):null;
+                book=stored!=null && stored.Zone==zone ? stored : new RollingBook { Zone=zone };
+                // Earlier ledgers only accepted exact intervals.
+                foreach (var d in book.Days.Concat(book.Holdouts).Concat(book.SuspendedDays).Concat(book.SuspendedHoldouts)
+                    .Where(d=>d.EffectivePoints==0))
+                {
+                    d.EffectivePoints=d.Points;
+                    d.LowerCost=d.UpperCost=d.EffectiveCost=d.Cost;
+                }
+                bookPath=path;
+            }
+            long cycleStart=from.ToUnixTimeSeconds();
+            if (trial!=null && trial.Complete && trial.Official.Count>0 && now.ToUnixTimeSeconds()<reset)
+            {
+                int today=CalendarDay(now.UtcTicks);
+                var latest=trial.Official.Last();
+                if (!book.Forecasts.Any(p=>p.At>now.UtcTicks))
+                {
+                    var forecasts=book.Forecasts.Where(f=>f.Day>=today-28).ToList();
+                    // When a complete historical scan is available it supersedes both
+                    // imported and previously live observations, including withdrawals.
+                    bool plus=Str(original,"selectedPlan")=="plus";
+                    if (partialDays==null) partialDays=new HashSet<string>();
+                    var suspendedDays=new List<MeterDay>();
+                    var suspendedHoldouts=new List<MeterDay>();
+                    var live=new ClosedPeriod { Trial=trial, Samples=samples, Billing=billing, Rows=rows, Partial=partialDays, Reset=reset };
+                    var scans=(periods ?? new List<ClosedPeriod>()).Concat(new[]{live})
+                        .Select(p=>new { Period=p, First=p.Trial.Official.First().UtcTicks, Last=p.Trial.Official.Last().UtcTicks,
+                            WeeklyOnly=!plus && !p.Samples.Any(s=>s.ShortReset!=0) }).ToList();
+                    Func<List<MeterDay>,List<MeterDay>,List<MeterDay>,List<MeterDay>> previous=(accepted,blocked,suspended)=>{
+                        var active=new List<MeterDay>();
+                        for (int i=0;i<accepted.Count+blocked.Count;i++)
+                        {
+                            bool veto=i>=accepted.Count;
+                            var d=veto ? blocked[i-accepted.Count] : accepted[i];
+                            if (d.Day<today-28) continue;
+                            long end=d.Last==0 ? d.First : d.Last;
+                            // A missing official file may leave us no matching scan.
+                            // The account-wide usage gap still vetoes this day.
+                            if (MissingUsage(partialDays,d.First,end))
+                            {
+                                suspended.Add(d);
+                                continue;
+                            }
+                            if (end>=trial.MembershipFrom)
+                            {
+                                if (periods==null && end<from.UtcTicks-TimeSpan.TicksPerSecond) active.Add(d);
+                                continue;
+                            }
+                            var scan=scans.FirstOrDefault(p=>Math.Abs(p.Period.Reset-d.Reset)<=1 && p.First<=end && p.Last>=d.First);
+                            // Live history is read every time, even when an unchanged
+                            // closed-cycle scan is skipped. Both must cover the saved run.
+                            if ((end>=from.UtcTicks || periods!=null) && (scan==null || scan.First>d.First || scan.Last<end))
+                                veto=true;
+                            else if (scan!=null)
+                            {
+                                var p=scan.Period;
+                                if (InvalidFrozenInterval(d,p,scan.WeeklyOnly,veto)) veto=true;
+                                else if (scan.First<=d.First && scan.Last>=end && p.Trial.Through>=end) veto=false;
+                            }
+                            else if (billing.OverlapsPaid(d.First+1,end) || billing.ReportedPaid(d.First+1,end)) veto=true;
+                            (veto ? suspended : active).Add(d);
+                        }
+                        return active;
+                    };
+                    var retained=previous(book.Days,book.SuspendedDays,suspendedDays);
+                    var holdouts=previous(book.Holdouts,book.SuspendedHoldouts,suspendedHoldouts);
+                    Func<List<MeterDay>,List<MeterDay>,List<MeterDay>> migrate=(archive,current)=>
+                        (archive.Count>0 ? archive : current).Where(d=>multiplePlans && d.Day>=today-28 &&
+                            d.Last>d.First && d.Last<trial.KnownFrom).ToList();
+                    var migratedDays=migrate(book.MigratedDays,book.Days);
+                    var migratedHoldouts=migrate(book.MigratedHoldouts,book.Holdouts);
+                    if (periods!=null) foreach (var p in periods)
+                    {
+                        p.Trial.MembershipFrom=trial.MembershipFrom;
+                        // A live day used the weekly boundary, while a closed period
+                        // starts at its first surviving reading. Give frozen training
+                        // rows the same identity only inside this exact reset segment.
+                        // Backfill can move that reading earlier, damage can move
+                        // it later. Holdouts keep their original forecast's start.
+                        long first=p.Trial.Official.First().UtcTicks, last=p.Trial.Official.Last().UtcTicks;
+                        long periodStart=(first-Epoch.UtcTicks)/TimeSpan.TicksPerSecond;
+                        for (int i=0;i<retained.Count;i++)
+                        {
+                            var d=retained[i];
+                            if (d.Last>=trial.MembershipFrom || d.First<first || d.Last>last || d.Last<=d.First ||
+                                d.Start<=0 || Math.Abs(d.Start-periodStart)<=1 || Math.Abs(d.Reset-p.Reset)>1) continue;
+                            retained[i]=d.Copy();
+                            retained[i].Start=periodStart;
+                        }
+                        AddObservations(p.Trial,p.Samples,p.Billing,p.Rows,p.Partial,p.Reset,periodStart,
+                            plus,today,true,forecasts,retained,holdouts,migratedDays,migratedHoldouts);
+                    }
+                    AddObservations(trial,samples,billing,rows,partialDays,reset,
+                        cycleStart,plus,today,false,forecasts,retained,holdouts,migratedDays,migratedHoldouts);
+                    // Temporary catalog prices are display-only. Keep using this plan's own history.
+                    var rates=Field(original,"provisional")!=null ? new Map() : Field(original,"apiModels") as Map ?? new Map();
+                    // Freeze during a cap. Completed pre-cap observations can still
+                    // be recovered on first install and used in a later cycle.
+                    if (latest.Used<100 && latest.ShortReset<=0 && !billing.Conflicts.Contains(latest.UtcTicks) &&
+                        !billing.OverlapsPaid(latest.UtcTicks,now.UtcTicks) && !billing.ReportedPaid(latest.UtcTicks,now.UtcTicks) &&
+                        !samples.Any(s=>s.UtcTicks>=latest.UtcTicks && (s.Used>=100 || s.ShortReset>now.ToUnixTimeSeconds())))
+                    {
+                        // Provisional observations cannot train or score a same-day pin.
+                        Func<MeterDay,bool> eligible=d=>d.Day<today &&
+                            (Math.Abs(d.Reset-reset)>1 || Math.Abs(d.Start-cycleStart)<=1);
+                        var training=CombineDayParts(retained.Where(eligible)).ToList();
+                        var validation=CombineDayParts(holdouts.Where(eligible)).ToList();
+                        // A complete rescan can withdraw every sample for a model
+                        // with no API quote. Supersede yesterday's fit with an empty
+                        // forecast instead of silently carrying it into another day.
+                        var previousFits=book.Forecasts.Where(f=>SameCycle(f,cycleStart,reset))
+                            .GroupBy(f=>f.Model).Select(g=>g.Last()).Where(f=>f.Days>0).Select(f=>f.Model);
+                        foreach (var name in training.Select(d=>d.Model).Concat(rates.Keys).Concat(previousFits).Distinct())
+                        {
+                            var existing=forecasts.FirstOrDefault(f=>f.Day==today && SameCycle(f,cycleStart,reset) && f.Model==name);
+                            if (existing!=null && existing.Weekly>0 && existing.Days>0) continue;
+                            var days=training.Where(d=>d.Model==name)
+                                .GroupBy(d=>d.Day).Select(g=>g.OrderByDescending(d=>d.EffectivePoints).First()).ToList();
+                            double dial;
+                            if (suspect.Contains(name) || !NumberValue(rates,name,out dial) || dial>=1e9) dial=0;
+                            if (existing!=null && days.Count<2) continue;
+                            var candidate=Predict(name,days,validation,today,cycleStart,reset,now.UtcTicks,dial);
+                            if (existing!=null)
+                            {
+                                // A rejected fit can recover on new evidence. Repeated
+                                // rejections must never move the original timestamp.
+                                if (candidate.Recent==0 && candidate.History==0) continue;
+                                if (candidate.Weekly<=0 && (existing.Recent>0 || existing.History>0)) continue;
+                                forecasts.Remove(existing);
+                                holdouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                            }
+                            forecasts.Add(candidate);
+                        }
+                    }
+                    // Rebuild the active cycle from the latest complete snapshot.
+                    // Late arrivals change future fits, never a saved forecast.
+                    string date=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                    if (book.ComparedOn!=date || !book.MigratedDays.SequenceEqual(migratedDays) ||
+                        !book.SuspendedDays.SequenceEqual(suspendedDays,MeterComparer.Instance) ||
+                        !book.SuspendedHoldouts.SequenceEqual(suspendedHoldouts,MeterComparer.Instance) ||
+                        !book.MigratedHoldouts.SequenceEqual(migratedHoldouts) || !book.Holdouts.SequenceEqual(holdouts,MeterComparer.Instance) ||
+                        book.Forecasts.Count!=forecasts.Count || (forecasts.Count>0 && forecasts.Last()!=book.Forecasts.Last()) ||
+                        !book.Days.SequenceEqual(retained,MeterComparer.Instance))
+                    {
+                        var revised=new RollingBook { Zone=zone, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
+                            SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts,
+                            Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };
+                        revised.Comparison=CompareWindows(revised,today);
+                        Write(path,revised);
+                        book=revised;
+                    }
+                }
+            }
+            var previousQuote=Field(original,"previousQuote") as Map;
+            if (previousQuote!=null && Field(previousQuote,"provisional")==null && book.Prior==null)
+            {
+                var archived=File.Exists(legacyPath)?Json.Deserialize<RollingBook>(File.ReadAllText(legacyPath,Utf8)):null;
+                book.Prior=archived!=null && archived.Zone==zone ? archived : new RollingBook();
+            }
+            return RollingSelection(book,original,suspect,start,cycleStart,reset);
+        }
+
+        private sealed class MeterComparer : IEqualityComparer<MeterDay>
+        {
+            public static readonly MeterComparer Instance=new MeterComparer();
+            public bool Equals(MeterDay a,MeterDay b)
+            {
+                // A later idle reading with unchanged points and cost does not
+                // invalidate the earlier measured endpoint or require a disk write.
+                return a.Recovered==b.Recovered && a.Day==b.Day && a.Model==b.Model && a.First==b.First && Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
+                    a.Points==b.Points && Math.Abs(a.LowerCost-b.LowerCost)<1e-9 && Math.Abs(a.UpperCost-b.UpperCost)<1e-9 &&
+                    Math.Abs(a.EffectivePoints-b.EffectivePoints)<1e-9 && Math.Abs(a.EffectiveCost-b.EffectiveCost)<1e-9;
+            }
+            public int GetHashCode(MeterDay d) { return d.Day; }
+        }
+
+        private static Map RollingSelection(RollingBook ledger, Map original, HashSet<string> suspect, DateTimeOffset when, long cycleStart, long reset)
+        {
+            int day=CalendarDay(when.UtcTicks);
+            var previous=Field(original,"previousQuote") as Map;
+            if (previous!=null && day<Count(original["quoteDay"]))
+            {
+                original=previous;
+                if (Field(previous,"provisional")==null) ledger=ledger.Prior;
+                suspect=new HashSet<string>(ArrayField(previous,"suspect").Cast<string>());
+            }
+            var api=new Map(Field(original,"apiModels") as Map ?? new Map());
+            var details=new Map();
+            var blocked=new HashSet<string>(suspect);
+            foreach (var f in ledger.Forecasts.Where(f=>SameCycle(f,cycleStart,reset) && f.Day<=day)
+                .GroupBy(f=>f.Model).Select(g=>g.Last()))
+            {
+                if (!(f.Weekly>0))
+                {
+                    if (f.Dial>0 || f.Recent>0 || f.History>0) blocked.Add(f.Model);
+                    continue;
+                }
+                if (f.Days==0) continue;
+                api[f.Model]=f.Weekly;
+                details[f.Model]=new Map {
+                    ["weekly"]=f.Weekly, ["days"]=f.Days, ["points"]=f.Points,
+                    ["asOf"]=new DateTime(f.Day*TimeSpan.TicksPerDay).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
+                    ["weights"]=new Map { ["recent"]=f.RecentWeight, ["history"]=f.HistoryWeight, ["modeldial"]=f.DialWeight }
+                };
+            }
+            var result=new Map(original) {
+                ["apiModels"]=api, ["rollingEvidence"]=details, ["calibrated"]=details.Keys.ToArray(),
+                ["suspect"]=blocked.ToArray(), ["basis"]=details.Count>0?"account":"cycle"
+            };
+            if (details.Count>0 && Str(result,"status")=="unavailable") result["status"]="ok";
+            return result;
+        }
+    }
+}

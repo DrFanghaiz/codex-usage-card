@@ -20,12 +20,14 @@ export function createSyncSettings(ui) {
     : state === "unknown" ? words("状态未知", "Unknown") : "";
   const memberStatus = member => {
     const state = syncPresence(member.presence);
-    if (!state) return {text:syncAge(member.updatedAt), title:releaseDate(member.updatedAt) ? member.updatedAt : ""};
+    const checked = releaseDate(member.usageThrough);
+    const at = checked ? member.usageThrough : member.updatedAt;
+    if (!state) return {text:syncAge(at), title:releaseDate(at) ? at : ""};
     const lastSeen = (state === "offline" || state === "unknown") && releaseDate(member.lastSeenAt) && syncAge(member.lastSeenAt);
     const text = state === "offline" && lastSeen ? lastSeen : syncPresenceLabel(state);
     const title = [syncPresenceLabel(state)];
     if (lastSeen) title.push(words("最后在线 ", "Last seen ") + lastSeen);
-    title.push(words("用量更新 ", "Usage updated ") + syncAge(member.updatedAt));
+    title.push((checked ? words("用量核对至 ", "Usage checked through ") : words("用量更新 ", "Usage updated ")) + syncAge(at));
     return {text, title:title.join(" · ")};
   };
   const appendPresenceDot = (parent, state) => {
@@ -58,7 +60,7 @@ export function createSyncSettings(ui) {
     const section = document.createElement("section");
     section.className = "cq-sync";
     const controls = document.createElement("fieldset"), feedback = document.createElement("p");
-    controls.setAttribute("aria-label", words("合用同步", "Shared sync"));
+    controls.setAttribute("aria-label", words("用量同步", "Shared sync"));
     feedback.setAttribute("role", "status");
     section.append(controls, feedback);
     const add = (parent, tag, text) => {
@@ -106,7 +108,7 @@ export function createSyncSettings(ui) {
       });
       accept.dataset.confirm = "";
       // A second click at the old Remove position lands on Cancel.
-      if (!warning) actions.prepend(accept);
+      if (trigger.closest(".cq-sync-member")) actions.prepend(accept);
       animateLocalLayout(panel, () => {
         controls.querySelector(".cq-sync-confirm")?.cqCancel();
         strip.cqCancel = close;
@@ -154,14 +156,15 @@ export function createSyncSettings(ui) {
         const area = add(controls, "div");
         const join = document.createElement("div"), create = document.createElement("div");
         join.className = create.className = "cq-sync-form-card";
-        const invite = field(join, "sync-invite", words("邀请码", "Invite code"), words("粘贴邀请码", "Paste invite code"));
-        button(join, words("加入合用组", "Join group"), () => send({action:"join_invite", inviteCode:invite.value.trim()}), [invite]).className = "cq-sync-primary";
+        const invite = field(join, "sync-invite", "", words("粘贴邀请码", "Paste invite code"));
+        invite.setAttribute("aria-label", words("邀请码", "Invite code"));
+        button(join, words("加入同步组", "Join group"), () => send({action:"join_invite", inviteCode:invite.value.trim()}), [invite]).className = "cq-sync-primary";
         const relay = field(create, "sync-relay-url", words("中继地址", "Relay URL"), "https://...");
         const secret = field(create, "sync-admin-secret", words("管理员密钥", "Admin secret"), "", "password");
         const owner = field(create, "sync-owner-nickname", words("我的昵称", "Nickname"), words("房主", "Owner"));
         button(create, words("创建并启用", "Create & enable"), () => send({action:"create_group", relayUrl:relay.value.trim(),
           adminSecret:secret.value, nickname:owner.value.trim()}), [relay, secret, owner]).className = "cq-sync-primary";
-        add(controls, "p", words("仅加密同步用量，不同步对话与凭据。", "Usage synced encrypted. Chats stay local.")).className = "cq-sync-privacy";
+        add(controls, "p", words("用量加密同步，不含对话和登录凭据", "Usage is encrypted. Chats and credentials stay local.")).className = "cq-sync-privacy";
         const select = (index, animate) => {
           area.replaceChildren(index ? create : join);
           [...modes.querySelectorAll("button")].forEach((el, i) => el.setAttribute("aria-pressed", String(i === index)));
@@ -200,7 +203,7 @@ export function createSyncSettings(ui) {
       enabled.onchange = () => {
         if (enabled.checked) { save(); return; }
         enabled.checked = true;
-        confirmAction(top, words("暂停后将停止上传并从合用合计中移除本机","Pausing stops uploads and excludes this device"),
+        confirmAction(top, words("关闭后停止上传，本机不再计入合计","Pausing stops uploads and excludes this device"),
           words("确认关闭","Turn off"), () => { enabled.checked = false; save(); });
       };
       const title = document.createElement("span");
@@ -208,7 +211,7 @@ export function createSyncSettings(ui) {
       const dot = add(title, "i");
       dot.className = "cq-sync-dot";
       dot.dataset.state = data.lastError ? "error" : data.enabled ? "on" : "off";
-      add(title, "span", words("合用同步", "Shared sync"));
+      add(title, "span", words("同步用量", "Shared sync"));
       const bottom = add(card, "div");
       bottom.className = "cq-setting-row";
       const lastSync = add(bottom, "small", data.lastError ? syncError(data.lastError) :
@@ -227,6 +230,8 @@ export function createSyncSettings(ui) {
       refresh(bottom, words("立即同步", "Sync"), "sync_now", false);
       const history = historyWarning(data.historyError);
       if (data.enabled && !data.lastError && history) add(controls, "p", history).setAttribute("data-cq-warning", "");
+      else if (data.enabled && !data.lastError && data.billingOmitted)
+        add(controls, "p", words("计费时段同步不完整", "Billing periods partially synced")).setAttribute("data-cq-warning", "");
       if (data.lastError !== "SYNC_AUTH_FAILED") {
         const isAdmin=data.role==="admin";
         const admin = add(controls, "section");
@@ -245,7 +250,7 @@ export function createSyncSettings(ui) {
           bar.className = "cq-sync-composer";
           const label = add(bar, "input");
           label.name = "sync-new-member";
-          label.placeholder = words("新成员昵称", "New member nickname");
+          label.placeholder = words("新成员昵称", "Nickname");
           label.setAttribute("aria-label", label.placeholder);
           button(bar, words("邀请", "Invite"), () => send({action:"create_invite", label:label.value.trim()}), [label]).className = "cq-sync-primary";
           if (inviteCode) {
@@ -271,7 +276,7 @@ export function createSyncSettings(ui) {
           const item = add(adminCard, "div");
           item.className = "cq-sync-member";
           const presence = syncPresence(member.presence);
-          const name = add(item, "span", member.nickname);
+          const name = add(item, "span", member.nickname || words("成员", "Member"));
           appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
           const {text, title} = memberStatus(member);
@@ -279,7 +284,7 @@ export function createSyncSettings(ui) {
           status.title=title;
           if(presence==="active")status.dataset.presence=presence;
           if (isAdmin && !member.isLocal) button(item, words("移出", "Remove"), event =>
-            confirmAction(event.currentTarget, "", words("确认移出", "Confirm removal"),
+            confirmAction(event.currentTarget, words("一并移出已验证的旧身份", "Includes verified prior IDs"), words("确认移出", "Confirm removal"),
               () => send({action:"revoke_member", memberId:member.memberId})));
         }
         if (ordered.length > limit) {
@@ -294,7 +299,7 @@ export function createSyncSettings(ui) {
       const more = add(controls, "details");
       more.className = "cq-sync-more";
       more.open = moreOpen || false;
-      add(more, "summary", words("更多", "More")).append(toolIcon("chevron","cq-local-detail-arrow"));
+      add(more, "summary", words("同步选项", "Sync options")).append(toolIcon("chevron","cq-local-detail-arrow"));
       const nickRow = add(more, "label", words("我的昵称", "Nickname"));
       nickRow.className = "cq-setting-row";
       const nickname = add(nickRow, "input");
@@ -305,18 +310,18 @@ export function createSyncSettings(ui) {
       nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
       const cadenceRow = add(more, "label");
       cadenceRow.className = "cq-setting-row";
-      add(cadenceRow, "span", words("同步节奏", "Sync cadence"));
+      add(cadenceRow, "span", words("同步频率", "Frequency"));
       const interval = add(cadenceRow, "select");
       interval.name = "sync-interval";
-      interval.setAttribute("aria-label", words("同步节奏", "Sync cadence"));
+      interval.setAttribute("aria-label", words("同步频率", "Sync frequency"));
       for (const [value, zh, en] of [[0,"仅打开时","On open"],[2,"每 2 分钟","Every 2 min"],[5,"每 5 分钟","Every 5 min"],[15,"每 15 分钟","Every 15 min"],[30,"每 30 分钟","Every 30 min"]])
         interval.add(new Option(words(zh, en), String(value)));
       const confirmedInterval = String([0, 2, 5, 15, 30].includes(data.syncIntervalMinutes) ? data.syncIntervalMinutes : 5);
       interval.value = confirmedInterval;
       interval.dataset.confirmed = confirmedInterval;
       interval.onchange = save;
-      button(more, words("退出合用组", "Leave group"), event =>
-        confirmAction(event.currentTarget, words("退出后需重新获取邀请码才能再次加入","You will need a new invite code to rejoin"),
+      button(more, words("退出同步组", "Leave group"), event =>
+        confirmAction(event.currentTarget, words("重新加入需新的邀请码","You will need a new invite code to rejoin"),
           words("确认退出","Leave group"), () => send({action:"leave_group"}))).className="cq-sync-leave";
       localDetailBodies(controls);
     };

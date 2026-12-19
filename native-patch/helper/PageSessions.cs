@@ -380,7 +380,7 @@ internal static partial class CodexNativeQuotaPatch
                 try
                 {
                     var now = DateTimeOffset.UtcNow;
-                    var peers = sparkbar || accountKey == null ? null : new UsageSync.PeerView(root,accountKey);
+                    var peers = accountKey == null ? null : new UsageSync.PeerView(root,accountKey);
                     if (pass != 0 && previous.Revision == peers.Revision)
                     {
                         // The background pull only changed presence, leave the original accounting intact.
@@ -416,19 +416,21 @@ internal static partial class CodexNativeQuotaPatch
                             }
                         }
                         Map account = null;
-                        var billing = peers == null ? null : new LocalUsage.Billing();
+                        var billing = sparkbar || peers == null ? null : new LocalUsage.Billing();
                         if (billing != null) billing.LoadHistory = (from,to) =>
                             account = UsageSync.LoadBilling(root,accountKey,peers,billing,from,to,now);
                         payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
-                            localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey, billing: billing);
+                            localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey, billing: billing,
+                            retained: peers==null ? null : new Func<long,long,LocalUsage.RetainedUsage>(peers.Retained));
                         if (period == "cycle")
                             payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
                         var official = LastPlan;
                         var planName = official != null && official["scope"] == scope ? official["plan"] : "";
+                        Map reference = null;
                         if (accountKey != null)
                         {
-                            var reference = ModelDialReferences.Snapshot(planName, proTier);
-                            payload["reference"] = sparkbar ? UsageSync.PreviewReference(root,accountKey,reference,now.AddDays(-1).UtcTicks,now.UtcTicks) : reference;
+                            reference = ModelDialReferences.Snapshot(planName, proTier);
+                            payload["reference"] = reference;
                         }
                         if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
                         {
@@ -452,6 +454,15 @@ internal static partial class CodexNativeQuotaPatch
                                     { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
                                 };
                             }
+                        }
+                        if (accountKey != null)
+                        {
+                            // The five-day chart prices today only, even after a historical panel query.
+                            var todayStart = payload.ContainsKey("todayStartTicks") ? (long)payload["todayStartTicks"] : 0;
+                            payload.Remove("todayStartTicks");
+                            if (sparkbar || todayStart>0)
+                                payload[sparkbar ? "reference" : "todayReference"] =
+                                    UsageSync.PreviewReference(root,accountKey,reference,todayStart,now.UtcTicks);
                         }
                     }
                 }
@@ -499,14 +510,17 @@ internal static partial class CodexNativeQuotaPatch
                 payload = LocalUsage.Read(ConfigurationRoot(), "2022-01-01", null, DateTimeOffset.UtcNow, null, null, ids, conversationIds, localOnly, accountKey: socket.Login.AccountKey);
                 var official = LastPlan;
                 var planName = official != null && official["scope"] == scope ? official["plan"] : "";
-                if (!localOnly)
+                var reference = localOnly ? null : ModelDialReferences.Snapshot(planName,tier);
+                var rows = conversationIds == null ? (List<Map>)payload["turns"] : new List<Map> { payload["conversation"] as Map };
+                foreach (var bounds in rows)
                 {
-                    var bounds = conversationIds == null ? payload : payload["conversation"] as Map;
-                    var first = bounds != null && bounds.ContainsKey("firstUsageTicks") ? (long)bounds["firstUsageTicks"] : 0;
+                    if (bounds == null) continue;
+                    var first = bounds.ContainsKey("firstUsageTicks") ? (long)bounds["firstUsageTicks"] : 0;
                     var last = first > 0 ? (long)bounds["lastUsageTicks"] : 0;
-                    if (bounds != null) { bounds.Remove("firstUsageTicks"); bounds.Remove("lastUsageTicks"); }
-                    payload["reference"] = UsageSync.PreviewReference(AppDomain.CurrentDomain.BaseDirectory,socket.Login.AccountKey,
-                        ModelDialReferences.Snapshot(planName,tier),first,last);
+                    bounds.Remove("firstUsageTicks"); bounds.Remove("lastUsageTicks");
+                    if (!localOnly && last>0)
+                        (conversationIds == null ? bounds : payload)["reference"] = UsageSync.PreviewReference(
+                            AppDomain.CurrentDomain.BaseDirectory,socket.Login.AccountKey,reference,first,last);
                 }
             }
             catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }

@@ -52,7 +52,7 @@ internal static partial class CodexNativeQuotaPatch
     #region Account history
     private static class RecentUsage
     {
-        private sealed class Sample
+        public sealed class Sample
         {
             public DateTimeOffset At;
             public double Used, Reset, ShortReset;
@@ -97,7 +97,8 @@ internal static partial class CodexNativeQuotaPatch
 
         // Read, CurrentCycle and SharedSamples share these immutable days under Gate.
         // Open before reuse so an unreadable file still invalidates the measurement.
-        private sealed class HistoryDay { public long Size, Modified; public List<Sample> Rows; }
+        private static long lastAccess;
+        private sealed class HistoryDay { public long Size, Modified, Access; public List<Sample> Rows; }
         private static readonly Dictionary<string,HistoryDay> HistoryDays = new Dictionary<string,HistoryDay>();
         private static List<Sample> ReadFile(string path, out string error)
         {
@@ -111,7 +112,7 @@ internal static partial class CodexNativeQuotaPatch
                     var modified = File.GetLastWriteTimeUtc(path).Ticks;
                     HistoryDay cached;
                     if (HistoryDays.TryGetValue(path, out cached) && cached.Size == size && cached.Modified == modified)
-                        return cached.Rows;
+                    { cached.Access=++lastAccess; return cached.Rows; }
                     HistoryDays.Remove(path);
                     string line;
                     while ((line = reader.ReadLine()) != null)
@@ -138,8 +139,15 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (error == null && samples.Count <= 2048)
                     {
-                        if (HistoryDays.Count >= 18) HistoryDays.Clear();
-                        HistoryDays[path] = new HistoryDay { Size = size, Modified = modified, Rows = samples };
+                        // Leave room for the 28 local days, UTC overlap and coverage endpoints.
+                        if (HistoryDays.Count >= 32)
+                        {
+                            string oldest=null;
+                            foreach (var pair in HistoryDays)
+                                if (oldest==null || pair.Value.Access<HistoryDays[oldest].Access) oldest=pair.Key;
+                            HistoryDays.Remove(oldest);
+                        }
+                        HistoryDays[path] = new HistoryDay { Size = size, Modified = modified, Rows = samples, Access=++lastAccess };
                     }
                 }
             }
@@ -242,8 +250,7 @@ internal static partial class CodexNativeQuotaPatch
         private static bool IsMidCycleReset(Sample previous, Sample current, DateTimeOffset epoch)
         {
             var stillActive = previous.Reset > (current.At - epoch).TotalSeconds;
-            return stillActive && SameDeadline(previous, current, epoch) && current.Used < previous.Used &&
-                (current.Used == 0 || (previous.Used - current.Used >= 20 && current.Used <= 10));
+            return stillActive && SameDeadline(previous, current, epoch) && IsWeeklyProgressReset(previous.Used, current.Used);
         }
 
         // Interval usage and cycle selection must agree about stale peer readings.
@@ -277,7 +284,8 @@ internal static partial class CodexNativeQuotaPatch
                         if (SameDeadline(before, peer, epoch)) return true;
                         continue;
                     }
-                    if ((peer.At - current.At).TotalSeconds < 300 && peer.Used > current.Used) return true;
+                    if ((peer.At - current.At).TotalSeconds < 300 &&
+                        IsWeeklyProgressReplay(before.Used, current.Used, peer.Used)) return true;
                     // An unconfirmed old high followed by a low local sample would invent another reset.
                     if (peer.Used <= 10 && peer.Used < before.Used) sawLow = true;
                     else if (!sawLow && peer.Used >= before.Used && peer.Used > peak) return true;
@@ -288,10 +296,13 @@ internal static partial class CodexNativeQuotaPatch
 
         public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now,
             Action<DateTimeOffset, double, double, double> observe = null, Action<DateTimeOffset, bool> observeLimit = null,
-            Action<long> observeBoundary = null)
+            Action<long> observeBoundary = null, Action<long> priorIncomplete = null)
         {
             var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
-            var first = now.AddDays(-14);
+            // Keep the shared weekly readings at 14 days. Older readings are
+            // local context for the encrypted billing intervals only.
+            var cutoff = now.AddDays(-14);
+            var first = priorIncomplete==null ? cutoff : now.AddDays(-30);
             var ordered = new List<Sample>();
             lock (Gate)
             {
@@ -305,6 +316,11 @@ internal static partial class CodexNativeQuotaPatch
                     if (!File.Exists(path)) continue;
                     string error;
                     var samples = ReadFile(path, out error);
+                    if (error!=null && date<cutoff.UtcDateTime.Date)
+                    {
+                        priorIncomplete(new DateTimeOffset(date).ToUnixTimeSeconds());
+                        continue;
+                    }
                     if (error != null) throw new IOException(error);
                     foreach (var sample in samples)
                     {
@@ -334,6 +350,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var sample = ordered[i];
                 var seconds = (long)(sample.At - epoch).TotalSeconds;
+                if (sample.At<cutoff) break;
                 if (seconds > next) continue;
                 // Never emit an earlier same-deadline pre-reset sample that would hide an in-cycle reset from peers.
                 if (lastEmitted != null && subCycles[i] >= 0 && lastEmittedCycle >= 0 && subCycles[i] != lastEmittedCycle &&
@@ -445,7 +462,8 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             if (ls.At < er.Item2.At || ls.Reset <= (ls.At - origin).TotalSeconds) continue;
                             if (!SameDeadline(er.Item2, ls, origin) && SameDeadline(er.Item1, ls, origin)) { resetConflict = true; break; }
-                            if (SameDeadline(er.Item2, ls, origin) && (ls.At - er.Item2.At).TotalSeconds < 300 && ls.Used > er.Item2.Used) { resetConflict = true; break; }
+                            if (SameDeadline(er.Item2, ls, origin) && (ls.At - er.Item2.At).TotalSeconds < 300 &&
+                                IsWeeklyProgressReplay(er.Item1.Used, er.Item2.Used, ls.Used)) { resetConflict = true; break; }
                         }
                         if (resetConflict) break;
                     }
@@ -558,6 +576,74 @@ internal static partial class CodexNativeQuotaPatch
                 result["status"] = full ? "ok" : "partial"; result["fullWindow"] = full;
                 return result;
             }
+        }
+
+        // A repaired, added or removed official day also invalidates a completed
+        // history scan. Directory enumeration supplies metadata without opening logs.
+        public static string ClosedRevision(string root,string key,DateTimeOffset from,DateTimeOffset until,DateTimeOffset now)
+        {
+            lock (Gate)
+            {
+                int revision;
+                long boundary;
+                var folder=ClockFolder(Folder(root,key),now.UtcTicks,out revision,out boundary);
+                var first=from.UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                var last=until.UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                var version=new StringBuilder().Append(revision).Append('/').Append(boundary);
+                foreach (var file in new DirectoryInfo(folder).EnumerateFiles("????-??-??.jsonl"))
+                {
+                    string date=Path.GetFileNameWithoutExtension(file.Name);
+                    if (String.CompareOrdinal(date,first)<0 || String.CompareOrdinal(date,last)>0) continue;
+                    version.Append('/').Append(date).Append(':').Append(file.Length).Append(':').Append(file.LastWriteTimeUtc.Ticks);
+                }
+                return version.ToString();
+            }
+        }
+
+        // Read only the current clock generation. Never bridge a damaged UTC day,
+        // a reset with the same deadline, or a counter that moved backwards.
+        public static List<List<Sample>> ClosedCycles(string root,string key,DateTimeOffset from,DateTimeOffset until,DateTimeOffset now)
+        {
+            var cycles=new List<List<Sample>>();
+            var epoch=new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero);
+            lock (Gate)
+            {
+                int revision;
+                long boundary;
+                var folder=ClockFolder(Folder(root,key),now.UtcTicks,out revision,out boundary);
+                Sample previous=null;
+                List<Sample> current=null;
+                // Enumerating distinguishes an absent day from an inaccessible folder.
+                var files=new HashSet<string>(Directory.GetFiles(folder,"????-??-??.jsonl"),StringComparer.OrdinalIgnoreCase);
+                for (var date=from.UtcDateTime.Date;date<=until.UtcDateTime.Date;date=date.AddDays(1))
+                {
+                    var path=Path.Combine(folder,date.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)+".jsonl");
+                    if (!files.Contains(path)) continue;
+                    string error;
+                    var saved=ReadFile(path,out error);
+                    if (error=="HISTORY_READ_FAILED") return null;
+                    if (error!=null) { previous=null; continue; }
+                    foreach (var p in saved)
+                    {
+                        if (p.At<from || p.At>=until || p.At.UtcTicks<boundary) continue;
+                        if (p.Reset<=(p.At-epoch).TotalSeconds) { previous=null; continue; }
+                        if (previous==null || !SameDeadline(previous,p,epoch) || IsMidCycleReset(previous,p,epoch))
+                        {
+                            current=new List<Sample>();
+                            cycles.Add(current);
+                        }
+                        else if (p.Used<previous.Used && current!=null)
+                        {
+                            // Match Read's counter_decreased veto through the next real reset.
+                            cycles.RemoveAt(cycles.Count-1);
+                            current=null;
+                        }
+                        if (current!=null) current.Add(p);
+                        previous=p;
+                    }
+                }
+            }
+            return cycles;
         }
 
         public static Dictionary<string, object> CurrentCycle(string root, string accountKey, DateTimeOffset now,

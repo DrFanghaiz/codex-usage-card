@@ -6,7 +6,7 @@ export function createOfficialLayout(ui) {
   const {requestOfficialData} = ui.official;
   const {dismissSeenUpdate, syncReleaseUI} = ui.release;
   const {syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, sparkbarPlanKey,
-    sparkbarDays, renderSparkbar, openLocalUsage} = ui.usage;
+    renderSparkbar, openLocalUsage} = ui.usage;
 
   const styleCss = __codexQuotaTailwindCss + __codexQuotaCustomCss;
   const ensureStyle = () => {
@@ -259,12 +259,17 @@ export function createOfficialLayout(ui) {
     announcement.setAttribute("aria-atomic", "true");
     document.body.append(announcement);
     const updateAlertInteraction = () => { syncRailAlertHint(trigger); updateInlineTimer(); };
+    let hintRead;
     const refreshSparkbarOnHint = () => {
-      const today = sparkbarDays().at(-1);
-      if (ui.usage.sparkbar.requestedAt !== null && ui.usage.sparkbar.requestedDay !== today && !ui.usage.sparkbar.days.has(today)) warmSparkbar();
-      else renderSparkbar();
+      clearTimeout(hintRead);
+      // A click also enters the trigger. Let the panel own that read.
+      if (ui.usage.sparkbarDays().at(-1) !== ui.usage.sparkbar.requestedDay) warmSparkbar();
+      else hintRead = setTimeout(() => {
+        if (!ui.disposed && trigger.isConnected && trigger.matches(":hover,:focus-visible")) warmSparkbar();
+      }, 180);
       showSparkbarSummary(trigger);
     };
+    trigger.addEventListener("pointerdown", () => clearTimeout(hintRead));
     trigger.addEventListener("pointerenter", event => {
       updateAlertInteraction();
       if (event.pointerType !== "touch") refreshSparkbarOnHint();
@@ -278,6 +283,7 @@ export function createOfficialLayout(ui) {
       });
     });
     for (const event of ["pointerleave", "focusout"]) trigger.addEventListener(event, () => {
+      clearTimeout(hintRead);
       hideRefreshMessage(trigger);
       queueMicrotask(updateAlertInteraction);
     });
@@ -411,9 +417,12 @@ export function createOfficialLayout(ui) {
       return false;
     }
     const {placement, official, stack, profile} = anchors;
-    const parent = official?.parentElement || stack;
-    if (trigger.parentElement !== parent || (official && trigger.nextElementSibling !== official)) {
-      parent.insertBefore(trigger, official || parent.firstElementChild);
+    // Keep our entry at the start of the footer controls, outside any host-owned
+    // usage or Skydive wrapper. The legacy vertical rail still follows the meter.
+    const parent = placement === "footer" ? stack : official?.parentElement || stack;
+    const before = placement === "rail" && official ? official : parent.firstElementChild;
+    if (before !== trigger && (trigger.parentElement !== parent || trigger.nextElementSibling !== before)) {
+      parent.insertBefore(trigger, before);
     }
     trigger.dataset.cqPlacement = placement;
     const button = official || (placement === "rail" ? profile : null);
@@ -498,6 +507,10 @@ export function createOfficialLayout(ui) {
               (anchors ? target.contains(anchors.host) || observed.has(target) || anchors.placement === "rail" && anchors.stack.contains(target)
                 : target.matches(hostSelector) || target.querySelector(hostSelector))) schedule();
           continue;
+        }
+        // A native footer redraw can remove only the injected button.
+        if (anchors && !quotaShell.trigger.isConnected && [...record.removedNodes].includes(quotaShell.trigger)) {
+          schedule(); continue;
         }
         const changed = [...record.addedNodes, ...record.removedNodes].filter(node => node instanceof Element && !node.matches(owned));
         if (!changed.length) continue;

@@ -235,6 +235,373 @@ public static class LocalUsageRegressions
         clock.Resolve(DateTimeOffset.Parse(Stamp(2,0)),DateTimeOffset.Parse(Stamp(2,5)));
         Check((string)clock.Summary["state"]=="unknown" && clock.Phase(time(2).UtcTicks,time(3).UtcTicks)==2,
             "No billing inference across clock rollback");
+        foreach (var lastDebit in new[]{50,55})
+        {
+            var flat=new LocalUsage.Billing();
+            for(int minute=0;minute<=lastDebit;minute+=5)
+                flat.Points.Add(new LocalUsage.WeeklyLogSample { UtcTicks=time(minute).UtcTicks,
+                    Used=100, Reset=reset, Balance=minute<=35 ? 100 : 100-(minute-35)/5 });
+            flat.Resolve(time(0),time(58));
+            Check(flat.Phase(time(5).UtcTicks,time(5).UtcTicks)==2 &&
+                flat.Phase(time(40).UtcTicks-1,time(40).UtcTicks-1)==2 &&
+                flat.Phase(time(40).UtcTicks,time(lastDebit).UtcTicks)==1 &&
+                flat.ConfirmedRanges().Single().SequenceEqual(new[]{time(40).ToUnixTimeSeconds(),time(lastDebit).ToUnixTimeSeconds()}),
+                "Only minute 40 through the latest debit can be billed locally or shared after a flat prefix: "+lastDebit);
+        }
+        var repeat = new LocalUsage.Billing();
+        var series = new[]{100,95,97,92,94,90,93,89,89};
+        for(int i=0;i<series.Length;i++) repeat.Points.Add(new LocalUsage.WeeklyLogSample {
+            UtcTicks=time(i).UtcTicks, Used=100, Reset=reset+i%2, Balance=series[i] });
+        repeat.Resolve(time(0),time(8));
+        Check(repeat.Phase(time(0).UtcTicks,time(0).UtcTicks)==2 &&
+            repeat.Phase(time(1).UtcTicks,time(7).UtcTicks)==1 && !repeat.PreviouslyPaid(time(4).UtcTicks) &&
+            repeat.Phase(time(8).UtcTicks,time(8).UtcTicks)==2 && (double)repeat.Summary["balanceDrop"]==11,
+            "Sustained new lows cover interleaved partial releases, but not the flat tail");
+        var toppedUp = new LocalUsage.Billing();
+        for(int i=0;i<=series.Length;i++) toppedUp.Points.Add(new LocalUsage.WeeklyLogSample {
+            UtcTicks=time(i).UtcTicks, Used=100, Reset=reset, Balance=i==series.Length ? 200 : series[i] });
+        toppedUp.Resolve(time(0),time(9));
+        Check(toppedUp.Phase(time(0).UtcTicks,time(0).UtcTicks)==2 &&
+            toppedUp.Phase(time(1).UtcTicks,time(7).UtcTicks)==1 &&
+            toppedUp.Phase(time(9).UtcTicks,time(9).UtcTicks)==2 && (double)toppedUp.Summary["balanceDrop"]==-100,
+            "A later balance increase past the opening value does not erase earlier sustained consumption");
+        foreach(var ending in new[]{"release","top-up","reset"})
+        {
+            var test=new LocalUsage.Billing();
+            var amounts=new[]{100,90,95,94,93,ending=="top-up"?110:100};
+            for(int i=0;i<amounts.Length;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=100, Reset=ending=="reset" && i==5?reset+3600:reset, Balance=amounts[i] });
+            test.Resolve(time(0),time(5));
+            Check(test.Phase(time(3).UtcTicks,time(4).UtcTicks)==(ending=="release"?2:1) &&
+                test.ConfirmedRanges().Length==(ending=="release"?0:1),
+                "Consecutive debits above the session low are withdrawn locally and from sync only for a full release: "+ending);
+        }
+        foreach(var amounts in new[]{
+            new[]{100,95,97,94,93,-1,97}, new[]{100,95,97,94,93,94,97},
+            new[]{100,95,97,94,93,92,94,97}, new[]{100,95,97,94,93,96,92,91,96,97},
+            new[]{100,95,97,94,93,94,97,96,95,100}})
+        {
+            var test=new LocalUsage.Billing();
+            for(int i=0;i<amounts.Length;i++) if(amounts[i]>=0)
+                test.Points.Add(new LocalUsage.WeeklyLogSample {
+                    UtcTicks=time(i+1).UtcTicks, Used=100, Reset=reset, Balance=amounts[i] });
+            test.Resolve(time(0),time(amounts.Length));
+            Check(test.Phase(time(4).UtcTicks,time(5).UtcTicks)==2 && test.ConfirmedRanges().Length==0,
+                "A nested hold released in one or multiple steps cannot supply paid ranges or sustained lows");
+        }
+        foreach(var amounts in new[]{
+            new[]{100,99,98,97,96,97,96,95,97,94,93},
+            new[]{100,95,97,94,93,92,94,97,94,93,92}})
+        {
+            var test=new LocalUsage.Billing();
+            for(int i=0;i<amounts.Length;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=100, Reset=reset, Balance=amounts[i] });
+            test.Resolve(time(0),time(10));
+            var debitRanges=test.ConfirmedRanges();
+            int debit=amounts[1]==99?9:8;
+            Check(!test.OverlapsPaid(time(debit==9?5:2).UtcTicks,time(debit).UtcTicks-1) &&
+                test.Phase(time(debit).UtcTicks,time(10).UtcTicks)==1 &&
+                (debit!=9 || test.Phase(time(1).UtcTicks,time(4).UtcTicks)==1) &&
+                debitRanges.Length==(debit==9?2:1) && debitRanges.Last()[0]==time(debit).ToUnixTimeSeconds(),
+                "Later lows cannot reinstate a fully released hold locally or in sync: "+debit);
+        }
+        foreach(bool outerRelease in new[]{false,true})
+        {
+            var test=new LocalUsage.Billing();
+            var amounts=new[]{100,99,98,99,97,96,99,97,96,98,95,94,98,95,94,outerRelease?100:94};
+            for(int i=0;i<amounts.Length;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=100, Reset=reset, Balance=amounts[i] });
+            test.Resolve(time(0),time(15));
+            Check(!test.OverlapsPaid(time(3).UtcTicks,time(7).UtcTicks-1) &&
+                !test.OverlapsPaid(time(9).UtcTicks,time(13).UtcTicks-1) &&
+                test.ConfirmedRanges().Length==(outerRelease?0:3),
+                "Disjoint releases remain separate until a full outer release: "+outerRelease);
+        }
+        foreach(bool refund in new[]{false,true})
+        foreach(bool expired in new[]{false,true})
+        {
+            var test=new LocalUsage.Billing();
+            int missing=refund?3:1;
+            var due=time(missing).AddDays(expired?0:1).ToUnixTimeSeconds();
+            for(int i=0;i<=3;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=i==missing?double.NaN:100,
+                Reset=i==missing?0:i<missing?due:due+(expired?604800:0),
+                ShortReset=reset, Balance=refund && i==3?100:100-i });
+            test.Resolve(time(0),time(3));
+            if(!expired)
+                Check(refund ? test.ConfirmedRanges().Length==0 : test.Phase(time(1).UtcTicks,time(3).UtcTicks)==1,
+                    "A missing weekly reading during a dual cap preserves debits and full releases: "+refund);
+            else
+                Check(refund ? test.Phase(time(1).UtcTicks,time(2).UtcTicks)==1 : !test.OverlapsPaid(time(1).UtcTicks,time(1).UtcTicks),
+                    "A genuine weekly expiry during a dual cap separates debits and releases: "+refund);
+        }
+        foreach(bool refund in new[]{false,true})
+        {
+            var test=new LocalUsage.Billing();
+            int change=refund?3:2;
+            for(int i=0;i<=change+2;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=70, Reset=reset+86400,
+                ShortReset=i<change?time(change).ToUnixTimeSeconds():reset, Balance=i==change && refund?100:100-i });
+            test.Resolve(time(0),time(change+2));
+            Check(test.Phase(time(1).UtcTicks,time(2).UtcTicks)==(refund?1:2) &&
+                test.Phase(time(change+1).UtcTicks,time(change+2).UtcTicks)==1 &&
+                test.ConfirmedRanges().Length==(refund?2:1),
+                "A real 5h reset still separates debits and releases with weekly headroom: "+refund);
+        }
+        foreach(bool reverse in new[]{false,true})
+        foreach(int skew in new[]{1,3600})
+        {
+            var test=new LocalUsage.Billing();
+            for(int i=0;i<=2;i++) {
+                var p=new LocalUsage.WeeklyLogSample { UtcTicks=time(i).UtcTicks, Used=70, Reset=reset+86400,
+                    ShortReset=reset, Balance=100-i };
+                var other=p;
+                other.ShortReset+=skew;
+                if(i==1 && reverse) test.Points.Add(other);
+                test.Points.Add(p);
+                if(i==1 && !reverse) test.Points.Add(other);
+            }
+            test.Resolve(time(0),time(2));
+            Check(test.Conflicts.Contains(time(1).UtcTicks)==(skew>1) &&
+                test.ConfirmedRanges().Length==(skew>1?0:1),
+                "Same-time 5h deadlines are independent of log order with one-second tolerance: "+reverse+"/"+skew);
+        }
+        foreach(var boundary in new[]{"normal","early","5h-only"})
+        foreach(bool refund in new[]{false,true})
+        {
+            var test=new LocalUsage.Billing();
+            int change=refund?3:2;
+            var due=time(change).AddDays(boundary=="early"?1:0);
+            for(int i=0;i<=change+2;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i).UtcTicks, Used=i<change?80:boundary=="5h-only"?double.NaN:0,
+                Reset=i>=change && boundary=="5h-only"?0:due.AddDays(i<change?0:7).ToUnixTimeSeconds(),
+                ShortReset=time(0).AddHours(2).ToUnixTimeSeconds(), Balance=i<change?100-i:(refund?100:98)-(i-change) });
+            test.Resolve(time(0),time(change+2));
+            Check(test.Phase(time(1).UtcTicks,time(2).UtcTicks)==(refund?1:2) &&
+                !test.OverlapsPaid(time(change).UtcTicks,time(change+1).UtcTicks-1) &&
+                test.Phase(time(change+1).UtcTicks,time(change+2).UtcTicks)==1 &&
+                test.ConfirmedRanges().Length==(refund?2:1),
+                "A continuing 5h cap cannot carry spending or a reversal across a weekly reset: "+boundary+"/"+refund);
+        }
+        foreach(var ending in new[]{"partial","top-up","gap","reset"})
+        {
+            var test=new LocalUsage.Billing();
+            var amounts=new[]{100,95,97,94,93,94,ending=="partial"?96:ending=="top-up"?98:97};
+            for(int i=0;i<amounts.Length;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i+(ending=="gap" && i==6?12:0)).UtcTicks, Used=100,
+                Reset=ending=="reset" && i==6?reset+3600:reset, Balance=amounts[i] });
+            test.Resolve(time(0),time(20));
+            Check(test.Phase(time(3).UtcTicks,time(4).UtcTicks)==1 && test.ConfirmedRanges().Length==1,
+                "Only an exact return within the same continuous cap withdraws a nested debit: "+ending);
+        }
+        foreach(int peerStart in new[]{0,59,60,120})
+        foreach(int peerEnd in new[]{120,150})
+        {
+            if(peerStart>=peerEnd) continue;
+            var test=new LocalUsage.Billing();
+            var amounts=new[]{100,99,98,99,100};
+            for(int i=0;i<amounts.Length;i++) test.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=time(i+1).UtcTicks, Used=100, Reset=reset, Balance=amounts[i] });
+            var origin=time(0).ToUnixTimeSeconds();
+            test.ObservePaid(origin+peerStart,origin+peerEnd);
+            test.Resolve(time(0),time(5));
+            var peerRanges=test.ConfirmedRanges();
+            Check(test.Phase(time(0).AddSeconds(peerStart).UtcTicks,time(0).AddSeconds(peerEnd).UtcTicks)==1 &&
+                test.Phase(time(0).AddSeconds(peerEnd).UtcTicks+1,time(3).UtcTicks)==2 &&
+                test.PreviouslyPaid(time(0).AddSeconds(peerStart).UtcTicks) && test.PreviouslyPaid(time(3).UtcTicks) &&
+                peerRanges.Length==1 && peerRanges[0][0]==origin+peerStart && peerRanges[0][1]==origin+peerEnd,
+                "A peer touching, overlapping or inside a reversed debit retains exactly its own interval: "+peerStart+"-"+peerEnd);
+        }
+        foreach(var reason in new[]{"hold","gap","limit","reset","empty","conflict","eligibility"})
+        {
+            var test = new LocalUsage.Billing();
+            var amounts = new[]{100,99,98,97,96,97,100};
+            for(int i=0;i<amounts.Length;i++)
+            {
+                var tick=time(i+(reason=="gap" && i>=2 ? 12 : 0));
+                test.Points.Add(new LocalUsage.WeeklyLogSample { UtcTicks=tick.UtcTicks,
+                    Used=reason=="limit" && i==2 ? 99 : 100, Reset=reason=="reset" && i>=2 ? reset+3600 : reset,
+                    Balance=reason=="empty" && i==2 ? 0 : amounts[i], NoCredits=reason=="eligibility" && i==2 });
+                if(reason=="conflict" && i==2) test.ObserveLimit(tick,false);
+                if(reason!="hold" && i==4) break;
+            }
+            test.Resolve(time(0),time(20));
+            Check(test.Phase(time(0).UtcTicks,time(0).UtcTicks)==2 &&
+                (reason!="hold" || test.Phase(time(3).UtcTicks,time(3).UtcTicks)==2),
+                "No sustained estimate across " + reason);
+        }
+        // A weekly reset may keep its old deadline while the 5h cap remains in place.
+        foreach(int next in new[]{0,8,81})
+        {
+            var folder=Dir(root,"weekly-progress-"+next);
+            File.WriteAllText(Path.Combine(Dir(folder,"sessions"),"usage.jsonl"),meta("billing-a")+
+                point(1,80,100,6)+point(2,80,100,5)+point(3,next,100,4)+point(4,next,100,3));
+            interval=(Dictionary<string,object>)LocalUsage.Read(folder,"2026-09-02","2026-09-02",time(10),
+                Stamp(2,0),Stamp(2,10),accountKey:key,billing:new LocalUsage.Billing())["interval"];
+            bill=(Dictionary<string,object>)interval["billing"];
+            var synced=LocalUsage.ReadSyncBuckets(folder,time(10),key,new LocalUsage.Billing());
+            Check(sum("credits")== (next==81?33:0) && synced.ContainsKey("paidRanges")== (next==81),
+                "Same-deadline weekly reset under a 5h cap, week 80 to "+next);
+        }
+        // Logs and peer readings can trail the official progress or disagree at the same instant.
+        foreach(int next in new[]{0,8,9})
+        {
+            var folder=Dir(root,"official-progress-"+next);
+            var events=new StringBuilder(meta("billing-a"));
+            var localMeter=new LocalUsage.Billing();
+            var sender=new LocalUsage.Billing();
+            var receiver=new LocalUsage.Billing();
+            receiver.ObservePaid(time(2).ToUnixTimeSeconds(),time(4).ToUnixTimeSeconds());
+            for(int i=1;i<=4;i++)
+            {
+                var at=time(i).AddSeconds(next==0?0:-2);
+                var official=i<=2?(next==0?80:28):next;
+                var logged=next==0?80:i<=2?27:next;
+                events.Append(point(i,logged,100,7-i));
+                foreach(var meter in new[]{localMeter,sender,receiver}) meter.Observe(at,official,reset,reset);
+                receiver.ObservePeer(time(i),logged,reset);
+            }
+            File.WriteAllText(Path.Combine(Dir(folder,"sessions"),"usage.jsonl"),events.ToString());
+            interval=(Dictionary<string,object>)LocalUsage.Read(folder,"2026-09-02","2026-09-02",time(10),
+                Stamp(2,0),Stamp(2,10),accountKey:key,billing:localMeter)["interval"];
+            bill=(Dictionary<string,object>)interval["billing"];
+            var synced=LocalUsage.ReadSyncBuckets(folder,time(10),key,sender);
+            receiver.Resolve(time(0),time(10));
+            Check(sum("credits")== (next==9?33:0) && sum("unknown")== (next==9?11:44) &&
+                synced.ContainsKey("paidRanges")== (next==9) && receiver.ConfirmedRanges().Length==(next==9?1:0),
+                "Official weekly reset survives other sources in local, sent and received billing, next="+next);
+        }
+        var delayed=new LocalUsage.Billing();
+        delayed.Observe(time(1),80,reset,reset);
+        delayed.Observe(time(2),80,reset,reset);
+        delayed.Observe(time(3),8,reset,reset);
+        delayed.ObservePaid(time(1).ToUnixTimeSeconds(),time(2).ToUnixTimeSeconds());
+        for(int i=2;i<=4;i++) delayed.Points.Add(new LocalUsage.WeeklyLogSample {
+            UtcTicks=time(i).UtcTicks, Used=8, Reset=reset, ShortReset=reset, Balance=8-i });
+        delayed.Resolve(time(0),time(4));
+        Check(delayed.Phase(time(1).UtcTicks,time(2).UtcTicks)==2 && delayed.Phase(time(3).UtcTicks,time(4).UtcTicks)==1,
+            "An official reading confirming an already observed weekly reset does not split post-reset debits twice");
+        foreach(var replay in new[]{false,true})
+        foreach(var peerSpan in new[]{false,true})
+        {
+            var meter=new LocalUsage.Billing();
+            meter.Observe(time(0),80,reset,reset);
+            meter.Observe(time(1),0,reset,reset);
+            Func<int,DateTimeOffset> tick=i=>time(1).AddSeconds(2+45*i);
+            var progress=new[]{0,1,2,0,0};
+            for(int i=0;i<progress.Length;i++) meter.Points.Add(new LocalUsage.WeeklyLogSample {
+                UtcTicks=tick(i).UtcTicks, Used=progress[i], Reset=reset, ShortReset=reset, Balance=10-i });
+            if(replay) meter.ObservePeer(tick(1).AddSeconds(5),80,reset);
+            if(peerSpan) meter.ObservePaid(tick(1).ToUnixTimeSeconds(),tick(4).ToUnixTimeSeconds());
+            meter.Resolve(time(0),time(5));
+            var quick=meter.ConfirmedRanges();
+            Check(quick.Length==1 && quick[0][0]==tick(1).ToUnixTimeSeconds() && quick[0][1]==tick(2).ToUnixTimeSeconds() &&
+                meter.Phase(tick(3).UtcTicks,tick(4).UtcTicks)==2,
+                "A genuine 0-1-2-0 inside five minutes breaks both debit and peer spans even with a late high: "+replay+"/"+peerSpan);
+        }
+        foreach(var source in new[]{"peer","log","official","log-only","new-deadline"})
+        {
+            // Shanghai midnight falls between the pre-reset readings and the first new reading.
+            var origin=new DateTimeOffset(2026,9,1,23,55,0,TimeSpan.FromHours(8));
+            var due=origin.AddDays(2).ToUnixTimeSeconds();
+            var cap=origin.AddHours(2).ToUnixTimeSeconds();
+            var meter=new LocalUsage.Billing {ContextStart=origin};
+            bool twice=source!="peer" && source!="log";
+            int last=twice?4:6;
+            for(int i=0;i<=last;i++)
+            {
+                var tick=origin.AddMinutes(i*3);
+                int used=i<2 || (twice && i==3)?80:8;
+                if(source=="new-deadline" && i==3) due+=86400;
+                if(source!="log-only" && (source!="new-deadline" || i<3)) meter.Observe(tick,used,due,cap);
+                if(i>=2 && i<=4 && source=="peer") meter.ObservePeer(tick.AddSeconds(2),80,due);
+                meter.Points.Add(new LocalUsage.WeeklyLogSample {
+                    UtcTicks=tick.AddSeconds(source=="log"?2:0).UtcTicks,
+                    Used=source=="log" && i<=4?80:used, Reset=due, ShortReset=cap, Balance=10-i });
+            }
+            meter.Resolve(origin.AddMinutes(5),origin.AddMinutes(last*3+1));
+            var paid=meter.ConfirmedRanges();
+            Check((double)meter.Summary["balanceDrop"]==last-2 &&
+                (string)meter.Summary["state"]==(twice?"capped":"credits") &&
+                (twice ? paid.Length==0 : paid.Length==1 &&
+                    paid[0][0]==origin.AddMinutes(9).AddSeconds(source=="log"?2:0).ToUnixTimeSeconds() &&
+                    paid[0][1]==origin.AddMinutes(last*3).AddSeconds(source=="log"?2:0).ToUnixTimeSeconds()),
+                "A stale high cannot repeat an official reset, but a second rise and reset still splits debits: "+source);
+        }
+        var trialRoot=Dir(root,"response-meter");
+        var raw=Path.Combine(Dir(trialRoot,"sessions"),"meter.jsonl");
+        Func<string,int,string,string> measured=(id,m,tier)=>Json.Serialize(new {
+            type="token_usage_record",timestamp=Stamp(2,m),payload=new {root_turn_id="task",thread_id="billing-a",
+            response_id=id,model="gpt-6.3-astra",service_tier=tier,usage=C(10,2,1)}})+"\n";
+        var text=new StringBuilder(meta("billing-a"));
+        for(int i=1;i<=8;i++) text.Append(measured("r"+i,i,i==1 ? "priority" : "default")+point(i,100,0,series[i-1]));
+        text.Append(measured("r1",9,"priority")+point(9,100,0,89));
+        text.Append(measured("r10",10,"unrecognized")+point(10,100,0,89));
+        text.Append(measured("r11",11,null)+point(11,100,0,89));
+        File.WriteAllText(raw,text.ToString());
+        interval=(Dictionary<string,object>)LocalUsage.Read(trialRoot,"2026-09-02","2026-09-02",time(12),
+            Stamp(2,0),Stamp(2,12),accountKey:key,billing:new LocalUsage.Billing())["interval"];
+        bill=(Dictionary<string,object>)interval["billing"];
+        var local=(Dictionary<string,object>)interval["local"];
+        var row=((List<Dictionary<string,object>>)local["models"]).Single();
+        var tiers=(Dictionary<string,object>)row["tiers"];
+        Check(Total(local)==110 && (string)row["model"]=="gpt-6.3-astra" &&
+            (long)((Dictionary<string,object>)tiers["fast"])["totalTokens"]==11 &&
+            (long)((Dictionary<string,object>)tiers["unknown"])["totalTokens"]==22,
+            "Response identity beats a retimed replay, actual model and tier win, missing and unknown tiers remain unpriced");
+        Check(sum("credits")==7*11 && sum("previousCredits")==0 && sum("unknown")==3*11,
+            "Only r2 through r8 are inside the debit window; r1, r10 and r11 stay unassigned");
+        Action<string,int[],int,int> checkDebits=(name,balances,firstPaid,lastPaid)=>{
+            var folder=Dir(root,"debits-"+name);
+            var events=new StringBuilder(meta("billing-a"));
+            for(int i=0;i<balances.Length;i++)
+            {
+                var line=point(i+1,100,0,balances[i]);
+                if(name.StartsWith("zero-gap") && i==balances.Length-1) line=line.Replace(Stamp(2,i+1),Stamp(2,i+11));
+                if(name.StartsWith("reset") && i==balances.Length-1) line=line.Replace(reset.ToString(),(reset+3600).ToString());
+                if(name=="exhausted" && balances[i]==0) line=line.Replace("\"has_credits\":true","\"has_credits\":false");
+                events.Append(line);
+            }
+            File.WriteAllText(Path.Combine(Dir(folder,"sessions"),"events.jsonl"),events.ToString());
+            interval=(Dictionary<string,object>)LocalUsage.Read(folder,"2026-09-02","2026-09-02",time(58),
+                Stamp(2,0),Stamp(2,58),accountKey:key,billing:new LocalUsage.Billing())["interval"];
+            bill=(Dictionary<string,object>)interval["billing"];
+            var synced=LocalUsage.ReadSyncBuckets(folder,time(58),key,new LocalUsage.Billing());
+            var expected=firstPaid==0 ? 0 : 11*(lastPaid-firstPaid+1);
+            Check(sum("credits")==expected && sum("unknown")==11*balances.Length-expected &&
+                (firstPaid==0 ? !synced.ContainsKey("paidRanges") : synced.ContainsKey("paidRanges") &&
+                    ((long[][])synced["paidRanges"]).Single().SequenceEqual(new[]{
+                        time(firstPaid).ToUnixTimeSeconds(),time(lastPaid).ToUnixTimeSeconds()})),
+                name+" local and shared debits, expected "+expected+" tokens, got "+sum("credits"));
+        };
+        checkDebits("zero",new[]{3,2,1,0,3},0,0);
+        checkDebits("direct-zero",new[]{6,0,4,3,2,6},0,0);
+        checkDebits("step-zero",new[]{6,5,0,4,3,2,6},0,0);
+        checkDebits("nested-direct-zero",new[]{10,7,8,0,5,4,3,8},0,0);
+        checkDebits("nested-direct-keep-outer",new[]{10,8,7,9,0,5,4,3,9},2,3);
+        checkDebits("direct-zero-new-debits",new[]{6,0,4,3,2,6,5,4},7,8);
+        checkDebits("direct-zero-top-up",new[]{6,0,4,3,2,7},4,5);
+        checkDebits("zero-gap-direct",new[]{6,0,4,3,2,6},4,5);
+        checkDebits("reset-direct",new[]{6,0,4,3,2,6},4,5);
+        checkDebits("exhausted",new[]{5,4,3,2,1,0,0,2,5},0,0);
+        checkDebits("nested-zero",new[]{100,96,90,95,94,93,0,95},2,3);
+        checkDebits("after-zero",new[]{5,4,3,0,5,4,3},6,7);
+        checkDebits("zero-gap",new[]{3,2,1,0,3},2,3);
+        checkDebits("top-up",new[]{3,2,1,0,4},2,3);
+        checkDebits("reset",new[]{3,2,1,0,3},2,3);
+        var plateau=new[]{100}.Concat(Enumerable.Repeat(99,39)).Concat(new[]{98,97,96}).ToArray();
+        checkDebits("plateau",plateau,41,43);
+        checkDebits("plateau-release",plateau.Concat(new[]{100}).ToArray(),0,0);
+        foreach(int gap in new[]{10,11,12})
+        {
+            var separated=new[]{100,99,98}.Concat(Enumerable.Repeat(98,gap-1)).Concat(new[]{97,96});
+            checkDebits("flat-step-"+gap,separated.Concat(new[]{97,98}).ToArray(),2,gap==10?14:3);
+            checkDebits("flat-zero-"+gap,separated.Concat(new[]{0,98}).ToArray(),2,gap==10?14:3);
+        }
+        checkDebits("late-single",series.Concat(Enumerable.Repeat(89,10)).Concat(new[]{87}).ToArray(),2,8);
+        foreach(int gap in new[]{10,11})
+            checkDebits("low-gap-"+gap,new[]{100,95}.Concat(Enumerable.Repeat(97,gap-1))
+                .Concat(new[]{92,94,90,93,89}).ToArray(),gap==10?2:0,gap==10?16:0);
     }
     private static void AccountScope(string root)
     {
@@ -475,9 +842,69 @@ public static class LocalUsageRegressions
             "Index excludes paths, file names and response text even in the EOF anchor");
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)==originalVersion,"Hydrated summaries survive anchor validation without rescanning");
+        BitConverter.GetBytes(0x37555143).CopyTo(bytes,0);
+        File.WriteAllBytes(indexPath,bytes);
+        LocalUsage.ReleaseIdle();
+        Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,
+            "Legacy summaries lacking session creation time are reparsed");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        bytes=File.ReadAllBytes(indexPath);
+        originalVersion=(long)version.GetValue(null);
         bytes[bytes.Length-1]^=1; File.WriteAllBytes(indexPath,bytes);
         localType.GetField("Root",flags).SetValue(null,null);
         Check(Total(Read(indexRoot))==180 && (long)version.GetValue(null)>originalVersion,"Corrupt index falls back to source logs");
+        var rewrite = Dir(root,"rewrite");
+        var changed = Path.Combine(Dir(rewrite,"sessions"),"history.jsonl");
+        var longTail = response.Replace(secret,new string('X',4096));
+        var header = Meta("openai")+Model("gpt-6.1-sol");
+        var c = E(2,2,C(200,140,50),C(50,30,20),"pro");
+        var d = E(2,3,C(250,170,70),C(50,30,20),"pro");
+        var filler=response.TrimEnd('\n').PadRight(b.Length-1)+'\n';
+        File.WriteAllText(changed,header+a+filler+c+longTail,new UTF8Encoding(false));
+        Check((int)Read(rewrite)["eventCount"]==2,"Catch-up before same-length repair");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        localType.GetField("Root",flags).SetValue(null,null);
+        File.WriteAllText(changed,header+a+b+c+longTail+d,new UTF8Encoding(false));
+        var repaired=Read(rewrite);
+        Check((int)repaired["eventCount"]==4 && Total(repaired)==320,"Backfill before an unchanged long tail survives index reload");
+        File.WriteAllText(changed,header.Replace("6.1","6.2")+a+b+c+longTail+d+d,new UTF8Encoding(false));
+        var fixedModel=(List<Dictionary<string,object>>)Read(rewrite)["models"];
+        Check(fixedModel.Count==1 && (string)fixedModel[0]["model"]=="gpt-6.2-sol","Same-length model correction before a concurrent append");
+        var huge=response.Replace(secret,new string('X',1100000));
+        File.WriteAllText(changed,header+a+huge+filler+c+longTail,new UTF8Encoding(false));
+        Check((int)Read(rewrite)["eventCount"]==2,"Large file fixture starts with two counters");
+        File.WriteAllText(changed,header+a+huge+b+c+longTail+d,new UTF8Encoding(false));
+        Read(rewrite);
+        var opened=(System.Collections.IDictionary)localType.GetField("Logs",flags).GetValue(null);
+        var cursor=opened[changed];
+        var deadline=cursor.GetType().GetField("VerifyAfter");
+        if ((long)deadline.GetValue(cursor)>0) deadline.SetValue(cursor,DateTime.UtcNow.AddSeconds(-1).Ticks);
+        Check((int)Read(rewrite)["eventCount"]==4,"A deferred middle rewrite is recovered even without further appends");
+        File.WriteAllText(changed,header.Replace("6.1","6.2")+a+huge+b+c+longTail+d+d,new UTF8Encoding(false));
+        fixedModel=(List<Dictionary<string,object>>)Read(rewrite)["models"];
+        Check(fixedModel.Count==1 && (string)fixedModel[0]["model"]=="gpt-6.2-sol","Large file header correction does not wait for periodic verification");
+        File.AppendAllText(changed,d);
+        File.SetLastWriteTimeUtc(changed,DateTime.UtcNow.AddMinutes(-15));
+        Read(rewrite);
+        cursor=opened[changed];
+        Check((long)deadline.GetValue(cursor)>0,"Large append schedules prefix verification");
+        deadline.SetValue(cursor,DateTime.UtcNow.AddSeconds(-1).Ticks);
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        Read(rewrite);
+        Check((bool)cursor.GetType().GetField("IndexDirty").GetValue(cursor) && (long)deadline.GetValue(cursor)==0,
+            "An unchanged verified file checkpoints the cleared deadline");
+        LocalUsage.ReleaseIdle();
+        var verified=(HashSet<string>[])localType.GetField("VerifiedFrames",flags).GetValue(null);
+        Check(verified[0].Contains((string)cursor.GetType().GetField("PendingFrame").GetValue(cursor)),
+            "Cooldown retains the completed pass when idle release cannot save yet");
+        Read(rewrite);
+        Check((long)deadline.GetValue(opened[changed])==0,"Cold reload reuses the checked frame until the next permitted save");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        Read(rewrite);
+        cursor=opened[changed];
+        Check(!(bool)cursor.GetType().GetField("IndexDirty").GetValue(cursor) && (long)deadline.GetValue(cursor)==0,
+            "Completed verification survives idle reload without another index write");
         BillingChecks(Dir(root,"billing-fixture"));
         AccountScope(Dir(root,"account-fixture"));
         PaginatedUsage(Dir(root,"page-fixture"));
@@ -880,7 +1307,11 @@ public static class LocalUsageRegressions
         Check(Total(turn)==33 && (int)turn["eventCount"]==2 && !(bool)turn["partial"],"Archived copies and usage records never duplicate selected token_count consumption");
         var more=C(5,1,1); var total=C(15,3,2);
         File.AppendAllText(mainFile,TurnEvent("task_started","root-2","root-2")+E(2,3,total,more,"pro")+TurnRecord("root-2","main-thread","response-3",more)+TurnEvent("task_complete","root-2","root-2"),new UTF8Encoding(false));
-        var second=Turn(TurnRead(turnRoot,"root-1","root-2"),1);
+        var batch=TurnRead(turnRoot,"root-1","root-2");
+        var second=Turn(batch,1);
+        Check((long)Turn(batch)["lastUsageTicks"]==DateTimeOffset.Parse(Stamp(2,2)).UtcTicks &&
+            (long)second["firstUsageTicks"]==DateTimeOffset.Parse(Stamp(2,3)).UtcTicks,
+            "A batched turn query preserves the separate usage boundaries of each root");
         Check(Total(second)==6 && !(bool)second["partial"] && (string)second["status"]=="complete","Incremental scan keeps separate root turn attribution");
         var grandchildFile=Path.Combine(turnSessions,"grandchild.jsonl");
         var grandchildMeta=childMeta.Replace("child-thread","grandchild-thread").Replace("main-thread","child-thread");
@@ -1041,7 +1472,7 @@ public static class LocalUsageRegressions
         File.WriteAllText(Path.Combine(sessions, "startup.jsonl"), startLog, new UTF8Encoding(false));
 
         // Default-only model must omit tiers key for backward wire compatibility.
-        var metaDef = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", id="tier-def", session_id="tier-def", account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(1, 0) } }) + "\n";
+        var metaDef = Json.Serialize(new { type="session_meta", payload=new { model_provider="openai", service_tier="default", id="tier-def", session_id="tier-def", account_scoped=true, creator_account_id="acct-tier-test", timestamp=Stamp(1, 0) } }) + "\n";
         File.WriteAllText(Path.Combine(sessions, "default-only.jsonl"), metaDef + Model("gpt-6.1-sol") + E(1, 2, C(50, 20, 5), C(50, 20, 5), "pro"), new UTF8Encoding(false));
 
         // Parent history preserves the child's identity and deduplicates replayed token counts.

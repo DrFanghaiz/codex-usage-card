@@ -361,6 +361,42 @@ test('unified sidebar footer mounts circular trigger beside native usage ring, o
  } finally {await close(page);}
 });
 
+test('240px footer keeps local usage separate from the native usage and Skydive actions after redraw',async()=>{
+ const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'zh-CN'});
+ page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+ try {
+  await page.setContent(unifiedSidebarShell({includeOfficial:true,dark:false}));
+  await page.evaluate(()=>{
+   document.querySelector('#app-shell-sidebar').style.width='240px';
+   document.querySelector('[data-sidebar-navigation-root]').style.minWidth='0';
+   const usage=document.querySelector('#official-ring');
+   usage.querySelector('path').removeAttribute('pathLength');
+   const wrapper=document.createElement('div');
+   wrapper.className='contents';
+   usage.replaceWith(wrapper);
+   wrapper.append(usage);
+   wrapper.insertAdjacentHTML('afterend','<div class="contents"><button id="skydive" data-uniform data-size="xl" data-color="secondary" data-variant="ghost" data-pill style="width:36px;height:36px" aria-label="打开 Skydive"></button></div>');
+  });
+  await setup(page,officialPayload());
+  const trigger=page.locator('#codex-quota-trigger');
+  for (let pass=0;pass<2;pass++) {
+   if (pass) await trigger.evaluate(t=>t.remove());
+   await trigger.waitFor({state:'visible',timeout:3000});
+   assert.equal(await trigger.evaluate(t=>t.parentElement.matches('.footer-trailing') && !t.previousElementSibling),true);
+   assert.equal(await page.evaluate(()=>{
+    const buttons=[...document.querySelectorAll('.footer-row button')];
+    let edge=0;
+    return buttons.length===4 && buttons.every(button=>{
+     const r=button.getBoundingClientRect();
+     if(r.left<edge || r.right>240 || !button.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2)))return false;
+     edge=r.right;
+     return true;
+    });
+   }),true);
+  }
+ } finally {await close(page);}
+});
+
 test('unified sidebar footer mounts square circular trigger in local-only mode without native ring and adopts ring later',async()=>{
  const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:1280,height:760}});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;

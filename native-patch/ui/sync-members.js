@@ -2,7 +2,7 @@ import { compactLocalTokens, numberText, validLocalModels } from "./config.js";
 import { billingEstimate, localPercent } from "./pricing.js";
 
 export function renderSyncMembers(ui, {
-  panel, result, foldStates, shares, hasBaselines, addText, row, used, accountAvailable, inset,
+  panel, result, foldStates, shares, hasBaselines, addText, row, inset,
 }) {
   const {localOnly} = ui;
   const {words} = ui.config;
@@ -17,12 +17,20 @@ export function renderSyncMembers(ui, {
     const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
     const total = tokens(combined.models);
     const splitBilling = row.billing != null || members.some(member => member.billing != null);
+    const sorted = members.map(member => {
+      const count = tokens(member.models);
+      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, row) : null;
+      return {member, count, split};
+    }).sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
+    // Only share a unit when every non-empty row uses it.
+    const creditColumn = total > 0 && sorted.some(item => item.split?.paid) &&
+      sorted.every(({count,split}) => !count || split?.paid && !split.plan);
     const combinedQuota = splitBilling ? null : localQuotaEstimate(combined.models);
     const combinedEstimate = splitBilling ? compactLocalTokens(total).text + " tokens" : localEstimateText(combinedQuota);
     const fold = addText("details", "cq-group-usage", "", inset);
     fold.open = foldStates.get("cq-group-usage") ?? false;
     const summary = addText("summary", "", "", fold);
-    const label = addText("span", "", words(`成员 · ${members.length}`, `Members · ${members.length}`), summary);
+    const label = addText("span", "", words(`成员 · ${members.length}`, `${members.length} member${members.length===1 ? "" : "s"}`), summary);
     if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota?.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
     const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
     const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
@@ -79,7 +87,9 @@ export function renderSyncMembers(ui, {
     };
     if (modelOrder.length <= 1) delete result.dataset.cqLegendExpanded;
     if (modelOrder.length) {
-      const legend = addText("div", "cq-group-legend", "", drawer);
+      const heading = creditColumn ? addText("div","cq-group-columns","",drawer) : drawer;
+      const legend = addText("div", "cq-group-legend", "", heading);
+      if (creditColumn) addText("span","","Credits",heading);
       const highlight = active => {
         const activeSet = active instanceof Set ? active : active == null ? null : new Set([active]);
         if (!activeSet) delete drawer.dataset.highlightModel;
@@ -250,8 +260,10 @@ export function renderSyncMembers(ui, {
         }
       };
     }
-    const sorted = members.map(member => ({member, count:tokens(member.models)}))
-      .sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
+    const memberEstimate = models => {
+      const estimate = localQuotaEstimate(models);
+      return localEstimateText(estimate) + (estimate.range && estimate.partial ? words("（部分）", " (partial)") : "");
+    };
     const limit = 4;
     if (sorted.length <= limit) delete result.dataset.cqGroupAll;
     const expanded = result.dataset.cqGroupAll === "true";
@@ -264,7 +276,7 @@ export function renderSyncMembers(ui, {
     }
     const extraEntries = [];
     for (const item of sorted) {
-      const {member, count} = item;
+      const {member, count, split} = item;
       const entry = addText("div", "cq-group-member", "", drawer);
       entry.toggleAttribute("data-self", member.isLocal === true);
       entry.toggleAttribute("data-empty", member.eventCount === 0);
@@ -274,12 +286,53 @@ export function renderSyncMembers(ui, {
       }
       const header = addText("div", "cq-group-heading", "", entry);
       const presence = syncPresence(member.presence);
-      const name = addText("span", "", member.nickname, header);
+      const nickname = member.nickname || words("成员", "Member");
+      const name = addText("span", "cq-member-name", "", header);
+      addText("span", "cq-member-nickname", nickname, name);
       appendPresenceDot(name, presence);
-      if (member.isLocal) addText("span", "cq-mini-tag", words("本机", "You"), name);
-      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, row) : null;
-      addText("strong", split ? "cq-member-billing" : "", member.eventCount === 0 ? words("无记录", "No records") :
-        split?.text ?? localEstimateText(localQuotaEstimate(member.models)), header);
+      if (member.isLocal && !count) addText("span", "cq-mini-tag", words("本机", "You"), name);
+      const {text, title} = memberStatus(member);
+      if (member.stale) {
+        const clock=toolIcon("clock","cq-usage-stale");
+        const status=words("用量未更新","Usage out of date");
+        name.title=[status,title].filter(Boolean).join(" · ");
+        clock.removeAttribute("aria-hidden");
+        clock.setAttribute("role","img");
+        clock.setAttribute("aria-label",status);
+        name.append(clock);
+      }
+      const boundary = [];
+      if (member.boundaryExcludedTokens > 0)
+        boundary.push(words("起点跨界，未计入 ", "Start bucket excluded · ") + numberText(member.boundaryExcludedTokens) + " tokens");
+      if (member.boundaryIncludedTokens > 0)
+        boundary.push(words("终点跨界，已计入 ", "End bucket included · ") + numberText(member.boundaryIncludedTokens) + " tokens");
+      if (member.eventCount === 0 && !count) {
+        if (boundary.length) {
+          addText("strong","",words("区间不完整", "Partial interval"),header).title = [...boundary, title].filter(Boolean).join(" · ");
+          continue;
+        }
+        const empty = words("无记录", "No records");
+        const status = addText("strong","",presence || (!member.isLocal && !member.updatedAt) ? text : empty,header);
+        status.title = title ? empty + " · " + title : empty;
+        if (presence) status.dataset.presence = presence;
+        continue;
+      }
+      if (boundary.length) addText("small","cq-mini-tag",words("部分","Partial"),name).title = boundary.join(" · ");
+      if (split && member.eventCount !== 0) {
+        const amounts = addText("strong","cq-member-billing",split.status,header);
+        if (split.plan) addText("span","cq-billing-plan",words("套餐 ", "Plan ") + split.plan,amounts);
+        if (split.paid) {
+          const paid = addText("span","cq-billing-paid",creditColumn ? split.paid : "Credits " + split.paid,amounts);
+          if (creditColumn) paid.setAttribute("aria-label","Credits " + split.paid);
+        }
+        if (split.pending) {
+          if (!split.paid && !split.plan) amounts.textContent = words("未分类", "Unclassified");
+          amounts.title = words("计费未分类 ","Unclassified usage ") + split.pending +
+            (split.range ? " · Credits " + split.range : "");
+          amounts.setAttribute("aria-description",amounts.title);
+        }
+      } else addText("strong","",member.eventCount === 0 ? words("无记录", "No records") :
+        memberEstimate(member.models), header);
       const share = total ? count / total * 100 : 0;
       const track = addText("div", "cq-group-track", "", entry);
       const fill = addText("i", "", "", track);
@@ -291,7 +344,7 @@ export function renderSyncMembers(ui, {
           .sort((a, b) => modelOrder.indexOf(a.model) - modelOrder.indexOf(b.model));
         const percent = row => localPercent(row.totalTokens / count * 100) + "%";
         const breakdown = rows.map(row => `${shortName(row.model)} ${percent(row)}`).join(" · ");
-        const heading = member.nickname + " · " + words(`${rows.length} 模型`, `${rows.length} model${rows.length === 1 ? "" : "s"}`);
+        const heading = nickname + " · " + words(`${rows.length} 模型`, `${rows.length} model${rows.length === 1 ? "" : "s"}`);
         track.tabIndex = 0;
         track.setAttribute("role", "img");
         track.setAttribute("aria-label", heading + " · " + breakdown);
@@ -310,12 +363,12 @@ export function renderSyncMembers(ui, {
           tailSegment.style.flexGrow = String(tailRows.reduce((sum, row) => sum + row.totalTokens, 0));
         }
         const tipItem = (row, includeEstimate) => {
-          const estimate = includeEstimate && !splitBilling ? localQuotaEstimate([row]) : null;
+          const estimate = includeEstimate && !splitBilling ? memberEstimate([row]) : null;
           return {
             color: tipColor(row.model),
             label: shortName(row.model),
             value: `${percent(row)} · ${compactLocalTokens(row.totalTokens).text}` +
-              (estimate?.range ? ` · ${localEstimateText(estimate)}` : ""),
+              (estimate && estimate !== "—" ? ` · ${estimate}` : ""),
           };
         };
         const memberTipList = list => capTipRows(list, count, row => tipItem(row, list.length === 1));
@@ -335,12 +388,11 @@ export function renderSyncMembers(ui, {
       const meta = addText("div", "cq-group-meta", "", entry);
       const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
       addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
-      const {text, title} = memberStatus(member);
+      if (member.isLocal) addText("small", "cq-mini-tag", words("本机", "You"), meta);
       const age = addText("span", "", text, meta);
       if (presence === "active" || presence === "online") age.dataset.presence = presence;
       if (title) age.title = title;
       age.toggleAttribute("data-cq-warning", member.stale === true && presence !== "active" && presence !== "online");
-      if (split?.pending) addText("span","cq-billing-pending",split.pending,entry);
     }
     if (extraEntries.length) {
       const moreBtn = addText("button", "cq-group-more",
@@ -360,11 +412,14 @@ export function renderSyncMembers(ui, {
     if (group.lastError === "LOCAL_USAGE_UNAVAILABLE") notes.push(ui.sync.syncError(group.lastError));
     else if (group.lastError) notes.push(words("同步失败，显示缓存", "Sync failed, showing cached data"));
     else if (history) notes.push(history);
-    if (!splitBilling && accountAvailable) notes.push(words("账号实测", "Account measured") + ` +${localPercent(used)} pp`);
-    if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 人用量未更新`,
-      `Usage not updated: ${combined.staleMembers}`));
-    if (notes.length) addText("p", "cq-group-reconciliation", notes.join(" · "), drawer).title =
+    if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 台用量未更新`,
+      `Usage pending on ${combined.staleMembers} device${combined.staleMembers === 1 ? "" : "s"}`));
+    if (notes.length) {
+      const note=addText("p", "cq-group-reconciliation", notes.join(" · "), drawer);
+      if (combined.staleMembers > 0) note.prepend(toolIcon("clock","cq-usage-stale"));
+      note.title =
       words("成员用量按 5 分钟汇总，按每段起点归入所选区间。最后上传早于所选区间结束前 10 分钟或从未上传，计为未更新。在线仅表示收到心跳。",
         "Each 5-minute usage bucket is counted by its start time. Missing uploads or uploads over 10 minutes before the selected end count as outdated. Online status only confirms a heartbeat.");
+    }
   }
 }

@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelayHandler } from '../sync-relay/src/handler.mjs';
+import { createUpdateHint } from '../sync-relay/src/update-hint.mjs';
 import { createMemoryStore } from '../sync-relay/src/memory-store.mjs';
 import { createD1Store } from '../sync-relay/src/d1-store.mjs';
 import { startRelayServer } from '../sync-relay/src/node-server.mjs';
@@ -124,7 +125,10 @@ for (const backend of ['memory', 'D1']) {
     const savedMembers = () => db
       ? db.prepare('SELECT * FROM members').bind().all().results
       : JSON.parse(readFileSync(dataFile, 'utf8')).members;
-    return { call, savedMembers, store };
+    const reopen = () => client(createRelayHandler({
+      store: db ? createD1Store(db) : createMemoryStore({ dataFile }), adminSecret: admin, ...overrides,
+    }));
+    return { call, savedMembers, store, reopen };
   }
 
   test(backend + ' stores only token hashes and applies label and credential formats', async t => {
@@ -185,6 +189,44 @@ for (const backend of ['memory', 'D1']) {
     const replacement = status(await put(legacy), 200);
     const updated = status(await get(first.etag), 200);
     assert.deepEqual(updated.snapshots, [{ ...legacy, memberId: owner.memberId, updatedAt: replacement.updatedAt }]);
+  });
+
+  test(backend + ' conditional uploads reject stale writers without touching presence or receipts', async t => {
+    const { call, savedMembers } = setup(t);
+    const owner = await newGroup(call);
+    const base = '/v1/groups/' + owner.groupId;
+    const put = data => call('PUT', base + '/snapshot', owner.memberToken, data, { 'X-Codex-Activity': 'active' });
+    const get = async headers => status(await call('GET', base + '/snapshots', owner.memberToken, undefined, headers), 200);
+    const original = { contentHash: 'original_hash', blob: envelope(1), paidBlob: envelope(2) };
+    assert.equal((await get()).conditionalWrites, true);
+    for (const expectedHash of [false, [], 'short', 'p1.original_hash']) {
+      status(await put({ ...original, expectedHash }), 400);
+    }
+    status(await put({ ...original, expectedHash: 'missing_hash' }), 412);
+    status(await put({ ...original, expectedHash: null }), 200);
+    const scan = '1700000000.' + 'a'.repeat(43);
+    const before = await get({ 'X-Codex-Scan': scan, 'X-Codex-Activity': 'idle' });
+    assert.equal(before.presence[0].scan, scan);
+    const members = savedMembers();
+    const stale = { blob: envelope(3), contentHash: 'stale_hash' };
+    for (const expectedHash of [null, 'replaced_hash']) {
+      assert.equal(status(await put({ ...stale, expectedHash }), 412).errorCode, 'SNAPSHOT_CHANGED');
+    }
+    assert.deepEqual(savedMembers(), members);
+    const after = await get();
+    assert.equal(after.etag, before.etag);
+    assert.deepEqual(after.snapshots, before.snapshots);
+    const writes = [4, 5].map(i => ({ contentHash: 'revision_' + i, blob: envelope(i) }));
+    const results = await Promise.all(writes.map(w => put({ ...w, expectedHash: original.contentHash })));
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 412]);
+    const winner = writes[results.findIndex(r => r.status === 200)];
+    const current = await get();
+    assert.equal(current.snapshots[0].contentHash, winner.contentHash);
+    assert.equal(current.snapshots[0].blob, winner.blob);
+    assert.ok(!current.presence[0].scan);
+    status(await put({ ...original, expectedHash: winner.contentHash }), 200);
+    status(await put(stale), 200);
+    assert.equal((await get()).snapshots[0].contentHash, stale.contentHash);
   });
 
   test(backend + ' isolates member writes, validates ETags, and removes revoked snapshots', async t => {
@@ -249,6 +291,72 @@ for (const backend of ['memory', 'D1']) {
     const member = status(await list(), 200).members.find(m => m.memberId === b.memberId);
     assert.equal(member.revokedAt, revoked.revokedAt);
     assert.equal(member.lastSyncedAt, null);
+  });
+
+  test(backend + ' restores a private interrupted join once and clears it on upload or revocation', async t => {
+    let clock = 1700000000000;
+    const { call, savedMembers, reopen } = setup(t, { now: () => clock });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId;
+    const b = status(await call('POST', base + '/members', admin, {}), 201);
+    const scan = '0000000000.' + 'a'.repeat(43);
+    const marker = { 'X-Codex-Scan': scan, 'X-Codex-Join': envelope(3) };
+    const pull = (token, headers) => call('GET', base + '/snapshots', token, undefined, headers);
+    const put = expectedHash => call('PUT', base + '/snapshot', b.memberToken,
+      { expectedHash, contentHash: 'first_content', blob: 'opaque' });
+    status(await pull(b.memberToken, { ...marker, 'X-Codex-Join': 'e1.bad' }), 400);
+    status(await pull(b.memberToken, { ...marker, 'X-Codex-Join': 'x'.repeat(8193) }), 413);
+    status(await pull(b.memberToken, { ...marker, 'X-Codex-Scan': '1700000000.' + 'x'.repeat(43) }), 400);
+    const joined = status(await pull(b.memberToken, marker), 200);
+    assert.equal(joined.joinBlob, envelope(3));
+    const stamp = clock;
+    clock += 130000;
+    const rival = { 'X-Codex-Scan': '0000000000.' + 'b'.repeat(43), 'X-Codex-Join': envelope(4) };
+    const retried = status(await pull(b.memberToken, rival), 200);
+    assert.equal(retried.joinBlob, envelope(3));
+    assert.equal(retried.presence.find(m => m.memberId === b.memberId).scan, scan);
+    const idle = await pull(b.memberToken, { 'X-Codex-Activity': 'idle',
+      'X-Codex-Scan': '1700000001.' + 'c'.repeat(43), 'If-None-Match': '*' });
+    status(idle, 304);
+    assert.ok(!Buffer.from(idle.headers.get('x-codex-presence'), 'base64url').toString().includes(envelope(3)));
+    const peer = status(await pull(a.memberToken), 200);
+    assert.ok(!JSON.stringify(peer).includes(envelope(3)));
+    assert.equal(peer.presence.find(m => m.memberId === b.memberId).scanReceivedAt, stamp);
+    assert.ok(!JSON.stringify(status(await call('GET', base + '/members', admin), 200)).includes(envelope(3)));
+    status(await put('missing_hash'), 412);
+    const restored = status(await reopen()('GET', base + '/snapshots', b.memberToken), 200);
+    assert.equal(restored.joinBlob, envelope(3));
+    assert.equal(restored.presence.find(m => m.memberId === b.memberId).scan, scan);
+    status(await put(null), 200);
+    const complete = status(await pull(b.memberToken, rival), 200);
+    assert.ok(!('joinBlob' in complete));
+    assert.ok(!complete.presence.find(m => m.memberId === b.memberId).scan);
+    assert.ok(!JSON.stringify(savedMembers()).includes(envelope(3)));
+    assert.equal(status(await pull(a.memberToken, rival), 200).joinBlob, envelope(4));
+    status(await call('DELETE', base + '/members/' + a.memberId, admin), 200);
+    assert.ok(!JSON.stringify(savedMembers()).includes(envelope(4)));
+  });
+
+  test(backend + ' returns scan receipts on 304 without advancing them on idle heartbeats', async t => {
+    let clock = 1700000000000;
+    const { call } = setup(t, { now: () => clock });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId + '/snapshots';
+    const receipt = '1700000000.' + 'a'.repeat(43);
+    const first = status(await call('GET', base, a.memberToken, undefined, {'X-Codex-Scan': receipt}), 200);
+    assert.equal(first.presence[0].scan, receipt);
+    assert.equal(first.presence[0].scanReceivedAt, clock);
+    for (const scan of [null, 'invalid', receipt]) {
+      clock += 130000;
+      const res = await call('GET', base, a.memberToken, undefined, {'If-None-Match': first.etag, ...(scan ? {'X-Codex-Scan': scan} : {})});
+      status(res, 304);
+      const row = JSON.parse(Buffer.from(res.headers.get('x-codex-presence'), 'base64url')).presence[0];
+      assert.equal(row[3], receipt);
+      assert.equal(row[4], 1700000000000);
+    }
+    clock += 130000;
+    const changed = status(await call('GET', base, a.memberToken, undefined, {'X-Codex-Scan': '1700000520.' + 'b'.repeat(43)}), 200);
+    assert.equal(changed.presence[0].scanReceivedAt, clock);
   });
 
   test(backend + ' throttles unchanged presence writes to 2 minutes while writing activity changes immediately', async t => {
@@ -377,6 +485,67 @@ test('JSON persistence restores tokens, revocation, and the latest opaque snapsh
   assert.equal(entries[0].blob, payload.blob);
   status(await restored('GET', base + '/snapshots', member.memberToken), 403);
   for (const { memberToken } of [owner, member]) assert.ok(!readFileSync(dataFile, 'utf8').includes(memberToken));
+});
+
+test('authenticated pulls and wildcard heartbeats share a short, anonymous required-version lookup', async () => {
+  let time = 0, body = 'v99.0.1\n';
+  const calls = [];
+  const updateHint = createUpdateHint({now: () => time, fetchMarker: async (url, init) => {
+    calls.push([url, Object.keys(init)]);
+    return body === null ? new Response(null, {status:404}) : new Response(body);
+  }});
+  const call = client(createRelayHandler({ store:createMemoryStore(), adminSecret:admin, updateHint }));
+  const owner = await newGroup(call);
+  const path = '/v1/groups/' + owner.groupId + '/snapshots';
+  const ask = {'X-Codex-Update-Hint':'1'};
+  const header = 'X-Codex-Required-Version';
+  const pull = etag => call('GET',path,owner.memberToken,undefined,etag ? {...ask,'If-None-Match':etag} : ask);
+  status(await call('GET',path,'invalid',undefined,ask),401);
+  const legacy = await call('GET',path,owner.memberToken);
+  assert.equal(legacy.headers.has(header),false);
+  assert.equal(calls.length,0);
+  const [fresh, idle] = await Promise.all([pull(), pull('*')]);
+  status(idle,304);
+  assert.equal(idle.headers.get(header),'99.0.1');
+  const {etag} = status(fresh,200);
+  assert.equal(etag,legacy.data.etag);
+  assert.equal(fresh.headers.get(header),'99.0.1');
+  for (const validator of [etag,'*']) {
+    const heartbeat = await pull(validator);
+    status(heartbeat,304);
+    assert.equal(heartbeat.headers.get(header),'99.0.1');
+    assert.ok(heartbeat.headers.has('X-Codex-Presence'));
+  }
+  assert.deepEqual(calls,[['https://github.com/DrFanghaiz/codex-usage-card/releases/latest/download/codex-usage-card.required-update.txt',['signal']]]);
+  for (body of [null,'v01.2.3','v3.2.1-beta','v1.2.3\nurl','x'.repeat(37)]) {
+    time+=60000;
+    const heartbeat=await pull('*');
+    status(heartbeat,304);
+    assert.equal(heartbeat.headers.has(header),false);
+  }
+  body='v99.0.2';
+  time+=60000;
+  assert.equal((await pull(etag)).headers.get(header),'99.0.2');
+});
+
+test('slow or offline marker lookup leaves sync working and avoids a request per member', async () => {
+  let count=0, time=0;
+  const updateHint=createUpdateHint({now:()=>time,timeoutMs:20,fetchMarker:async (_, {signal})=>{
+    if(++count>1) throw new Error('offline');
+    return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+  }});
+  const call=client(createRelayHandler({store:createMemoryStore(), adminSecret:admin,updateHint}));
+  const owner=await newGroup(call);
+  const get=()=>call('GET','/v1/groups/'+owner.groupId+'/snapshots',owner.memberToken,undefined,{'X-Codex-Update-Hint':'1'});
+  for (const response of await Promise.all([get(),get(),get()])) {
+    status(response,200);
+    assert.equal(response.headers.has('X-Codex-Required-Version'),false);
+  }
+  assert.equal(count,1);
+  time+=60000;
+  status(await get(),200);
+  status(await get(),200);
+  assert.equal(count,2);
 });
 
 test('Worker entrypoint uses DB and ADMIN_SECRET bindings', async t => {

@@ -36,8 +36,8 @@ test('account sampling shows one compact readout and preserves missing and parti
       assert.equal(await coverage.isVisible(),false);
       await row.press('Enter');
       assert.equal(await coverage.isVisible(),true);
-      assert.match(await coverage.innerText(),/采样首末时间[\s\S]*含其他设备/);
-      if(account.hasGaps)assert.match(await coverage.innerText(),/部分.*采样有间断/);
+      assert.match(await coverage.innerText(),/账号采样 .*:.*–.*:/);
+      if(account.hasGaps)assert.match(await coverage.innerText(),/采样有间断/);
       if(account.crossReset)assert.match(await coverage.innerText(),/跨周期.*计入 1 段/);
       const boxes=await row.evaluate(el=>{
         const pill=el.getBoundingClientRect(), range=el.closest('.cq-local-recent').querySelector('.cq-range-dates').getBoundingClientRect();

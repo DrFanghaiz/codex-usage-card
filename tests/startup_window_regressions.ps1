@@ -137,13 +137,22 @@ function AwaitFile($Path, $Process) {
         Start-Sleep -Milliseconds 25
     }
 }
+# Shell activation may block before AwaitFile starts its timeout. Keep the
+# original process handle so Windows PowerShell can read the exit code too.
+function Start-WindowRegressionProbe([string]$Executable, [string]$Arguments) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Executable, $Arguments)
+    $info.UseShellExecute = $false
+    $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    $info.CreateNoWindow = $true
+    [Diagnostics.Process]::Start($info)
+}
 $passed = 0
 foreach ($mode in @('initial', 'race', 'idle', 'quit')) {
     $case = Join-Path $testRoot $mode
     New-Item -ItemType Directory -Path $case | Out-Null
     $watcher = $null; $window = $null
     try {
-        $watcher = Start-Process -FilePath $harnessExe -ArgumentList @(('"' + $case + '"'), $mode) -WindowStyle Hidden -PassThru
+        $watcher = Start-WindowRegressionProbe $harnessExe ('"' + $case + '" ' + $mode)
         AwaitFile (Join-Path $case 'ready') $watcher
         if ($mode -eq 'idle' -or $mode -eq 'quit') {
             Start-Sleep -Milliseconds 2600
@@ -152,7 +161,7 @@ foreach ($mode in @('initial', 'race', 'idle', 'quit')) {
             }
         }
         if ($mode -eq 'race' -or $mode -eq 'idle') {
-            $window = Start-Process -FilePath $probeExe -ArgumentList ('"' + $case + '"') -WindowStyle Hidden -PassThru
+            $window = Start-WindowRegressionProbe $probeExe ('"' + $case + '"')
             AwaitFile (Join-Path $case 'shown') $window
             $eventTicks = [long](Get-Content -Raw -LiteralPath (Join-Path $case 'shown'))
             if ($mode -eq 'race') {

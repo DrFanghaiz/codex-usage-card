@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { createRelayHandler } from './handler.mjs';
 import { createMemoryStore } from './memory-store.mjs';
+import { createUpdateHint } from './update-hint.mjs';
 
 // Node 18 exposes Web Crypto through node:crypto even without its experimental global flag.
 globalThis.crypto ??= webcrypto;
@@ -14,8 +15,9 @@ export async function startRelayServer({
   dataFile = process.env.DATA_FILE,
   now,
   maxBlobBytes,
+  updateHint = createUpdateHint(),
 } = {}) {
-  const handle = createRelayHandler({ store: createMemoryStore({ dataFile }), adminSecret, now, maxBlobBytes });
+  const handle = createRelayHandler({ store: createMemoryStore({ dataFile }), adminSecret, now, maxBlobBytes, updateHint });
   const server = createServer(async (incoming, outgoing) => {
     try {
       const options = { method: incoming.method, headers: incoming.headers };

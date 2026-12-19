@@ -1,4 +1,4 @@
-import { decimalText, localDayIndex, localDayKey } from "./config.js";
+import { localDayIndex, localDayKey } from "./config.js";
 
 export function createCalendar(ui) {
   const {words, localWallStamp, localDate, localWallTime, localDayStart} = ui.config;
@@ -127,10 +127,10 @@ export function createCalendar(ui) {
       return [localDayStart(today-1),new Date(localDayStart(today).getTime()-1000)];
     };
     const presets = [
-      [words("快捷时长","Quick durations"), [["30",words("30分","30 min")],["60",words("1小时","1 hr")],
-        ["180",words("3小时","3 hr")],["300",words("5小时","5 hr")]]],
-      [words("常用日期区间","Date range presets"), [["yesterday",words("昨日","Yesterday")],["1440",words("近24h","24h"),words("近 24 小时","Last 24 hours")],
-        ["10080",words("近7天","7d"),words("近 7 天","Last 7 days")],["43200",words("近30天","30d"),words("近 30 天","Last 30 days")]]],
+      [words("快捷时长","Quick durations"), [["30",words("30 分钟","30 min")],["60",words("1 小时","1 hr")],
+        ["180",words("3 小时","3 hr")],["300",words("5 小时","5 hr")]]],
+      [words("常用日期区间","Date range presets"), [["yesterday",words("昨日","Yesterday")],["1440",words("24 小时","24 hr"),words("近 24 小时","Last 24 hours")],
+        ["10080",words("近 7 天","7 days"),words("近 7 天","Last 7 days")],["43200",words("近 30 天","30 days"),words("近 30 天","Last 30 days")]]],
     ];
     const groups=[...form.querySelectorAll(".cq-interval-presets")].map((group,row)=>{
       const [label,choices]=presets[row];
@@ -178,10 +178,14 @@ export function createCalendar(ui) {
     };
     const sync=(dates=read())=>{
       const seconds=dates ? (dates[1]-dates[0])/1000 : 0;
-      form.querySelector("output").textContent=dates
-        ? decimalText(seconds>=3600 ? seconds/3600 : seconds/60) +
-          (seconds>=3600 ? words(" 小时"," h") : words(" 分钟"," min"))
-        : "";
+      const duration = form.querySelector("output");
+      const hours = Math.floor(seconds/3600);
+      const minutes = Math.floor(seconds/60)%60;
+      const secs = seconds%60;
+      duration.textContent = !dates ? "" : seconds%86400===0
+        ? seconds/86400 + words(" 天",seconds===86400 ? " day" : " days")
+        : [hours && hours+words("小时","h"),minutes && minutes+words("分","m"),!hours && secs && secs+words("秒","s")].filter(Boolean).join(" ");
+      duration.title=dates ? seconds+words(" 秒"," seconds") : "";
       const selected = !dates ? "" : Date.now()-dates[1].getTime()<2000 ? String(seconds/60) :
         presetDates("yesterday").every((date,index)=>date.getTime()===dates[index].getTime()) ? "yesterday" : "";
       for (const {marker,buttons} of groups) {

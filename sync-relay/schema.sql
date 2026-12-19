@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS members (
     revoked_at INTEGER,
     last_seen_at INTEGER,
     last_activity TEXT,
+    scan_receipt TEXT,
+    scan_received_at INTEGER,
+    join_blob TEXT,
     PRIMARY KEY (group_id, member_id)
 );
 

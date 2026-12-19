@@ -10,21 +10,70 @@ internal static partial class CodexNativeQuotaPatch
 {
     private static partial class LocalUsage
     {
+        // A token_count line often ends in the same rate-limit JSON. Include
+        // the counters and timestamp in the normal bounded append check.
+        private const int AnchorBytes = 1024;
+        private struct ReadRange { public long End; public byte[] Hash; }
+        // An unchanged tail does not prove that an append left earlier counters
+        // intact. Recheck small files on growth. For large files schedule one
+        // pass per index interval, without postponing it on further appends.
+        private static bool PrefixMatches(FileStream input, Log log, bool checkNow)
+        {
+            if (log.Length == 0 || (!checkNow && log.VerifyAfter == 0)) return true;
+            if (log.Ranges.Count == 0 || log.Ranges[log.Ranges.Count-1].End != log.Length) return false;
+            bool headerOnly = false;
+            if (log.Length > 1024*1024)
+            {
+                long now = DateTime.UtcNow.Ticks;
+                long delay = IndexIntervalMs * TimeSpan.TicksPerMillisecond;
+                if (log.VerifyAfter == 0) log.VerifyAfter = now + delay;
+                headerOnly = log.VerifyAfter > now && log.VerifyAfter <= now + delay;
+                if (headerOnly && !checkNow) return true;
+            }
+            var buffer = new byte[Math.Min(log.Length,65536)];
+            input.Position = 0;
+            using (var hash = new System.Security.Cryptography.SHA256CryptoServiceProvider())
+            foreach (var range in log.Ranges)
+            {
+                if (headerOnly && range.End > 65536) return true;
+                hash.Initialize();
+                while (input.Position < range.End)
+                {
+                    int size = input.Read(buffer,0,(int)Math.Min(buffer.Length,range.End-input.Position));
+                    if (size == 0) return false;
+                    hash.TransformBlock(buffer,0,size,null,0);
+                }
+                hash.TransformFinalBlock(buffer,0,0);
+                if (!range.Hash.SequenceEqual(hash.Hash)) return false;
+            }
+            log.VerifyAfter = 0;
+            return true;
+        }
         private static bool Update(FileInfo file, Log log)
         {
             var path = file.FullName;
             var previousTail = log.Tail;
             var previousOffset = log.Offset;
+            var pendingVerification = log.VerifyAfter != 0;
             var same = log.Length == file.Length && log.Written == file.LastWriteTimeUtc && log.Created == file.CreationTimeUtc;
             bool reset;
-            // Share one handle for identity verification and appended bytes, with no 4 KB read-ahead on a 64-byte check.
+            // Share one handle for identity verification and appended bytes without read-ahead.
             using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
             {
                 // A complete JSON record read at EOF can change if a writer continues that line.
-                reset = file.Length < log.Offset ||
+                // Two rapid same-size rewrites can share a filesystem timestamp.
+                // Recheck recent files while that timestamp is still ambiguous.
+                var recent = same && (DateTime.UtcNow-log.Written).Duration() < TimeSpan.FromSeconds(2);
+                if (same && !recent && pendingVerification && log.PendingFrame!=null &&
+                    VerifiedFrames[LocalOnly ? 1 : 0].Contains(log.PendingFrame)) log.VerifyAfter=0;
+                reset = file.Length < log.Length ||
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
-                    (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log);
-                if (same && !reset && log.Anchor != null && log.Offset == file.Length) return false;
+                    (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log, same) ||
+                    !PrefixMatches(input, log, recent || file.Length > log.Length);
+                // Persist a completed deferred pass even when no bytes were appended.
+                if (same && !reset && log.Anchor != null && log.Offset == file.Length)
+                    return pendingVerification && log.VerifyAfter == 0;
+                log.PendingFrame=null;
                 log.Updating = true;
                 if (!reset && log.CompleteTokenTail && file.Length > log.Offset)
                 {
@@ -38,6 +87,9 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (reset)
                 {
+                    log.Ranges.Clear();
+                    log.VerifyAfter = 0;
+                    log.Length = 0;
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
                     log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                     log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
@@ -49,13 +101,21 @@ internal static partial class CodexNativeQuotaPatch
                     log.CompleteTokenTail = false;
                 }
                 log.Tail = null;
+                var previousLength = log.Length;
                 log.Length = file.Length;
                 log.Created = file.CreationTimeUtc;
                 log.Written = file.LastWriteTimeUtc;
                 input.Seek(log.Offset, SeekOrigin.Begin);
                 var buffer = new byte[65536];
                 using (var line = new MemoryStream())
+                using (var rangeHash = new System.Security.Cryptography.SHA256CryptoServiceProvider())
                 {
+                    // CompleteTokenTail consumed a separate CRLF or LF above.
+                    if (log.Offset > previousLength)
+                    {
+                        int length = (int)(log.Offset - previousLength);
+                        rangeHash.TransformBlock(new byte[]{13,10},2-length,length,null,0);
+                    }
                     int read, finalBlockSize = 0;
                     long position = log.Offset;
                     var oversized = false;
@@ -66,6 +126,17 @@ internal static partial class CodexNativeQuotaPatch
                     string oversizedPrefix = null;
                     while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                     {
+                        // An unfinished previous line is parsed again but was already hashed.
+                        int skip = (int)Math.Min(read,Math.Max(0,previousLength-position));
+                        if (skip < read) rangeHash.TransformBlock(buffer,skip,read-skip,null,0);
+                        // Keep the session owner and initial model cheaply verifiable
+                        // even when the rest of this rollout spans many megabytes.
+                        if (log.Ranges.Count == 0 && position == 0)
+                        {
+                            rangeHash.TransformFinalBlock(buffer,0,0);
+                            log.Ranges.Add(new ReadRange { End=read, Hash=rangeHash.Hash });
+                            rangeHash.Initialize();
+                        }
                         finalBlockSize = read;
                         var index = 0;
                         while (index < read)
@@ -138,9 +209,15 @@ internal static partial class CodexNativeQuotaPatch
                             }
                         }
                     }
-                    log.Length = Math.Max(log.Length, position);
+                    if (position < log.Length) throw new IOException("Usage file changed during scan");
+                    log.Length = position;
+                    if (position > previousLength && log.Ranges[log.Ranges.Count-1].End != position)
+                    {
+                        rangeHash.TransformFinalBlock(buffer,0,0);
+                        log.Ranges.Add(new ReadRange { End=position, Hash=rangeHash.Hash });
+                    }
                     log.AnchorHashed = false;
-                    log.Anchor = new byte[(int)Math.Min(64, log.Offset)];
+                    log.Anchor = new byte[(int)Math.Min(AnchorBytes, log.Offset)];
                     var anchorStart = log.Offset - log.Anchor.Length;
                     var blockStart = position - finalBlockSize;
                     if (anchorStart >= blockStart)
@@ -158,14 +235,16 @@ internal static partial class CodexNativeQuotaPatch
             log.Updating = false;
             return !same || reset || previousOffset != log.Offset || !SameTail(previousTail, log.Tail);
         }
-        private static bool AnchorMatches(FileStream file, Log log)
+        private static bool AnchorMatches(FileStream file, Log log, bool unchanged)
         {
             if (log.Anchor == null || log.Offset == 0) return true;
-            var tail = new byte[Math.Min(64, log.Offset)];
+            var tail = new byte[Math.Min(AnchorBytes, log.Offset)];
             file.Seek(log.Offset - tail.Length, SeekOrigin.Begin);
             if (file.Read(tail, 0, tail.Length) != tail.Length) return false;
             if (!log.AnchorHashed) return tail.SequenceEqual(log.Anchor);
-            if (!Digest(tail).SequenceEqual(log.Anchor)) return false;
+            // Reuse a legacy 64-byte digest only if the file has not grown or changed.
+            if (!Digest(tail).SequenceEqual(log.Anchor) && !(unchanged && tail.Length>64 &&
+                Digest(tail.Skip(tail.Length-64).ToArray()).SequenceEqual(log.Anchor))) return false;
             log.Anchor = tail;
             log.AnchorHashed = false;
             return true;
@@ -333,6 +412,8 @@ internal static partial class CodexNativeQuotaPatch
             if (hasPrimary && pm == 300) sample.ShortReset = primary >= 100 ? pr : -pr;
             if (hasSecondary && sm == 300) sample.ShortReset = secondary >= 100 ? sr : -sr;
             var credits = limits.TryGetValue("credits", out raw) ? raw as Dictionary<string, object> : null;
+            sample.NoCredits = credits != null && ((credits.TryGetValue("has_credits", out raw) && Object.Equals(raw, false)) ||
+                (credits.TryGetValue("unlimited", out raw) && Object.Equals(raw, true)));
             double balance;
             if (log.AccountKey != null && credits != null && !(credits.TryGetValue("unlimited", out raw) && Object.Equals(raw, true)) &&
                 (Number(credits, "balance", out balance) || Double.TryParse(StringValue(credits, "balance"),
@@ -367,8 +448,12 @@ internal static partial class CodexNativeQuotaPatch
         private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|compacted|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static void Consume(string line, Log log, Dictionary<string, object> record = null)
         {
-            if (log.PendingRecord != null && log.Line != log.RecordLine + 1) log.PendingRecord = null;
-            if (record == null && log.PendingRecord == null && !UsageMarker.IsMatch(line)) return;
+            if (log.Compacted && log.Line != log.RecordLine + 1)
+            {
+                log.PendingRecord = null;
+                log.Compacted = false;
+            }
+            if (record == null && !log.Compacted && !UsageMarker.IsMatch(line)) return;
             try
             {
                 var root = record ?? Parser.DeserializeObject(line) as Dictionary<string, object>;
@@ -378,12 +463,12 @@ internal static partial class CodexNativeQuotaPatch
                 if (data == null) return;
                 var type = StringValue(root, "type");
                 var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
-                Entry compression = null;
+                Entry compression = null, responseUsage = null;
                 if (log.PendingRecord != null)
                 {
                     // Only the marker and Codex's context restoration records can bridge the
                     // response and the first post-compaction snapshot, even across file appends.
-                    if (!log.Compacted && type == "compacted")
+                    if (!log.Compacted && type == "compacted" && log.Line == log.RecordLine + 1)
                     {
                         log.Compacted = true;
                         log.RecordLine = log.Line;
@@ -392,10 +477,12 @@ internal static partial class CodexNativeQuotaPatch
                     if (log.Compacted && (type == "world_state" || type == "turn_context" ||
                         (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")))
                         log.RecordLine = log.Line;
-                    else
+                    else if (log.Compacted || type != "response_item")
                     {
                         if (log.Compacted) compression = log.PendingRecord;
+                        else responseUsage = log.PendingRecord;
                         log.PendingRecord = null;
+                        log.Compacted = false;
                     }
                 }
                 if (type == "session_meta")
@@ -419,7 +506,8 @@ internal static partial class CodexNativeQuotaPatch
                     else if (log.AccountKey != owner) log.AccountKey = null;
                     if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
                     DateTimeOffset created;
-                    log.MetadataAt = DateTimeOffset.TryParse(StringValue(data, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out created) ? (DateTimeOffset?)created : null;
+                    log.MetadataAt = DateTimeOffset.TryParse(StringValue(data.ContainsKey("timestamp") ? data : root, "timestamp"),
+                        CultureInfo.InvariantCulture, DateTimeStyles.None, out created) ? (DateTimeOffset?)created : null;
                     var session = StringValue(data, "session_id");
                     if (String.IsNullOrEmpty(session)) session = StringValue(data, "id");
                     log.Session = Regex.IsMatch(session, @"\A[A-Za-z0-9-]{1,80}\z") ? session : null;
@@ -432,6 +520,7 @@ internal static partial class CodexNativeQuotaPatch
                     double ordinal;
                     log.HistoryStart = Number(data, "subagent_history_start_ordinal", out ordinal) && ordinal >= 1 && ordinal <= Int32.MaxValue && ordinal == Math.Truncate(ordinal) ? (int)ordinal : 0;
                     var metaTier = StringValue(data, "service_tier");
+                    if (log.Line == 1 && owner != null) log.PendingTier = log.ActiveTier = TierUnknown;
                     if (!String.IsNullOrEmpty(metaTier)) ApplyServiceTier(log, ParseTier(metaTier), StringValue(root, "timestamp"));
                     return;
                 }
@@ -522,15 +611,17 @@ internal static partial class CodexNativeQuotaPatch
                         var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
                         log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
                         DateTimeOffset at;
-                        if (!replayedHistory && thread == log.Thread && log.Previous != null && usage.Total > 0 &&
+                        if (!replayedHistory && thread == log.Thread && usage.Total > 0 &&
                             DateTimeOffset.TryParse(StringValue(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
                         {
                             var model = StringValue(data, "model");
+                            var tier = StringValue(data, "service_tier");
                             log.RecordLine = log.Line;
                             log.PendingRecord = new Entry { At = at.ToUniversalTime(), Key = "compaction/" + digest, Usage = usage,
                                 Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : log.Model,
                                 Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
-                                ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks };
+                                Response = digest, ServiceTier = String.IsNullOrEmpty(tier) ? log.ActiveTier : ParseTier(tier),
+                                TierAtTicks = String.IsNullOrEmpty(tier) ? log.ActiveTierTicks : at.UtcTicks };
                         }
                     }
                     else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
@@ -604,7 +695,18 @@ internal static partial class CodexNativeQuotaPatch
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
-                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = log.Model, Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)), RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key, ServiceTier = log.ActiveTier, TierAtTicks = log.ActiveTierTicks });
+                // A cumulative catch-up may cover several responses. Never give such a
+                // delta the identity (or the price) of the last response alone.
+                bool paired = responseUsage != null && stamp >= responseUsage.At &&
+                    (log.RootTurn == null || log.RootTurn == responseUsage.RootTurn) &&
+                    current != null && current.SameTokens(delta) && responseUsage.Usage.SameTokens(delta);
+                bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
+                log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
+                    Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
+                    RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
+                    Response = paired ? responseUsage.Response : null,
+                    ServiceTier = aggregate ? TierUnknown : paired ? responseUsage.ServiceTier : log.ActiveTier,
+                    TierAtTicks = aggregate ? stamp.UtcTicks : paired ? responseUsage.TierAtTicks : log.ActiveTierTicks });
             }
             catch (ArgumentException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }
             catch (InvalidOperationException) { if (IsTokenLine(line)) log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); }

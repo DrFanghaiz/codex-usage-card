@@ -195,6 +195,7 @@ public static class LauncherRegressions
         Reset();
         Check(IsCodexRootProcess(@"C:\Packages\OpenAI.Codex_3\app\ChatGPT.exe", "ChatGPT.exe"), "Official root rejected");
         Check(!IsCodexRootProcess(@"C:\Packages\OpenAI.Codex_3\app\ChatGPT.exe", "ChatGPT.exe --type=renderer"), "Renderer accepted");
+        Check(!IsCodexRootProcess(@"C:\Packages\OpenAI.Codex_3\app\ChatGPT.exe", "ChatGPT.exe --open-skydive"), "Skydive must not trigger a relaunch");
         Check(!IsCodexRootProcess(@"C:\Packages\OpenAI.ChatGPT_3\app\ChatGPT.exe", "ChatGPT.exe"), "Other package accepted");
         Check(!HasRemoteDebuggingPort("ChatGPT.exe --remote-debugging-port-extra=2"), "Wrong switch accepted");
         Check(!InspectCodexStartup() && Kills == 0, "No root must keep the helper waiting"); passed++;

@@ -9,40 +9,49 @@ export function weeklyBasisText(words, estimate) {
   const {basis, suspect} = estimate;
   if (basis === "unverified") return words("缺少周期基准", "Cycle reference unavailable");
   if (basis === "blocked") return words("基准偏差大 · 暂停估算", "Reference mismatch · Estimate paused");
-  const label = basis === "account" ? words("账号校准", "Account calibrated") :
-    basis === "mixed" ? words("账号校准 + 第三方", "Account + third party") :
-    basis === "cycle" ? words("第三方周期基准", "Third-party cycle reference") : "";
+  if (basis === "missing") return words("暂无可用基准", "Reference unavailable");
+  const label = basis === "rolling" ? words("滑动校准", "Rolling calibration") :
+    basis === "account" ? words("账号校准", "Account calibrated") :
+    basis === "mixed" ? words("校准 + 初始参考", "Calibrated + initial") :
+    basis === "cycle" ? words("初始参考", "Initial reference") : "";
+  if (estimate.blocked) return label + words(" · 部分模型暂停", " · Some models paused");
   return suspect ? label + words(" · 第三方基准偏差大", " · Third-party mismatch") : label;
 }
 
+function creditAmount(words, {value, unpriced}, partial) {
+  if (!value && unpriced) return words("未计价", "Not priced");
+  const amount = value > 0 && value < .01 ? "<0.01" : `≈ ${decimalText(value)}`;
+  return amount + (partial || unpriced ? words("（部分）", " (partial)") : "");
+}
+
 export function creditEstimateText(ui, models, partial, interval) {
-  const {words} = ui.config;
-  const amounts = models.map(model => ui.pricing.creditEquivalent(model, interval)).filter(Number.isFinite);
-  if (!amounts.length) return words("未计价", "Not priced");
-  const total = amounts.reduce((sum, value) => sum + value, 0);
-  if (!total && amounts.length !== models.length) return words("未计价", "Not priced");
-  const amount = total > 0 && total < .01 ? "<0.01" : `≈ ${decimalText(total)}`;
-  return amount + (partial || amounts.length !== models.length ? words("（部分）", " (partial)") : "");
+  return creditAmount(ui.config.words, ui.pricing.creditEquivalent(models, interval), partial);
 }
 
 export function billingEstimate(ui, billing, total, interval) {
   const {words} = ui.config;
-  const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
+  const {quotaExemptModel, localQuotaEstimate, localEstimateText, creditEquivalent} = ui.pricing;
   const phases = [billing?.included, billing?.credits, billing?.unknown];
   const tokens = rows => rows.reduce((sum, row) => sum + row.totalTokens, 0);
   if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
-    return {text:words("计费数据不足", "Billing unavailable")};
-  const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel));
-  const parts = [];
+    return {status:words("计费数据不足", "Billing unavailable")};
+  const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0));
+  let plan = "";
   if (included.length) {
     const estimate = localQuotaEstimate(included);
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
-    parts.push(words("套餐 ", "Plan ") + (estimate.range ? localEstimateText(estimate) + partial :
-      compactLocalTokens(tokens(included)).text + " tokens"));
+    plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(tokens(included)).text + " tokens";
   }
-  if (credits.length) parts.push(creditEstimateText(ui, credits, false, interval) + " Credits");
-  const pending = unknown.length ? words("待确认 ", "Unassigned ") + compactLocalTokens(tokens(unknown)).text + " tokens" : "";
-  return {text:parts.join(" · ") || pending || words("免计费", "Exempt"), pending:parts.length ? pending : ""};
+  const charge = creditEquivalent(credits, interval);
+  const uncertain = creditEquivalent(unknown, interval);
+  const covered = charge.value + creditEquivalent(included, interval).value;
+  const coverage = uncertain.value ? localPercent(100 * covered / (covered + uncertain.value)) + "%" : "";
+  // The two scenarios differ only by assignment of recorded, priceable usage.
+  const range = uncertain.value && !charge.unpriced && !uncertain.unpriced
+    ? `≈ ${localPercent(charge.value)}–${localPercent(charge.value + uncertain.value)}` : "";
+  const paid = credits.length ? range || creditAmount(words, charge, unknown.length > 0) : "";
+  const pending = unknown.length ? compactLocalTokens(tokens(unknown)).text + " tokens" : "";
+  return {plan, paid, pending, range, coverage, status:plan || paid || pending ? "" : words("免计费", "Exempt")};
 }
 
 export function createPricing() {
@@ -63,25 +72,22 @@ export function createPricing() {
     ["gpt-6-sol", [2, .2, 10, 2.5, 5]], ["gpt-5.6-sol", [5, .5, 30, 6.25, 12.5]],
     ["gpt-5.6-terra", [2, .2, 12, 2.5, 5]], ["gpt-5.6-luna", [.2, .02, 1.2, .25, .5]],
   ]);
-  // Official Codex speed-tier multipliers (checked 2026-12-13):
-  // - Fast (priority): 2x on GPT-6.2/6.3, 2.5x on older models.
-  // - Ultrafast: 6x weekly quota (8x older); GPT-6.3 Astra does not support Ultrafast (degrades to Fast 2x).
-  // - Purchased-credit overages for GPT-6.2 Astra/Sol Ultrafast are billed at promotional 3x through 2027-02-28 UTC.
+  // Purchased Credits and included usage have different Ultrafast multipliers.
   const modernSpeedModels = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
-  const noUltrafastModels = new Set(["gpt-6.3-astra"]);
-  const ultrafastCreditPromoEndMs = Date.parse("2027-03-01T00:00:00Z");
-  const speedMultiplier = (model, tier) => {
-    if (!tier || tier === "default" || model === quotaExemptModel) return 1;
+  const promoModels = new Set(["gpt-6.2-astra", "gpt-6.2-sol"]);
+  const ultrafastCreditPromoEndMs = Date.parse("2027-03-01T00:00:00-08:00");
+  const speedMultiplier = (model, tier, purchased = false) => {
+    if (tier === "default" || model === quotaExemptModel) return 1;
     if (tier === "fast" || tier === "priority") return modernSpeedModels.has(model) ? 2 : 2.5;
     if (tier === "ultrafast") {
-      if (noUltrafastModels.has(model)) return 2;
-      return modernSpeedModels.has(model) ? 6 : 8;
+      if (promoModels.has(model)) return 6;
+      if (model === "gpt-6-astra" || model === "gpt-6.1-sol") return purchased ? 6 : 8;
     }
-    return 1;
+    return null;
   };
   const rowTierSlices = row => row?.tiers
-    ? Object.entries(row.tiers).map(([tier, slice]) => ({tier, ...slice}))
-    : [{tier: "default", ...row}];
+    ? Object.entries(row.tiers).map(([tier, slice]) => ({...slice, tier}))
+    : [{...row, tier: "default"}];
   const speedTierSummary = models => {
     let fastTokens = 0, ultrafastTokens = 0, totalTokens = 0;
     for (const row of models || []) {
@@ -112,22 +118,36 @@ export function createPricing() {
     ["gpt-5.6-terra", [{anchor:"gpt-5.6-sol",apiScale:1}]],
     ["gpt-5.6-luna", [{anchor:"gpt-5.6-sol",apiScale:1}]],
   ]);
-  const computeApiEquivalent = (row, applySpeed) => {
-    const rates = localApiPrices.get(row.model);
-    if (!rates) return null;
-    let low = 0, high = 0;
-    for (const slice of rowTierSlices(row)) {
-      const mult = applySpeed ? speedMultiplier(row.model, slice.tier) : 1;
-      const write = slice.cacheWriteInputTokens || 0;
-      const ordinary = slice.inputTokens - slice.cachedInputTokens - write;
-      const common = ordinary * rates[0] + slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2];
-      low += mult * (common + write * rates[3]) / 1e6;
-      high += mult * (common + write * rates[4]) / 1e6;
+  // A tier can lack a speed multiplier even when another tier of the same model is priced.
+  // Token-only references need the multiplier, but do not require an API rate.
+  const apiPricing = (models, applySpeed = true) => {
+    let low = 0, high = 0, weightedTokens = 0, unsupported = 0, unpriced = 0;
+    let priced = false, missingWrites = false;
+    for (const row of models) {
+      const rates = localApiPrices.get(row.model);
+      for (const slice of rowTierSlices(row)) {
+        if (!slice.totalTokens && row.totalTokens) continue;
+        const mult = applySpeed ? speedMultiplier(row.model, slice.tier) : 1;
+        if (mult === null) unsupported += slice.totalTokens;
+        else weightedTokens += mult * slice.totalTokens;
+        if (!rates || mult === null) {
+          unpriced += slice.totalTokens;
+          continue;
+        }
+        priced = true;
+        missingWrites ||= row.cacheWriteKnown === false || slice.cacheWriteKnown === false;
+        const write = slice.cacheWriteInputTokens || 0;
+        const ordinary = slice.inputTokens - slice.cachedInputTokens - write;
+        const common = ordinary * rates[0] + slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2];
+        low += mult * (common + write * rates[3]) / 1e6;
+        high += mult * (common + write * rates[4]) / 1e6;
+      }
     }
-    return [low, high];
+    return {cost:priced ? [low, high] : null, weightedTokens, unsupported, unpriced, missingWrites,
+      partial:missingWrites || unpriced > 0};
   };
-  const apiEquivalent = row => computeApiEquivalent(row, true);
-  const apiEquivalentStandard = row => computeApiEquivalent(row, false);
+  const apiEquivalent = row => apiPricing([row]).cost;
+  const apiEquivalentStandard = row => apiPricing([row], false).cost;
   const quotaExemptModel = 'codex-auto-review';
   // Codex purchased-credit Standard rates per million tokens, checked 2026-12-13.
   const localCreditRates = new Map([
@@ -138,17 +158,14 @@ export function createPricing() {
     ["gpt-5.6-sol", [125, 12.5, 750]], ["gpt-5.6-terra", [50, 5, 300]], ["gpt-5.6-luna", [5, .5, 30]],
     [quotaExemptModel, [0, 0, 0]],
   ]);
-  const creditEquivalent = (row, interval) => {
+  const creditSlice = (row, slice, interval) => {
     const rates = localCreditRates.get(row.model);
-    if (!rates) return null;
-    const cost = slice => ((slice.inputTokens - slice.cachedInputTokens) * rates[0] +
-      slice.cachedInputTokens * rates[1] + slice.outputTokens * rates[2]) / 1e6;
-    let total = 0;
-    for (const slice of rowTierSlices(row)) {
-      const mult = speedMultiplier(row.model, slice.tier);
-      total += mult * cost(slice);
-      if (slice.tier !== "ultrafast" || (row.model !== "gpt-6.2-astra" && row.model !== "gpt-6.2-sol")) continue;
-      // Apply the discount only to usage recorded before the UTC cutoff.
+    const mult = speedMultiplier(row.model, slice.tier, true);
+    if (!rates || mult === null) return null;
+    const cost = counts => ((counts.inputTokens - counts.cachedInputTokens) * rates[0] +
+      counts.cachedInputTokens * rates[1] + counts.outputTokens * rates[2]) / 1e6;
+    let total = mult * cost(slice);
+    if (slice.tier === "ultrafast" && promoModels.has(row.model)) {
       const promo = row.promoUltrafast;
       if (promo != null) {
         if (!["inputTokens","cachedInputTokens","outputTokens"].every(k =>
@@ -161,6 +178,15 @@ export function createPricing() {
     }
     return total;
   };
+  const creditEquivalent = (models, interval) => {
+    let value = 0, unpriced = 0;
+    for (const row of models) for (const slice of rowTierSlices(row)) {
+      const amount = creditSlice(row, slice, interval);
+      if (amount === null) unpriced += slice.totalTokens;
+      else value += amount;
+    }
+    return {value, unpriced};
+  };
   const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps) => {
     const exempt = models.filter(row => row.model === quotaExemptModel);
     // Calibration belongs to one model. Never use it to extrapolate another model's allowance.
@@ -171,53 +197,48 @@ export function createPricing() {
     let counted = exempt.length, directCount = 0, excluded = 0, proxy = false, partial = false;
     let tokenTotal = 0, api = [0, 0], range = [0, 0];
     let hasToken = false, hasApi = false;
-    let calibrated = 0, suspect = false, blocked = false;
+    let calibrated = 0, rolling = 0, suspect = false, blocked = false;
     for (const row of models) {
       if (row.model === quotaExemptModel) continue;
       const matched = policy?.calibrated.has(row.model);
-      if (matched) calibrated++;
       if (policy?.suspect.has(row.model)) {
-        suspect = true;
+        if (policy.rolling?.get(row.model)?.weights.modeldial !== 0) suspect = true;
         if (!matched) {
           blocked = true;
           excluded += row.totalTokens;
           continue;
         }
       }
-      const cost = apiEquivalent(row);
-      const weightedTokens = rowTierSlices(row).reduce((sum, slice) =>
-        sum + slice.totalTokens * speedMultiplier(row.model, slice.tier), 0);
+      const {cost, weightedTokens, unsupported, missingWrites} = apiPricing([row]);
+      if (unsupported && !weightedTokens) { excluded += row.totalTokens; continue; }
       const hasDirect = baselines.has(row.model) || apiBaselines.has(row.model);
+      let tokenPct = null, apiPct = null;
       if (hasDirect) {
-        const tokenPct = baselines.has(row.model) ? weightedTokens / baselines.get(row.model) * 100 : null;
-        const apiPct = cost && apiBaselines.has(row.model)
-          ? [cost[0] / apiBaselines.get(row.model) * 100, cost[1] / apiBaselines.get(row.model) * 100] : null;
-        if (!apiPct && tokenPct === null) { excluded += row.totalTokens; continue; }
-        // Primary estimate uses weighted API cost x speed tier; fall back to Token ratio only when API pricing/baseline is absent.
-        const primary = apiPct || [tokenPct, tokenPct];
-        range[0] += primary[0];
-        range[1] += primary[1];
-        tokenTotal = tokenPct !== null && tokenTotal !== null ? tokenTotal + tokenPct : null;
-        api = apiPct && api ? [api[0] + apiPct[0], api[1] + apiPct[1]] : null;
-        if (tokenPct !== null) hasToken = true;
-        if (apiPct) hasApi = true;
-        counted++;
-        directCount++;
-        continue;
-      }
-      const rules = localProxyRules.get(row.model);
-      let tokenPct = null, basis = rules ? null : fallback;
-      for (const {anchor, tokenScale, apiScale} of rules || []) {
-        if (tokenScale && baselines.has(anchor)) tokenPct = weightedTokens / (baselines.get(anchor) * tokenScale) * 100;
-        const ref = proxyAnchor(anchor);
-        if (ref) {
-          const [low, high] = Array.isArray(apiScale) ? apiScale : [apiScale, apiScale];
-          basis = [ref * high, ref * low];
+        if (baselines.has(row.model)) tokenPct = weightedTokens / baselines.get(row.model) * 100;
+        if (cost && apiBaselines.has(row.model)) apiPct = cost.map(value => value / apiBaselines.get(row.model) * 100);
+      } else {
+        const rules = localProxyRules.get(row.model);
+        let basis = rules ? null : fallback;
+        for (const {anchor, tokenScale, apiScale} of rules || []) {
+          if (tokenScale && baselines.has(anchor)) tokenPct = weightedTokens / (baselines.get(anchor) * tokenScale) * 100;
+          const ref = proxyAnchor(anchor);
+          if (ref) {
+            const [low, high] = Array.isArray(apiScale) ? apiScale : [apiScale, apiScale];
+            basis = [ref * high, ref * low];
+          }
+          if (tokenPct !== null || basis) break;
         }
-        if (tokenPct !== null || basis) break;
+        apiPct = cost && basis ? [cost[0] / basis[0] * 100, cost[1] / basis[1] * 100] : null;
       }
-      const apiPct = cost && basis ? [cost[0] / basis[0] * 100, cost[1] / basis[1] * 100] : null;
       if (!apiPct && tokenPct === null) { excluded += row.totalTokens; continue; }
+      if (hasDirect) {
+        directCount++;
+        if (matched) calibrated++;
+        if (policy?.rolling?.has(row.model)) rolling++;
+      } else proxy = true;
+      // Missing write counts affect API estimates, not token ratios.
+      excluded += unsupported;
+      if (unsupported || apiPct && missingWrites) partial = true;
       const primary = apiPct || [tokenPct, tokenPct];
       range[0] += primary[0];
       range[1] += primary[1];
@@ -227,15 +248,15 @@ export function createPricing() {
       if (tokenPct !== null) hasToken = true;
       if (apiPct) hasApi = true;
       counted++;
-      proxy = true;
-      partial ||= row.cacheWriteKnown === false;
     }
     const exemptOnly = exempt.length > 0 && exempt.length === models.length;
-    const estimated = !blocked && (directCount > 0 || proxy);
+    const estimated = directCount > 0 || proxy;
     const basis = !policy || exemptOnly ? "" : policy.basis === "unverified" ? "unverified" :
-      blocked ? "blocked" : !calibrated ? "cycle" : calibrated === counted - exempt.length ? "account" : "mixed";
+      !estimated && models.length ? (blocked ? "blocked" : "missing") :
+      !calibrated ? "cycle" : calibrated !== counted - exempt.length ? "mixed" :
+      rolling === calibrated ? "rolling" : "account";
     return {
-      basis, suspect,
+      basis, suspect, blocked,
       token: estimated && hasToken ? tokenTotal : null,
       api: estimated && hasApi ? api : null,
       range: estimated || exemptOnly ? range : null,
@@ -272,7 +293,15 @@ export function createPricing() {
     // Do not pair calibrated USD values with public token estimates.
     for (const name of [...suspect, ...calibrated]) maps[0].delete(name);
     for (const name of suspect) if (!calibrated.includes(name)) maps[1].delete(name);
-    return [...maps, {basis, suspect:new Set(suspect), calibrated:new Set(calibrated)}];
+    const rolling = new Map();
+    for (const name of calibrated) {
+      const entry = reference.rollingEvidence?.[name];
+      if (!entry?.weights || entry.weekly !== maps[1].get(name)) continue;
+      const {recent, history, modeldial} = entry.weights;
+      if ([recent, history, modeldial].every(v => Number.isFinite(v) && v >= 0 && v <= 1) &&
+          Math.abs(recent + history + modeldial - 1) < 1e-6) rolling.set(name, entry);
+    }
+    return [...maps, {basis, suspect:new Set(suspect), calibrated:new Set(calibrated), rolling}];
   };
   const usageReferenceBaselines = (reference, selectedPlan) => {
     if (!["ok","stale","snapshot"].includes(reference?.status) ||
@@ -290,7 +319,7 @@ export function createPricing() {
 
   return {
     localApiPriceCheckedAt, localApiPrices, speedMultiplier, rowTierSlices, speedTierSummary,
-    apiEquivalent, apiEquivalentStandard, quotaExemptModel, localCreditRates, creditEquivalent,
+    apiPricing, apiEquivalent, apiEquivalentStandard, quotaExemptModel, localCreditRates, creditEquivalent,
     localQuotaEstimate, localEstimateText, referenceMaps, usageReferenceBaselines, turnPlan,
     get localUsageBaselines() { return localMaps[0]; },
     get localApiBaselines() { return localMaps[1]; },

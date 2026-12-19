@@ -1,15 +1,24 @@
 /* Settings and interval editor use the same inset groups. */
-#cq-settings .cq-settings-body { padding:10px 12px 12px; }
+#cq-settings .cq-settings-body { padding:10px 12px 12px; font-variant-numeric:tabular-nums; }
 #cq-settings .cq-sync-card { margin-top:0; }
-#cq-settings .cq-sync-admin-fold > summary { display:flex; align-items:center; gap:5px; min-height:24px; margin:5px 0 2px; padding:0 4px; list-style:none; cursor:pointer; font-size:10px; font-weight:550; color:var(--p-ink-3); }
+#cq-settings .cq-sync-admin-fold { margin-top:8px; border-radius:11px; background:var(--p-surface); }
+#cq-settings .cq-sync-admin-fold > summary { display:flex; align-items:center; gap:6px; min-height:31px; padding:0 10px; list-style:none; cursor:pointer; font-size:11px; color:var(--p-ink); border-radius:inherit; }
+#cq-settings .cq-sync-admin-fold .cq-sync-admin-card {
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto;
+  background:transparent; border-radius:0 0 11px 11px; border-top:1px solid var(--p-line);
+}
+#cq-settings .cq-sync-admin-card > * { grid-column:1/-1; min-width:0; }
+#cq-settings .cq-sync-more { margin-top:8px; }
 #cq-settings .cq-sync-admin-fold > summary span { margin-inline-end:auto; }
 #cq-settings .cq-sync-admin-fold > summary .cq-local-detail-arrow { margin-inline-start:0; }
-#cq-settings .cq-sync-member { min-height:31px; padding:0 10px; }
+#cq-settings .cq-sync-member { display:grid; grid-template-columns:subgrid; min-height:31px; padding:4px 10px; }
+#cq-settings .cq-sync-member > span { min-width:0; }
+#cq-settings .cq-sync-member:has(.cq-sync-confirm) > :is(span,.cq-sync-confirm) { grid-column:1/-1; }
 #cq-settings .cq-sync-member > small { margin-inline-start:auto; text-align:end; }
 #cq-settings .cq-sync-member > small[data-presence=active] { color:var(--p-green-text); }
 #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-more-pane,.cq-reference-pane) { display:flex; flex-direction:column; gap:8px; }
 #cq-settings h3 {
-  min-height:0; margin:2px 0 -3px; padding:0 4px; color:var(--p-ink-3); font-size:9.5px; font-weight:550; line-height:1.4;
+  min-height:0; margin:2px 0 -3px; padding:0 4px; color:var(--p-ink-2); font-size:10px; font-weight:550; line-height:1.4;
 }
 #cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton) {
   background:var(--p-surface); border-radius:11px;
@@ -17,14 +26,16 @@
 #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *,.cq-budget > summary,.cq-local-reference > summary,.cq-sync-more > summary) {
   min-height:31px; padding:0 10px; color:var(--p-ink); font-size:11px; line-height:1.4;
 }
-#cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:10px; color:var(--p-ink); }
-#cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) {
+#cq-settings .cq-setting-row.cq-setting-subrow { padding-inline-start:10px; color:var(--p-ink-2); }
+#cq-settings .cq-setting-row.cq-setting-subrow:is(button) { color:var(--p-accent-ink); }
+#cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) {
   position:relative; border-top:0;
 }
-#cq-settings :is(.cq-display-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
+#cq-settings :is(.cq-display-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
   content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); pointer-events:none;
 }
 #cq-settings :is(.cq-budget,.cq-reference-links > .cq-local-reference) { margin:0; }
+#cq-settings .cq-budget[open] > summary > span:nth-child(2) { visibility:hidden; }
 #cq-settings .cq-reference-links > .cq-local-reference { padding:0; border-radius:0; background:none; }
 #cq-settings .cq-reference-links > .cq-local-reference > summary { color:var(--p-ink); }
 #cq-settings :is(.cq-network,.cq-reference-pane) h3 { margin-top:2px; }
@@ -78,5 +89,15 @@
   outline:0; border-radius:6px; background:var(--p-bg);
   box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--p-ink) 30%,transparent);
 }
-#cq-local-usage .cq-interval-presets { margin-inline:0; }
-#cq-local-usage .cq-local-calendar { border-radius:12px; background:var(--p-bg); border-color:var(--p-line); }
+#cq-local-usage .cq-interval-presets { margin-inline:0; background:var(--p-surface); }
+#cq-local-usage .cq-interval-presets:first-child { border-radius:10px 10px 0 0; }
+#cq-local-usage .cq-interval-presets + .cq-interval-presets { margin-top:0; border-radius:0 0 10px 10px; }
+#cq-local-usage .cq-interval-presets button:hover { color:var(--p-ink); background:var(--p-surface-hover); }
+#cq-local-usage .cq-interval-actions output { font-size:10.5px; }
+#cq-local-usage .cq-interval-actions button { font-weight:500; padding-inline:10px; min-height:24px; }
+#cq-local-usage .cq-local-calendar { border-radius:10px; background:var(--p-bg); border-color:var(--p-line); }
+#cq-local-usage .cq-calendar-grid button { border-radius:7px; }
+#cq-local-usage .cq-calendar-grid [role=columnheader] { font-size:10px; line-height:23px; }
+#cq-local-usage .cq-calendar-grid [aria-current=date]:not([aria-selected=true]) { font-weight:600; color:var(--p-accent-ink); }
+#cq-local-usage .cq-calendar-grid button[aria-selected=true] { text-decoration:none; }
+#cq-local-usage .cq-calendar-footer button { padding-inline:8px; font-size:10.5px; font-weight:500; }

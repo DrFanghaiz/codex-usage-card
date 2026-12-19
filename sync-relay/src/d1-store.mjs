@@ -7,12 +7,12 @@ export function createD1Store(db) {
 
   async function ensurePresenceColumns(error) {
     const text = `${error?.message ?? error ?? ''} ${error?.cause?.message ?? ''}`;
-    if (presenceMigrated || !/no such column:\s*(?:m\.)?(?:last_seen_at|last_activity)\b/i.test(text)) {
+    if (presenceMigrated || !/no such column:\s*(?:m\.)?(?:last_seen_at|last_activity|scan_receipt|scan_received_at|join_blob)\b/i.test(text)) {
       throw error;
     }
     if (!migrationPromise) {
       migrationPromise = (async () => {
-        for (const column of ['last_seen_at INTEGER', 'last_activity TEXT']) {
+        for (const column of ['last_seen_at INTEGER', 'last_activity TEXT', 'scan_receipt TEXT', 'scan_received_at INTEGER', 'join_blob TEXT']) {
           try {
             await query(`ALTER TABLE members ADD COLUMN ${column}`).run();
           } catch (alterError) {
@@ -70,29 +70,39 @@ export function createD1Store(db) {
       });
     },
     async revokeMember(groupId, memberId, now) {
-      const [updated] = await db.batch([
-        query(`UPDATE members SET revoked_at = COALESCE(revoked_at, ?)
-               WHERE group_id = ? AND member_id = ? RETURNING revoked_at`, now, groupId, memberId),
-        query('DELETE FROM snapshots WHERE group_id = ? AND member_id = ?', groupId, memberId),
-      ]);
-      return updated.results[0]?.revoked_at ?? null;
-    },
-    async putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity = null }) {
       return withPresenceSchema(async () => {
-        // Recheck activity in the write itself in case revocation happened during the upload.
-        const [result] = await db.batch([
+        const [updated] = await db.batch([
+          query(`UPDATE members SET revoked_at = COALESCE(revoked_at, ?), scan_receipt = NULL, scan_received_at = NULL, join_blob = NULL
+                 WHERE group_id = ? AND member_id = ? RETURNING revoked_at`, now, groupId, memberId),
+          query('DELETE FROM snapshots WHERE group_id = ? AND member_id = ?', groupId, memberId),
+        ]);
+        return updated.results[0]?.revoked_at ?? null;
+      });
+    },
+    async putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity = null, expectedHash }) {
+      return withPresenceSchema(async () => {
+        // One transaction. Both writes check the same previous snapshot before replacing it.
+        let guard = 'WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL';
+        const args = [groupId, memberId];
+        if (expectedHash !== undefined) {
+          guard += ` AND (SELECT CASE WHEN substr(content_hash, 1, 3) = 'p1.'
+                                    THEN substr(content_hash, 4) ELSE content_hash END
+                          FROM snapshots WHERE group_id = ? AND member_id = ?) IS ?`;
+          args.push(groupId, memberId, expectedHash);
+        }
+        const [, result] = await db.batch([
+          query(`
+            UPDATE members
+            SET last_seen_at = ?, last_activity = COALESCE(?, last_activity), scan_receipt = NULL, scan_received_at = NULL, join_blob = NULL
+            ${guard}
+          `, updatedAt, activity, ...args),
           query(`
             INSERT INTO snapshots (group_id, member_id, updated_at, content_hash, blob)
             SELECT group_id, member_id, ?, ?, ? FROM members
-            WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL
+            ${guard}
             ON CONFLICT (group_id, member_id) DO UPDATE SET
               updated_at = excluded.updated_at, content_hash = excluded.content_hash, blob = excluded.blob
-          `, updatedAt, contentHash, blob, groupId, memberId),
-          query(`
-            UPDATE members
-            SET last_seen_at = ?, last_activity = COALESCE(?, last_activity)
-            WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL
-          `, updatedAt, activity, groupId, memberId),
+          `, updatedAt, contentHash, blob, ...args),
         ]);
         return result.meta.changes === 1;
       });
@@ -103,26 +113,41 @@ export function createD1Store(db) {
         if (presenceTouch && Number.isFinite(presenceTouch.now)) {
           const now = presenceTouch.now;
           const activity = presenceTouch.activity ?? null;
+          const pending = presenceTouch.scan?.startsWith('0000000000.');
+          const scan = pending ? null : presenceTouch.scan ?? null;
+          // A join is write-once until its first successful snapshot. Keep
+          // the private envelope and public commitment in one transaction.
+          if (pending) statements.push(query(`
+            UPDATE members SET scan_receipt = ?, scan_received_at = ?, join_blob = ?,
+                               last_seen_at = ?, last_activity = COALESCE(?, last_activity)
+            WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL
+              AND substr(scan_receipt, 1, 11) IS NOT '0000000000.'
+              AND NOT EXISTS (SELECT 1 FROM snapshots WHERE group_id = ? AND member_id = ?)
+          `, presenceTouch.scan, now, presenceTouch.joinBlob ?? null, now, activity, groupId, memberId, groupId, memberId));
           statements.push(query(`
             UPDATE members
-            SET last_seen_at = ?, last_activity = COALESCE(?, last_activity)
+            SET last_seen_at = ?, last_activity = COALESCE(?, last_activity),
+                scan_received_at = CASE WHEN substr(scan_receipt, 1, 11) IS NOT '0000000000.'
+                                        AND ? IS NOT NULL AND scan_receipt IS NOT ? THEN ? ELSE scan_received_at END,
+                scan_receipt = CASE WHEN substr(scan_receipt, 1, 11) = '0000000000.' THEN scan_receipt ELSE COALESCE(?, scan_receipt) END
             WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL
-              AND (last_seen_at IS NULL OR last_seen_at <= ? OR (? IS NOT NULL AND COALESCE(last_activity, '') != ?))
-          `, now, activity, groupId, memberId, now - PRESENCE_WRITE_INTERVAL_MS, activity, activity));
+              AND ((scan_receipt IS NULL AND ? IS NOT NULL) OR last_seen_at IS NULL OR last_seen_at <= ? OR (? IS NOT NULL AND COALESCE(last_activity, '') != ?))
+          `, now, activity, scan, scan, now, scan, groupId, memberId, scan, now - PRESENCE_WRITE_INTERVAL_MS, activity, activity));
         }
+        const offset = statements.length;
         statements.push(
-          query('SELECT 1 FROM members WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL', groupId, memberId),
+          query('SELECT join_blob AS joinBlob FROM members WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL', groupId, memberId),
           query(`SELECT s.member_id AS memberId, s.updated_at AS updatedAt, s.content_hash AS contentHash, s.blob
                  FROM snapshots s JOIN members m USING (group_id, member_id)
                  WHERE s.group_id = ? AND m.revoked_at IS NULL ORDER BY s.member_id`, groupId),
-          query(`SELECT member_id AS memberId, last_seen_at AS lastSeenAt, last_activity AS activity
+          query(`SELECT member_id AS memberId, last_seen_at AS lastSeenAt, last_activity AS activity, scan_receipt AS scan, scan_received_at AS scanReceivedAt
                  FROM members WHERE group_id = ? AND revoked_at IS NULL ORDER BY created_at, member_id`, groupId),
         );
         const results = await db.batch(statements);
-        const offset = presenceTouch && Number.isFinite(presenceTouch.now) ? 1 : 0;
         const requester = results[offset];
         if (!requester.results.length) return null;
         return {
+          joinBlob: requester.results[0].joinBlob,
           snapshots: results[offset + 1].results,
           presence: results[offset + 2].results,
         };

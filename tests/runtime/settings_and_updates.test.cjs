@@ -446,6 +446,39 @@ test('more tab hides manual proxy controls and network changes retry local trans
   }finally{await close(page);}
 });
 
+test('two same-day cycle resets notify once each for the priced portion of a mixed tier',async()=>{
+  const {context,pages:[page]}=await sharedPages(1,{timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-11-05T14:00:00+08:00')});
+    await page.evaluate(()=>{
+      localStorage.setItem('codex-usage-card.settings.v2',JSON.stringify({system:true,budgetPeriod:'week',budgetLimit:7,budgetUnit:'api'}));
+      globalThis.notifications=[];
+      globalThis.Notification=class {
+        static permission='granted';
+        constructor(_,options){notifications.push(options.tag);}
+      };
+    });
+    await page.evaluate(source);
+    const resetAt=Date.parse('2026-11-10T05:00:00Z')/1000;
+    await update(page,{...officialPayload(),windows:[{label:'Weekly',usedPercent:18,resetAt}]});
+    await showLocalUsage(page);
+    await page.locator('[data-period=week]').click();
+    const {range,id}=await localUsageRequest(page);
+    const input=n=>({inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n,cacheWriteKnown:true});
+    const mixed={model:'gpt-6.3-astra',...input(1000001),tiers:{default:input(1000000),unknown:input(1)}};
+    for(const startAt of ['2026-11-05T01:00:00.000Z','2026-11-05T05:00:00.000Z']){
+      const data=localUsagePayload({...range,start:'2026-11-05',intervalStart:startAt},
+        {cycle:{startAt,resetAt,kind:'in_cycle'},models:[mixed],eventCount:2});
+      await updateLocalUsage(page,data,id);
+      await updateLocalUsage(page,data,id);
+      assert.match(await page.locator('.cq-local-budget-status').innerText(),/已达到本周期预算/);
+      assert.equal(await page.locator('.cq-local-cost').textContent(),'≈ $8.00（部分）');
+    }
+    await page.evaluate(()=>navigator.locks.request("codex-usage-card.local-budget",()=>{}));
+    assert.deepEqual(await page.evaluate(()=>notifications),['codex-usage-card-budget','codex-usage-card-budget']);
+  }finally{await context.close();}
+});
+
 test('display and local budget settings use loaded usage without extra account requests',async()=>{
   const page=await pageFor();
   try {

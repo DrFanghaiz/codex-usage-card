@@ -228,6 +228,24 @@ public static class RecentUsageRegressions
         var delayedCycle=RecentUsage.CurrentCycle(Root,Key("cyc-card"),Now,cycReset,stalePeer);
         Check((string)delayedCycle["startAt"]==Now.AddHours(-2).ToString("o"),
             "A peer still reporting the pre-reset high five minutes later cannot erase an hour of the cycle");
+        S("recent-low",-6,80); S("recent-low",-5,0);
+        var quickPeers=new object[][] {
+            new object[]{Now.AddMinutes(-4).ToUnixTimeSeconds(),1,Reset},
+            new object[]{Now.AddMinutes(-3).ToUnixTimeSeconds(),2,Reset},
+            new object[]{Now.AddMinutes(-2).ToUnixTimeSeconds(),0,Reset}
+        };
+        var quickCycle=RecentUsage.CurrentCycle(Root,Key("recent-low"),Now,Reset,quickPeers);
+        var quickInterval=RecentUsage.Read(Root,Key("recent-low"),Now.AddMinutes(-6),Now,quickPeers);
+        Check((string)quickCycle["startAt"]==Now.AddMinutes(-2).ToString("o") &&
+            (double)quickInterval["usedPercent"]==2,
+            "Low peer progress and a second reset inside five minutes survive cycle and interval selection");
+        S("recent-local",-4,1); S("recent-local",-3,2);
+        var quickLocal=RecentUsage.Read(Root,Key("recent-local"),Now.AddMinutes(-6),Now,new object[][] {
+            new object[]{Now.AddMinutes(-6).ToUnixTimeSeconds(),80,Reset},
+            new object[]{Now.AddMinutes(-5).ToUnixTimeSeconds(),0,Reset}
+        });
+        Check((double)quickLocal["usedPercent"]==2 && (bool)quickLocal["inCycleReset"],
+            "Low local progress immediately after a peer reset remains usable");
         var nextResetPts=new object[][]{
             new object[]{Now.AddMinutes(-50).ToUnixTimeSeconds(),6,cycReset},
             new object[]{Now.AddMinutes(-30).ToUnixTimeSeconds(),92,cycReset},

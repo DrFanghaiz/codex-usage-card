@@ -49,7 +49,7 @@ internal static partial class CodexNativeQuotaPatch
             catch (ArgumentException) { return state; }
             catch (InvalidOperationException) { return state; }
             if (saved == null) return state;
-            foreach (var key in new[] { "lastAttemptAt", "lastSuccessAt" })
+            foreach (var key in new[] { "lastAttemptAt", "lastSuccessAt", "lastHintAt" })
             {
                 object raw;
                 var stamp = saved.TryGetValue(key, out raw) ? Stamp(raw, now) : null;
@@ -167,7 +167,7 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch,
-            bool force, out string requiredTarget)
+            bool force, out string requiredTarget, bool hinted = false)
         {
             requiredTarget = null;
             lock (Gate)
@@ -178,9 +178,15 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     state = Load(path, now);
                     var attempt = Stamp(state["lastAttemptAt"], now);
-                    if (!attempt.HasValue || now >= attempt.Value + (force ? TimeSpan.FromSeconds(10) : RetryDelay(state)))
+                    // Rate-limit all relay hints together across groups, restarts and
+                    // changing version strings. Respect offline backoff and manual checks.
+                    var lastHint = Stamp(StringValue(state, "lastHintAt"), now);
+                    var expedite = hinted && state["errorCode"] == null &&
+                        (!lastHint.HasValue || now - lastHint.Value >= TimeSpan.FromMinutes(15));
+                    if (!attempt.HasValue || now >= attempt.Value + (force || expedite ? TimeSpan.FromSeconds(10) : RetryDelay(state)))
                     {
                         state["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+                        if (hinted) state["lastHintAt"] = state["lastAttemptAt"];
                         state["errorCode"] = "UPDATE_CHECK_FAILED";
                         // Persist the attempt before HTTP so restarts respect the release check deadline.
                         Save(path, state);

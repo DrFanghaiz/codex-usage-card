@@ -15,7 +15,7 @@ export const compactLocalTokens = (value, localUnits = false) => {
 export const localDayIndex = key => Date.parse(`${key}T00:00:00Z`) / 86400000;
 export const localDayKey = index => new Date(index * 86400000).toISOString().slice(0,10);
 
-const validTierKeys = new Set(["default", "fast", "ultrafast"]);
+const validTierKeys = new Set(["default", "fast", "ultrafast", "unknown"]);
 const validLocalCounts = row => Boolean(row && typeof row === "object" && !Array.isArray(row)) &&
   ["inputTokens","cachedInputTokens","outputTokens","totalTokens"].every(key => Number.isSafeInteger(row[key]) && row[key] >= 0) &&
   (row.cacheWriteInputTokens == null || Number.isSafeInteger(row.cacheWriteInputTokens) && row.cacheWriteInputTokens >= 0) &&

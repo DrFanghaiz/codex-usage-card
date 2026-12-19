@@ -37,11 +37,17 @@ function parseActivityHeader(request) {
   return raw === 'active' || raw === 'idle' ? raw : null;
 }
 
+function validEnvelope(blob) {
+  const cipher = /^e1\.[\w-]{22}\.([\w-]+)\.[\w-]{43}$/.exec(blob)?.[1];
+  return cipher && cipher.length >= 22 && cipher.length % 4 !== 1 && Math.floor(cipher.length * 3 / 4) % 16 === 0;
+}
+
 function encodePresenceHeader(serverTime, presence) {
   const compact = presence.map(p => [
     p.memberId,
     p.lastSeenAt ?? null,
     p.activity === 'active' ? 'a' : p.activity === 'idle' ? 'i' : '',
+    ...(p.scan ? [p.scan, p.scanReceivedAt ?? null] : []),
   ]);
   return encodeBase64Url(JSON.stringify({ serverTime, presence: compact }));
 }
@@ -101,7 +107,7 @@ function unpackSnapshot(row) {
   };
 }
 
-export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlobBytes = 524288 }) {
+export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlobBytes = 524288, updateHint }) {
   return async function handle(request) {
     try {
       const path = new URL(request.url).pathname;
@@ -148,49 +154,64 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       if (targetId || !(upload || (resource === 'snapshots' && method === 'GET'))) {
         return fail(404, 'NOT_FOUND');
       }
-      const member = token && await store.findMember(await hash(token));
+      const tokenHash = token && await hash(token);
+      const member = tokenHash && await store.findMember(tokenHash);
       if (!member) return fail(401, 'UNAUTHORIZED');
       if (member.groupId !== groupId || member.revokedAt !== null) return fail(403, 'FORBIDDEN');
       const { memberId } = member;
       const activity = parseActivityHeader(request);
       if (upload) {
-        const { contentHash, blob, paidBlob } = await readObject(request, maxBlobBytes + 4096);
-        if (typeof contentHash !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(contentHash)) {
+        const { contentHash, blob, paidBlob, expectedHash } = await readObject(request, maxBlobBytes + 4096);
+        const validHash = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(value);
+        if (!validHash(contentHash)) {
           return fail(400, 'INVALID_CONTENT_HASH');
         }
+        if (expectedHash != null && !validHash(expectedHash)) return fail(400, 'INVALID_EXPECTED_HASH');
         if (typeof blob !== 'string' || !blob) return fail(400, 'INVALID_BLOB');
         const snapshot = { contentHash, blob, activity: activity ?? 'active' };
         if (paidBlob !== undefined) {
           if (typeof paidBlob !== 'string') return fail(400, 'INVALID_PAID_BLOB');
           if (paidBlob.length > 128 * 1024) return fail(413, 'PAYLOAD_TOO_LARGE');
-          const cipher = /^e1\.[\w-]{22}\.([\w-]+)\.[\w-]{43}$/.exec(paidBlob)?.[1];
-          if (!cipher || cipher.length < 22 || cipher.length % 4 === 1 || Math.floor(cipher.length * 3 / 4) % 16) {
-            return fail(400, 'INVALID_PAID_BLOB');
-          }
+          if (!validEnvelope(paidBlob)) return fail(400, 'INVALID_PAID_BLOB');
           snapshot.contentHash = 'p1.' + contentHash;
           snapshot.blob = paidBlob + ':' + blob;
         }
         if (encoder.encode(blob).byteLength + (paidBlob?.length ?? 0) > maxBlobBytes) return fail(413, 'PAYLOAD_TOO_LARGE');
         const updatedAt = now();
-        if (!await store.putSnapshot(groupId, memberId, { updatedAt, ...snapshot })) {
+        if (!await store.putSnapshot(groupId, memberId, { updatedAt, expectedHash, ...snapshot })) {
+          if (expectedHash !== undefined && (await store.findMember(tokenHash))?.revokedAt === null) {
+            return fail(412, 'SNAPSHOT_CHANGED');
+          }
           return fail(403, 'FORBIDDEN');
         }
         return json(200, { ok: true, groupId, memberId, updatedAt, contentHash });
       }
 
       const serverTime = now();
-      const listed = await store.listSnapshots(groupId, memberId, { now: serverTime, activity });
+      const receipt = request.headers.get('X-Codex-Scan');
+      const scan = /^[0-9]{10}\.[A-Za-z0-9_-]{43}$/.test(receipt ?? '') ? receipt : null;
+      const joinBlob = request.headers.get('X-Codex-Join');
+      if (joinBlob !== null) {
+        if (joinBlob.length > 8192) return fail(413, 'PAYLOAD_TOO_LARGE');
+        if (!scan?.startsWith('0000000000.') || !validEnvelope(joinBlob)) return fail(400, 'INVALID_JOIN_BLOB');
+      }
+      const [listed, version] = await Promise.all([
+        store.listSnapshots(groupId, memberId, { now: serverTime, activity, scan, joinBlob }),
+        request.headers.get('X-Codex-Update-Hint') === '1' && updateHint?.(),
+      ]);
       if (listed === null) return fail(403, 'FORBIDDEN');
       const snapshots = (Array.isArray(listed) ? listed : listed.snapshots).map(unpackSnapshot);
       const presence = Array.isArray(listed) ? [] : (listed.presence ?? []);
       const lines = snapshots.map(row => `${row.memberId}:${row.updatedAt}:${row.contentHash}`).join('\n');
       const etag = '"' + (await hash(lines)).slice(0, 32) + '"';
-      const presenceHeader = encodePresenceHeader(serverTime, presence);
+      const headers = { ETag: etag, 'X-Codex-Presence': encodePresenceHeader(serverTime, presence) };
+      if (version) headers['X-Codex-Required-Version'] = version;
       const validators = request.headers.get('If-None-Match')?.split(',').map(value => value.trim());
       if (validators?.some(value => value === '*' || value.replace(/^W\//, '') === etag)) {
-        return new Response(null, { status: 304, headers: { ETag: etag, 'Cache-Control': 'no-store', 'X-Codex-Presence': presenceHeader } });
+        return new Response(null, { status: 304, headers: { ...headers, 'Cache-Control': 'no-store' } });
       }
-      return json(200, { ok: true, groupId, serverTime, etag, snapshots, presence }, { ETag: etag, 'X-Codex-Presence': presenceHeader });
+      return json(200, { ok: true, groupId, serverTime, etag, snapshots, presence, conditionalWrites: true,
+        joinBlob: listed.joinBlob ?? undefined }, headers);
     } catch (error) {
       if (error instanceof Response) return error;
       return fail(500, 'INTERNAL_ERROR');

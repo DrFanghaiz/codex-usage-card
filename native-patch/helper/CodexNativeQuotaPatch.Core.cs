@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.3.3";
+    internal const string ProductVersion = "3.4.0";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -66,11 +66,22 @@ internal static partial class CodexNativeQuotaPatch
 
     #region Update checks
     private static readonly SemaphoreSlim UpdateDeadlineChanged = new SemaphoreSlim(0);
+    private static int updateHintPending;
+    private static long nextHintTicks;
 
-    private static Dictionary<string, object> CheckForUpdates(string root, bool force)
+    // A relay may wake the update loop. It cannot select an installer or authorize
+    // installation. Keep network and disk work out of the sync critical section.
+    private static void NotifyUpdateHint(string version)
+    {
+        if (!ReleaseUpdates.ValidVersion(version) || new Version(version) <= new Version(ProductVersion) ||
+            DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref nextHintTicks)) return;
+        if (Interlocked.Exchange(ref updateHintPending, 1) == 0) UpdateDeadlineChanged.Release();
+    }
+
+    private static Dictionary<string, object> CheckForUpdates(string root, bool force, bool hinted = false)
     {
         string requiredTarget;
-        var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget);
+        var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget, hinted);
         // A manual check can shorten the persisted retry window even if the page closes.
         if (force) UpdateDeadlineChanged.Release();
         if (requiredTarget != null)
@@ -89,7 +100,13 @@ internal static partial class CodexNativeQuotaPatch
             try
             {
                 if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) continue;
-                var state = CheckForUpdates(root, false);
+                bool hinted = Interlocked.Exchange(ref updateHintPending, 0) != 0;
+                var state = CheckForUpdates(root, false, hinted);
+                if (hinted && state.ContainsKey("lastHintAt"))
+                {
+                    var last = DateTimeOffset.ParseExact((string)state["lastHintAt"], "o", CultureInfo.InvariantCulture);
+                    Interlocked.Exchange(ref nextHintTicks, last.AddMinutes(15).UtcTicks);
+                }
                 var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
                 var remaining = due - DateTimeOffset.UtcNow;
                 // An unwritable state file can leave an expired deadline. Never spin on it.
@@ -204,8 +221,8 @@ internal static partial class CodexNativeQuotaPatch
                         last = LocalUsage.LastActivity(login.AccountKey, checkedAt);
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
-                        bool pendingUpload;
-                        try { pendingUpload = scanComplete && UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected); }
+                        bool pendingUpload, verifyIdle = false;
+                        try { pendingUpload = scanComplete && UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected, () => verifyIdle = true); }
                         catch (Exception error)
                         {
                             LogStartup("usage-sync-idle-failed", 0, error);
@@ -215,9 +232,11 @@ internal static partial class CodexNativeQuotaPatch
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
                         // Closing an exclusive log handle need not raise a watcher event, even offline.
-                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) : changed;
+                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) :
+                            verifyIdle ? Task.Delay(TimeSpan.FromHours(1)) : changed;
                         var reconnect = pendingUpload ? signal.Task : changed;
-                        using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted, idle: true))
+                        using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted,
+                            idle: true, onEnabled: verifyIdle ? null : (Action)(() => enqueue(null))))
                         while (!changed.IsCompleted && CurrentLogin == login)
                         {
                             var ready = await Task.WhenAny(changed, files.Task, reconnect, retry);

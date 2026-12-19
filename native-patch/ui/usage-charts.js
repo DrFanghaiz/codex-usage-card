@@ -5,7 +5,7 @@ export function createUsageCharts(ui) {
   const {localOnly} = ui;
   const {words, localWallStamp, localDate} = ui.config;
   const {move, slideSelection, toolIcon, stopLocalMotions} = ui.motion;
-  const {localApiPrices, apiEquivalent, speedTierSummary} = ui.pricing;
+  const {apiPricing, speedTierSummary} = ui.pricing;
   const {openSettings} = ui.settings;
 
   const localBarSnapshots = root => {
@@ -95,8 +95,9 @@ export function createUsageCharts(ui) {
       amount.title = `${numberText(row.totalTokens)} token`;
       amount.setAttribute("aria-label",amount.title);
       const share = total ? row.totalTokens/total*100 : null;
-      if(share!==null) amount.append(` · ${localPercent(share)}%`);
+      if(share!==null && models.length>1) amount.append(` · ${localPercent(share)}%`);
       const meter = addText("div","cq-local-model-track","",line);
+      meter.hidden = models.length === 1;
       meter.setAttribute("role",share === null ? "img" : "meter");
       meter.setAttribute("aria-label",`${name} · ${words("占本机区间 token", "Share of local range tokens")}`);
       if (share !== null) {
@@ -108,7 +109,7 @@ export function createUsageCharts(ui) {
       fill.hidden = !share;
       fill.style.width = (share || 0)+"%";
       meter.title = share===null ? words("无已知占比", "Share unavailable") : words(`占本机 token ${localPercent(share)}%`, `${localPercent(share)}% of local tokens`);
-      const cost = apiEquivalent(row);
+      const {cost, partial} = apiPricing([row]);
       const cache = row.inputTokens ? `${localPercent(row.cachedInputTokens/row.inputTokens*100)}%` : "—";
       const price = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
       const speed = speedTierSummary([row]);
@@ -118,7 +119,7 @@ export function createUsageCharts(ui) {
       const speedNote = speedParts.length ? words(` · 加速档 ${speedParts.join(" / ")}`, ` · Speed ${speedParts.join(" / ")}`) : "";
       line.title=words(`输入 ${numberText(row.inputTokens)} · 缓存 ${numberText(row.cachedInputTokens)} (${cache}) · 输出 ${numberText(row.outputTokens)} · API 等值 ${price}`,
         `In ${numberText(row.inputTokens)} · Cached ${numberText(row.cachedInputTokens)} (${cache}) · Out ${numberText(row.outputTokens)} · API equivalent ${price}`) +
-        (cost && row.cacheWriteKnown===false ? words("（部分）"," (partial)") : "") + speedNote;
+        (cost && partial ? words("（部分）"," (partial)") : "") + speedNote;
       line.setAttribute("aria-description",line.title);
     }
   };
@@ -167,14 +168,12 @@ export function createUsageCharts(ui) {
       const tokenValue = addText("strong", "", day?.eventCount ? compactLocalTokens(tokens).text : day?.partial ? words("暂不可用", "Unavailable") : words("无记录", "No records"), token);
       tokenValue.title = day?.eventCount ? `${numberText(tokens)} token` : tokenValue.textContent;
       addText("span", "", words("当日 token", "Daily tokens"), token);
-      const priced = (day?.models || []).map(apiEquivalent).filter(Boolean);
-      const cost = priced.reduce((sum,row)=>[sum[0]+row[0],sum[1]+row[1]],[0,0]);
-      const costValue = addText("strong", "", priced.length ? `${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
+      const {cost, partial} = apiPricing(day?.models || []);
+      const costValue = addText("strong", "", cost ? `${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
         : day?.eventCount ? words("未计价", "Not priced") : "—", api);
-      costValue.title = priced.length ? `${costValue.textContent} USD · ${words("估算", "Estimate")}` : costValue.textContent;
+      costValue.title = cost ? `${costValue.textContent} USD · ${words("估算", "Estimate")}` : costValue.textContent;
       const apiLabel = addText("span", "", words("API 等值", "API equivalent"), api);
-      const unpriced = (day?.models || []).filter(row=>!localApiPrices.has(row.model)).reduce((sum,row)=>sum+row.totalTokens,0);
-      if (unpriced || day?.models.some(row=>row.cacheWriteKnown === false)) {
+      if (partial) {
         apiLabel.className="cq-local-partial";
         apiLabel.textContent = words("部分 API 等值", "Partial API eq.");
         costValue.title += words("；仅覆盖已有价格与计数", "; recorded counts with known prices only");

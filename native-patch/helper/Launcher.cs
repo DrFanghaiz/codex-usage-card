@@ -88,7 +88,7 @@ internal static partial class CodexNativeQuotaPatch
     {
         if (String.IsNullOrWhiteSpace(executablePath) || String.IsNullOrWhiteSpace(commandLine) ||
             !String.Equals(Path.GetFileName(executablePath), "ChatGPT.exe", StringComparison.OrdinalIgnoreCase) ||
-            Regex.IsMatch(commandLine, "(?:^|\\s)--type=", RegexOptions.IgnoreCase)) return false;
+            Regex.IsMatch(commandLine, "(?:^|\\s)--(?:type=|open-skydive(?:\\s|$))", RegexOptions.IgnoreCase)) return false;
         var appDirectory = Path.GetDirectoryName(executablePath);
         var packageDirectory = Path.GetDirectoryName(appDirectory);
         if (String.IsNullOrWhiteSpace(appDirectory) || String.IsNullOrWhiteSpace(packageDirectory)) return false;
@@ -153,12 +153,12 @@ internal static partial class CodexNativeQuotaPatch
 
     private static string FindInstalledCodexAppId()
     {
-        // Resolve the registered app identity, including its manifest application ID.
+        // The Skydive entry shares ChatGPT.exe but supplies its own startup parameters.
         var command = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; " +
             "$package=Get-AppxPackage -Name OpenAI.Codex | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1; " +
             "if (-not $package) { throw 'Codex is not installed for the current user' }; " +
             "$apps=@((Get-AppxPackageManifest -Package $package.PackageFullName).Package.Applications.Application | " +
-            "Where-Object { $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' }); " +
+            "Where-Object { $_.Executable -and -not $_.Parameters -and $_.Executable.Replace([char]92,[char]47) -ieq 'app/ChatGPT.exe' }); " +
             "if ($apps.Count -ne 1) { throw 'Registered Codex application is ambiguous' }; " +
             "[Console]::Write($package.PackageFamilyName + '!' + $apps[0].Id)";
         var startInfo = new ProcessStartInfo {

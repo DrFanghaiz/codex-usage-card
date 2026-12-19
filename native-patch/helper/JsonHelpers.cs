@@ -15,6 +15,19 @@ internal static partial class CodexNativeQuotaPatch
         return values.ContainsKey(key) && values[key] != null ? Convert.ToString(values[key]) : "";
     }
 
+    // A weekly allowance can restart before its advertised deadline.
+    private static bool IsWeeklyProgressReset(double previous, double current)
+    {
+        return current < previous && (current == 0 || (previous - current >= 20 && current <= 10));
+    }
+
+    // A drop to zero establishes a reset, but its inverse is ordinary progress.
+    // During clock skew guard only a return to the old reading or a large jump.
+    private static bool IsWeeklyProgressReplay(double before, double after, double candidate)
+    {
+        return candidate > after && (candidate == before || candidate - after >= 20);
+    }
+
     private static string AccountFingerprint(string accountId)
     {
         using (var hash = SHA256.Create())

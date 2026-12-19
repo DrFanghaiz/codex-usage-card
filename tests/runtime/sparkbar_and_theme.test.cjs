@@ -250,6 +250,54 @@ test('sparkbar preserves usage but suppresses proxy percentages for a suspect mo
  }finally{await close(page);}
 });
 
+test('same-day hover refreshes expired usage once and marks incomplete readings as lower bounds',async()=>{
+ const page=await sparkbarPage({footer:true,locale:'en-US'});try{
+  const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
+  const data=sparkbarPayload(range,[0,0,0,0,1000000],'gpt-6.3-astra');
+  data.reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.3-astra':100000000}};
+  data.partial=data.daily[0].partial=true;
+  await updateLocalUsage(page,data,id);
+  await page.clock.setSystemTime(new Date(Date.parse(sparkbarDate)+7200000));
+  assert.equal((await sparkbarCalls(page)).length,1);
+  await trigger.hover();
+  await page.clock.runFor(250);
+  const calls=await sparkbarCalls(page);
+  assert.equal(calls.length,2);
+  assert.deepEqual(await tip.locator(':scope > div').allTextContents(),['Today ≥ 1M','Last 5 days ≥ 1M']);
+  await page.locator('#chat').hover();
+  await trigger.hover();
+  await page.clock.runFor(250);
+  assert.equal((await sparkbarCalls(page)).length,2);
+  data.daily[0].partial=false;
+  data.daily[0].models=[sparkbarModel(2000000,'gpt-6.3-astra')];
+  data.models=data.daily[0].models;
+  await updateLocalUsage(page,data,calls.at(-1)[1]);
+  assert.deepEqual(await tip.locator(':scope > div').allTextContents(),['Today ≥ 2M','Last 5 days ≥ 2M']);
+ }finally{await close(page);}
+});
+
+test('unknown cache writes hide API prices and API-based estimates while preserving token ratios',async()=>{
+ for(const mode of ['direct','proxy','tokens']){
+  const page=await sparkbarPage({footer:true,locale:'en-US'});try{
+    const [[,id,inline]]=await sparkbarCalls(page);
+    const data=sparkbarPayload(JSON.parse(inline),[0,0,0,0,1000000],'gpt-6.3-astra');
+    data.daily[0].models[0].cacheWriteKnown=false;
+    data.reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.3-astra':100000000},
+      apiModels:mode==='tokens'?{}:{'gpt-6.3-astra':300}};
+    if(mode==='proxy') {
+      data.reference.models={};
+      data.reference.apiModels={'gpt-6.2-astra':100};
+    }
+    await updateLocalUsage(page,data,id);
+    await page.locator('#codex-quota-trigger').hover();
+    const tip=page.locator('#cq-refresh-message[data-cq-summary]');
+    assert.equal(await tip.locator(':scope > div').first().innerText(),mode==='tokens'?'Today 1M · Weekly equiv. ≈ 1%':'Today 1M');
+    assert.doesNotMatch(await tip.innerText(),/\$/);
+  }finally{await close(page);}
+ }
+});
+
 test('6.3 Astra hover uses calibrated estimates and prefers direct references',async()=>{
  for(const [mixed,direct,expected] of [[false,false,'Today 1M · Weekly equiv. ≈ 0.28–0.37%'],[true,false,'Today 2M · Weekly equiv. ≈ 2.28–2.37%'],[false,true,'Today 1M · Weekly equiv. ≈ 1%']]){
   const page=await sparkbarPage({footer:true,locale:'en-US'});try{
@@ -307,8 +355,9 @@ test('sparkbar summary adds weekly estimates from matching references and refres
   await page.locator('.cq-local-reference-plan').selectOption('pro200');
   const selected=await localUsageRequest(page);
   assert.equal(selected.range.referencePlan,'pro200');
-  await updateLocalUsage(page,localUsagePayload(selected.range,{...calendar,reference:{...plus,planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',
-    models:{'gpt-6.2-sol':5_350_000_000}}}),selected.id);
+  const todayReference={...plus,planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',models:{'gpt-6.2-sol':5_350_000_000}};
+  await updateLocalUsage(page,{...localUsagePayload(selected.range,{...calendar,reference:{...todayReference,
+    models:{'gpt-6.2-sol':2_675_000_000}}}),todayReference},selected.id);
   await page.locator('#cq-settings header button').click();
   await collapse(page);
   await page.locator('#chat').hover();

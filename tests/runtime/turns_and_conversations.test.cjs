@@ -36,14 +36,14 @@ test('conversation totals are on demand, anchored to the title and discard stale
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6.2-sol':100000000},apiModels:{'gpt-6.2-sol':200}};
   const result={reference,conversation:{eventCount:3,partial:true,models:[model],issues:[]}};
   await page.evaluate(({result,id})=>__codexQuotaUpdateTurnUsage(result,id),{result,id:request.id});
-  assert.deepEqual(await output.locator('dt').allTextContents(),['全量周额度等值','Token','API 等值']);
+  assert.deepEqual(await output.locator('dt').allTextContents(),['部分周额度等值','Token','部分 API 等值']);
   assert.match(await output.locator('.cq-conversation-estimate').getAttribute('title'),/含 Credits 和待确认用量/);
-  assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.5%','110万','≈ $3.00']);
+  assert.deepEqual(await output.locator('dd').allTextContents(),['≈ 1.5%','≥ 110万','≈ $3.00']);
   assert.equal(await output.locator('dl').evaluate(el=>getComputedStyle(el).borderRadius),'10px');
   assert.equal(await output.locator('p').textContent(),'统计不完整');
   const details=await output.locator('dl > div:not(.cq-conversation-estimate) dd').evaluateAll(nodes=>nodes.map(node=>node.getBoundingClientRect().right));
   assert.ok(Math.abs(details[0]-details[1])<1,'detail values share a right edge');
-  assert.match(await trigger.innerText(),/周等值 ≈ 1\.5%/);
+  assert.equal(await trigger.innerText(),'≥ 110万 token');
   const anchor=await trigger.boundingBox(), popup=await output.boundingBox();
   assert.ok(Math.abs(popup.x-anchor.x)<1 && popup.y>=anchor.y+anchor.height);
   await page.setViewportSize({width:390,height:600});
@@ -52,7 +52,8 @@ test('conversation totals are on demand, anchored to the title and discard stale
   assert.equal(await page.evaluate(()=>officialRequests),0);
   await page.keyboard.press('Escape');
   assert.equal(await output.isVisible(),false);
-  assert.match(await trigger.innerText(),/%/);
+  assert.equal(await trigger.innerText(),'≥ 110万 token');
+  assert.match(await trigger.getAttribute('aria-label'),/≥ 110万 token$/);
   assert.equal(await page.evaluate(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length),1);
   await trigger.click();
   await page.waitForFunction(()=>conversationRequests.filter(x=>x.query.conversationTurnIds).length===2);
@@ -78,6 +79,7 @@ test('conversation totals are on demand, anchored to the title and discard stale
   ]}};
   await page.evaluate(({complete,id})=>__codexQuotaUpdateTurnUsage(complete,id),{complete,id:long.id});
   assert.equal(await output.locator('dd').nth(1).textContent(),'550万');
+  assert.match(await trigger.innerText(),/周等值 ≈ 7\.5%/);
   assert.equal(await output.locator('p').count(),0,'the anchors identify the conversation; the helper supplies its total');
  }finally{await close(page);}
 });
@@ -176,6 +178,40 @@ test('running turns in different replies keep independent refresh deadlines and 
  }finally{await close(page);}
 });
 
+test('completed turns recover from a cold calibration and stop retrying a missing reference',async()=>{
+ const page=await pageFor();try{
+  await page.clock.install();
+  await page.evaluate(()=>{
+   const info=console.info;
+   globalThis.coldRequests=[];
+   console.info=(...args)=>{
+    if(args[0]==='__codexQuotaTurnUsageRequest__')coldRequests.push({id:args[1],ids:JSON.parse(args[2]).turnIds});
+    info(...args);
+   };
+   for(const id of ['cold','offline'])document.querySelector('#chat').insertAdjacentHTML('beforeend',
+    `<div data-content-search-turn-key="${id}"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div>`);
+  });
+  const reply=index=>page.evaluate(index=>{
+   const {id,ids}=coldRequests[index];
+   const turns=ids.map(turnId=>({turnId,status:'complete',eventCount:1,partial:false,issues:[],
+    models:[{model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000}],
+    reference:turnId==='offline'?{status:'unavailable'}:{status:'ok',planName:'plus',selectedPlan:'plus',
+     basis:index?'cycle':'unverified',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}}}));
+   __codexQuotaUpdateTurnUsage({turns},id);
+   return ids;
+  },index);
+  await page.clock.runFor(300);
+  assert.deepEqual(await reply(0),['cold','offline']);
+  await page.clock.runFor(31000);
+  assert.deepEqual(await reply(1),['cold','offline']);
+  assert.match(await page.locator('[data-content-search-turn-key="cold"] .cq-turn-usage').innerText(),/%/);
+  await page.clock.fastForward(301000);await page.clock.runFor(300);
+  assert.deepEqual(await reply(2),['offline']);
+  await page.clock.fastForward(600000);await page.clock.runFor(300);
+  assert.equal(await page.evaluate(()=>coldRequests.length),3);
+ }finally{await close(page);}
+});
+
 test('scrolling unchanged turns does not rewrite quota labels',async()=>{
  const page=await pageFor();try{
   await page.evaluate(()=>{
@@ -231,14 +267,14 @@ test('turn estimates follow native duration controls and reject stale or incompl
   const model={model:'gpt-6-astra',inputTokens:100000,cachedInputTokens:50000,outputTokens:10000,totalTokens:110000};
   const reference={status:'ok',planName:'plus',selectedPlan:'plus',models:{'gpt-6-astra':10000000},apiModels:{'gpt-6-astra':100}};
   const row=(turnId,other={})=>({turnId,models:[model],eventCount:1,partial:false,issues:[],status:'complete',...other});
-  await page.evaluate(({req,reference,row1,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1,row2]},req.id),{req,reference,row1:row('turn-1'),row2:row('turn-2',{partial:true})});
+  await page.evaluate(({req,reference,row1,row2})=>__codexQuotaUpdateTurnUsage({reference,turns:[row1,row2]},req.id),{req,reference:{...reference,status:'unavailable'},row1:row('turn-1',{reference}),row2:row('turn-2',{partial:true,reference})});
   const badge=page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage');
   assert.match(await badge.innerText(),/全量周等值/);
   assert.match(await badge.getAttribute('title'),/含 Credits 和待确认用量/);
   assert.match(await badge.getAttribute('title'),/11万 token · 缓存命中 50% · API 等值 ≈ \$/);
   await page.waitForTimeout(300);
   assert.match(await page.locator('[data-content-search-turn-key="turn-1"] .cq-turn-usage').innerText(),/周等值.*%/);
-  assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/不完整/);
+  assert.match(await page.locator('[data-content-search-turn-key="turn-2"] .cq-turn-usage').innerText(),/部分周等值/);
   assert.equal(await page.locator('.cq-turn-usage').count(),2);
   for(const zoom of [1,1.25,1.5]){
    await page.locator('#chat').evaluate((chat,zoom)=>{chat.style.zoom=zoom},zoom);

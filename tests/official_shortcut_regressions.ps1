@@ -8,7 +8,17 @@ $loadedBefore = [bool]('CodexUsageCard.OfficialShortcut' -as [type])
 $loadOutput = @(. $module)
 function Assert($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
 Assert ($loadOutput.Count -eq 0 -and [bool]('CodexUsageCard.OfficialShortcut' -as [type]) -eq $loadedBefore) 'Dot-sourcing performed work.'
-$passed = 1
+& {
+  function Get-AppxPackage { [pscustomobject]@{PackageFullName='fixture';PackageFamilyName='OpenAI.Codex_fixture';Version='1.0'} }
+  function Get-AppxPackageManifest { $manifest }
+  [xml]$manifest = '<Package xmlns:uap10="urn:fixture"><Applications><Application Id="Skydive" Executable="app/ChatGPT.exe" uap10:Parameters="--open-skydive"/><Application Id="App" Executable="app\ChatGPT.exe"/></Applications></Package>'
+  Assert ((Get-CodexOfficialAppId) -ceq 'OpenAI.Codex_fixture!App') 'Auxiliary application displaced the main shortcut target.'
+  $manifest.Package.Applications.Application[0].RemoveAttribute('Parameters','urn:fixture')
+  $rejected = $false
+  try { Get-CodexOfficialAppId } catch { $rejected = $_.Exception.Message -like '*ambiguous*' }
+  Assert $rejected 'Ambiguous unparameterized entries must remain untouched.'
+}
+$passed = 3
 $script:testAppId = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 $script:testCandidates = @()
 function Get-CodexOfficialAppId { $script:testAppId }

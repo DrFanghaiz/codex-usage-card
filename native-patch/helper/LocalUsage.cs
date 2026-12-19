@@ -14,6 +14,7 @@ internal static partial class CodexNativeQuotaPatch
         private const byte TierDefault = 0;
         private const byte TierFast = 1;
         private const byte TierUltrafast = 2;
+        private const byte TierUnknown = 3;
         private static byte ParseTier(string raw)
         {
             if (String.IsNullOrEmpty(raw)) return TierDefault;
@@ -24,13 +25,16 @@ internal static partial class CodexNativeQuotaPatch
                     return TierFast;
                 case "ultrafast":
                     return TierUltrafast;
-                default:
+                case "default":
+                case "standard":
                     return TierDefault;
+                default:
+                    return TierUnknown;
             }
         }
         private static string TierName(byte tier)
         {
-            return tier == TierFast ? "fast" : tier == TierUltrafast ? "ultrafast" : "default";
+            return tier == TierFast ? "fast" : tier == TierUltrafast ? "ultrafast" : tier == TierDefault ? "default" : "unknown";
         }
         private struct TierChange { public long UtcTicks; public byte Tier; }
         private sealed class Counts
@@ -75,29 +79,84 @@ internal static partial class CodexNativeQuotaPatch
                 return Input == other.Input && Cached == other.Cached && Output == other.Output;
             }
             public string Key { get { return Input + "/" + Cached + "/" + Output; } }
+            public Counts Minus(Counts previous)
+            {
+                if (previous == null || Input < previous.Input || Cached < previous.Cached || Output < previous.Output ||
+                    Input - previous.Input < Cached - previous.Cached) return null;
+                return new Counts { Input=Input-previous.Input, Cached=Cached-previous.Cached, Output=Output-previous.Output,
+                    WriteKnown=false };
+            }
         }
         private sealed class Entry
         {
             public DateTimeOffset At;
-            public string Model, Key, RootTurn, Thread, LastKey;
+            public string Model, Key, RootTurn, Thread, LastKey, Response;
             public Counts Usage;
             public bool HasBaseline;
             public byte ServiceTier;
             public long TierAtTicks;
 
+            // The last three fields of a token_count key are the cumulative counters.
+            // Standalone compaction records have no place on this counter chain.
+            public Counts Cumulative()
+            {
+                if (Thread==null || !Key.StartsWith(Thread+"/",StringComparison.Ordinal)) return null;
+                return Counter(Key,5);
+            }
+            public static Counts Counter(string key,int minimum=3)
+            {
+                var fields=key.Split('/');
+                if (fields.Length<minimum) return null;
+                int i=fields.Length-3;
+                return new Counts { Input=Int64.Parse(fields[i],CultureInfo.InvariantCulture),
+                    Cached=Int64.Parse(fields[i+1],CultureInfo.InvariantCulture),
+                    Output=Int64.Parse(fields[i+2],CultureInfo.InvariantCulture),WriteKnown=false };
+            }
+            public Entry AtReading(string key, DateTimeOffset at)
+            {
+                var copy=(Entry)MemberwiseClone();
+                copy.Key=key;
+                copy.At=at;
+                return copy;
+            }
+            public Entry WithRange(Counts usage)
+            {
+                var copy=(Entry)MemberwiseClone();
+                copy.HasBaseline=true;
+                if (!usage.SameTokens(Usage))
+                {
+                    copy.Usage=usage;
+                    copy.Response=null;
+                    copy.ServiceTier=TierUnknown;
+                }
+                return copy;
+            }
+
+            public Entry PreferDetail(Entry other)
+            {
+                return other.HasBaseline && (!HasBaseline ||
+                    other.Usage.Total<Usage.Total && Usage.Minus(other.Usage)!=null)
+                    ? other.WithDetailsFrom(this) : WithDetailsFrom(other);
+            }
+
             public Entry WithDetailsFrom(Entry other)
             {
                 if (!Usage.SameTokens(other.Usage)) return this;
-                var model = Model == "unknown" ? other.Model : Model;
+                // An exact response record outranks the surrounding turn context
+                // whichever copy (active or archived) the scanner saw first.
+                var model = Model == "unknown" || Response == null && other.Response != null && other.Model != "unknown"
+                    ? other.Model : Model;
                 var usage = !Usage.WriteKnown && other.Usage.WriteKnown ? other.Usage : Usage;
-                var tier = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.ServiceTier : ServiceTier;
-                var tierAt = TierAtTicks == 0 && other.TierAtTicks != 0 ? other.TierAtTicks : TierAtTicks;
-                if (model == Model && usage == Usage && tier == ServiceTier && tierAt == TierAtTicks) return this;
+                bool richerTier = other.ServiceTier!=TierUnknown && (ServiceTier==TierUnknown || TierAtTicks==0 && other.TierAtTicks!=0);
+                var tier = richerTier ? other.ServiceTier : ServiceTier;
+                var tierAt = richerTier ? other.TierAtTicks : TierAtTicks;
+                if (model == Model && usage == Usage && tier == ServiceTier && tierAt == TierAtTicks && (Response != null || other.Response == null)) return this;
                 var copy = (Entry)MemberwiseClone();
                 copy.Model = model;
                 copy.Usage = usage;
                 copy.ServiceTier = tier;
                 copy.TierAtTicks = tierAt;
+                copy.Response = Response ?? other.Response;
                 return copy;
             }
             public Entry WithTier(byte tier, long tierAtTicks)
@@ -131,6 +190,9 @@ internal static partial class CodexNativeQuotaPatch
             public int FrameLength, StringCount;
             public bool AnchorHashed, Updating, IndexDirty;
             public byte[] Anchor;
+            public List<ReadRange> Ranges = new List<ReadRange>();
+            public long VerifyAfter;
+            public string PendingFrame;
             public DateTime Written, Created;
             public string Model = "unknown", Provider, Session, Thread, Parent, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
             public int HistoryStart;
@@ -158,11 +220,11 @@ internal static partial class CodexNativeQuotaPatch
         }
         // ShortReset encodes the 5h deadline: positive when capped, negative when available, zero when absent.
         // Missing weekly readings and missing credit balances use NaN internally and never reach JSON.
-        public struct WeeklyLogSample { public long UtcTicks; public double Used, Reset, ShortReset, Balance; public bool PeerOnly; }
-        public static long[][] PaidRanges(string accountKey, DateTimeOffset now, Billing billing = null)
+        public struct WeeklyLogSample { public long UtcTicks; public double Used, Reset, ShortReset, Balance; public bool Official, PeerOnly, NoCredits; }
+        public static long[][] PaidRanges(string accountKey, DateTimeOffset now, Billing billing = null, bool classifyBuckets = false)
         {
             if (String.IsNullOrEmpty(accountKey)) return new long[0][];
-            var first = now.AddDays(-14);
+            var first = now.AddDays(classifyBuckets ? -90 : -14);
             if (billing == null) billing = new Billing();
             if (billing.ClockBoundary > first.UtcTicks) first = new DateTimeOffset(billing.ClockBoundary, TimeSpan.Zero);
             lock (Gate)
@@ -175,9 +237,9 @@ internal static partial class CodexNativeQuotaPatch
                         if (point.UtcTicks >= first.UtcTicks && point.UtcTicks <= now.UtcTicks) billing.Points.Add(point);
                 }
             }
-            if (!billing.Points.Any(p => p.Used >= 100 || p.ShortReset > 0)) return new long[0][];
+            if (!classifyBuckets && !billing.Points.Any(p => p.Used >= 100 || p.ShortReset > 0)) return new long[0][];
             billing.Resolve(first, now);
-            return billing.ConfirmedRanges();
+            return billing.ConfirmedRanges(now.AddDays(-14).ToUnixTimeSeconds());
         }
         // One time line per account and selected interval. Only the compact ranges survive a panel refresh.
         public sealed class Billing
@@ -190,7 +252,14 @@ internal static partial class CodexNativeQuotaPatch
             public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
             public bool ClockChanged { get; set; }
             private sealed class Span { public long First, Last; public int Kind; }
+            private struct Decline
+            {
+                public long First, LastLow;
+                public double Opening, Low;
+                public int Lows;
+            }
             private readonly List<Span> spans = new List<Span>();
+            private List<Span> previous;
 
             private readonly List<Span> reported = new List<Span>();
             private readonly Dictionary<long, bool> limits = new Dictionary<long, bool>();
@@ -200,14 +269,14 @@ internal static partial class CodexNativeQuotaPatch
             public void ObserveBoundary(long utcTicks) { ClockBoundary = utcTicks; }
             public void ObserveLimit(DateTimeOffset at, bool reached) { limits[at.UtcTicks] = reached; }
 
-            public void ObservePaid(long startSeconds, long endSeconds)
+            public void ObservePaid(long startSeconds, long endSeconds, bool vetoOnly = false)
             {
                 if (endSeconds <= startSeconds) return;
                 reported.Add(new Span { First = DateTimeOffset.FromUnixTimeSeconds(startSeconds).UtcTicks,
-                    Last = DateTimeOffset.FromUnixTimeSeconds(endSeconds).UtcTicks, Kind = 1 });
+                    Last = DateTimeOffset.FromUnixTimeSeconds(endSeconds).UtcTicks, Kind = vetoOnly ? 2 : 1 });
             }
 
-            public long[][] ConfirmedRanges()
+            public long[][] ConfirmedRanges(long fromSeconds = 0, long throughSeconds = long.MaxValue)
             {
                 // Round both endpoints inward. Only supported timestamps leave the device.
                 var result = new List<long[]>();
@@ -217,20 +286,22 @@ internal static partial class CodexNativeQuotaPatch
                     if (span.Kind != 1) continue;
                     long first = new DateTimeOffset(span.First, TimeSpan.Zero).ToUnixTimeSeconds();
                     if (span.First % TimeSpan.TicksPerSecond != 0) first++;
-                    long last = new DateTimeOffset(span.Last, TimeSpan.Zero).ToUnixTimeSeconds();
+                    first = Math.Max(first, fromSeconds);
+                    long last = Math.Min(throughSeconds,new DateTimeOffset(span.Last, TimeSpan.Zero).ToUnixTimeSeconds());
                     if (last > first) result.Add(new[] { first, last });
                 }
                 result.Reverse();
                 return result.ToArray();
             }
 
-            private void MergePaid(DateTimeOffset start, DateTimeOffset end, List<long> barriers)
+            private List<Span> AcceptedReports(DateTimeOffset start, DateTimeOffset end, List<long> barriers)
             {
                 // Do not allow a peer span to bridge local evidence of an available window,
                 // a reset, a balance increase, or inconsistent observations.
                 var accepted = new List<Span>();
                 foreach (var range in reported)
                 {
+                    if (range.Kind != 1) continue; // Pre-rollback evidence can only veto training.
                     range.First = Math.Max(range.First, start.UtcTicks);
                     range.Last = Math.Min(range.Last, end.UtcTicks);
                     if (range.First >= range.Last || Phase(range.First, range.First) == 0) continue;
@@ -238,9 +309,12 @@ internal static partial class CodexNativeQuotaPatch
                     if (pos >= 0 || (~pos < barriers.Count && barriers[~pos] <= range.Last)) continue;
                     accepted.Add(range);
                 }
-                reported.Clear();
-                if (accepted.Count == 0) return;
-                spans.AddRange(accepted);
+                // Conflicting reports cannot establish payment, but still veto calibration.
+                return accepted;
+            }
+
+            private static void Coalesce(List<Span> spans)
+            {
                 spans.Sort((a,b) => a.First.CompareTo(b.First));
                 int n = 0;
                 for (int i = 0; i < spans.Count; i++)
@@ -257,7 +331,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (reset <= at.ToUnixTimeSeconds()) return;
                 Points.Add(new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = used, Reset = reset,
-                    ShortReset = shortReset, Balance = Double.NaN });
+                    ShortReset = shortReset, Balance = Double.NaN, Official = true });
             }
 
             public void ObservePeer(DateTimeOffset at, double used, double reset)
@@ -270,20 +344,58 @@ internal static partial class CodexNativeQuotaPatch
             // 0 = included, 1 = estimated credits, 2 = unresolved. A peer bucket must fit in its entirety.
             public int Phase(long first, long last)
             {
-                int lo = FirstOverlap(first);
+                int lo = FirstOverlap(spans, first);
                 return lo < spans.Count && spans[lo].First <= first && last <= spans[lo].Last ? spans[lo].Kind : 2;
             }
 
+            // Sender evidence and a whole-slot reading must agree. Never apply
+            // the known part of a mixed slot to its unclassified remainder.
+            public int BucketPhase(long ticks, bool crosses, bool clockGap, int sent, bool mixed)
+            {
+                if (crosses) return 2;
+                long last=ticks+300*TimeSpan.TicksPerSecond-1;
+                int phase=clockGap ? 2 : Phase(ticks,last);
+                if (sent<0) return phase;
+                if (sent!=2) return phase==2 || phase==sent ? sent : 2;
+                if (phase!=2 && (mixed || Conflicts.Any(t=>t>=ticks && t<=last) ||
+                    phase==0 && ReportedPaid(ticks,last))) return 2;
+                return phase;
+            }
+
+            public long[] BucketBoundaries()
+            {
+                var data = new long[spans.Count * 3];
+                for (int i = 0; i < spans.Count; i++)
+                {
+                    data[i*3] = spans[i].First;
+                    data[i*3+1] = spans[i].Last;
+                    data[i*3+2] = spans[i].Kind;
+                }
+                return data;
+            }
+
+            public bool PreviouslyPaid(long ticks)
+            {
+                var ranges = previous ?? spans;
+                int i = FirstOverlap(ranges, ticks);
+                return i < ranges.Count && ranges[i].First <= ticks && ranges[i].Kind == 1;
+            }
+
             public readonly List<long> SegmentStarts = new List<long>();
+            public readonly HashSet<long> Conflicts = new HashSet<long>();
+            public bool ReportedPaid(long first, long last)
+            {
+                return reported.Any(r => r.First <= last && r.Last >= first);
+            }
             public readonly HashSet<long> WeeklyOnly = new HashSet<long>();
             public bool OverlapsPaid(long first, long last)
             {
-                for (int i = FirstOverlap(first); i < spans.Count && spans[i].First <= last; i++)
+                for (int i = FirstOverlap(spans, first); i < spans.Count && spans[i].First <= last; i++)
                     if (spans[i].Kind == 1) return true;
                 return false;
             }
 
-            private int FirstOverlap(long first)
+            private static int FirstOverlap(List<Span> spans, long first)
             {
                 int lo = 0, hi = spans.Count;
                 while (lo < hi)
@@ -306,32 +418,52 @@ internal static partial class CodexNativeQuotaPatch
                 Points.Sort((a,b) => a.UtcTicks.CompareTo(b.UtcTicks));
                 long? first = null, last = null, stateAt = null;
                 double opening = 0, closing = 0, previousBalance = 0, shortReset = 0, deadline = 0;
-                double weekDeadline = 0, stateDeadline = 0;
+                double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0;
+                double officialWeekUsed = Double.NaN, beforeReset = Double.NaN;
+                long resetSkewUntil = 0;
                 bool weekCapped = false;
                 long stateTicks = 0;
                 bool conflict = false;
                 string state = "unknown";
                 Span current = null;
                 Span paid = null;
+                // A single debit or a bouncing authorization is weak evidence. Require two
+                // pairs of new lows to extend the legacy estimate across partial rebounds.
+                var sustained = new List<Span>();
+                var lowTicks = new List<long>();
+                var reversals = new List<Span>();
+                var declines = new Stack<Decline>();
+                var exhausted = new Stack<Decline>();
+                Span run = null;
+                double baseline = 0, low = 0;
+                int lows = 0;
+                long observed = 0;
                 double beforeDecline = Double.NaN;
                 long lastBalance = 0;
                 for (int i = 0; i < Points.Count; )
                 {
                     var p = Points[i++];
-                    bool mixed = false, balanceConflict = false;
+                    double official = p.Official ? p.Used : Double.NaN;
+                    bool weekConflict = false, balanceConflict = false;
+                    double latestWeek = p.Reset, maxShort = p.ShortReset;
                     while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
                     {
                         var other = Points[i++];
                         p.PeerOnly &= other.PeerOnly;
+                        p.NoCredits |= other.NoCredits;
                         if (other.Reset > 0)
                         {
-                            if (p.Reset > 0 && ((p.Used >= 100) != (other.Used >= 100) || Math.Abs(p.Reset - other.Reset) > 1)) mixed = true;
-                            p.Used = other.Used; p.Reset = other.Reset;
+                            if (p.Reset > 0 && (p.Used >= 100) != (other.Used >= 100)) weekConflict = true;
+                            latestWeek = Math.Max(latestWeek, other.Reset);
+                            // Either source may see the reset first at the same timestamp.
+                            if (other.Official) official = other.Used;
+                            p.Used = p.Reset == 0 ? other.Used : Math.Min(p.Used, other.Used);
+                            p.Reset = p.Reset == 0 ? other.Reset : Math.Min(p.Reset, other.Reset);
                         }
                         if (other.ShortReset != 0)
                         {
-                            if (p.ShortReset * other.ShortReset < 0) mixed = true;
-                            p.ShortReset = other.ShortReset;
+                            maxShort = p.ShortReset == 0 ? other.ShortReset : Math.Max(maxShort, other.ShortReset);
+                            p.ShortReset = p.ShortReset == 0 ? other.ShortReset : Math.Min(p.ShortReset, other.ShortReset);
                         }
                         if (!Double.IsNaN(other.Balance))
                         {
@@ -341,14 +473,44 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
                     var selected = p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks;
+                    // Compare the entire same-time group. Opposite signs also disagree
+                    // about whether the 5h window is capped. Never carry a disputed deadline.
+                    weekConflict |= latestWeek - p.Reset > 1;
+                    bool shortConflict = maxShort - p.ShortReset > 1;
+                    bool mixed = weekConflict || shortConflict;
+                    // The first sample after weekly expiry may carry only the 5h window.
+                    bool weekChanged = weekDeadline > 0 && weekDeadline <= at;
+                    if (weekChanged)
+                    {
+                        if (reported.Count > 0) barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
+                        weekDeadline = 0;
+                        weekCapped = false;
+                        officialWeekUsed = Double.NaN;
+                    }
                     if (p.Reset > 0)
                     {
-                        if (reported.Count > 0 && weekDeadline > 0 && weekDeadline <= at)
-                            barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
-                        var weekChanged = weekDeadline > 0 && (weekDeadline <= at ||
-                            Math.Abs(weekDeadline - p.Reset) > 1 || (weekCapped && p.Used < 100));
-                        weekDeadline = p.Reset;
-                        weekCapped = p.Used >= 100;
+                        // Match RecentUsage's five-minute allowance for clock skew after a reset.
+                        // Ignore a replay of the old progress, not the log's balance or 5h window.
+                        if (p.UtcTicks < resetSkewUntil && Double.IsNaN(official) && !weekConflict &&
+                            Math.Abs(weekDeadline - p.Reset) <= 1 && IsWeeklyProgressReplay(beforeReset, officialWeekUsed, p.Used))
+                            p.Used = weekUsed;
+                        weekChanged |= weekDeadline > 0 && (Math.Abs(weekDeadline - p.Reset) > 1 ||
+                            (weekCapped && p.Used < 100) || IsWeeklyProgressReset(weekUsed, p.Used));
+                        // A lagging log or peer must not hide a reset between official readings.
+                        // If another source saw the reset first, do not split the new cycle twice.
+                        if (!Double.IsNaN(official))
+                        {
+                            weekChanged |= IsWeeklyProgressReset(officialWeekUsed, official);
+                            officialWeekUsed = weekChanged ? p.Used : official;
+                        }
+                        else if (weekChanged) officialWeekUsed = Double.NaN;
+                        if (weekChanged) beforeReset = weekUsed;
+                        // Only fresh official lows can extend that protection across repeated stale updates.
+                        if (weekChanged || (p.UtcTicks <= resetSkewUntil && official <= 10))
+                            resetSkewUntil = p.UtcTicks + 300 * TimeSpan.TicksPerSecond;
+                        weekUsed = p.Used;
+                        weekDeadline = weekConflict ? 0 : p.Reset;
+                        weekCapped = !weekConflict && p.Used >= 100;
                         // Peers transmit no 5h availability. Keep the reading for calibration, but
                         // never extend an included span or veto a paid span with weekly headroom.
                         if (p.PeerOnly && !weekCapped)
@@ -361,18 +523,102 @@ internal static partial class CodexNativeQuotaPatch
                             mixed = true;
                         }
                     }
-                    if (p.ShortReset != 0) shortReset = p.ShortReset;
+                    if (p.ShortReset != 0) shortReset = shortConflict ? Double.NaN : p.ShortReset;
                     if (balanceConflict) { conflict |= selected; p.Balance = Double.NaN; }
-                    var capped = p.Used >= 100 || shortReset > at;
-                    var until = p.Used >= 100 ? p.Reset : shortReset > at ? shortReset : p.Reset;
+                    // A 5h-only reading cannot change the still-active weekly cap's deadline.
+                    var capped = weekCapped || shortReset > at;
+                    var until = weekCapped ? weekDeadline : shortReset > at ? shortReset : p.Reset;
                     // A weekly-only peer cannot confirm that an expired 5h cap actually reset.
                     bool reached;
                     if (limits.TryGetValue(p.UtcTicks, out reached) && capped != reached) mixed = true;
-                    var known = !mixed && (capped || (p.Reset > at && shortReset <= 0));
+                    if (mixed || balanceConflict) Conflicts.Add(p.UtcTicks);
+                    var known = !mixed && (capped ? !p.NoCredits && (Double.IsNaN(p.Balance) || p.Balance > 0) : p.Reset > at && shortReset <= 0);
                     var kind = !known ? 2 : capped ? 1 : 0;
-                    var reset = current != null && (deadline <= at || Math.Abs(deadline - until) > 1);
+                    // The 5h cap may remain active across a weekly reset. Neither debits
+                    // nor later releases can establish evidence across that boundary.
+                    var reset = current != null && (weekChanged || deadline <= at || Math.Abs(deadline - until) > 1);
                     var changed = current == null || current.Kind != kind || reset || p.UtcTicks - current.Last > MaxGap;
                     var rising = lastBalance > 0 && p.Balance > previousBalance;
+                    // Zero ends chargeable evidence, but under the same cap a hold can
+                    // still be released. Keep its opening only for an exact reversal.
+                    bool zero = capped && !mixed && p.Balance == 0;
+                    bool interrupted = reset || balanceConflict || p.UtcTicks - observed > MaxGap;
+                    // Expire the old debit before deciding whether this drop opens
+                    // a separate hold. A direct drop to zero can open one too.
+                    if (paid != null && p.UtcTicks - Math.Max(paid.First, paid.Last) > MaxGap) paid = null;
+                    if (!interrupted && (kind == 1 || zero) && run != null && lastBalance > 0 && paid == null &&
+                        p.Balance < previousBalance && previousBalance < baseline)
+                        declines.Push(new Decline { First = p.UtcTicks, Opening = previousBalance,
+                            Low = low, Lows = lows, LastLow = run.Last });
+                    if (interrupted || (!zero && kind != 1)) exhausted.Clear();
+                    else if (zero && run != null)
+                    {
+                        exhausted.Push(new Decline { First = lows == 0 ? p.UtcTicks : run.First, Opening = baseline });
+                        foreach (var decline in declines.Reverse()) exhausted.Push(decline);
+                    }
+                    if (zero) observed = p.UtcTicks;
+                    if (changed || interrupted)
+                    {
+                        run = null;
+                        declines.Clear();
+                    }
+                    if (kind == 1 && !Double.IsNaN(p.Balance))
+                    {
+                        long reversedFrom = 0;
+                        while (exhausted.Count != 0 && p.Balance >= exhausted.Peek().Opening)
+                        {
+                            var hold = exhausted.Pop();
+                            if (p.Balance == hold.Opening) reversedFrom = hold.First;
+                        }
+                        if (run != null && p.Balance >= baseline && lows > 0)
+                        {
+                            // A top-up above the opening balance starts a new segment.
+                            // Only an exact return can undo a prior authorization.
+                            // After a partial release, two consecutive debits can
+                            // confirm a paid span without setting another low.
+                            if (p.Balance == baseline)
+                            {
+                                if (lows >= 4) sustained.RemoveAt(sustained.Count - 1);
+                                reversedFrom = run.First;
+                            }
+                            declines.Clear();
+                            run = null;
+                        }
+                        while (declines.Count != 0 && p.Balance >= declines.Peek().Opening)
+                        {
+                            var decline = declines.Pop();
+                            if (p.Balance != decline.Opening) continue;
+                            reversedFrom = decline.First;
+                            // Released lows cannot turn a short hold into sustained spend.
+                            if (lows >= 4 && decline.Lows < 4) sustained.RemoveAt(sustained.Count - 1);
+                            low = decline.Low;
+                            lows = decline.Lows;
+                            run.Last = decline.LastLow;
+                        }
+                        if (reversedFrom != 0)
+                        {
+                            // A later outer release subsumes its nested releases.
+                            while (reversals.Count != 0 && reversals[reversals.Count-1].First >= reversedFrom)
+                                reversals.RemoveAt(reversals.Count-1);
+                            reversals.Add(new Span { First = reversedFrom, Last = p.UtcTicks });
+                        }
+                        if (run == null || (lows == 0 && p.Balance > baseline))
+                        {
+                            run = new Span { Kind = 1 };
+                            baseline = low = p.Balance;
+                            lows = 0;
+                        }
+                        else if (p.Balance < low)
+                        {
+                            // Later lows may bridge a rebound, never the flat period before the first debit.
+                            if (lows == 0) run.First = p.UtcTicks;
+                            low = p.Balance;
+                            run.Last = p.UtcTicks;
+                            lowTicks.Add(p.UtcTicks);
+                            if (++lows == 4) sustained.Add(run);
+                        }
+                        observed = p.UtcTicks;
+                    }
                     if (reported.Count > 0)
                     {
                         if (current != null && deadline > 0 && deadline <= at)
@@ -387,9 +633,6 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     current.Last = p.UtcTicks;
                     deadline = until;
-                    // Require two distinct decreases while capped, and never charge the interval
-                    // before the first decrease or extrapolate beyond the latest one.
-                    if (paid != null && p.UtcTicks - Math.Max(paid.First, paid.Last) > MaxGap) paid = null;
                     // A temporary hold can also be released in full after several downward readings.
                     if (rising && !changed && paid != null && paid.Last > 0 && p.Balance == beforeDecline)
                         spans.RemoveAt(spans.Count - 1);
@@ -405,6 +648,7 @@ internal static partial class CodexNativeQuotaPatch
                             if (first == null) { first = at; opening = p.Balance; }
                             last = at; closing = p.Balance;
                         }
+                        // Require two capped decreases, counting only their observed interval.
                         if (kind == 1 && lastBalance > 0 && p.Balance < previousBalance)
                         {
                             if (paid == null)
@@ -428,6 +672,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                 }
                 if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
+                List<Span> remote = null;
                 if (reported.Count > 0)
                 {
                     var through = ContextEnd ?? end;
@@ -436,8 +681,46 @@ internal static partial class CodexNativeQuotaPatch
                     if (weekDeadline > 0 && weekDeadline <= through.ToUnixTimeSeconds())
                         barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
                     barriers.Sort();
-                    MergePaid(ContextStart ?? start, through, barriers);
+                    remote = AcceptedReports(ContextStart ?? start, through, barriers);
                 }
+                if (sustained.Count != 0 || reversals.Count != 0)
+                {
+                    var original = remote == null ? spans : spans.Concat(remote);
+                    previous = original.Select(s => new Span { First = s.First, Last = s.Last, Kind = s.Kind }).ToList();
+                    if (remote != null) Coalesce(previous);
+                    // A local reversal only withdraws locally inferred debit intervals.
+                    int r = 0;
+                    if (reversals.Count != 0) spans.RemoveAll(s => {
+                        while (r < reversals.Count && reversals[r].Last < s.First) r++;
+                        return s.Kind == 1 && r < reversals.Count && reversals[r].First <= s.First && s.Last <= reversals[r].Last;
+                    });
+                    // Require four fresh lows within each uninterrupted stretch.
+                    // Flat samples can preserve reversal history, never debit continuity.
+                    r = 0;
+                    foreach (var range in sustained)
+                    {
+                        long from = range.First, through = 0;
+                        int count = 0;
+                        while (r < reversals.Count && reversals[r].Last < from) r++;
+                        for (int j = lowTicks.BinarySearch(from); j < lowTicks.Count && lowTicks[j] <= range.Last; j++)
+                        {
+                            long tick = lowTicks[j];
+                            int prior = r;
+                            while (r < reversals.Count && reversals[r].Last < tick) r++;
+                            if (count != 0 && (prior != r || tick - through > MaxGap))
+                            {
+                                if (count >= 4) spans.Add(new Span { First = from, Last = through, Kind = 1 });
+                                count = 0;
+                            }
+                            if (r < reversals.Count && tick >= reversals[r].First) continue;
+                            if (count++ == 0) from = tick;
+                            through = tick;
+                        }
+                        if (count >= 4) spans.Add(new Span { First = from, Last = through, Kind = 1 });
+                    }
+                }
+                if (remote != null) spans.AddRange(remote);
+                if (remote != null || sustained.Count > 0) Coalesce(spans);
                 limits.Clear();
                 var paired = first.HasValue && last > first;
                 Summary["firstAt"] = first;
@@ -460,7 +743,7 @@ internal static partial class CodexNativeQuotaPatch
         // for local events and for peers' UTC buckets without changing the wire format.
         public struct PromoUltrafast
         {
-            public static readonly long EndTicks = new DateTimeOffset(2027, 3, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+            public static readonly long EndTicks = new DateTimeOffset(2027, 3, 1, 8, 0, 0, TimeSpan.Zero).UtcTicks;
             private long input, cached, output;
             public void Add(long inputTokens, long cachedTokens, long outputTokens)
             {
@@ -482,13 +765,18 @@ internal static partial class CodexNativeQuotaPatch
             {
                 checked { Total.Input += usage.Input; Total.Cached += usage.Cached; Total.Written += usage.Written; Total.Output += usage.Output; }
                 Total.WriteKnown &= usage.WriteKnown;
-                if (tier > TierUltrafast) tier = TierDefault;
-                if (ByTier == null) ByTier = new Counts[3];
+                if (ByTier == null) ByTier = new Counts[4];
                 var bucket = ByTier[tier];
                 if (bucket == null) ByTier[tier] = bucket = new Counts();
                 checked { bucket.Input += usage.Input; bucket.Cached += usage.Cached; bucket.Written += usage.Written; bucket.Output += usage.Output; }
                 bucket.WriteKnown &= usage.WriteKnown;
             }
+        }
+        public sealed class RetainedUsage
+        {
+            public string Checkpoint { get; set; }
+            public readonly HashSet<long> Slots=new HashSet<long>();
+            public readonly List<Tuple<string,long[],int>> Rows=new List<Tuple<string,long[],int>>();
         }
         private sealed class Bucket
         {
@@ -496,14 +784,19 @@ internal static partial class CodexNativeQuotaPatch
             private readonly SortedDictionary<string, Dictionary<string, object>> issues = new SortedDictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
             private int events;
             private bool partial;
-            public void Add(Entry entry)
+            public void MarkPartial() { partial=true; }
+            public long FirstUsage = Int64.MaxValue, LastUsage;
+            public void Add(Entry entry, int count=1, bool retained=false)
             {
+                FirstUsage = Math.Min(FirstUsage, entry.At.UtcTicks);
+                LastUsage = Math.Max(LastUsage, entry.At.UtcTicks);
                 ModelCounts sum;
                 if (!models.TryGetValue(entry.Model, out sum)) { sum = new ModelCounts(); models[entry.Model] = sum; }
                 sum.Add(entry.Usage, entry.ServiceTier);
                 if (entry.ServiceTier == TierUltrafast && entry.At.UtcTicks < PromoUltrafast.EndTicks)
                     sum.Promo.Add(entry.Usage.Input, entry.Usage.Cached, entry.Usage.Output);
-                events++;
+                events=checked(events+count);
+                partial |= retained;
             }
             public void Add(Issue issue)
             {
@@ -538,7 +831,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (grandTotal > 9007199254740991L) throw new InvalidDataException("Usage exceeds safe numeric range");
                     var row = CountsRow(count);
                     row["model"] = model.Key;
-                    if (acc.ByTier != null && (acc.ByTier[TierFast] != null || acc.ByTier[TierUltrafast] != null))
+                    if (acc.ByTier != null && (acc.ByTier[TierFast] != null || acc.ByTier[TierUltrafast] != null || acc.ByTier[TierUnknown] != null))
                     {
                         var tiers = new Dictionary<string, object>();
                         for (byte t = 0; t < acc.ByTier.Length; t++)
@@ -591,7 +884,191 @@ internal static partial class CodexNativeQuotaPatch
         private static Dictionary<string, DateTimeOffset> Snapshots;
         private static List<Issue> Issues;
         private static Entry[] Timeline;
+        // Local only. 32 base64 characters hold the exact expiry timestamp
+        // and a digest of the event and its accepted classification.
+        private static string EventStamp(Entry e, string model, string response, byte? tier=null, Counts usage=null)
+        {
+            var value=String.Join("\0",e.Key,response,(usage??e.Usage).Key,model,(tier??e.ServiceTier).ToString(CultureInfo.InvariantCulture));
+            var data=Digest(System.Text.Encoding.UTF8.GetBytes(value));
+            BitConverter.GetBytes(e.At.UtcTicks).CopyTo(data,16);
+            return Convert.ToBase64String(data,0,24);
+        }
+        private static string AcceptedStamp(Entry e)
+        {
+            // Catch-ups can span model changes. They are already unpriced
+            // on the wire, regardless of the last visible model.
+            return EventStamp(e,e.ServiceTier==TierUnknown && e.LastKey!=e.Usage.Key ? "unknown" : e.Model,e.Response);
+        }
+        internal sealed class SyncEvidence
+        {
+            public string Checkpoint, Echoes;
+            // Local-only companion to each 32-character stamp. Keep the counter
+            // stream identifiable even when its endpoint disappears on rescan.
+            public const int ChainWidth=12;
+            public string Chains;
+            public enum Match { None, Moved, Extended }
+            public Func<int,long,string,Match> MatchReading;
+            public Func<int,long,long[],HashSet<string>,Func<long,IEnumerable<long[]>>,bool> CoversRun;
+            public readonly Dictionary<string,long> Repeated = new Dictionary<string,long>(StringComparer.Ordinal);
+            public Lazy<Dictionary<string,string>> Corrections;
+            public Func<string,long,HashSet<string>,Func<long,IEnumerable<string>>,Action<long,long>,bool> CoversCorrection;
+            public bool Covers(string previous, DateTimeOffset cutoff, string priorEchoes=null,
+                HashSet<long> gaps=null, Func<long,IEnumerable<string>> previousModels=null, Action<long,long> link=null,
+                string previousChains=null, Func<long,IEnumerable<long[]>> previousRows=null)
+            {
+                if (previous.Length%32!=0) throw new InvalidDataException();
+                if (Checkpoint.StartsWith(previous,StringComparison.Ordinal)) return true;
+                var available=new HashSet<string>(StringComparer.Ordinal);
+                var missingEnds=new Dictionary<string,long>(StringComparer.Ordinal);
+                var lost=new List<int>();
+                var legacyEnds=new HashSet<long>();
+                for (int i=0;i<Checkpoint.Length;i+=32) available.Add(Checkpoint.Substring(i,32));
+                // The archive may outlive the file containing the first reading.
+                // Use only timestamp pairs verified together in the previous scan.
+                var alternatives=new Dictionary<string,string>(StringComparer.Ordinal);
+                if (priorEchoes!=null && priorEchoes.Length%64==0)
+                    for (int i=0;i<priorEchoes.Length;i+=64)
+                    {
+                        string echo=priorEchoes.Substring(i+32,32);
+                        if (available.Contains(echo)) alternatives[priorEchoes.Substring(i,32)]=echo;
+                    }
+                for (int i=0;i<previous.Length;i+=32)
+                {
+                    string id=previous.Substring(i,32), corrected;
+                    if (available.Remove(id)) continue;
+                    long ticks=BitConverter.ToInt64(Convert.FromBase64String(id),16);
+                    if (ticks<cutoff.UtcTicks) continue;
+                    long kept;
+                    if (Repeated.TryGetValue(id,out kept))
+                    {
+                        if (link!=null) link(ticks,kept);
+                        continue;
+                    }
+                    if (alternatives.TryGetValue(id,out corrected) && available.Remove(corrected) ||
+                        Corrections.Value.TryGetValue(id,out corrected) && available.Remove(corrected))
+                    {
+                        if (link!=null) link(ticks,BitConverter.ToInt64(Convert.FromBase64String(corrected),16));
+                        continue;
+                    }
+                    if (CoversCorrection(id,ticks,available,previousModels,link)) continue;
+                    if (gaps==null) return false;
+                    lost.Add(i);
+                }
+                // Only unmatched readings can replace a missing receipt. A shared
+                // endpoint rules out earlier losses on this cumulative stream.
+                var candidates=new List<int>();
+                var lower=new Dictionary<int,long>();
+                var anchors=new Dictionary<string,long>(StringComparer.Ordinal);
+                if (lost.Count!=0 && available.Count!=0)
+                {
+                    for (int i=0;i<Checkpoint.Length;i+=32)
+                    {
+                        var stamp=Checkpoint.Substring(i,32);
+                        var chain=Chains.Substring(i/32*ChainWidth,ChainWidth);
+                        if (!available.Contains(stamp))
+                            anchors[chain]=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                        else
+                        {
+                            long anchor;
+                            anchors.TryGetValue(chain,out anchor);
+                            lower[i]=anchor;
+                            candidates.Add(i);
+                        }
+                    }
+                }
+                var byStream=candidates.ToLookup(j=>Chains.Substring(j/32*ChainWidth,ChainWidth));
+                if (previousRows!=null && previousChains!=null && lost.Count>1 && candidates.Count>0)
+                {
+                    // A single cumulative reading may replace several consecutive
+                    // receipts. Require a shared starting point and all three
+                    // counters to balance before retiring the old slots.
+                    var original=new Lazy<HashSet<string>>(()=>new HashSet<string>(
+                        Enumerable.Range(0,previous.Length/32).Select(k=>previous.Substring(k*32,32))));
+                    foreach (var run in lost.Where(k=>previousChains[k/32*ChainWidth]!='-')
+                        .GroupBy(k=>previousChains.Substring(k/32*ChainWidth,ChainWidth)).Where(g=>g.Count()>1).ToList())
+                    {
+                        if (!byStream.Contains(run.Key)) continue;
+                        var times=run.Select(k=>BitConverter.ToInt64(Convert.FromBase64String(previous.Substring(k,32)),16)).ToArray();
+                        int j=byStream[run.Key].First();
+                        var stamp=Checkpoint.Substring(j,32);
+                        long at=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                        if (lower[j]==0 || times.Min()<=lower[j] || times.Max()>=at ||
+                            !CoversRun(j/32,lower[j],times,original.Value,previousRows)) continue;
+                        available.Remove(stamp);
+                        foreach (long t in times) if (link!=null) link(t,at);
+                        var accepted=new HashSet<int>(run);
+                        lost.RemoveAll(accepted.Contains);
+                    }
+                }
+                foreach (int i in lost)
+                {
+                    var id=previous.Substring(i,32);
+                    long ticks=BitConverter.ToInt64(Convert.FromBase64String(id),16);
+                    var chain=previousChains==null || previousChains[i/32*ChainWidth]=='-' ? null :
+                        previousChains.Substring(i/32*ChainWidth,ChainWidth);
+                    bool covered=false;
+                    foreach (int j in chain==null ? candidates : byStream[chain])
+                    {
+                        if (ticks<lower[j]) continue;
+                        var stamp=Checkpoint.Substring(j,32);
+                        if (!available.Contains(stamp)) continue;
+                        var match=MatchReading(j/32,ticks,id);
+                        if (match==Match.None) continue;
+                        // A shifted reading proves the endpoint, not the new
+                        // timestamp. Keep the old slot until both copies agree.
+                        if (match==Match.Moved) gaps.Add(new DateTimeOffset(ticks,TimeSpan.Zero).ToUnixTimeSeconds()/300*300);
+                        available.Remove(stamp);
+                        if (link!=null) link(ticks,BitConverter.ToInt64(Convert.FromBase64String(stamp),16));
+                        covered=true;
+                        break;
+                    }
+                    if (covered) continue;
+                    gaps.Add(new DateTimeOffset(ticks,TimeSpan.Zero).ToUnixTimeSeconds()/300*300);
+                    if (chain==null) legacyEnds.Add(ticks);
+                    else
+                    {
+                        long last;
+                        if (!missingEnds.TryGetValue(chain,out last) || last<ticks) missingEnds[chain]=ticks;
+                    }
+                }
+                // Legacy checkpoints don't identify the counter stream. A
+                // changed endpoint at the same instant can veto its new parts,
+                // but a timestamp alone must never approve a replacement.
+                if (link!=null && available.Count!=0 && legacyEnds.Count!=0)
+                    for (int i=0;i<Checkpoint.Length;i+=32)
+                    {
+                        var stamp=Checkpoint.Substring(i,32);
+                        if (!available.Contains(stamp)) continue;
+                        long ticks=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                        if (!legacyEnds.Contains(ticks)) continue;
+                        string chain=Chains.Substring(i/32*ChainWidth,ChainWidth);
+                        long last;
+                        if (!missingEnds.TryGetValue(chain,out last) || last<ticks) missingEnds[chain]=ticks;
+                    }
+                // If both copies changed their intermediate counters, a direct
+                // split may no longer be provable. Don't add new fragments on
+                // top of an unmatched total from the same stream.
+                if (link!=null && available.Count!=0 && missingEnds.Count!=0)
+                {
+                    for (int i=0;i<Checkpoint.Length;i+=32)
+                    {
+                        var chain=Chains.Substring(i/32*ChainWidth,ChainWidth);
+                        long last;
+                        if (!missingEnds.TryGetValue(chain,out last)) continue;
+                        var stamp=Checkpoint.Substring(i,32);
+                        long ticks=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                        if (available.Contains(stamp)) link(last,ticks);
+                        else if (ticks>last) missingEnds.Remove(chain);
+                    }
+                }
+                return gaps==null || gaps.Count==0;
+            }
+        }
+        private static List<KeyValuePair<Entry,Entry>> Reclassified;
+        private static List<KeyValuePair<Entry,Entry>> RepeatedReadings;
+        private static SyncEvidence Evidence;
         private static int BucketStart, BucketEnd;
+        private static long[] BucketBoundaries;
         private static Dictionary<string, object> BucketRows;
         // Manual queries may reload the index long after the activity watcher went to sleep.
         private static bool Idle;
@@ -649,7 +1126,11 @@ internal static partial class CodexNativeQuotaPatch
                 Snapshots = null;
                 Issues = null;
                 Timeline = null;
+                Reclassified = null;
+                RepeatedReadings = null;
+                Evidence = null;
                 BucketRows = null;
+                BucketBoundaries = null;
             }
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
         }
@@ -693,7 +1174,8 @@ internal static partial class CodexNativeQuotaPatch
         }
         public static Dictionary<string, object> Read(string root, string start, string end, DateTimeOffset now, string intervalStart = null,
             string intervalEnd = null, string[] turnIds = null, string[] conversationTurnIds = null, bool localOnly = false, string timeZone = null,
-            bool syncBuckets = false, string accountKey = null, Billing billing = null)
+            bool syncBuckets = false, string accountKey = null, Billing billing = null, Billing syncBilling = null,
+            Func<long,long,RetainedUsage> retained = null)
         {
             TimeZoneInfo.ClearCachedData();
             var zone = syncBuckets && LocalZone != null ? LocalZone : TimeZoneInfo.Local;
@@ -736,6 +1218,11 @@ internal static partial class CodexNativeQuotaPatch
                 if (billing.ContextEnd > now) billing.ContextEnd = now;
                 if (billing.LoadHistory != null) billing.LoadHistory(selectedStart, selectedEnd);
             }
+            var earliestDay = first.AddDays(-1).Ticks;
+            var latestDay = last.AddDays(2).Ticks;
+            var left = hasInterval ? Math.Min(earliestDay, selectedStart.UtcTicks) : earliestDay;
+            var right = hasInterval ? Math.Max(latestDay, selectedEnd.UtcTicks + 1) : latestDay;
+            var held=retained==null || syncBuckets || accountKey==null || localOnly ? null : retained(left,right);
             lock (Gate)
             {
                 root = Path.GetFullPath(root);
@@ -786,28 +1273,120 @@ internal static partial class CodexNativeQuotaPatch
                 var overall = new Bucket();
                 var intervalBucket = hasInterval ? new Bucket() : null;
                 var split = billing == null ? null : new[] { new Bucket(), new Bucket(), new Bucket() };
+                var previousCredits = billing == null ? null : new Bucket();
                 if (billing != null) billing.Resolve(selectedStart, selectedEnd);
                 var intervalDays = hasInterval ? new SortedDictionary<DateTime, Bucket>() : null;
                 var days = new SortedDictionary<DateTime, Bucket>();
-                var earliestDay = first.AddDays(-1).Ticks;
-                var latestDay = last.AddDays(2).Ticks;
-                var left = hasInterval ? Math.Min(earliestDay, selectedStart.UtcTicks) : earliestDay;
-                var right = hasInterval ? Math.Max(latestDay, selectedEnd.UtcTicks + 1) : latestDay;
+                HashSet<Entry> verifiedInterval=null;
+                if (held!=null)
+                {
+                    // A slot total cannot be prorated. Its individual receipts can
+                    // still prove which original entries survived a partial restore.
+                    var receipts=new Dictionary<long,Dictionary<string,long>>();
+                    if (held.Checkpoint!=null) for (int i=0;i<held.Checkpoint.Length;i+=32)
+                    {
+                        var stamp=held.Checkpoint.Substring(i,32);
+                        long ticks=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                        long slot=new DateTimeOffset(ticks,TimeSpan.Zero).ToUnixTimeSeconds()/300*300;
+                        if (!held.Slots.Contains(slot)) continue;
+                        Dictionary<string,long> saved;
+                        if (!receipts.TryGetValue(slot,out saved)) receipts[slot]=saved=new Dictionary<string,long>();
+                        saved[stamp]=ticks;
+                    }
+                    verifiedInterval=new HashSet<Entry>();
+                    var intervalSlots=new HashSet<long>();
+                    var totals=held.Rows.GroupBy(r=>r.Item2[0]).ToDictionary(g=>g.Key,g=>g.Sum(r=>r.Item2[7]));
+                    var verified=new Dictionary<long,List<Entry>>();
+                    foreach (var slot in totals.Keys)
+                    {
+                        Dictionary<string,long> saved;
+                        if (!receipts.TryGetValue(slot,out saved) || saved.Count!=totals[slot]) continue;
+                        var at=DateTimeOffset.FromUnixTimeSeconds(slot);
+                        var until=at.AddMinutes(5);
+                        var exact=verified[slot]=new List<Entry>();
+                        for (int i=LowerBound(at.UtcTicks);i<Timeline.Length && Timeline[i].At<until;i++)
+                            if (saved.ContainsKey(AcceptedStamp(Timeline[i]))) exact.Add(Timeline[i]);
+                    }
+                    // Release a restored archive even while sharing is paused.
+                    // Until then, an extra entry may be a move from another slot.
+                    if (totals.Count>0 && totals.All(p=>verified.ContainsKey(p.Key) && verified[p.Key].Count==p.Value))
+                        held.Slots.Clear();
+                    foreach (var slot in held.Slots.ToArray())
+                    {
+                        var at=DateTimeOffset.FromUnixTimeSeconds(slot);
+                        var until=at.AddMinutes(5);
+                        List<Entry> matched;
+                        if (verified.TryGetValue(slot,out matched))
+                        {
+                            var saved=receipts[slot];
+                            if (matched.Count==saved.Count && LowerBound(until.UtcTicks)-LowerBound(at.UtcTicks)==matched.Count)
+                            {
+                                held.Slots.Remove(slot);
+                                continue;
+                            }
+                            if (!hasInterval || at>selectedEnd || until<=selectedStart) continue;
+                            int inside=saved.Values.Count(t=>t>startTicks && t<=endTicks);
+                            if (inside==saved.Count) intervalSlots.Add(slot);
+                            else
+                            {
+                                var exact=matched.Where(e=>e.At>selectedStart && e.At<=selectedEnd).ToList();
+                                verifiedInterval.UnionWith(exact);
+                                int live=LowerBound(Math.Min(until.UtcTicks,endTicks+1))-LowerBound(Math.Max(at.UtcTicks,startTicks+1));
+                                if (exact.Count==inside && live==inside) continue;
+                            }
+                        }
+                        else if (!hasInterval || at>=selectedEnd || until<=selectedStart) continue;
+                        else if (at>selectedStart && until<=selectedEnd) intervalSlots.Add(slot);
+                        intervalBucket.MarkPartial();
+                        DayBucket(intervalDays,TimeZoneInfo.ConvertTime(at,zone).Date).MarkPartial();
+                    }
+                    var classified=new HashSet<long>(held.Rows.Where(r=>r.Item3!=2).Select(r=>r.Item2[0]));
+                    foreach (var saved in held.Rows)
+                    {
+                        var r=saved.Item2;
+                        if (!held.Slots.Contains(r[0])) continue;
+                        var at=DateTimeOffset.FromUnixTimeSeconds(r[0]);
+                        var day=TimeZoneInfo.ConvertTime(at,zone).Date;
+                        var e=new Entry { At=at, Model=saved.Item1, ServiceTier=(byte)r[8],
+                            Usage=new Counts { Input=r[2], Cached=r[3], Written=r[4], WriteKnown=r[5]==1, Output=r[6] } };
+                        int count=checked((int)r[7]);
+                        if (day>=first && day<=last)
+                        {
+                            overall.Add(e,count,true);
+                            DayBucket(days,day).Add(e,count,true);
+                        }
+                        if (!intervalSlots.Contains(r[0])) continue;
+                        intervalBucket.Add(e,count,true);
+                        DayBucket(intervalDays,day).Add(e,count,true);
+                        if (billing!=null)
+                        {
+                            int phase=billing.BucketPhase(at.UtcTicks,at.AddSeconds(300)>selectedEnd,false,
+                                saved.Item3,classified.Contains(r[0]));
+                            split[phase].Add(e,count,true);
+                        }
+                    }
+                }
                 if (!syncBuckets) for (int i = LowerBound(left), endIndex = LowerBound(right); i < endIndex; i++)
                 {
                     var entry = Timeline[i];
+                    bool retainedSlot=held!=null && held.Slots.Contains(entry.At.ToUnixTimeSeconds()/300*300);
+                    if (retainedSlot && !verifiedInterval.Contains(entry)) continue;
                     var inInterval = hasInterval && entry.At > selectedStart && entry.At <= selectedEnd;
                     var entryDay = TimeZoneInfo.ConvertTime(entry.At, zone).Date;
                     if (inInterval)
                     {
                         intervalBucket.Add(entry);
                         DayBucket(intervalDays, entryDay).Add(entry);
-                        if (billing != null) split[billing.Phase(entry.At.UtcTicks, entry.At.UtcTicks)].Add(entry);
+                        if (billing != null)
+                        {
+                            split[billing.Phase(entry.At.UtcTicks, entry.At.UtcTicks)].Add(entry);
+                            if (billing.PreviouslyPaid(entry.At.UtcTicks)) previousCredits.Add(entry);
+                        }
                     }
                     if (!entry.Usage.WriteKnown && (inInterval || (entryDay >= first && entryDay <= last)))
                         queryIssues.Add(new Issue { Code = "CACHE_WRITE_UNRECORDED", Key = entry.Key,
                         Day = entryDay, At = entry.At, Missing = 0, AffectsTotals = false });
-                    if (entryDay < first || entryDay > last) continue;
+                    if (retainedSlot || entryDay < first || entryDay > last) continue;
                     overall.Add(entry);
                     DayBucket(days, entryDay).Add(entry);
                 }
@@ -850,8 +1429,14 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (syncBuckets)
                 {
-                    PrepareBuckets(now.AddMinutes(-5));
+                    var asOf = now.AddMinutes(-5);
+                    var paid = syncBilling == null ? null : PaidRanges(accountKey, asOf, syncBilling, classifyBuckets: true);
+                    PrepareBuckets(asOf, syncBilling);
                     var result = new Dictionary<string, object>(BucketRows);
+                    if (paid != null && paid.Length > 0) result["paidRanges"] = paid;
+                    // Separate the extension so older receivers still validate the last 14 days.
+                    if (syncBilling!=null)
+                        result["priorRanges"]=syncBilling.ConfirmedRanges(asOf.AddDays(-30).ToUnixTimeSeconds(),asOf.AddDays(-14).ToUnixTimeSeconds());
                     result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
                     return result;
                 }
@@ -866,6 +1451,8 @@ internal static partial class CodexNativeQuotaPatch
                 payload["start"] = start;
                 payload["end"] = end;
                 payload["daily"] = daily;
+                if (accountKey != null && last == today && !zone.IsInvalidTime(today))
+                    payload["todayStartTicks"] = TimeZoneInfo.ConvertTimeToUtc(today, zone).Ticks;
                 payload["hasLogs"] = present.Count > 0;
                 payload["scannedAt"] = now.ToString("o", CultureInfo.InvariantCulture);
                 if (hasInterval)
@@ -896,6 +1483,7 @@ internal static partial class CodexNativeQuotaPatch
                         var summary = billing.Summary;
                         summary["included"] = split[0].Payload()["models"];
                         summary["credits"] = split[1].Payload()["models"];
+                        summary["previousCredits"] = previousCredits.Payload()["models"];
                         summary["unknown"] = split[2].Payload()["models"];
                         if ((bool)local["partial"]) summary["partial"] = true;
                         interval["billing"] = summary;
@@ -1161,6 +1749,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
             }
             var selected = new Dictionary<string, Entry>(entryCount);
+            var priorEntries = new List<Entry>();
             foreach (var log in logs)
             {
                 foreach (var entry in log.Entries)
@@ -1168,26 +1757,160 @@ internal static partial class CodexNativeQuotaPatch
                     if (accountKey != null && history.ContainsKey(entry.Key)) continue;
                     var key = accountKey == null ? OriginalEventKey(history, entry.Key) : entry.Key;
                     if (inherited.Contains(entry.Key) || (key != entry.Key && inherited.Contains(key))) continue;
-                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers);
+                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers, accountKey==null ? null : priorEntries);
                     Entry existing;
                     if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
-                    else selected[key] = !existing.HasBaseline && resolved.HasBaseline
-                        ? resolved.WithDetailsFrom(existing) : existing.WithDetailsFrom(resolved);
+                    else selected[key] = existing.PreferDetail(resolved);
                 }
             }
+            var repeats=new List<KeyValuePair<Entry,Entry>>();
+            // Independent starts can have identical totals. Keep the original
+            // session timestamp for copies that start at the first reading.
+            var echoes=new Dictionary<string,Snapshot>();
+            var shared = logs.Where(l=>l.Thread!=null).GroupBy(l=>l.Thread)
+                .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
+            var preceding=new Dictionary<string,string>();
+            var origins=new Dictionary<string,Log>();
+            foreach (var log in logs)
+            {
+                Snapshot previous=null;
+                foreach (var sample in log.Snapshots)
+                {
+                    if (sample.Thread!=null && shared.ContainsKey(sample.Thread) && sample.ConfirmedConsumption)
+                        origins[sample.EventKey]=log;
+                    if (previous!=null && previous.Key==sample.Key && previous.Thread==sample.Thread &&
+                        sample.At>previous.At && previous.ConfirmedConsumption)
+                    {
+                        echoes[sample.EventKey]=previous;
+                        // A legacy checkpoint may still include a second charge
+                        // after the sparse copy has been removed.
+                        Entry first;
+                        if (accountKey!=null && sample.Fingerprint!=null && sample.Fingerprint==previous.Fingerprint &&
+                            selected.TryGetValue(previous.EventKey,out first) && first.Response==null)
+                            repeats.Add(new KeyValuePair<Entry,Entry>(first.AtReading(sample.EventKey,sample.At),first));
+                    }
+                    else
+                    {
+                        if (previous!=null && sample.Thread!=null && shared.ContainsKey(sample.Thread) &&
+                            previous.Thread==sample.Thread && sample.ConfirmedConsumption)
+                            preceding[sample.EventKey]=previous.EventKey;
+                        previous=sample;
+                    }
+                }
+            }
+            if (shared.Count!=0)
+            foreach (var thread in selected.Where(p=>shared.ContainsKey(p.Value.Thread)).GroupBy(p=>p.Value.Thread))
+            {
+                // A fragment can start in the middle of a verified catch-up.
+                // Only bridge its missing baseline when a source spans the gap.
+                var spans=shared[thread.Key].SelectMany(l=>l.Entries)
+                    .Where(e=>e.HasBaseline && e.LastKey!=e.Usage.Key && selected.ContainsKey(e.Key))
+                    .Select(e=>new {e.At, End=e.Cumulative(), e.Usage}).Where(x=>x.End!=null)
+                    .Select(x=>new {x.At,x.End,Start=x.End.Minus(x.Usage)}).ToList();
+                Counts previous=null;
+                string priorKey=null;
+                foreach (var item in thread.Select(p=>new { p.Key, Event=p.Value, End=p.Value.Cumulative() })
+                    .Where(x=>x.End!=null).OrderBy(x=>x.Event.At).ThenBy(x=>x.End.Total))
+                {
+                    var e=item.Event;
+                    var delta=item.End.Minus(previous);
+                    if (delta!=null && delta.Total==0)
+                    {
+                        // A sparse copy may treat the later reading of the same
+                        // cumulative counters as a new request. Keep the first
+                        // timestamp, without merging distinct confirmed responses.
+                        var prior=selected[priorKey];
+                        Snapshot source;
+                        string left,right;
+                        Log a,b;
+                        // A counter can be echoed after a turn boundary, even without
+                        // last_token_usage. Shared origin and equal cumulative counters
+                        // establish the same step until the next observed counter reset.
+                        bool sameStep=origins.TryGetValue(prior.Key,out a) && origins.TryGetValue(e.Key,out b) &&
+                            a!=b && a.Session==b.Session &&
+                            (a.MetadataAt.HasValue && a.MetadataAt==b.MetadataAt ||
+                             a.Snapshots[0].EventKey==b.Snapshots[0].EventKey ||
+                             prior.RootTurn!=null && prior.RootTurn==e.RootTurn && e.LastKey!=null &&
+                             e.LastKey==prior.LastKey && e.LastKey!=item.End.Key);
+                        if ((echoes.TryGetValue(e.Key,out source) && source.EventKey==prior.Key ||
+                            sameStep && (prior.Response==null || e.Response==null) ||
+                            preceding.TryGetValue(e.Key,out left) && preceding.TryGetValue(prior.Key,out right) &&
+                            left==right && prior.LastKey==e.LastKey) &&
+                            (prior.Response==null || e.Response==null || prior.Response==e.Response))
+                        {
+                            var chosen=prior.PreferDetail(e.AtReading(prior.Key,prior.At));
+                            selected[priorKey]=chosen;
+                            selected.Remove(item.Key);
+                            repeats.Add(new KeyValuePair<Entry,Entry>(e,chosen));
+                            if (chosen.HasBaseline) inherited.Add(item.Key);
+                            continue;
+                        }
+                    }
+                    else if (delta!=null && (!e.HasBaseline || !e.Usage.SameTokens(delta)) &&
+                        spans.Any(s=>s.At>=e.At && previous.Minus(s.Start)!=null && s.End.Minus(item.End)!=null))
+                        selected[item.Key]=e.WithRange(delta);
+                    priorKey=item.Key;
+                    previous=item.End;
+                }
+            }
+            // A replay can have a new timestamp and cumulative counter. Only deduplicate
+            // verified one-response deltas within the selected account, never by amount.
+            var moves=new List<KeyValuePair<Entry,Entry>>();
+            if (accountKey != null)
+            {
+                var seen = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var pair in selected.Where(p => p.Value.Response != null).ToArray())
+                {
+                    var e = pair.Value;
+                    string key;
+                    if (!seen.TryGetValue(e.Response, out key)) { seen.Add(e.Response, pair.Key); continue; }
+                    var prior = selected[key];
+                    if (!prior.Usage.SameTokens(e.Usage))
+                        queryIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = e.Key, Day = e.At.UtcDateTime.Date, At = e.At });
+                    else priorEntries.Add(e.At < prior.At ? prior : e);
+                    if (e.At < prior.At) { selected.Remove(key); seen[e.Response] = pair.Key; }
+                    else selected.Remove(pair.Key);
+                }
+                foreach (var prior in priorEntries)
+                {
+                    string key=prior.Key;
+                    if (prior.Response!=null && !seen.TryGetValue(prior.Response,out key)) continue;
+                    Entry current;
+                    if (!selected.TryGetValue(key,out current) || !prior.Usage.SameTokens(current.Usage) ||
+                        prior.ServiceTier>TierUltrafast || current.ServiceTier>TierUltrafast) continue;
+                    moves.Add(new KeyValuePair<Entry,Entry>(prior,current));
+                }
+            }
+            Reclassified=moves;
+            RepeatedReadings=repeats.Where(pair=>{
+                Entry kept;
+                return selected.TryGetValue(pair.Value.Key,out kept) && kept==pair.Value;
+            }).ToList();
+            Evidence=null;
             Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
-            Array.Sort(Timeline, (left, right) => left.At.UtcTicks.CompareTo(right.At.UtcTicks));
+            Array.Sort(Timeline, (left, right) => {
+                int order=left.At.UtcTicks.CompareTo(right.At.UtcTicks);
+                if (order!=0) return order;
+                order=String.CompareOrdinal(left.Thread,right.Thread);
+                if (order!=0) return order;
+                var a=left.Cumulative();
+                var b=right.Cumulative();
+                return (a==null ? 0 : a.Total).CompareTo(b==null ? 0 : b.Total);
+            });
             BucketRows = null;
+            BucketBoundaries = null;
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
         }
-        private static Entry ResolveInheritedTier(Entry entry, Dictionary<string, string> threadParents, Dictionary<string, List<TierChange>> threadTiers)
+        private static Entry ResolveInheritedTier(Entry entry, Dictionary<string, string> threadParents,
+            Dictionary<string, List<TierChange>> threadTiers, List<Entry> priorEntries)
         {
             if (entry.Thread == null || threadParents.Count == 0 || threadTiers.Count == 0 || !threadParents.ContainsKey(entry.Thread)) return entry;
             var atTicks = entry.At.UtcTicks;
             var bestTicks = entry.TierAtTicks;
             var bestTier = entry.ServiceTier;
+            int priorTiers=0;
             string current = entry.Thread;
             var visited = new HashSet<string>(StringComparer.Ordinal) { current };
             for (int depth = 0; depth < 8; depth++)
@@ -1207,9 +1930,22 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         var candidate = changes[low - 1];
                         if (candidate.UtcTicks > bestTicks) { bestTicks = candidate.UtcTicks; bestTier = candidate.Tier; }
+                        // Each previously visible prefix could have supplied the
+                        // uploaded tier. Never use a setting before the child's
+                        // override or after this event.
+                        if (priorEntries!=null)
+                            for (int i=low-1;i>=0 && changes[i].UtcTicks>entry.TierAtTicks;i--)
+                                if (changes[i].Tier<=TierUltrafast) priorTiers |= 1<<changes[i].Tier;
                     }
                 }
                 current = parent;
+            }
+            if (priorEntries!=null && bestTicks>entry.TierAtTicks)
+            {
+                if (bestTier!=entry.ServiceTier) priorEntries.Add(entry);
+                for (byte tier=0;tier<=TierUltrafast;tier++)
+                    if (tier!=bestTier && tier!=entry.ServiceTier && (priorTiers & (1<<tier))!=0)
+                        priorEntries.Add(entry.WithTier(tier,entry.TierAtTicks));
             }
             return entry.WithTier(bestTier, bestTicks);
         }
@@ -1233,6 +1969,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             return new Log {
                 Offset = log.Offset, Length = log.Length, Anchor = log.Anchor, AnchorHashed = log.AnchorHashed,
+                Ranges = new List<ReadRange>(log.Ranges), VerifyAfter = log.VerifyAfter,
                 Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
                 Provider = log.Provider, AccountKey = log.AccountKey, Previous = log.Previous, Line = log.Line,
                 PendingRecord = log.PendingRecord, RecordLine = log.RecordLine, Compacted = log.Compacted,
@@ -1317,51 +2054,243 @@ internal static partial class CodexNativeQuotaPatch
                     LastActivity(accountKey, now) >= now.AddMinutes(-3);
         }
 
-        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now, string accountKey = null)
+        public static Dictionary<string, object> ReadSyncBuckets(string root, DateTimeOffset now, string accountKey = null, Billing syncBilling = null, Action<SyncEvidence> capture = null)
         {
             var through = now.ToUniversalTime().AddMinutes(5);
             lock (Gate)
             {
                 if (!Directory.Exists(root)) throw new DirectoryNotFoundException();
                 var zone = LocalZone ?? TimeZoneInfo.Local;
-                return Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                var result = Read(root, TimeZoneInfo.ConvertTime(now.AddDays(-90), zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
                     TimeZoneInfo.ConvertTime(through, zone).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), through, localOnly: accountKey == null && String.Equals(Root, Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase) && LocalOnly,
-                    syncBuckets: true, accountKey: accountKey);
+                    syncBuckets: true, accountKey: accountKey, syncBilling: syncBilling);
+                if (capture!=null && Evidence==null)
+                {
+                    var events=Timeline;
+                    var moves=Reclassified;
+                    var repeats=RepeatedReadings;
+                    int first=BucketStart, end=BucketEnd;
+                    var stamps=new System.Text.StringBuilder((end-first)*32);
+                    var proof=new SyncEvidence();
+                    var chains=new System.Text.StringBuilder((end-first)*SyncEvidence.ChainWidth);
+                    var streams=new Dictionary<string,string>(StringComparer.Ordinal);
+                    for (int i=first;i<end;i++)
+                    {
+                        var e=events[i];
+                        stamps.Append(AcceptedStamp(e));
+                        string stream=e.Thread??e.Key, code;
+                        if (!streams.TryGetValue(stream,out code))
+                            streams[stream]=code=Convert.ToBase64String(Digest(System.Text.Encoding.UTF8.GetBytes(stream)),0,9);
+                        chains.Append(code);
+                    }
+                    // Ordinary appends never need the alternate classifications.
+                    // Capture this immutable scan, not the next scan's static fields.
+                    proof.Checkpoint=stamps.ToString();
+                    proof.Chains=chains.ToString();
+                    proof.CoversRun=(index,anchor,times,original,previousRows)=>{
+                        var e=events[first+index];
+                        if (!e.HasBaseline || e.LastKey==null || e.LastKey==e.Usage.Key) return false;
+                        var total=e.Cumulative();
+                        var before=total==null ? null : total.Minus(e.Usage);
+                        var missing=e.Usage.Minus(Entry.Counter(e.LastKey));
+                        if (before==null || missing==null || missing.Total==0) return false;
+                        int p=first+index-1;
+                        while (p>=first && events[p].Thread!=e.Thread) p--;
+                        var shared=p<first ? null : events[p].Cumulative();
+                        if (shared==null || events[p].At.UtcTicks!=anchor || !before.SameTokens(shared) ||
+                            !original.Contains(AcceptedStamp(events[p]))) return false;
+                        var sum=new Counts();
+                        foreach (var slot in times.GroupBy(t=>new DateTimeOffset(t,TimeSpan.Zero).ToUnixTimeSeconds()/300*300))
+                        {
+                            long count=0;
+                            foreach (var r in previousRows(slot.Key))
+                            {
+                                sum.Input+=r[2]; sum.Cached+=r[3]; sum.Output+=r[6]; count+=r[7];
+                            }
+                            // Remove the unchanged events sharing this five-minute slot.
+                            long start=DateTimeOffset.FromUnixTimeSeconds(slot.Key).UtcTicks;
+                            for (int lo=Math.Max(first,LowerBound(start,events));lo<end && events[lo].At.UtcTicks<start+300*TimeSpan.TicksPerSecond;lo++)
+                            {
+                                var kept=events[lo];
+                                if (!original.Contains(AcceptedStamp(kept))) continue;
+                                sum.Input-=kept.Usage.Input; sum.Cached-=kept.Usage.Cached; sum.Output-=kept.Usage.Output; count--;
+                            }
+                            if (count!=slot.Count()) return false;
+                        }
+                        return sum.SameTokens(missing);
+                    };
+                    proof.MatchReading=(index,ticks,prior)=>{
+                        var e=events[first+index];
+                        var total=e.Cumulative();
+                        if (total==null) return SyncEvidence.Match.None;
+                        var at=new DateTimeOffset(ticks,TimeSpan.Zero);
+                        // A catch-up can cover the old endpoint plus one new request.
+                        // Subtract the recorded last request from both counters.
+                        Counts endpoint=null, delta=null;
+                        if (e.HasBaseline && e.LastKey!=null && e.Usage.Key!=e.LastKey && at<e.At)
+                        {
+                            var last=Entry.Counter(e.LastKey);
+                            endpoint=total.Minus(last);
+                            delta=e.Usage.Minus(last);
+                        }
+                        // The timestamp string is part of the old event key. Try
+                        // the native UTC format and the precision used by this log.
+                        var time=e.Key.Substring(e.Thread.Length+1).Split('/')[0];
+                        var timestamps=new List<string> { at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture),at.ToString("o") };
+                        DateTimeOffset source;
+                        if (time!=e.At.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture) &&
+                            time!=e.At.ToString("o") && DateTimeOffset.TryParse(time,CultureInfo.InvariantCulture,DateTimeStyles.None,out source))
+                        {
+                            int dot=time.IndexOf('.');
+                            int digits=dot<0 ? 0 : time.Skip(dot+1).TakeWhile(Char.IsDigit).Count();
+                            var format="yyyy-MM-dd'T'HH:mm:ss"+(digits>0 ? "."+new string('f',Math.Min(7,digits))+new string('0',Math.Max(0,digits-7)) : "")+
+                                (time.EndsWith("Z",StringComparison.Ordinal) ? "'Z'" : "zzz");
+                            timestamps.Add(at.ToOffset(source.Offset).ToString(format,CultureInfo.InvariantCulture));
+                        }
+                        foreach (var timestamp in timestamps)
+                        {
+                            var prefix=e.Thread+"/"+timestamp+"/";
+                            if (AcceptedStamp(e.AtReading(prefix+total.Key,at))==prior) return SyncEvidence.Match.Moved;
+                            if (endpoint==null || delta==null || delta.Total==0) continue;
+                            var previous=e.AtReading(prefix+endpoint.Key,at);
+                            for (byte tier=TierDefault;tier<=TierUnknown;tier++)
+                                if (EventStamp(previous,e.Model,null,tier,delta)==prior) return SyncEvidence.Match.Extended;
+                        }
+                        return SyncEvidence.Match.None;
+                    };
+                    var pairs=new System.Text.StringBuilder();
+                    foreach (var pair in repeats)
+                    {
+                        var old=pair.Key;
+                        var kept=pair.Value;
+                        if (old.At==kept.At || kept.At<now.AddDays(-90) || kept.At>through || old.At>through) continue;
+                        var id=AcceptedStamp(old);
+                        // A removed catch-up can correct a legacy overlap, but it
+                        // cannot stand in for one smaller delta after rotation.
+                        if (proof.Repeated.ContainsKey(id)) continue;
+                        proof.Repeated[id]=kept.At.UtcTicks;
+                        if (old.Usage.SameTokens(kept.Usage))
+                            pairs.Append(AcceptedStamp(kept)).Append(id);
+                    }
+                    if (pairs.Length>0) proof.Echoes=pairs.ToString();
+                    proof.Corrections=new Lazy<Dictionary<string,string>>(()=>{
+                        var aliases=new Dictionary<string,string>(StringComparer.Ordinal);
+                        foreach (var pair in moves)
+                        {
+                            var prior=pair.Key;
+                            var current=pair.Value;
+                            if (current.At>=now.AddDays(-90) && current.At<=through)
+                                aliases[EventStamp(prior,prior.Model,prior.Response)]=EventStamp(current,current.Model,current.Response);
+                        }
+                        return aliases;
+                    });
+                    // Only a missing checkpoint needs this index. A split must reproduce
+                    // the old endpoint AND the exact input, cache and output delta.
+                    // Earlier stamps can already be present in a legacy overlapping
+                    // upload. Each replacement still needs its own unused endpoint.
+                    var byTime=new Lazy<ILookup<long,int>>(()=>Enumerable.Range(first,end-first).ToLookup(i=>events[i].At.UtcTicks));
+                    // Older checkpoints retained the last visible model even
+                    // on unpriced spans. Only try models observed in this thread.
+                    var priorModels=new Lazy<ILookup<string,string>>(()=>events.Select(e=>new { e.Thread,e.Model })
+                        .Distinct().ToLookup(x=>x.Thread,x=>x.Model));
+                    proof.CoversCorrection=(id,ticks,available,previousModels,link)=>{
+                        foreach (int i in byTime.Value[ticks])
+                        {
+                            var e=events[i];
+                            var stamp=proof.Checkpoint.Substring((i-first)*32,32);
+                            if (!available.Contains(stamp)) continue;
+                            // Only compare classifications at this instant. An absent
+                            // archive must not cause every live event to be rehashed.
+                            if (e.ServiceTier==TierUnknown && e.LastKey!=e.Usage.Key &&
+                                EventStamp(e,e.Model,e.Response)==id) return available.Remove(stamp);
+                            foreach (byte tier in e.ServiceTier==TierUnknown ? new[]{TierUnknown} : new[]{e.ServiceTier,TierUnknown})
+                            {
+                                if (tier!=e.ServiceTier && EventStamp(e,e.Model,e.Response,tier)==id ||
+                                    e.Model!="unknown" && EventStamp(e,"unknown",e.Response,tier)==id ||
+                                    e.Response!=null && (EventStamp(e,e.Model,null,tier)==id || EventStamp(e,"unknown",null,tier)==id))
+                                    return available.Remove(stamp);
+                            }
+                            if (!e.HasBaseline) continue;
+                            // A late response may identify both the model and the
+                            // response. It cannot replace a different known response.
+                            if (previousModels!=null && e.Model!="unknown" && e.LastKey==e.Usage.Key &&
+                                previousModels(ticks).Any(m=>EventStamp(e,m,e.Response)==id ||
+                                    e.Response!=null && (EventStamp(e,m,null)==id || EventStamp(e,m,null,TierUnknown)==id)))
+                                return available.Remove(stamp);
+                            var total=e.Cumulative();
+                            if (total==null) continue;
+                            var before=total.Minus(e.Usage);
+                            for (int j=i-1;j>=first && before!=null && before.Total>0;j--)
+                            {
+                                var part=events[j];
+                                if (part.Thread!=e.Thread) continue;
+                                var prior=part.Cumulative();
+                                if (prior==null) continue;
+                                if (!before.SameTokens(prior)) break;
+                                before=prior.Minus(part.Usage);
+                                var combined=total.Minus(before);
+                                if (combined==null) break;
+                                if (EventStamp(e,"unknown",null,TierUnknown,combined)==id ||
+                                    EventStamp(e,e.Model,null,e.ServiceTier,combined)==id ||
+                                    priorModels.Value[e.Thread].Any(m=>EventStamp(e,m,null,TierUnknown,combined)==id))
+                                {
+                                    // A catch-up can split across several five-minute slots.
+                                    // Replacing just one side creates or loses usage.
+                                    if (link!=null) for (int k=j;k<i;k++)
+                                        if (events[k].Thread==e.Thread) link(ticks,events[k].At.UtcTicks);
+                                    return available.Remove(stamp);
+                                }
+                            }
+                        }
+                        return false;
+                    };
+                    Evidence=proof;
+                }
+                if (capture!=null) capture(Evidence);
+                return result;
             }
         }
 
-        private static int LowerBound(long utcTicks)
+        private static int LowerBound(long utcTicks,Entry[] timeline=null)
         {
-            int low = 0, high = Timeline.Length;
+            if (timeline==null) timeline=Timeline;
+            int low = 0, high = timeline.Length;
             while (low < high)
             {
                 int mid = low + (high-low)/2;
-                if (Timeline[mid].At.UtcTicks < utcTicks) low = mid+1; else high = mid;
+                if (timeline[mid].At.UtcTicks < utcTicks) low = mid+1; else high = mid;
             }
             return low;
         }
-        private static void PrepareBuckets(DateTimeOffset now)
+        private static void PrepareBuckets(DateTimeOffset now, Billing billing)
         {
             int first = LowerBound(now.AddDays(-90).UtcTicks), end = LowerBound(now.AddMinutes(5).UtcTicks + 1);
-            if (BucketRows != null && first == BucketStart && end == BucketEnd) return;
+            if (first!=BucketStart || end!=BucketEnd) Evidence=null;
+            // Changes to the official history can reclassify an existing row without a new token event.
+            var boundaries = billing == null ? null : billing.BucketBoundaries();
+            if (BucketRows != null && first == BucketStart && end == BucketEnd &&
+                (boundaries == null ? BucketBoundaries == null : BucketBoundaries != null && boundaries.SequenceEqual(BucketBoundaries))) return;
             var grouped = new SortedDictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
             var byModel = new Dictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
             for (int i = first; i < end; i++)
             {
                 var entry = Timeline[i];
                 var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
-                var tier = entry.ServiceTier <= TierUltrafast ? (long)entry.ServiceTier : TierDefault;
+                var supported = entry.ServiceTier <= TierUltrafast;
+                var tier = supported ? (long)entry.ServiceTier : TierDefault;
+                var name = supported || entry.Model == "codex-auto-review" ? entry.Model : "unknown";
                 Dictionary<long, long[]> buckets;
-                if (!byModel.TryGetValue(entry.Model, out buckets))
+                if (!byModel.TryGetValue(name, out buckets))
                 {
                     // Different private model paths all contribute to the same anonymous model.
-                    var model = Regex.IsMatch(entry.Model, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? entry.Model : "unknown";
+                    var model = Regex.IsMatch(name, @"\A[A-Za-z0-9][A-Za-z0-9._-]{0,99}\z") ? name : "unknown";
                     if (!grouped.TryGetValue(model, out buckets)) grouped.Add(model, buckets = new Dictionary<long, long[]>());
-                    byModel.Add(entry.Model, buckets);
+                    byModel.Add(name, buckets);
                 }
-                var slotKey = checked(at * 4 + tier);
+                var phase = billing == null ? 2 : billing.Phase(entry.At.UtcTicks, entry.At.UtcTicks);
+                var slotKey = checked((at * 4 + tier) * 3 + phase);
                 long[] row;
-                if (!buckets.TryGetValue(slotKey, out row)) buckets.Add(slotKey, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0, tier });
+                if (!buckets.TryGetValue(slotKey, out row)) buckets.Add(slotKey, row = new long[] { at, 0, 0, 0, 0, 1, 0, 0, tier * 3 + phase });
                 checked { row[2] += entry.Usage.Input; row[3] += entry.Usage.Cached; row[4] += entry.Usage.Written;
                     row[5] &= entry.Usage.WriteKnown ? 1 : 0; row[6] += entry.Usage.Output; row[7]++; }
             }
@@ -1374,6 +2303,16 @@ internal static partial class CodexNativeQuotaPatch
             }
             rows.Sort((left, right) => left[0] != right[0] ? left[0].CompareTo(right[0]) : left[1] != right[1] ? left[1].CompareTo(right[1]) : left[8].CompareTo(right[8]));
             BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
+            // Keep the v3 tier column intact on the wire. Only clients reading the
+            // authenticated attachment can distinguish different phases in one bucket.
+            var phases = new char[rows.Count];
+            for (int i = 0; i < rows.Count; i++)
+            {
+                phases[i] = (char)('0' + rows[i][8] % 3);
+                rows[i][8] /= 3;
+            }
+            if (billing != null && rows.Count > 0) BucketRows["phases"] = new string(phases);
+            BucketBoundaries = boundaries;
             BucketStart = first; BucketEnd = end;
         }
 
@@ -1511,12 +2450,9 @@ internal static partial class CodexNativeQuotaPatch
                 if (issue.RootTurn != null && wanted.Contains(issue.RootTurn) && issue.AffectsTotals)
                 { (summary ?? buckets[issue.RootTurn]).Add(issue); partial.Add(issue.RootTurn); }
             }
-            long firstUsage = Int64.MaxValue, lastUsage = 0;
             foreach (var entry in selected.Values)
             {
                 if (entry.RootTurn == null || !wanted.Contains(entry.RootTurn)) continue;
-                firstUsage = Math.Min(firstUsage,entry.At.UtcTicks);
-                lastUsage = Math.Max(lastUsage,entry.At.UtcTicks);
                 (summary ?? buckets[entry.RootTurn]).Add(entry);
                 if (counted != null) counted.Add(entry.RootTurn);
                 var key = entry.RootTurn + "/" + entry.Thread + "/" + entry.LastKey;
@@ -1529,7 +2465,7 @@ internal static partial class CodexNativeQuotaPatch
             if (summary != null)
             {
                 var total = summary.Payload();
-                total["firstUsageTicks"] = firstUsage; total["lastUsageTicks"] = lastUsage;
+                total["firstUsageTicks"] = summary.FirstUsage; total["lastUsageTicks"] = summary.LastUsage;
                 total["partial"] = incomplete || (bool)total["partial"] || partial.Count > 0 || aborted.Count > 0 ||
                     active.Count > 0 || counted.Count != wanted.Count || !wanted.IsSubsetOf(completed);
                 return total;
@@ -1538,6 +2474,8 @@ internal static partial class CodexNativeQuotaPatch
             foreach (var id in ids)
             {
                 var row = buckets[id].Payload();
+                row["firstUsageTicks"] = buckets[id].FirstUsage;
+                row["lastUsageTicks"] = buckets[id].LastUsage;
                 row["turnId"] = id;
                 row["partial"] = (bool)row["partial"] || partial.Contains(id) || aborted.Contains(id);
                 var running = active.Contains(id) || (started.Contains(id) && !completed.Contains(id) && !aborted.Contains(id));
@@ -1546,7 +2484,7 @@ internal static partial class CodexNativeQuotaPatch
                 if ((started.Contains(id) && !completed.Contains(id)) || active.Contains(id)) row["partial"] = true;
                 turns.Add(row);
             }
-            return new Dictionary<string, object> { { "turns", turns }, { "firstUsageTicks", firstUsage }, { "lastUsageTicks", lastUsage } };
+            return new Dictionary<string, object> { { "turns", turns } };
         }
     }
 }

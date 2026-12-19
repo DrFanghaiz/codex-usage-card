@@ -15,6 +15,9 @@ internal static partial class CodexNativeQuotaPatch
         private static readonly System.Diagnostics.Stopwatch IndexClock = System.Diagnostics.Stopwatch.StartNew();
         private static readonly long[] IdleWriteLimits = new long[2];
         private static readonly string[] IdleRoots = new string[2];
+        // Remember only verified frame digests while an idle write is throttled.
+        // The next wake still checks file identity, timestamps and the tail.
+        private static readonly HashSet<string>[] VerifiedFrames = { new HashSet<string>(), new HashSet<string>() };
         private static long NextIdleWrite
         {
             get
@@ -41,6 +44,10 @@ internal static partial class CodexNativeQuotaPatch
             // Rapid mode switches or brief wakes must not force a write each time.
             // Uncheckpointed tails remain in the source logs and are replayed on load.
             if (IndexPending && IndexClock.ElapsedMilliseconds >= NextIdleWrite) SaveIndex();
+            else if (IndexPending)
+                foreach (var log in Logs.Values)
+                    if (log.PendingFrame!=null && log.VerifyAfter==0)
+                        VerifiedFrames[LocalOnly ? 1 : 0].Add(log.PendingFrame);
             IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
             IndexPending = false;
         }
@@ -51,8 +58,8 @@ internal static partial class CodexNativeQuotaPatch
             IndexDue = IndexClock.ElapsedMilliseconds + delay;
             IndexTimer.Change(delay, Timeout.Infinite);
         }
-        // Quota samples now include window deadlines and local credit balances.
-        private const int IndexMagic = 0x36555143;
+        // Version 7 omitted top-level session creation times.
+        private const int IndexMagic = 0x38555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -144,7 +151,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new Entry();
                 Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
                 Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
-                Field(ref v.ServiceTier); Field(ref v.TierAtTicks);
+                Field(ref v.ServiceTier); Field(ref v.TierAtTicks); Field(ref v.Response);
             }
             private void Field(ref Snapshot v)
             {
@@ -157,12 +164,12 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new TurnRecord();
                 Field(ref v.Root); Field(ref v.Thread); Field(ref v.Response); Field(ref v.Key);
             }
-            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); Field(ref v.Reset); Field(ref v.ShortReset); Field(ref v.Balance); }
+            private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); Field(ref v.Reset); Field(ref v.ShortReset); Field(ref v.Balance); Field(ref v.NoCredits); }
             private void Field(ref TierChange v) { Field(ref v.UtcTicks); Field(ref v.Tier); }
             public void FileSummary(Log log)
             {
                 Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
-                // The last 64 bytes can contain chat or a secret. Persist their digest and validate the same bytes after restart.
+                // The tail can contain chat or a secret. Persist only its digest.
                 if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
                 else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
                 Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
@@ -192,6 +199,25 @@ internal static partial class CodexNativeQuotaPatch
                     var key = pair.Key; var v = pair.Value;
                     Field(ref key); Field(ref v.Root); Field(ref v.Active); Field(ref v.At);
                 }
+                // Optional suffix for old indexes. Unchanged files can still use
+                // their previous summaries; the first growth rebuilds the proof.
+                if (reader == null)
+                {
+                    writer.Write(log.VerifyAfter);
+                    foreach (var range in log.Ranges) { writer.Write(range.End); writer.Write(range.Hash); }
+                }
+                else if (reader.BaseStream.Position < reader.BaseStream.Length)
+                {
+                    log.VerifyAfter = reader.ReadInt64();
+                    long start = 0;
+                    while (reader.BaseStream.Position < reader.BaseStream.Length)
+                    {
+                        var range = new ReadRange { End = reader.ReadInt64(), Hash = reader.ReadBytes(32) };
+                        if (range.End <= start || range.End > log.Length || range.Hash.Length != 32) throw new InvalidDataException();
+                        log.Ranges.Add(range);
+                        start = range.End;
+                    }
+                }
                 log.StringCount = reader != null ? strings.Count : ids.Count;
                 log.FrameLength = checked((int)(reader != null ? reader.BaseStream.Position : writer.BaseStream.Position));
             }
@@ -211,7 +237,8 @@ internal static partial class CodexNativeQuotaPatch
                 using (var stream = new MemoryStream(bytes, false))
                 using (var r = new BinaryReader(stream))
                 {
-                    if (r.ReadInt32() != IndexMagic || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    int magic=r.ReadInt32();
+                    if ((magic != IndexMagic && magic != 0x37555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     // The first field of every frame is its interned file ID. Only the latest
                     // frame for a session is needed, even after many incremental checkpoints.
                     var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
@@ -240,12 +267,14 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             var log = new Log(); new IndexCodec(input).FileSummary(log);
                             if (part.Position != part.Length || log.Offset < 0 || log.Offset > log.Length) throw new InvalidDataException();
+                            if (log.VerifyAfter!=0) log.PendingFrame=Convert.ToBase64String(checksum);
                             hydrated[i] = log;
                         }
                     });
-                    foreach (var log in hydrated) indexed.Add(log.FileId, log);
+                    foreach (var log in hydrated)
+                        if (magic==IndexMagic || log.MetadataAt.HasValue) indexed.Add(log.FileId, log);
                     IndexBytes = bytes.Length;
-                    RebuildIndex = false;
+                    RebuildIndex = magic!=IndexMagic;
                 }
             }
             catch (AggregateException error)
@@ -292,7 +321,9 @@ internal static partial class CodexNativeQuotaPatch
                             new IndexCodec(output, log.StringCount).FileSummary(log);
                             output.Flush();
                             w.Write((int)frame.Length);
-                            w.Write(Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length));
+                            var checksum=Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length);
+                            log.PendingFrame=log.VerifyAfter==0 ? null : Convert.ToBase64String(checksum);
+                            w.Write(checksum);
                             w.Write(frame.GetBuffer(), 0, (int)frame.Length);
                         }
                     }
@@ -303,6 +334,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     IndexBytes = new FileInfo(path).Length;
                     RebuildIndex = false;
+                    VerifiedFrames[LocalOnly ? 1 : 0].Clear();
                     foreach (var log in logs) log.IndexDirty = false;
                 }
                 catch (IOException)
