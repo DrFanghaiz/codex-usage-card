@@ -428,6 +428,8 @@ internal static partial class CodexNativeQuotaPatch
             DateTimeOffset at;
             log.PendingTier = tier;
             log.PendingTierTicks = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ? at.UtcTicks : 0L;
+            // Reserve zero for absent tier evidence on legacy account logs.
+            if (tier==TierUnknown && log.PendingTierTicks==0) log.PendingTierTicks=-1;
             if (!log.InTurn || !log.TurnSawToken) ActivateServiceTier(log, timestamp);
         }
         private static void ActivateServiceTier(Log log, string timestamp)

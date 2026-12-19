@@ -3498,6 +3498,55 @@ $code += @'
         Act("scanSender","sync_now");
         Check(uploads==previousPuts && Act("scanSender","status")["lastError"]==null,
             "Restored logs clear the warning without a duplicate upload");
+        // A v3.3.3 snapshot named the model even when no service tier was logged.
+        var upgrade=Path.Combine(baseRoot,"beforeUpgrade");
+        var sessions=Directory.CreateDirectory(Path.Combine(upgrade,"logs","sessions")).FullName;
+        var fileName=Path.Combine(sessions,"upgrade.jsonl");
+        var meta=new Map{{"id","tierUpgrade"},{"model_provider","openai"},{"account_scoped",true},
+            {"creator_account_id","fixture-account-a"},{"service_tier","default"}};
+        bool timedMeta=true;
+        Action<string,int> writeUpgrade=(model,n)=>{
+            var lines=new List<string>{
+                Json.Serialize(new {type="session_meta",timestamp=timedMeta?bucket.ToString("o"):null,payload=meta}),
+                Json.Serialize(new {type="turn_context",payload=new {model=model}}),
+                Event(bucket.AddSeconds(10),20,1)};
+            if(n>1) lines.Add(Event(bucket.AddSeconds(20),20,n));
+            File.WriteAllLines(fileName,lines,new UTF8Encoding(false));
+            LocalUsage.ReleaseIdle();
+        };
+        writeUpgrade("gpt-6-astra",2);
+        var upgradeInvite=Act("scanSender","create_invite",new Map{{"label","tierUpgrade"}});
+        Act("beforeUpgrade","join_invite",new Map{{"inviteCode",upgradeInvite["inviteCode"]}});
+        var legacyState=Cache("beforeUpgrade");
+        var fresh=Directory.CreateDirectory(Path.Combine(baseRoot,"tierUpgrade")).FullName;
+        File.Copy(Path.Combine(upgrade,"sync-config.json"),Path.Combine(fresh,"sync-config.json"));
+        fileName=Path.Combine(Directory.CreateDirectory(Path.Combine(fresh,"logs","sessions")).FullName,"upgrade.jsonl");
+        foreach(var field in new[]{"eventCheckpoint","eventChains","ownBlob","lastBucketHash"})
+            legacyState.Remove(field);
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(fresh,"sync-cache")).FullName,
+            account+".json"),Json.Serialize(legacyState));
+        var putsBeforeUpgrade=uploads;
+        meta.Remove("service_tier");
+        writeUpgrade("gpt-6-astra",1);
+        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        writeUpgrade("gpt-6-sol",2);
+        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        writeUpgrade("gpt-6-astra",3);
+        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        meta["service_tier"]="experimental";
+        writeUpgrade("gpt-6-astra",2);
+        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        timedMeta=false;
+        writeUpgrade("gpt-6-astra",2);
+        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        Check(uploads==putsBeforeUpgrade,"Missing, unrelated, aggregate and unsupported usage cannot replace legacy rows");
+        meta.Remove("service_tier");
+        writeUpgrade("gpt-6-astra",2);
+        Act("tierUpgrade","sync_now");
+        var upgraded=Cache("tierUpgrade");
+        Check(uploads==putsBeforeUpgrade+1 && ((string)upgraded["eventCheckpoint"]).Length==64 &&
+            !upgraded.ContainsKey("localIncomplete") && Act("tierUpgrade","status")["lastError"]==null,
+            "Matching tierless events restore legacy sync and establish a checkpoint");
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
     }
 }

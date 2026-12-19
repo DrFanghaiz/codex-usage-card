@@ -58,8 +58,8 @@ internal static partial class CodexNativeQuotaPatch
             IndexDue = IndexClock.ElapsedMilliseconds + delay;
             IndexTimer.Change(delay, Timeout.Infinite);
         }
-        // Version 7 omitted top-level session creation times.
-        private const int IndexMagic = 0x38555143;
+        // Version 8 conflated untimed unsupported tiers with absent tiers.
+        private const int IndexMagic = 0x39555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -238,7 +238,7 @@ internal static partial class CodexNativeQuotaPatch
                 using (var r = new BinaryReader(stream))
                 {
                     int magic=r.ReadInt32();
-                    if ((magic != IndexMagic && magic != 0x37555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if ((magic != IndexMagic && magic != 0x38555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     // The first field of every frame is its interned file ID. Only the latest
                     // frame for a session is needed, even after many incremental checkpoints.
                     var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
@@ -272,7 +272,10 @@ internal static partial class CodexNativeQuotaPatch
                         }
                     });
                     foreach (var log in hydrated)
-                        if (magic==IndexMagic || log.MetadataAt.HasValue) indexed.Add(log.FileId, log);
+                        if (magic==IndexMagic || !(log.PendingTier==TierUnknown && log.PendingTierTicks==0 ||
+                            log.ActiveTier==TierUnknown && log.ActiveTierTicks==0 ||
+                            log.Entries.Any(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0)))
+                            indexed.Add(log.FileId, log);
                     IndexBytes = bytes.Length;
                     RebuildIndex = magic!=IndexMagic;
                 }

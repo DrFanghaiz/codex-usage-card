@@ -1301,6 +1301,17 @@ internal static partial class CodexNativeQuotaPatch
                     if (!balance.TryGetValue(slot,out sum)) balance.Add(slot,sum=new long[3]);
                     sum[0]-=Count(b[7]); sum[1]-=Count(b[2]); sum[2]-=Count(b[6]);
                 }
+                // Match v3.3.3 model rows without spending the same anonymous
+                // usage twice. The published snapshot stays unpriced.
+                if (balance.Any(p=>p.Key.Item2!="unknown" && p.Value.Any(v=>v<0)))
+                    foreach (var reading in Evidence.TierlessReadings)
+                    {
+                        long[] known;
+                        if (!balance.TryGetValue(Tuple.Create(reading.Item1,reading.Item2,0L),out known)) continue;
+                        var anonymous=balance[Tuple.Create(reading.Item1,"unknown",0L)];
+                        known[0]++; known[1]+=reading.Item3; known[2]+=reading.Item4;
+                        anonymous[0]--; anonymous[1]-=reading.Item3; anonymous[2]-=reading.Item4;
+                    }
                 foreach (var pair in balance)
                     if (pair.Key.Item2!="unknown" && pair.Value.Any(v=>v<0)) return false;
                 // Unknown model rows can become known, but only use the remainder

@@ -1245,7 +1245,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.4.0";
+    internal const string ProductVersion = "3.4.1";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -2822,6 +2822,7 @@ internal static class CodexNativeQuotaPatch
         internal sealed class SyncEvidence
         {
             public string Checkpoint, Echoes;
+            public IEnumerable<Tuple<long,string,long,long>> TierlessReadings;
             // Local-only companion to each 32-character stamp. Keep the counter
             // stream identifiable even when its endpoint disappears on rescan.
             public const int ChainWidth=12;
@@ -3992,6 +3993,12 @@ internal static class CodexNativeQuotaPatch
                     int first=BucketStart, end=BucketEnd;
                     var stamps=new System.Text.StringBuilder((end-first)*32);
                     var proof=new SyncEvidence();
+                    // v3.3.3 grouped these single responses by model. Keep that
+                    // evidence local so older readers never price an unknown tier.
+                    proof.TierlessReadings=events.Skip(first).Take(end-first)
+                        .Where(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0 && e.LastKey==e.Usage.Key &&
+                            e.Model!="unknown" && e.Model!="codex-auto-review")
+                        .Select(e=>Tuple.Create(e.At.ToUnixTimeSeconds()/300*300,e.Model,e.Usage.Input,e.Usage.Output));
                     var chains=new System.Text.StringBuilder((end-first)*SyncEvidence.ChainWidth);
                     var streams=new Dictionary<string,string>(StringComparer.Ordinal);
                     for (int i=first;i<end;i++)
@@ -4461,8 +4468,8 @@ internal static class CodexNativeQuotaPatch
             IndexDue = IndexClock.ElapsedMilliseconds + delay;
             IndexTimer.Change(delay, Timeout.Infinite);
         }
-        // Version 7 omitted top-level session creation times.
-        private const int IndexMagic = 0x38555143;
+        // Version 8 conflated untimed unsupported tiers with absent tiers.
+        private const int IndexMagic = 0x39555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -4641,7 +4648,7 @@ internal static class CodexNativeQuotaPatch
                 using (var r = new BinaryReader(stream))
                 {
                     int magic=r.ReadInt32();
-                    if ((magic != IndexMagic && magic != 0x37555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if ((magic != IndexMagic && magic != 0x38555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     // The first field of every frame is its interned file ID. Only the latest
                     // frame for a session is needed, even after many incremental checkpoints.
                     var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
@@ -4675,7 +4682,10 @@ internal static class CodexNativeQuotaPatch
                         }
                     });
                     foreach (var log in hydrated)
-                        if (magic==IndexMagic || log.MetadataAt.HasValue) indexed.Add(log.FileId, log);
+                        if (magic==IndexMagic || !(log.PendingTier==TierUnknown && log.PendingTierTicks==0 ||
+                            log.ActiveTier==TierUnknown && log.ActiveTierTicks==0 ||
+                            log.Entries.Any(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0)))
+                            indexed.Add(log.FileId, log);
                     IndexBytes = bytes.Length;
                     RebuildIndex = magic!=IndexMagic;
                 }
@@ -5174,6 +5184,8 @@ internal static class CodexNativeQuotaPatch
             DateTimeOffset at;
             log.PendingTier = tier;
             log.PendingTierTicks = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at) ? at.UtcTicks : 0L;
+            // Reserve zero for absent tier evidence on legacy account logs.
+            if (tier==TierUnknown && log.PendingTierTicks==0) log.PendingTierTicks=-1;
             if (!log.InTurn || !log.TurnSawToken) ActivateServiceTier(log, timestamp);
         }
         private static void ActivateServiceTier(Log log, string timestamp)
@@ -11524,6 +11536,17 @@ try {
                     if (!balance.TryGetValue(slot,out sum)) balance.Add(slot,sum=new long[3]);
                     sum[0]-=Count(b[7]); sum[1]-=Count(b[2]); sum[2]-=Count(b[6]);
                 }
+                // Match v3.3.3 model rows without spending the same anonymous
+                // usage twice. The published snapshot stays unpriced.
+                if (balance.Any(p=>p.Key.Item2!="unknown" && p.Value.Any(v=>v<0)))
+                    foreach (var reading in Evidence.TierlessReadings)
+                    {
+                        long[] known;
+                        if (!balance.TryGetValue(Tuple.Create(reading.Item1,reading.Item2,0L),out known)) continue;
+                        var anonymous=balance[Tuple.Create(reading.Item1,"unknown",0L)];
+                        known[0]++; known[1]+=reading.Item3; known[2]+=reading.Item4;
+                        anonymous[0]--; anonymous[1]-=reading.Item3; anonymous[2]-=reading.Item4;
+                    }
                 foreach (var pair in balance)
                     if (pair.Key.Item2!="unknown" && pair.Value.Any(v=>v<0)) return false;
                 // Unknown model rows can become known, but only use the remainder

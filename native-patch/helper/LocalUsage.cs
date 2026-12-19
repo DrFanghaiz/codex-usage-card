@@ -902,6 +902,7 @@ internal static partial class CodexNativeQuotaPatch
         internal sealed class SyncEvidence
         {
             public string Checkpoint, Echoes;
+            public IEnumerable<Tuple<long,string,long,long>> TierlessReadings;
             // Local-only companion to each 32-character stamp. Keep the counter
             // stream identifiable even when its endpoint disappears on rescan.
             public const int ChainWidth=12;
@@ -2072,6 +2073,12 @@ internal static partial class CodexNativeQuotaPatch
                     int first=BucketStart, end=BucketEnd;
                     var stamps=new System.Text.StringBuilder((end-first)*32);
                     var proof=new SyncEvidence();
+                    // v3.3.3 grouped these single responses by model. Keep that
+                    // evidence local so older readers never price an unknown tier.
+                    proof.TierlessReadings=events.Skip(first).Take(end-first)
+                        .Where(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0 && e.LastKey==e.Usage.Key &&
+                            e.Model!="unknown" && e.Model!="codex-auto-review")
+                        .Select(e=>Tuple.Create(e.At.ToUnixTimeSeconds()/300*300,e.Model,e.Usage.Input,e.Usage.Output));
                     var chains=new System.Text.StringBuilder((end-first)*SyncEvidence.ChainWidth);
                     var streams=new Dictionary<string,string>(StringComparer.Ordinal);
                     for (int i=first;i<end;i++)

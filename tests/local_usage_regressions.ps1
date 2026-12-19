@@ -656,6 +656,12 @@ public static class LocalUsageRegressions
         Check(accountTotal() == 142 && (long)version.GetValue(null) == scan,
             "Switching back hydrates only the newest session frame without rescanning");
         LocalUsage.ReleaseIdle();
+        var v8=(byte[])after.Clone();
+        BitConverter.GetBytes(0x38555143).CopyTo(v8,0);
+        File.WriteAllBytes(path,v8);
+        Check(accountTotal()==142 && (long)version.GetValue(null)>scan,
+            "Version 8 summaries with ambiguous tier evidence are rescanned without losing usage");
+        LocalUsage.ReleaseIdle();
         File.WriteAllBytes(path, after.Take(after.Length - 1).ToArray());
         Check(accountTotal() == 142, "Interrupted checkpoint recovers from the source logs");
         LocalUsage.ReleaseIdle();
