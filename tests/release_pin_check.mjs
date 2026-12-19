@@ -18,6 +18,8 @@ const readmeInstall = readme.match(
   /raw\.githubusercontent\.com\/DrFanghaiz\/codex-usage-card\/v(\d+\.\d+\.\d+)\/install\.ps1/,
 )?.[1];
 const readmeBanner = readme.match(/以下安装命令对应 v(\d+\.\d+\.\d+)/)?.[1];
+// The changelog lists the newest release first, so its first `## vX.Y.Z` heading is the latest.
+const readmeChangelog = readme.match(/^## v(\d+\.\d+\.\d+)(?:\s|$)/m)?.[1];
 
 const failures = [];
 if (!coreProduct || coreProduct !== product) failures.push("Core ProductVersion must match the generated Helper source");
@@ -26,6 +28,7 @@ if (!releaseTag) failures.push("Missing $releaseTag in install.ps1");
 if (!expectedSha) failures.push("Missing $expectedSha256 in install.ps1");
 if (!readmeInstall) failures.push("Missing tagged install.ps1 URL in README.md");
 if (!readmeBanner) failures.push("Missing '以下安装命令对应 vX.Y.Z' line in README.md");
+if (!readmeChangelog) failures.push("Missing '## vX.Y.Z' changelog heading in README.md");
 if (product && releaseTag && product !== releaseTag.replace(/-dev$/, "")) {
   failures.push(`ProductVersion ${product} disagrees with install.ps1 releaseTag v${releaseTag}`);
 }
@@ -34,6 +37,9 @@ if (product && readmeInstall && product !== readmeInstall) {
 }
 if (product && readmeBanner && product !== readmeBanner) {
   failures.push(`ProductVersion ${product} disagrees with README install banner v${readmeBanner}`);
+}
+if (product && readmeChangelog && product !== readmeChangelog) {
+  failures.push(`ProductVersion ${product} disagrees with latest README changelog heading v${readmeChangelog}`);
 }
 
 if (releaseTag && expectedSha) {
