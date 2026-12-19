@@ -3503,7 +3503,8 @@ $code += @'
 }
 '@
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-$stage = Join-Path $tempRoot ('usage-sync-regression-' + [guid]::NewGuid().ToString('N'))
+# Leave room for the nested legacy-relay profile and atomic write suffix on Windows runners.
+$stage = Join-Path $tempRoot ('cq-sync-' + [guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($stage) | Out-Null
 $relay = $null
 try {
@@ -3545,7 +3546,7 @@ console.log('Relay listening on 127.0.0.1 port '+server.address().port);
     }
     $resolved = (Resolve-Path -LiteralPath $stage).Path
     if ([IO.Path]::GetDirectoryName($resolved) -eq $tempRoot.TrimEnd('\') -and
-        [IO.Path]::GetFileName($resolved) -match '^usage-sync-regression-[a-f0-9]{32}$') {
+        [IO.Path]::GetFileName($resolved) -match '^cq-sync-[a-f0-9]{32}$') {
         Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }
