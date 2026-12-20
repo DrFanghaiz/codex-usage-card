@@ -33,6 +33,7 @@ internal static partial class CodexNativeQuotaPatch
         }
         private sealed class RollingBook
         {
+            public TokenStudy TokenExperiment;
             public string Zone;
             public long CycleStart, CycleReset;
             public string[] Suspect = new string[0];
@@ -652,7 +653,7 @@ internal static partial class CodexNativeQuotaPatch
             var quotes=Math.Abs(book.CycleStart-cycleStart)<=1 && Math.Abs(book.CycleReset-reset)<=1
                 ? book.QuoteOverrides : new Dictionary<string,bool>();
             RollingBook revised=null;
-            if (currentCycle && trial.Complete && trial.Official.Count>0)
+            if (!PanelReader && currentCycle && trial.Complete && trial.Official.Count>0)
             {
                 var latest=trial.Official.Last();
                 if (!book.Forecasts.Any(p=>p.At>now.UtcTicks))
@@ -806,11 +807,21 @@ internal static partial class CodexNativeQuotaPatch
                             Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };
                         revised.Comparison=CompareWindows(revised,today);
                     }
+                    var current=(revised ?? book).CopyForDiagnosis();
+                    current.QuoteDay=quoteDay;
+                    current.QuoteOverrides=quotes;
+                    var reference=RollingSelection(current,original,suspect,now,cycleStart,reset,today);
+                    var study=MeasureTokens(book.TokenExperiment,periods,live,cycleStart,now,plus,reference);
+                    if (revised!=null || Json.Serialize(study)!=Json.Serialize(book.TokenExperiment))
+                    {
+                        if (revised==null) revised=book.CopyForDiagnosis();
+                        revised.TokenExperiment=study;
+                    }
                 }
             }
             // Even without enough synchronized data to train, RollingSelection
             // already uses the new cycle and suspension state. Keep Doctor aligned.
-            if (revised!=null || currentCycle && (Math.Abs(book.CycleStart-cycleStart)>1 ||
+            if (revised!=null || !PanelReader && currentCycle && (Math.Abs(book.CycleStart-cycleStart)>1 ||
                 Math.Abs(book.CycleReset-reset)>1 || !suspect.SetEquals(book.Suspect) ||
                 !book.QuoteOverrides.SequenceEqual(quotes)))
             {

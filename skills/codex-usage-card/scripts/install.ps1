@@ -258,7 +258,7 @@ try {
   do {
     $running = @(Get-CimInstance Win32_Process | Where-Object {
       $_.ExecutablePath -and
-      $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch")\s*\z' -and
+      $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch"|--usage-worker|"--usage-worker")\s*\z' -and
       [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $executable, [StringComparison]::OrdinalIgnoreCase)
     })
     if ($running.Count -ne 0 -or $startupClock.ElapsedMilliseconds -ge 5000) { break }

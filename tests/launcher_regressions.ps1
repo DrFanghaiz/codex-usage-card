@@ -54,6 +54,7 @@ public static class LauncherRegressions
         if (error != null) { Check(stage.EndsWith("-failed"), "Startup failure must be labelled"); FailureLogs++; }
     }
     private static string ConfigurationRoot() { throw new Exception("Explicit launcher accessed usage configuration"); }
+    private static class UsageWorker { public static void Run(){throw new Exception();} public static void Enable(){} }
     private static class LocalUsage { public static void Prewarm(string root) { throw new Exception("Explicit launcher prewarmed usage"); } }
     private static Task MainAsync() { throw new Exception("Explicit launcher entered the background service"); }
     private static Task RunUpdateChecksAsync(string root) { throw new Exception("Explicit launcher started update checks"); }

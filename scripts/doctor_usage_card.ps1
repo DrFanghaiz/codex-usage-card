@@ -197,7 +197,7 @@ try {
       [StringComparison]::OrdinalIgnoreCase)
   })
   $launcherProcesses = @($matchingProcesses | Where-Object { $_.CommandLine -cmatch '(?:^|\s)(?:--launch|"--launch")\s*\z' })
-  $helperProcesses = @($matchingProcesses | Where-Object { $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch")\s*\z' })
+  $helperProcesses = @($matchingProcesses | Where-Object { $_.CommandLine -cnotmatch '(?:^|\s)(?:--launch|"--launch"|--usage-worker|"--usage-worker")\s*\z' })
   $helperProcessCount = $helperProcesses.Count
   if ($helperProcessCount -eq 1) {
     $helperProcess = $null
@@ -564,6 +564,13 @@ function Get-SyncDiagnosis($Directory, $Live) {
         continue
       }
       $warnings = @()
+      $quality = @{}
+      foreach ($key in 'accountEvents','accountTokens','sourceEvents','sourceTokens','partialDays','compressedFiles') {
+        $value = $cache.usageQuality.$key
+        if (($value -is [int] -or $value -is [long]) -and $value -ge 0) { $quality[$key] = $value }
+      }
+      if ($quality.accountEvents -gt 0) { $warnings += 'ACCOUNT_UNCONFIRMED' }
+      if ($quality.sourceEvents -gt 0) { $warnings += 'SOURCE_UNCONFIRMED' }
       $syncError = SafeCode $cache.lastError
       if ($syncError) { $warnings += $syncError }
       if ($cache.localIncomplete) { $warnings += 'SCAN_INCOMPLETE' }
@@ -611,6 +618,7 @@ function Get-SyncDiagnosis($Directory, $Live) {
         LastSyncMinutes = AgeMinutes $cache.lastSyncAt
         LastScanMinutes = AgeMinutes $cache.lastScannedAt
         LastUploadMinutes = AgeMinutes $cache.lastUploadAt
+        UsageQuality = $quality
         HeldDays = @($cache.heldDays | Where-Object { $_ }).Count
         ConditionalWrites = $cache.conditionalWrites -is [bool] -and $cache.conditionalWrites
         Peers = $remote
@@ -667,7 +675,30 @@ function Get-CalibrationDiagnosis($Directory, $Account) {
             ModelDial = $(if (!$usable) { 0 } elseif ($quote) { 100 } else { [int](100 * $f.DialWeight) })
           }
         }
-        [pscustomobject]@{ Plan = $plan; Models = @($models); Rejections = $counts }
+        $study = $book.TokenExperiment
+        $rates = foreach ($r in $study.Rates) {
+          if ($r.Model -cnotmatch '\Agpt-\d(?:\.\d)?-(astra|sol|terra|luna)\z' -or $r.Tier -notin 0,1,2) { continue }
+          [pscustomobject]@{
+            Model = $r.Model
+            Tier = [int]$r.Tier
+            Points = [math]::Round([double]$r.Points,2)
+            State = $(if ($r.Points -ge 20) { 'Ready' } elseif ($r.Points -ge 10) { 'Candidate' } else { 'Insufficient' })
+            TokensPerPoint = $(if ($r.PerPoint -gt 0) { [long]$r.PerPoint } else { $null })
+            FirstUtc = [datetime]::new([long]$r.First,[DateTimeKind]::Utc)
+            LastUtc = [datetime]::new([long]$r.Last,[DateTimeKind]::Utc)
+          }
+        }
+        $experiment = if ($study) {
+          [pscustomobject]@{
+            Rates = @($rates)
+            PairedRuns = [int]$study.Pairs
+            TokenMAE = $(if ($study.Pairs -gt 0) { [math]::Round([double]$study.TokenMAE,3) } else { $null })
+            ApiMAE = $(if ($study.Pairs -gt 0) { [math]::Round([double]$study.ApiMAE,3) } else { $null })
+          }
+        }
+        $report = @{ Plan = $plan; Models = @($models); Rejections = $counts }
+        if ($study) { $report.TokenExperiment = $experiment }
+        [pscustomobject]$report
       } catch { [pscustomobject]@{ Plan = $plan; Error = 'Unreadable' } }
     }
   }

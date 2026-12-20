@@ -126,6 +126,21 @@ public static class LocalUsageRegressions
             "2026-09-02","2026-09-02",DateTimeOffset.Parse(Stamp(2,58)),Stamp(2,start),Stamp(2,end),
             accountKey:key,billing:new LocalUsage.Billing())["interval"];
         var interval=query(0,7);
+        var sliced=new LocalUsage.Billing();
+        LocalUsage.Read(root,"2026-09-02","2026-09-02",DateTimeOffset.Parse(Stamp(2,58)),Stamp(2,0),Stamp(2,7),
+            accountKey:key,billing:sliced);
+        var cut=DateTimeOffset.Parse(Stamp(2,2)).UtcTicks;
+        var priorQuote=new Dictionary<string,object>{{"day",1}};
+        var nextQuote=new Dictionary<string,object>{{"day",2}};
+        sliced.PlanWindows.Add(Tuple.Create(cut-TimeSpan.TicksPerMinute,cut,priorQuote));
+        sliced.PlanWindows.Add(Tuple.Create(cut,cut+TimeSpan.TicksPerHour,nextQuote));
+        sliced.ApplyPlanWindows();
+        sliced.ApplyPlanWindows();
+        var slices=(Dictionary<string,object>[])sliced.Summary["planSlices"];
+        Check(slices.Length==2 && slices[0]["reference"]==priorQuote && slices[1]["reference"]==nextQuote &&
+            Total(slices[0])==11 && Total(slices[1])==11,"Exact events on opposite sides of a rate cut use their own reference once");
+        Check(sliced.PlanWindow(cut-TimeSpan.TicksPerMinute,300*TimeSpan.TicksPerSecond)==-1 &&
+            sliced.PlanWindow(cut,300*TimeSpan.TicksPerSecond)==1,"A straddling bucket is isolated without rejecting later usage");
         var bill=(Dictionary<string,object>)interval["billing"];
         Func<string,long> sum=phase=>Total(new Dictionary<string,object>{{"models",bill[phase]}});
         Check((double)bill["balanceDrop"]==7 && (string)bill["state"]=="capped" && sum("included")==22 &&
@@ -603,6 +618,67 @@ public static class LocalUsageRegressions
             checkDebits("low-gap-"+gap,new[]{100,95}.Concat(Enumerable.Repeat(97,gap-1))
                 .Concat(new[]{92,94,90,93,89}).ToArray(),gap==10?2:0,gap==10?16:0);
     }
+    private static void LegacyOwnership(string root)
+    {
+        var sessions = Dir(root, "sessions");
+        var a = AccountFingerprint("synthetic-account-a");
+        var b = AccountFingerprint("synthetic-account-b");
+        var now = DateTimeOffset.UtcNow;
+        Func<string,Dictionary<string,object>> read = key => LocalUsage.Read(root,"2026-09-01","2026-09-02",now,accountKey:key);
+        var parent = Path.Combine(sessions,"legacy.jsonl");
+        var child = Path.Combine(sessions,"guardian.jsonl");
+        var conflict = Path.Combine(sessions,"conflict.jsonl");
+        Func<string,string,string> witness = (account,turn) => Json.Serialize(new {type="session_meta",payload=new {
+            model_provider="openai", id="child-"+account, parent_thread_id="legacy", creator_account_id=account,
+            source=new {subagent="guardian"}}})+"\n"+TurnEvent("task_started",turn,"child-action");
+        var start = Json.Serialize(new {type="session_meta",payload=new {model_provider="openai",id="legacy"}})+"\n"+
+            Model("gpt-6.3-astra")+TurnEvent("task_started","old","old")+E(2,0,C(10,5,0),C(10,5,0),"pro")+
+            TurnEvent("task_complete","old","old")+TurnEvent("task_started","active","active");
+        var compression = Json.Serialize(new {type="token_usage_record",timestamp=Stamp(2,1),payload=new {
+            thread_id="legacy",root_turn_id="active",response_id="compression",usage=C(397489,5,10),model="gpt-6.3-astra"}})+"\n"+
+            "{\"type\":\"compacted\",\"payload\":{}}\n"+
+            Json.Serialize(new {type="event_msg",timestamp=Stamp(2,1),payload=new {type="token_count",
+                info=new {total_token_usage=C(10,5,0),last_token_usage=C(0,0,0)},rate_limits=(object)null}})+"\n";
+        File.WriteAllText(parent,start+compression);
+        var missing=read(a);
+        Check(Total(missing)==0 && IssueCount(missing,"SOURCE_UNCONFIRMED")==1 && IssueCount(missing,"ACCOUNT_UNCONFIRMED")==1,
+            "Earlier turn does not confirm a null-limit compaction");
+        var usage=E(2,2,C(6842253,5,0),C(6842243,0,0),"pro");
+        File.AppendAllText(parent,usage);
+        Check(Total(read(a))==0 && IssueCount(read(a),"ACCOUNT_UNCONFIRMED")==3,"No account inferred from plan or current login");
+        File.WriteAllText(child,witness("synthetic-account-a","active"));
+        var recovered=read(a);
+        Check(Total(recovered)==7239742 && IssueCount(recovered,"ACCOUNT_UNCONFIRMED")==1 && Total(read(b))==0,
+            "Same-root guardian recovers only this turn and its compaction, excluding prior account history");
+        typeof(LocalUsage).GetMethod("SaveIndex",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        Check(Total(read(a))==7239742,"Legacy attribution and deferred compaction survive index reload");
+        File.WriteAllText(conflict,witness("synthetic-account-b","active"));
+        Check(Total(read(a))==0 && Total(read(b))==0,"Conflicting child owners revoke attribution");
+        File.Delete(conflict);
+        File.Delete(child);
+        Check(Total(read(a))==0,"Removing proof revokes account attribution");
+        File.WriteAllText(child,witness("synthetic-account-a","unrelated"));
+        Check(Total(read(a))==0,"A different root on the same thread does not grant ownership");
+        Func<string,string> page = session => Json.Serialize(new {type="session_meta",payload=new {
+            model_provider="openai",id="legacy",session_id=session,creator_account_id="synthetic-account-a"}})+"\n"+
+            TurnEvent("task_started","active","active");
+        File.WriteAllText(child,page("different"));
+        Check(Total(read(a))==0,"Unrelated session cannot donate a matching turn");
+        File.WriteAllText(child,page("legacy"));
+        Check(Total(read(a))==7239742,"Matching session, thread and turn on an explicitly owned page provide direct evidence");
+        File.WriteAllText(child,witness("synthetic-account-a","active").Replace("\"source\":","\"subagent_history_start_ordinal\":3,\"source\":"));
+        Check(Total(read(a))==0,"Replayed guardian history cannot authorize the parent");
+        File.WriteAllText(child,witness("synthetic-account-a","active"));
+        File.AppendAllText(parent,E(2,3,C(6842263,5,0),C(10,0,0),"api"));
+        Check(Total(read(a))==0 && IssueCount(read(a),"SOURCE_UNCONFIRMED")==1,
+            "Mixed API and subscription evidence blocks legacy inference");
+        var probe=LocalUsage.ActivityProbe(root,a);
+        File.AppendAllText(parent,E(2,4,C(6842273,5,0),C(10,0,0),"pro").Replace(Stamp(2,4),now.ToString("o")));
+        Check(probe(parent) && LocalUsage.LastActivity(a,now)==DateTimeOffset.MinValue,
+            "Legacy activity wakes scanning without marking an unverified account active");
+    }
+
     private static void AccountScope(string root)
     {
         var sessions = Dir(root, "sessions");
@@ -695,6 +771,25 @@ public static class LocalUsageRegressions
         LocalUsage.Prewarm(root, true);
         Check(!LocalUsage.RefreshActivity(root, heartbeat, a) && !LocalUsage.IsRecentlyActive(root, heartbeat, a),
             "A heartbeat cannot use local-only logs or switch the index mode");
+        LocalUsage.ReleaseIdle();
+        LocalUsage.ReadOnlyIndex = true;
+        try
+        {
+            var cold = LocalUsage.ActivityProbe(root,a);
+            File.AppendAllText(mine, "{\"type\":\"thread_settings_applied\",\"payload\":{}}\n");
+            Check(!cold(mine) && !cold(mine), "Settings cannot replay recent usage in a worker-backed idle probe");
+            var next = E(1,6,C(240,80,25),C(20,0,2),"pro").Replace(Stamp(1,6),now.ToString("o"));
+            File.AppendAllText(other,next);
+            Check(!cold(other), "Worker-backed idle probing ignores a different account");
+            File.AppendAllText(mine,next.Substring(0,24));
+            Check(!cold(mine), "A partial worker-backed append does not wake scanning");
+            File.AppendAllText(mine,next.Substring(24));
+            Check(cold(mine), "Completing the current account append wakes worker scanning");
+            var moved=Path.Combine(sessions,"moved.jsonl");
+            File.Move(mine,moved);
+            Check(cold(moved), "A renamed session must be inspected with no inherited offset");
+        }
+        finally { LocalUsage.ReadOnlyIndex = false; }
     }
 
     private static void PaginatedUsage(string root)
@@ -912,6 +1007,7 @@ public static class LocalUsageRegressions
         Check(!(bool)cursor.GetType().GetField("IndexDirty").GetValue(cursor) && (long)deadline.GetValue(cursor)==0,
             "Completed verification survives idle reload without another index write");
         BillingChecks(Dir(root,"billing-fixture"));
+        LegacyOwnership(Dir(root,"legacy-ownership"));
         AccountScope(Dir(root,"account-fixture"));
         PaginatedUsage(Dir(root,"page-fixture"));
         var archive=Dir(root,"archived_sessions");
@@ -1510,6 +1606,87 @@ public static class LocalUsageRegressions
             Json.Serialize(ConversationRead(turnRoot,"root-8"))==beforeConversation,"Index preserves turn records, activity and ownership across restart");
         TestLeafPairSupplementalProfiles(Dir(root,"leafpair-home"),localType,flags);
         TestServiceTiersAndSubagentMetadata(Dir(root,"service-tiers"),localType,flags);
+        var packedRoot=Dir(root,"compressed-sessions");
+        var packedPath=Path.Combine(Dir(packedRoot,"archived_sessions"),"session.jsonl.zst");
+        var packedText=Meta("openai")+Model("gpt-6.3-astra")+new string(' ',65515)+"\n"+E(2,7,C(500,45,7),C(500,45,7),"pro");
+        var raw=Encoding.UTF8.GetBytes(packedText);
+        // Single-segment Zstandard frame, one uncompressed final block.
+        var frame=new byte[]{0x28,0xb5,0x2f,0xfd,0xa0}.Concat(BitConverter.GetBytes(raw.Length))
+            .Concat(BitConverter.GetBytes((raw.Length<<3)|1).Take(3)).Concat(raw).ToArray();
+        File.WriteAllBytes(packedPath,frame);
+        Check(Total(Read(packedRoot))==507,"Zstd session across a buffer boundary");
+        var packedVersion=(long)version.GetValue(null);
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        localType.GetField("Root",flags).SetValue(null,null);
+        Check(Total(Read(packedRoot))==507 && (long)version.GetValue(null)==packedVersion,"Zstd persisted index reload without rescanning");
+        var plainPath=Path.Combine(Dir(packedRoot,"sessions"),"session.jsonl");
+        File.WriteAllBytes(plainPath,raw);
+        Check(Total(Read(packedRoot))==507,"Temporary plaintext/archive overlap counts once");
+        File.Delete(plainPath);
+        File.WriteAllBytes(packedPath,frame.Take(frame.Length-1).ToArray());
+        Check(!LocalUsage.Prewarm(packedRoot),"Truncated archive cannot certify scan");
+        File.WriteAllBytes(packedPath,raw);
+        Check(!LocalUsage.Prewarm(packedRoot),"Plaintext with archive extension rejected");
+        File.WriteAllBytes(packedPath,frame);
+        Check(LocalUsage.Prewarm(packedRoot) && Total(Read(packedRoot))==507,"Archive recovers after replacement");
+        var coldRoot=Dir(root,"cold-history");
+        var coldPath=Path.Combine(Dir(coldRoot,"archived_sessions"),"cold.jsonl.zst");
+        var coldData=Encoding.UTF8.GetBytes(packedText.Replace("2026-09-","2022-09-"));
+        File.WriteAllBytes(coldPath,frame.Take(frame.Length-raw.Length).Concat(coldData).ToArray());
+        var coldKey=AccountFingerprint("synthetic-account-a");
+        var today=DateTimeOffset.Now.ToString("yyyy-MM-dd");
+        Func<bool> isCold=()=>{
+            var logs=(System.Collections.IDictionary)localType.GetField("Logs",flags).GetValue(null);
+            var log=logs[coldPath];
+            return log.GetType().GetField("ColdFrame").GetValue(log)!=null;
+        };
+        var recent=LocalUsage.Read(coldRoot,today,today,DateTimeOffset.Now,accountKey:coldKey);
+        Check(Total(recent)==0 && isCold(),"Old unowned archive stays packed on a recent query");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        LocalUsage.ReadSyncBuckets(coldRoot,DateTimeOffset.Now,coldKey);
+        Check(isCold(),"Reload and sync keep unrelated cold history compact");
+        var old=LocalUsage.Read(coldRoot,"2022-09-01","2022-09-03",DateTimeOffset.Now,accountKey:coldKey);
+        Check(!isCold() && IssueCount(old,"ACCOUNT_UNCONFIRMED")==1,"Historical account query restores the exact missing event");
+        Check(Total(Read(coldRoot,"2022-09-01","2022-09-03"))==507,"Historical unfiltered usage survives compact reload");
+        var proofData=Encoding.UTF8.GetBytes((Json.Serialize(new {type="session_meta",payload=new {model_provider="openai",id="legacy"}})+"\n"+
+            Model("gpt-6.3-astra")+TurnEvent("task_started","active","active")+E(2,7,C(500,45,7),C(500,45,7),"pro")).Replace("2026-09-","2022-09-"));
+        File.WriteAllBytes(coldPath,frame.Take(5).Concat(BitConverter.GetBytes(proofData.Length))
+            .Concat(BitConverter.GetBytes((proofData.Length<<3)|1).Take(3)).Concat(proofData).ToArray());
+        LocalUsage.ReadSyncBuckets(coldRoot,DateTimeOffset.Now,coldKey);
+        Check(isCold(),"Replacement archive with no owner remains compact");
+        File.WriteAllText(Path.Combine(Dir(coldRoot,"sessions"),"proof.jsonl"),Json.Serialize(new {type="session_meta",payload=new {
+            model_provider="openai",id="guardian",parent_thread_id="legacy",creator_account_id="synthetic-account-a",
+            source=new {subagent="guardian"}}})+"\n"+TurnEvent("task_started","active","child-action"));
+        LocalUsage.ReadSyncBuckets(coldRoot,DateTimeOffset.Now,coldKey);
+        Check(!isCold(),"A newly proven thread restores the compressed parent");
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        LocalUsage.ReadSyncBuckets(coldRoot,DateTimeOffset.Now,coldKey);
+        Check(!isCold() && Total(LocalUsage.Read(coldRoot,"2022-09-01","2022-09-03",DateTimeOffset.Now,accountKey:coldKey))==507,
+            "Reload restores already proven archives without waiting for another write");
+        Action compact=()=>localType.GetMethod("CompactLogs",flags).Invoke(null,null);
+        compact();
+        Check(isCold() && Total(LocalUsage.Read(coldRoot,"2022-09-01","2022-09-03",DateTimeOffset.Now,accountKey:coldKey))==507,
+            "Burst compaction preserves resolved legacy proof and its child");
+        var burstRoot=Dir(root,"compact-bursts");
+        var burstFile=Path.Combine(Dir(burstRoot,"sessions"),"burst.jsonl");
+        File.WriteAllText(burstFile,Meta("openai")+Model("gpt-6.3-astra")+E(2,7,C(500,45,7),C(500,45,7),"pro"));
+        var firstBurst=Read(burstRoot);
+        compact();
+        Check(Total(Read(burstRoot))==Total(firstBurst),"Rehydrate an unsaved summary from memory");
+        compact();
+        File.AppendAllText(burstFile,E(2,8,C(505,45,9),C(5,0,2),"pro"));
+        Check(Total(Read(burstRoot))==514,"An append invalidates the compact frame");
+        compact();
+        Check(Total(Read(burstRoot))==514,"Reuse the refreshed frame without rereading source history");
+        compact();
+        localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        Check(Total(Read(burstRoot))==514,"Durable checkpoint of dormant logs includes latest append");
+        compact();
+        File.WriteAllText(burstFile,Meta("openai")+E(2,8,C(20,0,2),C(20,0,2),"pro"));
+        Check(Total(Read(burstRoot))==22,"File replacement invalidates a dormant summary");
         BenchmarkConversation(Dir(root,"conversation-benchmark"));
         Console.WriteLine("Local usage regressions: {0} checks passed.",checks);
     }

@@ -90,6 +90,8 @@ export function createSettings(ui) {
       RecentPresence: words("近期有心跳","Recent heartbeat"), NoRecentPresence: words("缓存无近期心跳","No recent cached heartbeat"),
       Manual: words("手动","Manual"), Attention: words("需检查","Attention"),
       PEER_COVERAGE_STALE: words("在线成员用量滞后","Online peer usage stale"),
+      ACCOUNT_UNCONFIRMED: words("历史账号待确认","Unconfirmed account"),
+      SOURCE_UNCONFIRMED: words("计费来源待确认","Unconfirmed source"),
       PEER_ERROR: words("成员同步异常","Peer sync error"), HISTORY_HELD: words("部分历史保留旧值","History held"),
       SCAN_INCOMPLETE: words("扫描不完整","Scan incomplete"), UPLOAD_PENDING: words("等待上传","Upload pending"),
       BILLING_PARTIAL: words("计费数据不完整","Partial billing"), HISTORY: words("历史不匹配","History mismatch"),
@@ -116,6 +118,8 @@ export function createSettings(ui) {
         calibration.push([label+" "+m.Model.slice(4),words(`有效 ${m.ValidDays} 天 · 参与 ${m.FitDays} 天`,
           `${m.ValidDays} valid days · ${m.FitDays} fit days`) + " · " + weights]);
       }
+      if (Number.isInteger(check.PairedRuns)) calibration.push([words("新旧算法对照 ","Comparison ")+check.Plan,
+        check.PairedRuns ? words(check.PairedRuns+" 组",check.PairedRuns+" pairs") : words("收集样本中","Collecting samples")]);
       if (initial.length) calibration.push([label+" · ModelDial 100%",initial.join(" · ")]);
       const reasons = {small:words("增量小","Small"),partial:words("缺记录","Gaps"),conflict:words("采样冲突","Conflicts"),
         invalid:words("计费不明","Unpriced"),empty:words("无用量","Empty"),mixed:words("混合模型","Mixed"),

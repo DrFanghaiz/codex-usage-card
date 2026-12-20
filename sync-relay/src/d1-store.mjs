@@ -26,6 +26,19 @@ export function createD1Store(db) {
     await migrationPromise;
   }
 
+  async function withOwnerSchema(run) {
+    try { return await run(); }
+    catch (error) {
+      const text = [error?.message, error?.cause?.message].join(' ');
+      if (!/(?:no such column: (?:g\.)?|no column named )owner_member_id\b/i.test(text)) throw error;
+      try { await query('ALTER TABLE groups ADD COLUMN owner_member_id TEXT').run(); }
+      catch (other) {
+        if (!/duplicate column name/i.test(other?.message)) throw other;
+      }
+      return await run();
+    }
+  }
+
   async function withPresenceSchema(run) {
     try { return await run(); }
     catch (error) {
@@ -37,11 +50,11 @@ export function createD1Store(db) {
   return {
     async createGroup(accountHash, owner) {
       const { groupId, memberId, label, tokenHash, createdAt } = owner;
-      await db.batch([
-        query('INSERT INTO groups (group_id, account_hash, created_at) VALUES (?, ?, ?)', groupId, accountHash, createdAt),
+      await withOwnerSchema(() => db.batch([
+        query('INSERT INTO groups (group_id, account_hash, created_at, owner_member_id) VALUES (?, ?, ?, ?)', groupId, accountHash, createdAt, memberId),
         query(`INSERT INTO members (group_id, member_id, label, token_hash, created_at)
                VALUES (?, ?, ?, ?, ?)`, groupId, memberId, label, tokenHash, createdAt),
-      ]);
+      ]));
     },
     async hasGroup(groupId) {
       return Boolean(await query('SELECT 1 FROM groups WHERE group_id = ?', groupId).first());
@@ -142,20 +155,27 @@ export function createD1Store(db) {
         }
         const offset = statements.length;
         statements.push(
-          query('SELECT join_blob AS joinBlob FROM members WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL', groupId, memberId),
+          query(`SELECT m.join_blob AS joinBlob, COALESCE(g.owner_member_id,
+                   (SELECT CASE WHEN COUNT(*) = 1 THEN MIN(member_id) END FROM members
+                    WHERE group_id = g.group_id AND created_at = g.created_at)) AS ownerMemberId
+                 FROM members m JOIN groups g USING (group_id)
+                 WHERE m.group_id = ? AND m.member_id = ? AND m.revoked_at IS NULL`, groupId, memberId),
           query(`SELECT s.member_id AS memberId, s.updated_at AS updatedAt, s.content_hash AS contentHash, s.blob
                  FROM snapshots s JOIN members m USING (group_id, member_id)
                  WHERE s.group_id = ? AND m.revoked_at IS NULL ORDER BY s.member_id`, groupId),
           query(`SELECT member_id AS memberId, last_seen_at AS lastSeenAt, last_activity AS activity, scan_receipt AS scan, scan_received_at AS scanReceivedAt, sync_status AS status
                  FROM members WHERE group_id = ? AND revoked_at IS NULL ORDER BY created_at, member_id`, groupId),
         );
-        const results = await db.batch(statements);
+        const results = await withOwnerSchema(() => db.batch(statements));
         const requester = results[offset];
         if (!requester.results.length) return null;
+        const { ownerMemberId, joinBlob } = requester.results[0];
+        const presence = results[offset + 2].results;
         return {
-          joinBlob: requester.results[0].joinBlob,
+          joinBlob,
+          ownerMemberId: presence.some(m => m.memberId === ownerMemberId) ? ownerMemberId : undefined,
           snapshots: results[offset + 1].results,
-          presence: results[offset + 2].results,
+          presence,
         };
       });
     },

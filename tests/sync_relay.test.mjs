@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelayHandler } from '../sync-relay/src/handler.mjs';
@@ -181,7 +181,7 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(receipt.contentHash, payload.contentHash);
     const first = status(await get(), 200);
     assert.deepEqual(first.snapshots, [{ ...payload, memberId: owner.memberId, updatedAt: receipt.updatedAt }]);
-    assert.equal(first.etag, '"' + sha256([owner.memberId, receipt.updatedAt, payload.contentHash].join(':')).slice(0, 32) + '"');
+    assert.equal(first.etag, '"' + sha256("owner:" + owner.memberId + "\n" + [owner.memberId, receipt.updatedAt, payload.contentHash].join(':')).slice(0, 32) + '"');
     status(await get(first.etag), 304);
     status(await put({ ...payload, paidBlob: 'plaintext' }), 400);
     status(await get(first.etag), 304);
@@ -229,6 +229,37 @@ for (const backend of ['memory', 'D1']) {
     assert.equal((await get()).snapshots[0].contentHash, stale.contentHash);
   });
 
+  test(backend + ' binds snapshots to the creator even with same-time invites and invalidates ETag on revocation', async t => {
+    const { call } = setup(t, { now: () => 1700000000000 });
+    const owner = await newGroup(call);
+    const base = '/v1/groups/' + owner.groupId;
+    const member = status(await call('POST', base + '/members', admin, { label: 'Owner' }), 201);
+    const before = status(await call('GET', base + '/snapshots', member.memberToken), 200);
+    assert.equal(before.ownerMemberId, owner.memberId);
+    status(await call('DELETE', base + '/members/' + owner.memberId, admin), 200);
+    const after = status(await call('GET', base + '/snapshots', member.memberToken, undefined,
+      { 'If-None-Match': before.etag }), 200);
+    assert.ok(!('ownerMemberId' in after));
+    assert.notEqual(before.etag, after.etag);
+  });
+
+  test(backend + ' legacy ownership requires a unique group timestamp match including revoked ties', async t => {
+    const dir = tempDir(t);
+    const schema = readFileSync(new URL('../sync-relay/schema.sql', import.meta.url), 'utf8').replace('owner_member_id TEXT,', '');
+    const dataFile = join(dir, 'legacy.json');
+    const db = backend === 'D1' && mockD1(dir, schema);
+    if (db) await db.prepare("INSERT INTO groups (group_id,account_hash,created_at) VALUES ('G','A',100)").bind().run();
+    else writeFileSync(dataFile, JSON.stringify({groups:[{groupId:'G',accountHash:'A',createdAt:100}], members:[], snapshots:[]}));
+    const store = db ? createD1Store(db) : createMemoryStore({ dataFile });
+    const add = (memberId, createdAt) => store.addMember({ groupId:'G', memberId, createdAt, label:'', tokenHash:memberId });
+    await add('a', 101);
+    await add('z', 100);
+    assert.equal((await store.listSnapshots('G','a')).ownerMemberId,'z');
+    await add('b', 100);
+    await store.revokeMember('G','b',102);
+    assert.equal((await store.listSnapshots('G','a')).ownerMemberId,undefined);
+  });
+
   test(backend + ' isolates member writes, validates ETags, and removes revoked snapshots', async t => {
     const { call, store } = setup(t);
     const a = await newGroup(call);
@@ -243,7 +274,7 @@ for (const backend of ['memory', 'D1']) {
     }
     const empty = status(await call('GET', base + '/snapshots', a.memberToken), 200);
     assert.deepEqual(empty.snapshots, []);
-    assert.equal(empty.etag, '"' + sha256('').slice(0, 32) + '"');
+    assert.equal(empty.etag, '"' + sha256('owner:' + a.memberId + '\n').slice(0, 32) + '"');
 
     const uploadA = status(await call('PUT', base + '/snapshot', a.memberToken, content), 200);
     status(await call('PUT', base + '/snapshot', b.memberToken, content), 200);
@@ -261,7 +292,7 @@ for (const backend of ['memory', 'D1']) {
     assert.deepEqual(snapshots.find(s => s.memberId === b.memberId), { memberId: b.memberId, updatedAt: uploadB.updatedAt, ...updateB });
     assert.deepEqual(status(await call('GET', '/v1/groups/' + c.groupId + '/snapshots', c.memberToken), 200).snapshots, []);
     const lines = snapshots.map(s => [s.memberId, s.updatedAt, s.contentHash].join(':')).join('\n');
-    assert.equal(etag, '"' + sha256(lines).slice(0, 32) + '"');
+    assert.equal(etag, '"' + sha256('owner:' + a.memberId + '\n' + lines).slice(0, 32) + '"');
     assert.equal(response.headers.get('etag'), etag);
     const conditional = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
     status(conditional, 304);

@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS groups (
     group_id TEXT PRIMARY KEY,
     account_hash TEXT NOT NULL,
+    owner_member_id TEXT,
     created_at INTEGER NOT NULL
 );
 

@@ -40,7 +40,7 @@ export function createMemoryStore({ dataFile } = {}) {
     createGroup(accountHash, owner) {
       const { groupId, createdAt } = owner;
       commit({
-        groups: [...state.groups, { groupId, accountHash, createdAt }],
+        groups: [...state.groups, { groupId, accountHash, createdAt, ownerMemberId: owner.memberId }],
         members: [...state.members, storedMember(owner)],
       });
     },
@@ -121,7 +121,14 @@ export function createMemoryStore({ dataFile } = {}) {
         .sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
       const presence = state.members.filter(m => m.groupId === groupId && m.revokedAt === null)
         .map(({ memberId, lastSeenAt = null, activity = null, scan = null, scanReceivedAt = null, status }) => ({ memberId, lastSeenAt, activity, ...(status ? { status } : {}), ...(scan ? { scan, scanReceivedAt } : {}) }));
-      return { snapshots, presence, joinBlob };
+      const group = state.groups.find(g => g.groupId === groupId);
+      let ownerMemberId = group?.ownerMemberId;
+      if (ownerMemberId == null && Number.isSafeInteger(group?.createdAt)) {
+        // Legacy stores saved the same timestamp for group and creator. Count revoked ties too.
+        const matches = state.members.filter(m => m.groupId === groupId && m.createdAt === group.createdAt);
+        if (matches.length === 1) ownerMemberId = matches[0].memberId;
+      }
+      return { snapshots, presence, joinBlob, ownerMemberId: active(groupId, ownerMemberId) ? ownerMemberId : undefined };
     },
   };
 }

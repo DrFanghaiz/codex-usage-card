@@ -49,7 +49,64 @@ internal static partial class CodexNativeQuotaPatch
             log.VerifyAfter = 0;
             return true;
         }
-        private static bool Update(FileInfo file, Log log)
+        // Read a single raw byte stream via Windows 11's system libarchive. Do not
+        // extract paths or permit libarchive's external decompressor fallback.
+        private sealed class ZstdReader : IDisposable
+        {
+            private IntPtr handle;
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern IntPtr archive_read_new();
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_read_support_filter_zstd(IntPtr reader);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_read_support_format_raw(IntPtr reader);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_read_open_filename_w(IntPtr reader, [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPWStr)] string path, UIntPtr size);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_read_next_header(IntPtr reader, out IntPtr entry);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_filter_code(IntPtr reader, int index);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern IntPtr archive_read_data(IntPtr reader, [System.Runtime.InteropServices.Out] byte[] buffer, UIntPtr size);
+            [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+            [System.Runtime.InteropServices.DllImport("archiveint.dll", CallingConvention=System.Runtime.InteropServices.CallingConvention.Cdecl, ExactSpelling=true)]
+            private static extern int archive_read_free(IntPtr reader);
+            public ZstdReader(string path)
+            {
+                try
+                {
+                    handle = archive_read_new();
+                    IntPtr entry;
+                    if (handle == IntPtr.Zero || archive_read_support_filter_zstd(handle) != 0 ||
+                        archive_read_support_format_raw(handle) != 0 ||
+                        archive_read_open_filename_w(handle, path, new UIntPtr(65536u)) != 0 ||
+                        archive_read_next_header(handle, out entry) != 0 || archive_filter_code(handle, 0) != 14)
+                        throw new IOException("Invalid Zstandard session");
+                }
+                catch (DllNotFoundException error) { throw new IOException("Zstandard reader unavailable", error); }
+                catch (EntryPointNotFoundException error) { Dispose(); throw new IOException("Zstandard reader unavailable", error); }
+                catch (IOException) { Dispose(); throw; }
+            }
+            public int Read(byte[] buffer)
+            {
+                var read = archive_read_data(handle, buffer, new UIntPtr((uint)buffer.Length)).ToInt64();
+                if (read < 0) throw new IOException("Damaged Zstandard session");
+                return (int)read;
+            }
+            public void Dispose()
+            {
+                if (handle != IntPtr.Zero) archive_read_free(handle);
+                handle = IntPtr.Zero;
+            }
+        }
+        private static bool Update(FileInfo file, Log log, long activityBaseline = 0)
         {
             var path = file.FullName;
             var previousTail = log.Tail;
@@ -57,8 +114,13 @@ internal static partial class CodexNativeQuotaPatch
             var pendingVerification = log.VerifyAfter != 0;
             var same = log.Length == file.Length && log.Written == file.LastWriteTimeUtc && log.Created == file.CreationTimeUtc;
             bool reset;
+            bool packed = path.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase);
+            // Codex publishes immutable compressed files. Check the saved physical
+            // tail once on index reload; never seek inside a compressed frame.
+            if (packed && same && log.Anchor != null && !log.AnchorHashed &&
+                (DateTime.UtcNow-log.Written).Duration() >= TimeSpan.FromSeconds(2)) return false;
             // Share one handle for identity verification and appended bytes without read-ahead.
-            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1))
+            using (var input = new FileStream(path, FileMode.Open, FileAccess.Read, packed ? FileShare.Read : FileShare.ReadWrite | FileShare.Delete, 1))
             {
                 // A complete JSON record read at EOF can change if a writer continues that line.
                 // Two rapid same-size rewrites can share a filesystem timestamp.
@@ -66,7 +128,7 @@ internal static partial class CodexNativeQuotaPatch
                 var recent = same && (DateTime.UtcNow-log.Written).Duration() < TimeSpan.FromSeconds(2);
                 if (same && !recent && pendingVerification && log.PendingFrame!=null &&
                     VerifiedFrames[LocalOnly ? 1 : 0].Contains(log.PendingFrame)) log.VerifyAfter=0;
-                reset = file.Length < log.Length ||
+                reset = packed ? (!same || log.Anchor == null || !AnchorMatches(input, log, true)) : file.Length < log.Length ||
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log, same) ||
                     !PrefixMatches(input, log, recent || file.Length > log.Length);
@@ -87,6 +149,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (reset)
                 {
+                    log.ColdFrame=null;
                     log.Ranges.Clear();
                     log.VerifyAfter = 0;
                     log.Length = 0;
@@ -96,6 +159,8 @@ internal static partial class CodexNativeQuotaPatch
                     log.WeeklySamples = null;
                     log.TierChanges = null;
                     log.AccountKey = null;
+                    log.LegacyOwner = false;
+                    log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
@@ -107,6 +172,7 @@ internal static partial class CodexNativeQuotaPatch
                 log.Written = file.LastWriteTimeUtc;
                 input.Seek(log.Offset, SeekOrigin.Begin);
                 var buffer = new byte[65536];
+                using (var archive = packed ? new ZstdReader(path) : null)
                 using (var line = new MemoryStream())
                 using (var rangeHash = new System.Security.Cryptography.SHA256CryptoServiceProvider())
                 {
@@ -124,14 +190,14 @@ internal static partial class CodexNativeQuotaPatch
                     var prefix = new byte[512];
                     int held = 0;
                     string oversizedPrefix = null;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                    while ((read = packed ? archive.Read(buffer) : input.Read(buffer, 0, buffer.Length)) > 0)
                     {
                         // An unfinished previous line is parsed again but was already hashed.
                         int skip = (int)Math.Min(read,Math.Max(0,previousLength-position));
-                        if (skip < read) rangeHash.TransformBlock(buffer,skip,read-skip,null,0);
+                        if (!packed && skip < read) rangeHash.TransformBlock(buffer,skip,read-skip,null,0);
                         // Keep the session owner and initial model cheaply verifiable
                         // even when the rest of this rollout spans many megabytes.
-                        if (log.Ranges.Count == 0 && position == 0)
+                        if (!packed && log.Ranges.Count == 0 && position == 0)
                         {
                             rangeHash.TransformFinalBlock(buffer,0,0);
                             log.Ranges.Add(new ReadRange { End=read, Hash=rangeHash.Hash });
@@ -177,6 +243,13 @@ internal static partial class CodexNativeQuotaPatch
                             }
                             else if (line.Length > 0)
                                 Consume(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimStart('\uFEFF'), log);
+                            // Reconstruct cumulative counters and pending compaction state,
+                            // but only newly completed lines may wake an idle worker.
+                            if (position <= activityBaseline)
+                            {
+                                log.Entries.Clear();
+                                log.DeferredCompressions.Clear();
+                            }
                             line.SetLength(0);
                             oversized = false;
                             skipped = false;
@@ -208,6 +281,18 @@ internal static partial class CodexNativeQuotaPatch
                                 log.CompleteTokenTail = true;
                             }
                         }
+                    }
+                    if (packed)
+                    {
+                        // Persist physical offsets so subsequent scans reuse the same index.
+                        log.Offset = log.Length;
+                        log.AnchorHashed = false;
+                        log.Anchor = new byte[(int)Math.Min(AnchorBytes, log.Length)];
+                        input.Seek(-log.Anchor.Length, SeekOrigin.End);
+                        if (input.Length != log.Length || input.Read(log.Anchor, 0, log.Anchor.Length) != log.Anchor.Length)
+                            throw new IOException("Usage archive changed during scan");
+                        log.Updating = false;
+                        return true;
                     }
                     if (position < log.Length) throw new IOException("Usage file changed during scan");
                     log.Length = position;
@@ -504,6 +589,7 @@ internal static partial class CodexNativeQuotaPatch
                     var creator = data.TryGetValue("creator_account_id", out raw) ? raw as string : null;
                     var scoped = data.TryGetValue("account_scoped", out raw) ? object.Equals(raw, true) : log.Provider == "openai";
                     var owner = scoped && !String.IsNullOrWhiteSpace(creator) ? AccountFingerprint(creator) : null;
+                    log.LegacyOwner = log.Line == 1 && scoped && log.Provider == "openai" && !data.ContainsKey("creator_account_id");
                     if (log.Line == 1) log.AccountKey = owner;
                     else if (log.AccountKey != owner) log.AccountKey = null;
                     if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") log.Provider = "other";
@@ -551,6 +637,7 @@ internal static partial class CodexNativeQuotaPatch
                     var turnId = StringValue(data, "turn_id");
                     if (ValidTurnId(turnId) && turnId != log.CurrentTurn)
                     {
+                        if (!ValidTurnId(rootTurn)) log.RootTurn = null;
                         log.CurrentTurn = turnId;
                         log.InTurn = true;
                         log.TurnSawToken = false;
@@ -578,6 +665,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (ValidTurnId(operation)) log.CurrentTurn = operation;
                     if (log.RootTurn != null) {
                         log.StartedTurns.Add(log.RootTurn);
+                        if (!replayedHistory && ValidTurnId(operation)) log.OwnRoots.Add(log.RootTurn);
                         if (ValidTurnId(operation)) SetTurnActivity(log, log.RootTurn, operation, StringValue(root, "timestamp"), true);
                     }
                     DateTimeOffset started;
@@ -633,6 +721,9 @@ internal static partial class CodexNativeQuotaPatch
                 var timestamp = StringValue(root, "timestamp");
                 DateTimeOffset stamp;
                 var hasStamp = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out stamp);
+                bool excluded = false;
+                bool confirmed = LocalOnly || OfficialEvent(log, data, out excluded);
+                if (excluded && !replayedHistory && log.InTurn && log.RootTurn != null) log.ExcludedRoots.Add(log.RootTurn);
                 if (hasStamp && !LocalOnly) ObserveWeeklyLogQuota(log, data, timestamp, stamp);
                 var info = data.TryGetValue("info", out raw) ? raw as Dictionary<string, object> : null;
                 if (info == null) return; // A limit-only update reports no token consumption.
@@ -660,12 +751,14 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     // Compression can leave the cumulative counters unchanged. The reported last
                     // total may be the new context length, so check actual input/output instead.
-                    bool ignored;
-                    if (compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
-                        (LocalOnly || OfficialEvent(log, data, out ignored)) &&
+                    if (!excluded && compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
                         !log.TurnRecords.Take(log.TurnRecords.Count - 1).Any(r => compression.Key.EndsWith(r.Response, StringComparison.Ordinal)))
                     {
-                        log.Entries.Add(compression);
+                        if (confirmed) log.Entries.Add(compression);
+                        else if (log.Provider == "openai" && log.InTurn && compression.RootTurn == log.RootTurn &&
+                            (!data.TryGetValue("rate_limits", out raw) || raw == null))
+                            log.DeferredCompressions.Add(compression);
+                        else log.Issues.Add(Unconfirmed(compression, "SOURCE_UNCONFIRMED"));
                         log.TurnSawToken = true;
                     }
                     return;
@@ -683,8 +776,6 @@ internal static partial class CodexNativeQuotaPatch
                 if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
                 if (delta.Total == 0 && (hasBaseline || total.Total == 0)) return;
                 var key = eventKey;
-                bool excluded = false;
-                bool confirmed = LocalOnly || OfficialEvent(log, data, out excluded);
                 if (excluded) return;
                 // An unknown source and a missing predecessor are independent. A later
                 // matching snapshot may resolve one without resolving the other.
@@ -706,6 +797,8 @@ internal static partial class CodexNativeQuotaPatch
                         Missing = delta.Total, Line = log.Line, RootTurn = log.RootTurn });
                     return;
                 }
+                if (!replayedHistory && log.InTurn && log.OwnRoots.Contains(log.RootTurn) &&
+                    current != null && current.SameTokens(delta)) log.OfficialRoots.Add(log.RootTurn);
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
                 // A cumulative catch-up may cover several responses. Never give such a
@@ -716,7 +809,7 @@ internal static partial class CodexNativeQuotaPatch
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
                     Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
-                    RootTurn = log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
+                    RootTurn = log.LegacyOwner && !log.InTurn ? null : log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
                     Response = paired ? responseUsage.Response : null,
                     ServiceTier = aggregate ? TierUnknown : paired ? responseUsage.ServiceTier : log.ActiveTier,
                     TierAtTicks = aggregate ? stamp.UtcTicks : paired ? responseUsage.TierAtTicks : log.ActiveTierTicks });

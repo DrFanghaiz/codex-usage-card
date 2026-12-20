@@ -82,6 +82,7 @@ ConvertTo-Json -Compress -InputObject $results
                 paused = dict(cold,Model='gpt-6-astra',Day=today-1)
                 overrides = {restored['Model']:True,paused['Model']:False}
                 (flagged/'rolling-v1.json').write_text(json.dumps(dict(book,Suspect=[model,cold['Model']],
+                    TokenExperiment=dict(Pairs=0,Rates=[dict(Model=model,Tier=0,Points=21,PerPoint=1e7,First=1,Last=2)]),
                     QuoteDay=today-1,QuoteOverrides=overrides,Forecasts=forecasts+[restored,paused])))
                 for plan, cycle in [('plus',{}),('pro100',dict(CycleStart=start,CycleReset=now-3600))]:
                     sibling = base.parent/plan
@@ -98,6 +99,10 @@ ConvertTo-Json -Compress -InputObject $results
                 self.assertEqual(report[2],dict(Plan="pro200",Rejections=dict(small=7),Models=[
                     dict(Model=model,ValidDays=2,FitDays=2,Recent=95,History=0,ModelDial=5),
                     dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100)]))
+                study = report[3]['TokenExperiment']
+                self.assertIsNone(study['TokenMAE'])
+                self.assertEqual(study['Rates'][0]['TokensPerPoint'],10000000)
+                self.assertEqual(study['Rates'][0]['State'],'Ready')
                 self.assertCountEqual(report[3]["Models"], [
                     report[2]["Models"][0],
                     dict(Model='gpt-6.2-astra',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100),
@@ -118,6 +123,7 @@ ConvertTo-Json -Compress -InputObject $results
             now = int(time.time())
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             cache = dict(config, lastError='LOCAL_USAGE_UNAVAILABLE', syncDetail='HISTORY', presenceReceivedAt=stamp,
+                         usageQuality=dict(accountEvents=3,sourceEvents=2,accountTokens=7239742,extra='private-x'),
                          ownBlob='private-data', peers=[dict(memberId='private-peer', relayUpdatedAt=stamp, updatedAt=now-3600)],
                          presence={'private-peer': dict(lastSeenAt=stamp, activity='idle', clientVersion='3.4.1',
                                                         syncError='private-error', scannedAt=now)})
@@ -132,6 +138,9 @@ ConvertTo-Json -Compress -InputObject $results
                     self.assertNotIn(account, output)
                     report = json.loads(output)
                     self.assertEqual(report['Detail'], 'HISTORY')
+                    self.assertEqual(report['UsageQuality']['accountTokens'],7239742)
+                    self.assertIn('ACCOUNT_UNCONFIRMED',report['Warnings'])
+                    self.assertIn('SOURCE_UNCONFIRMED',report['Warnings'])
                     self.assertIsNone(report['LastScanMinutes'])
                     self.assertIn('LOCAL_USAGE_UNAVAILABLE', report['Warnings'])
                     self.assertEqual('PEER_COVERAGE_STALE' in report['Warnings'], not verified)

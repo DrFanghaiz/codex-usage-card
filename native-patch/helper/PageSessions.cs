@@ -442,6 +442,7 @@ internal static partial class CodexNativeQuotaPatch
                                 payload["reference"] = UsageSync.IntervalReference(root,ConfigurationRoot(),accountKey,
                                     (Map)payload["reference"],peers,from,to,now,cycle,billing,(bool)account["crossReset"]);
                             else ((Map)payload["reference"])["basis"] = "unverified";
+                            billing.ApplyPlanWindows();
                             Func<bool> active = () => CurrentLogin == socket.Login;
                             if (active()) pending = UsageSync.AttachInterval(root,ConfigurationRoot(),accountKey,interval,from,to,active,
                                 refresh: pass == 0 && !skipSync, billing: billing, view: peers);
@@ -684,7 +685,7 @@ internal static partial class CodexNativeQuotaPatch
             var allowed = new HashSet<string>(new[] { "NotConfigured", "ConfigUnreadable", "ConfigInvalid", "Disabled", "NoCache",
                 "CacheMismatch", "CacheUnreadable", "Attention", "Manual", "RecentPresence", "NoRecentPresence",
                 "READ", "HISTORY", "CONFLICT", "NETWORK", "TIMEOUT", "AUTH", "OTHER", "SCAN_INCOMPLETE", "UPLOAD_PENDING",
-                "HISTORY_HELD", "BILLING_PARTIAL", "PEER_ERROR", "PEER_COVERAGE_STALE", "LOCAL_USAGE_UNAVAILABLE",
+                "HISTORY_HELD", "ACCOUNT_UNCONFIRMED", "SOURCE_UNCONFIRMED", "BILLING_PARTIAL", "PEER_ERROR", "PEER_COVERAGE_STALE", "LOCAL_USAGE_UNAVAILABLE",
                 "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
             var summaries = new List<string[]>();
             foreach (var account in sync.OfType<Dictionary<string,object>>())
@@ -725,6 +726,9 @@ internal static partial class CodexNativeQuotaPatch
                     models.Add(model);
                 }
                 check["Models"]=models;
+                var study=item.ContainsKey("TokenExperiment") ? item["TokenExperiment"] as Dictionary<string,object> : null;
+                if (study!=null && study.ContainsKey("PairedRuns") && study["PairedRuns"] is int)
+                    check["PairedRuns"]=study["PairedRuns"];
             }
             result["Calibration"]=checks;
         }

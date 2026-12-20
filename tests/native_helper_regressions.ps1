@@ -91,6 +91,13 @@ public static class NativeHelperRegressions
             return new MemoryStream();
         }
     }
+    private static class UsageWorker {
+        public static bool Scan(string root,string key,out DateTimeOffset last) {
+            bool ok=LocalUsage.Prewarm(root,key==null);
+            last=LocalUsage.LastActivity(key,DateTimeOffset.UtcNow);
+            return ok;
+        }
+    }
     private static class LocalUsage
     {
         public static int Scans;

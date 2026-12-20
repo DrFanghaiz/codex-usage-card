@@ -207,14 +207,15 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       const snapshots = (Array.isArray(listed) ? listed : listed.snapshots).map(unpackSnapshot);
       const presence = Array.isArray(listed) ? [] : (listed.presence ?? []);
       const lines = snapshots.map(row => `${row.memberId}:${row.updatedAt}:${row.contentHash}`).join('\n');
-      const etag = '"' + (await hash(lines)).slice(0, 32) + '"';
+      const ownerMemberId = listed.ownerMemberId ?? undefined;
+      const etag = '"' + (await hash('owner:' + (ownerMemberId ?? '') + '\n' + lines)).slice(0, 32) + '"';
       const headers = { ETag: etag, 'X-Codex-Presence': encodePresenceHeader(serverTime, presence) };
       if (version) headers['X-Codex-Required-Version'] = version;
       const validators = request.headers.get('If-None-Match')?.split(',').map(value => value.trim());
       if (validators?.some(value => value === '*' || value.replace(/^W\//, '') === etag)) {
         return new Response(null, { status: 304, headers: { ...headers, 'Cache-Control': 'no-store' } });
       }
-      return json(200, { ok: true, groupId, serverTime, etag, snapshots, presence, conditionalWrites: true,
+      return json(200, { ok: true, groupId, serverTime, etag, snapshots, presence, ownerMemberId, conditionalWrites: true,
         joinBlob: listed.joinBlob ?? undefined }, headers);
     } catch (error) {
       if (error instanceof Response) return error;

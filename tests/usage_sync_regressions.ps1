@@ -3,10 +3,10 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
-    (Get-HelperModuleBody UsageSync,AccountCalibration,RollingCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,JsonHelpers) +
+    (Get-HelperModuleBody UsageSync,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,JsonHelpers) +
     (Get-HelperModuleSection PageSessions 'Sync requests','Console requests') +
     (Get-HelperModuleSection CdpClient 'Page URL') +
-    (Get-HelperModuleSection RecentUsage 'Account history') +
+    (Get-HelperModuleSection RecentUsage 'Reference plans','Account history') +
     (Get-HelperModuleSection Network 'Network settings')
 # Keep handoff proofs inside this run's temporary directory.
 $code = $code.Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'baseRoot')
@@ -57,6 +57,44 @@ $code += @'
     }
     private static partial class UsageSync
     {
+        public static void TokenChecks()
+        {
+            var at=new DateTimeOffset(2026,12,2,8,0,0,TimeSpan.Zero);
+            long reset=at.AddDays(5).ToUnixTimeSeconds(), start=reset-604800;
+            const string model="gpt-6.3-astra";
+            var reference=new Map { {"apiModels",new Map { {model,8000} }} };
+            Func<int,string,ClosedPeriod> replay=(n,mode)=>{
+                var b=new LocalUsage.Billing();
+                var rows=new List<Charge>();
+                for(int i=0;i<=n;i++) {
+                    var t=at.AddMinutes(i*10);
+                    b.Observe(t,mode=="cap"?98+i*2:i*2,reset,0);
+                    if(i==0) continue;
+                    rows.Add(new Charge(t.AddMinutes(-4).UtcTicks,model,20000000,0,0,0,0));
+                    if(mode=="mixed" || mode=="fast")
+                        rows.Add(new Charge(t.AddMinutes(-2).UtcTicks,mode=="fast"?model:"gpt-6.2-sol",1,0,0,0,1));
+                }
+                var trial=new Trial{Official=b.Points.ToList(),Complete=mode!="bad",Through=at.AddMinutes(mode=="stale"?5:n*10).UtcTicks};
+                b.Resolve(at,at.AddHours(8));
+                return new ClosedPeriod {Trial=trial,Samples=trial.Official,Rows=rows,Billing=b,Reset=reset,
+                    Partial=mode=="partial"?new HashSet<string>{"2026-12-02"}:new HashSet<string>()};
+            };
+            foreach(var mode in new[]{"mixed","fast","bad","stale","partial","cap"})
+                Check(!TokenRuns(replay(1,mode),false,0).Any(),"Token study rejects "+mode);
+            Func<int,TokenStudy,TokenStudy> run=(n,p)=>MeasureTokens(p,null,replay(n,""),start,at.AddMinutes(n*10),false,reference);
+            var small=run(4,null);
+            Check((double)small.Rates.Single()["PerPoint"]==0 && !small.Pins.Any(),"No rate under ten points");
+            var candidate=run(5,null);
+            Check((double)candidate.Rates.Single()["PerPoint"]==10000000 && !candidate.Pins.Any(),"Ten points allow candidate only");
+            var ready=run(10,null);
+            Check(ready.Pins.Single().PerPoint==10000000 && ready.Pairs==0,"Freeze before scoring");
+            var later=run(12,Json.Deserialize<TokenStudy>(Json.Serialize(ready)));
+            Check(later.Pairs==1 && later.TokenMAE==0 && later.Pins.Count==1,"Only score prospective samples");
+            ready.Pins.Single().Reset+=100;
+            Check(run(12,ready).Pairs==0,"No scoring across reset");
+            var expired=MeasureTokens(later,null,replay(12,""),start,at.AddDays(16),false,reference);
+            Check(!expired.Rates.Any() && !expired.Pins.Any(),"Expire shadow history");
+        }
         public static void SplitChecks(string root)
         {
             var at=new DateTimeOffset(new DateTime(2026,12,2,8,0,0,DateTimeKind.Local));
@@ -280,6 +318,7 @@ $code += @'
         }
     }
     static void RollingChecks(string root) {
+        UsageSync.TokenChecks();
         UsageSync.SplitChecks(root);
         RollingBoundaryChecks(root);
         StabilityChecks(root);
@@ -350,9 +389,15 @@ $code += @'
                 {"updatedAt",(mode=="rejected" && recovered?now:start.AddDays(mode=="catchup"?1:2).AddMinutes(4)).ToUnixTimeSeconds()},
                 {"relayUpdatedAt",now.ToString("o")},
                 {"partialDays",new object[0]},{"buckets",new object[0]}}}:new Map[0];
+            var meter=new LocalUsage.Billing();
             var result=UsageSync.ApplyCycle(home,AccountFingerprint("rolling-"+mode),source,cycle,
                 start.AddDays(query).AddHours(-1)<first?first:start.AddDays(query).AddHours(-1),now,now,
-                samples,b,rows,peers,mode!="missing",new HashSet<string>(),official);
+                samples,b,rows,peers,mode!="missing",new HashSet<string>(),official,selection:meter);
+            if(mode=="vary" && n==5 && query==3) {
+                var daily=meter.PlanWindows.Select(w=>Convert.ToDouble(((Map)w.Item3["apiModels"])[model])).ToArray();
+                Check(daily.Length==3 && Math.Abs(daily[0]-56000d/30)<1e-7 && daily[1]==2000 && daily[2]!=daily[1],
+                    "Multi-day selection uses each pinned daily rate rather than repricing from its first day");
+            }
             var evidence=(Map)result["rollingEvidence"];
             return evidence.ContainsKey(model)?(Map)evidence[model]:null;
         };
@@ -1165,6 +1210,10 @@ $code += @'
         var mixedReference=UsageSync.IntervalReference(home,logs,keyA,source,view,oldStart,stop,stop,null,afterReset,true);
         Check((string)mixedReference["basis"]=="unverified" && (string)((Map)afterReset.Summary["planReference"])["basis"]=="cycle",
             "Only current-cycle plan rows can be priced after an earlier Credits interval");
+        var idleMeter=new LocalUsage.Billing();
+        UsageSync.IntervalReference(home,logs,keyA,source,view,oldStart,stop,stop,null,idleMeter,true);
+        Check(idleMeter.PlanReferenceStart>oldStart.UtcTicks && idleMeter.Summary.ContainsKey("groupPlanReference") &&
+            !idleMeter.Summary.ContainsKey("planReference"),"Idle local device preserves the reference for eligible peers");
         var twoCycles=new LocalUsage.Billing { FirstIncluded=oldStart.UtcTicks };
         var blockedReference=UsageSync.IntervalReference(home,logs,keyA,source,view,oldStart,stop,stop,null,twoCycles,true);
         Check((string)blockedReference["basis"]=="unverified" && !twoCycles.Summary.ContainsKey("planReference"),
@@ -1225,8 +1274,43 @@ $code += @'
             UsageSync.AttachPaid(peer,text,(string)wire["paidBlob"],key,"G","M");
             return (Map)Json.DeserializeObject(Json.Serialize(peer));
         };
+        var offer=new Map { {"group","G"},{"account",account},{"plan","pro200"},{"reset",ts+3600},
+            {"days",new[]{new Map { {"from",ts-3600},{"to",ts+3600},{"status","ok"},{"basis","account"},
+                {"referenceKind","current"},{"apiModels",new Map{{"gpt-6.3-astra",1500}}},{"calibrated",new[]{"gpt-6.3-astra"}} }}} };
+        var testRoot=Path.Combine(baseRoot,"rates-test");
+        var rateAccount=keyA.Replace('+','-').Replace('/','_').TrimEnd('=');
+        var adminCfg=new Map{{"role","admin"},{"groupId","G"},{"enabled",true}};
+        var savedRates=new Map(offer){["account"]=rateAccount,["reset"]=DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds()};
+        ReferencePlans.Write(testRoot,keyA,"pro200");
+        UsageSync.SaveOffer(testRoot,keyA,adminCfg,savedRates);
+        Check(UsageSync.RatesPending(testRoot,rateAccount,keyA,adminCfg,new Map()),"Reloaded offer wakes sync without new usage");
+        var otherCfg=new Map(adminCfg){["role"]="member"};
+        var peersForRates=new Map{{"peers",new object[]{new Map{{"memberId","untrusted"},{"teamRates",offer}},
+            new Map{{"memberId","owner"},{"teamRates",savedRates}}}}};
+        Check(UsageSync.VerifiedRates(otherCfg,peersForRates,rateAccount)==null,"No shared reference from a legacy relay");
+        peersForRates["ownerMemberId"]="owner";
+        Check(UsageSync.VerifiedRates(otherCfg,peersForRates,rateAccount)==savedRates,"Relay-confirmed owner survives a conflicting member offer");
+        otherCfg["enabled"]=false;
+        Check(UsageSync.VerifiedRates(otherCfg,peersForRates,rateAccount)==null,"Paused sync drops group quotes");
+        ReferencePlans.Write(testRoot,keyA,"pro100");
+        Check(UsageSync.LocalOffer(testRoot,rateAccount,keyA,adminCfg,DateTimeOffset.UtcNow)==null,"Switching tiers retires a persisted quote");
+        var team=pull(new Map(priorCore){{"teamRates",offer}});
+        var local=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{"gpt-6.3-astra",1000}}}};
+        var stampAt=DateTimeOffset.FromUnixTimeSeconds(ts);
+        var shared=(Map)team["teamRates"];
+        var selected=UsageSync.TeamReference(shared,local,stampAt,ts+3600);
+        Check(Convert.ToDouble(((Map)selected["apiModels"])["gpt-6.3-astra"])==1500 && (string)team["phases"]=="1",
+            "Encrypted team forecast overrides a different local baseline without changing phases");
+        Check(UsageSync.TeamReference(shared,local,stampAt,ts+7200)==local &&
+            UsageSync.TeamReference(shared,local,stampAt.AddHours(-2),ts+3600)==local,"Forecast is scoped to cycle and day");
+        shared["plan"]="plus";
+        Check(UsageSync.TeamReference(shared,local,stampAt,ts+3600)==local,"Another plan cannot reprice usage");
+        var padding=new byte[140000]; new Random(33).NextBytes(padding); offer["padding"]=Convert.ToBase64String(padding);
+        var boundedOffer=pull(new Map(priorCore){{"teamRates",offer}});
+        Check(!boundedOffer.ContainsKey("teamRates") && (string)boundedOffer["phases"]=="1","Usage survives oversized optional rates");
         var data=new Map(priorCore){{"priorRanges",new[]{new[]{early,early+60}}},{"paidRanges",new[]{new[]{late,late+60}}}};
         var full=pull(data);
+        Reject(()=>pull(new Map(priorCore){{"gapSlots",new[]{late}}}),"A localized gap must belong to a reported partial date");
         Check(((object[])full["paidRanges"]).Length==2 && (string)full["phases"]=="1","Old and recent paid intervals survive encrypted snapshot and cache reload");
         var absent=new Map{{"v",3},{"updatedAt",ts+1}};
         UsageSync.RetainPaid(absent,full);
@@ -1516,6 +1600,27 @@ $code += @'
             (long)onlyModel("credits")["totalTokens"]==33 && ((Map)onlyModel("credits")["tiers"]).ContainsKey("ultrafast") &&
             (double)timeline.Summary["balanceDrop"]==10 && !Json.Serialize(groupBill).Contains("balanceDrop"),
             "Peer bucket across switch is unassigned, preserves tiers and duplicate peer points never double-charge");
+        var emptyMeter=new LocalUsage.Billing { PlanReferenceStart=t0.AddSeconds(30).UtcTicks };
+        foreach(var name in new[]{"included","credits","unknown"}) emptyMeter.Summary[name]=new Map[0];
+        emptyMeter.PlanWindows.Add(Tuple.Create(emptyMeter.PlanReferenceStart,t0.AddMinutes(15).UtcTicks,new Map()));
+        Func<int[],bool> currentPlan=minutes=>{
+            var testPeer=new Map(v3Peer);
+            testPeer["buckets"]=minutes.Select(m=>new object[]{t0.AddMinutes(m).ToUnixTimeSeconds(),0L,10L,5L,0L,1L,1L,1L,0L}).ToArray();
+            testPeer["phases"]=new string('0',minutes.Length);
+            var testCache=new Map(cache) { ["peers"]=new object[]{testPeer} };
+            var testGroup=UsageSync.BuildGroupPayload(cfg,testCache,local,t0.AddMinutes(-5),t0.AddMinutes(15),billing:emptyMeter);
+            var splitBill=(Map)((IEnumerable<Map>)testGroup["members"]).Single(m=>!(bool)m["isLocal"] && m.ContainsKey("billing"))["billing"];
+            Check((long)((IEnumerable<Map>)splitBill["included"]).Single()["totalTokens"]==minutes.Length*11,"Cycle filter preserves all plan tokens");
+            if (minutes.Length==3) {
+                var piece=((IEnumerable<Map>)splitBill["planSlices"]).Single();
+                Check((long)((IEnumerable<Map>)piece["models"]).Single()["totalTokens"]==22,"Only the reset bucket is excluded from the estimate");
+            }
+            return (bool)splitBill["currentPlan"];
+        };
+        currentPlan(new[]{0,5,10});
+        Check(currentPlan(new[]{5,10}),"Current peer can use plan reference without local usage");
+        Check(!currentPlan(new[]{0}),"Peer bucket spanning reset cannot use new reference");
+        Check(!currentPlan(new[]{-5,10}),"Peer plans mixed across cycles cannot share a reference");
         var v3Group=UsageSync.BuildGroupPayload(cfg,v3Cache,v3Local,from,to);
         var v3Combined=((IEnumerable<Map>)((Map)v3Group["combined"])["models"]).Single();
         var v3Tiers=(Map)v3Combined["tiers"];
@@ -2625,6 +2730,8 @@ $code += @'
         File.Delete(archive);
         File.AppendAllText(current,e+"\n");
         verify(7,true);
+        Func<int,bool> remoteGap=offset=>(bool)((Map)((Map)Interval("gapReader",old.AddSeconds(offset),old.AddSeconds(offset+300))["group"])["combined"])["partial"];
+        Check(remoteGap(0) && !remoteGap(300),"A held archive affects only its own remote slot");
         Func<int,int,Map> local=(start,stop)=>(Map)Interval("gap",old.AddSeconds(start),old.AddSeconds(stop))["local"];
         var clipped=local(1,240);
         Check((bool)clipped["partial"] && (int)clipped["eventCount"]==0 &&
@@ -2666,6 +2773,14 @@ $code += @'
         verify(7,true);
         File.WriteAllLines(archive,history,utf);
         verify(7,false);
+        var orphan=Path.Combine(dir,"sessions","older.jsonl");
+        File.WriteAllLines(orphan,new[]{Json.Serialize(new {type="session_meta",payload=new {id="orphan",session_id="orphan",model_provider="openai"}}),
+            ctx.Replace("\"turn\"","\"orphanTurn\""),Event(old.AddSeconds(30),70,1)},utf);
+        LocalUsage.ReleaseIdle();
+        Act("gap","sync_now"); Act("gapReader","sync_now");
+        var quality=(Map)Cache("gap")["usageQuality"];
+        Check(Convert.ToInt64(quality["accountEvents"])==1 && Convert.ToInt64(quality["accountTokens"])==73 &&
+            remoteGap(0) && !remoteGap(300),"Unattributed tokens are diagnosed locally and only their remote slot is incomplete");
     }
     static void MovedArchive() {
         var q=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()/300*300-1800);
@@ -3390,6 +3505,17 @@ $code += @'
         PlanSwitchChecks(baseRoot);
         SuspectChecks(baseRoot);
         RollingChecks(baseRoot);
+        // Round-trip worker DTOs through the production serializer, including history repairs.
+        if(Environment.GetEnvironmentVariable("CARD_WORKER_TEST")=="1")
+            UsageSync.Compute=(root,logs,request,open)=>{
+                if((string)request["kind"]=="scan") {
+                    LocalUsage.Prewarm(logs,false);
+                    return new Map{{"last",LocalUsage.LastActivity((string)request["key"],DateTimeOffset.UtcNow).UtcTicks}};
+                }
+                var wire=new JavaScriptSerializer { MaxJsonLength=80*1024*1024 };
+                Func<Map,Map> roundTrip=m=>(Map)wire.DeserializeObject(wire.Serialize(m));
+                return roundTrip(UsageSync.ComputeUpload(root,logs,(string)request["key"],roundTrip(request),()=>roundTrip(open())));
+            };
         var scanKey = new byte[32];
         var stamp = DateTimeOffset.UtcNow.AddMinutes(-2);
         var scanned = stamp.ToUnixTimeSeconds();
@@ -3697,6 +3823,29 @@ $code += @'
         }
         Directory.CreateDirectory(Path.Combine(baseRoot,"scanReader","logs"));
         Logs("scanSender","gpt-6-astra",20,bucket);
+        {
+            Logs("rateOwner","gpt-6-astra",20,bucket);
+            Logs("rateReader","gpt-6-astra",30,bucket);
+            Act("rateOwner","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","owner"}});
+            var rateInvite=Act("rateOwner","create_invite",new Map{{"label","reader"}});
+            Act("rateReader","join_invite",new Map{{"inviteCode",rateInvite["inviteCode"]}});
+            var rateRoot=Path.Combine(baseRoot,"rateOwner");
+            var rateCfg=new UsageSync.PeerView(rateRoot,keyA).ConfigData;
+            ReferencePlans.Write(rateRoot,keyA,"pro200");
+            var rt=DateTimeOffset.UtcNow;
+            var rateReset=rt.AddDays(2).ToUnixTimeSeconds();
+            var teamQuote=new Map { {"group",rateCfg["groupId"]},{"account",account},{"plan","pro200"},{"reset",rateReset},
+                {"days",new[]{new Map { {"from",rt.AddHours(-1).ToUnixTimeSeconds()},{"to",rt.AddHours(1).ToUnixTimeSeconds()},
+                    {"status","ok"},{"basis","cycle"},{"referenceKind","current"},{"apiModels",new Map{{"gpt-6-astra",1234}}} }}} };
+            UsageSync.SaveOffer(rateRoot,keyA,rateCfg,teamQuote);
+            Check(!UsageSync.FlushBeforeIdle(rateRoot,Path.Combine(rateRoot,"logs"),keyA,bucket,()=>true,true),"Rates-only upload before idle");
+            Act("rateReader","sync_now");
+            var rateView=new UsageSync.PeerView(Path.Combine(baseRoot,"rateReader"),keyA);
+            Check(rateView.TeamRates!=null && !UsageSync.RatesPending(rateRoot,account,keyA,rateCfg,Cache("rateOwner")),
+                "Reader receives owner quote and clean restart does not repeat upload");
+            var effectiveRate=UsageSync.TeamReference(rateView.TeamRates,new Map{{"selectedPlan","pro200"}},rt,rateReset);
+            Check(Convert.ToInt64(((Map)effectiveRate["apiModels"])["gpt-6-astra"])==1234,"Peer uses shared quote");
+        }
         // Start from a snapshot without a receipt. The relay coalesces changes
         // to an existing receipt inside its presence write interval.
         noReceipts=true;

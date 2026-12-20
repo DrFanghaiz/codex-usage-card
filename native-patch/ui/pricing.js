@@ -26,14 +26,45 @@ export function billingEstimate(ui, billing, total, planMaps) {
   if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
     return {status:words("计费数据不足", "Billing unavailable")};
   const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0));
-  let plan = "";
+  let plan = "", estimate = null;
   if (included.length) {
-    const estimate = localQuotaEstimate(included, planMaps);
+    if (Array.isArray(billing.planSlices)) {
+      // Price each day at its own pinned rates. Round only the final total.
+      const range = [0, 0], bases = new Set();
+      let assigned = 0, partial = false, suspect = false, blocked = false, proxy = false;
+      let api = [0, 0], token = 0;
+      for (const slice of billing.planSlices) {
+        if (!slice?.reference || !validLocalModels(slice.models)) continue;
+        const maps = ui.pricing.usageReferenceBaselines(slice.reference, ui.pricing.turnPlan());
+        if (!maps) continue;
+        const rows = slice.models.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0);
+        if (!rows.length) continue;
+        const day = localQuotaEstimate(rows, maps);
+        blocked ||= day.blocked;
+        suspect ||= day.suspect;
+        if (!day.range) continue;
+        assigned += tokens(rows);
+        partial ||= day.partial;
+        proxy ||= day.proxy;
+        bases.add(day.basis);
+        token = token !== null && day.token !== null ? token + day.token : null;
+        api = api && day.api ? [api[0] + day.api[0], api[1] + day.api[1]] : null;
+        range[0] += day.range[0];
+        range[1] += day.range[1];
+      }
+      const totalPlan = tokens(included);
+      if (assigned > totalPlan) return {status:words("计费数据不足", "Billing unavailable")};
+      estimate = {
+        range:assigned ? range : null, partial:partial || assigned < totalPlan, blocked, suspect, api, token, proxy,
+        accelerated:ui.pricing.speedTierSummary(included),
+        basis:!assigned ? (blocked ? "blocked" : "unverified") : bases.size===1 ? [...bases][0] : "mixed",
+      };
+    } else estimate = localQuotaEstimate(included, planMaps);
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
     plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(tokens(included)).text + " tokens";
   }
   const pending = unknown.length ? compactLocalTokens(tokens(unknown)).text + " tokens" : "";
-  return {plan, hasPaid:credits.length > 0, pending,
+  return {plan, estimate, hasPaid:credits.length > 0, pending,
     status:plan || credits.length || pending ? "" : words("免计费", "Exempt")};
 }
 

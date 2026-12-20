@@ -52,14 +52,45 @@ internal static partial class CodexNativeQuotaPatch
             IndexPending = false;
         }
 
+        public static bool ReadOnlyIndex, WorkerIndex;
+        public static Action WorkerProgress { get; set; }
+        private static bool BuildingIndex;
+        public static void StartWorkerIndex(bool local)
+        {
+            WorkerIndex=true;
+            LocalOnly=local;
+            var path=IndexPath;
+            if (File.Exists(path) && File.GetLastWriteTimeUtc(path)>DateTime.UtcNow.AddMilliseconds(-IndexIntervalMs))
+                ReadOnlyIndex=true;
+        }
+        public static void FinishWorkerIndex()
+        {
+            lock (Gate)
+            {
+                SaveIndex();
+                if (!BuildingIndex || !LastScanComplete || IndexPending || RebuildIndex) return;
+                // Publish the resumable cache only after every source was checked.
+                var path=IndexPath;
+                try
+                {
+                    if (File.Exists(path)) File.Replace(path+".resume",path,null);
+                    else File.Move(path+".resume",path);
+                    BuildingIndex=false;
+                }
+                catch (IOException) { } // Keep the checkpoint while a reader holds the index.
+                catch (UnauthorizedAccessException) { }
+            }
+        }
         private static void ScheduleIndexWrite(int delay)
         {
+            if (ReadOnlyIndex && !RebuildIndex) return;
+            if (ReadOnlyIndex && !WorkerIndex) return;
             IndexPending = true;
             IndexDue = IndexClock.ElapsedMilliseconds + delay;
             IndexTimer.Change(delay, Timeout.Infinite);
         }
         // Version 8 conflated untimed unsupported tiers with absent tiers.
-        private const int IndexMagic = 0x42555143;
+        private const int IndexMagic = 0x43555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -68,8 +99,7 @@ internal static partial class CodexNativeQuotaPatch
             private readonly BinaryWriter writer;
             private readonly Dictionary<string, int> ids;
             private readonly List<string> strings;
-            private readonly bool legacy;
-            public IndexCodec(BinaryReader input, bool legacy) { this.legacy = legacy; reader = input; strings = new List<string>(); }
+            public IndexCodec(BinaryReader input) { reader = input; strings = new List<string>(); }
             public IndexCodec(BinaryWriter output, int capacity)
             {
                 writer = output;
@@ -146,7 +176,7 @@ internal static partial class CodexNativeQuotaPatch
                 Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
                 Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
                 Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
-                if (!legacy && v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);
+                if (v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);
             }
             private void Field(ref Entry v)
             {
@@ -175,6 +205,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) { log.Anchor = reader.ReadBytes(32); log.AnchorHashed = true; }
                 else writer.Write(log.AnchorHashed ? log.Anchor : Digest(log.Anchor ?? new byte[0]));
                 Field(ref log.Model); Field(ref log.Provider); Field(ref log.Session); Field(ref log.Thread); Field(ref log.Parent);
+                Field(ref log.LegacyOwner); Items(log.OwnRoots, Field); Items(log.OfficialRoots, Field); Items(log.ExcludedRoots, Field); Items(log.DeferredCompressions, Field);
                 Field(ref log.AccountKey); Field(ref log.RootTurn); Field(ref log.CurrentTurn); Field(ref log.HistoryStart); Field(ref log.Line); Field(ref log.Subagent); Field(ref log.SeenCounts);
                 Field(ref log.NewRequestSeen); Field(ref log.CompleteTokenTail); Field(ref log.InTurn); Field(ref log.TurnSawToken);
                 Field(ref log.PendingTier); Field(ref log.ActiveTier); Field(ref log.PendingTierTicks); Field(ref log.ActiveTierTicks);
@@ -229,81 +260,141 @@ internal static partial class CodexNativeQuotaPatch
         {
             return Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(path.ToUpperInvariant())));
         }
+        // Old, unowned archives cannot contribute to an account until a matching
+        // thread supplies proof. Keep their exact index frame, never conversation text.
+        // Leave two extra local dates on either side of the 90-day UTC sync range.
+        private static bool CanPack(Log log, DateTimeOffset cutoff)
+        {
+            return !LocalOnly && log.AccountKey==null && log.VerifyAfter==0 &&
+                log.Entries.Count!=0 && log.Entries.All(e=>e.At<cutoff) &&
+                log.DeferredCompressions.All(e=>e.At<cutoff) &&
+                log.Issues.All(i=>i.Code!="SOURCE_UNCONFIRMED" || i.At!=default(DateTimeOffset) && i.At<cutoff);
+        }
+
+        private static Log PackSummary(Log log, DateTimeOffset cutoff)
+        {
+            using (var frame=new MemoryStream())
+            using (var writer=new BinaryWriter(frame))
+            {
+                new IndexCodec(writer,log.StringCount).FileSummary(log);
+                writer.Flush();
+                return Pack(log,frame.GetBuffer(),(int)frame.Length,cutoff);
+            }
+        }
+
+        private static Log Pack(Log log, byte[] frame, int length, DateTimeOffset cutoff)
+        {
+            var cursor=ActivityCursor(log);
+            cursor.IndexDirty=log.IndexDirty;
+            cursor.FrameLength=length;
+            cursor.ColdUntil=cutoff;
+            using (var bytes=new MemoryStream())
+            {
+                using (var zipped=new System.IO.Compression.DeflateStream(bytes,System.IO.Compression.CompressionLevel.Fastest,true))
+                    zipped.Write(frame,0,length);
+                cursor.ColdFrame=bytes.ToArray();
+            }
+            return cursor;
+        }
+
+        private static Log Expand(Log cursor)
+        {
+            using (var source=new MemoryStream(cursor.ColdFrame,false))
+            using (var zipped=new System.IO.Compression.DeflateStream(source,System.IO.Compression.CompressionMode.Decompress))
+            using (var frame=new MemoryStream(cursor.FrameLength))
+            using (var reader=new BinaryReader(frame))
+            {
+                zipped.CopyTo(frame);
+                frame.Position=0;
+                var log=new Log { FileKey=cursor.FileKey, IndexDirty=cursor.IndexDirty };
+                new IndexCodec(reader).FileSummary(log);
+                log.Anchor=cursor.Anchor;
+                log.AnchorHashed=cursor.AnchorHashed;
+                return log;
+            }
+        }
+
+        private static void RestoreArchives(long first, bool checkOwners=false)
+        {
+            HashSet<string> proof=null;
+            foreach (var cursor in Logs.Values.Where(l=>l.ColdFrame!=null).ToArray())
+            {
+                if (first>=cursor.ColdUntil.UtcTicks)
+                {
+                    if (!checkOwners || !cursor.LegacyOwner || cursor.Subagent || cursor.Thread==null) continue;
+                    if (proof==null) proof=new HashSet<string>(Logs.Values.Where(l=>l.AccountKey!=null)
+                        .Select(l=>l.Subagent ? l.Parent : l.Thread),StringComparer.Ordinal);
+                    if (!proof.Contains(cursor.Thread)) continue;
+                }
+                Logs[cursor.FileKey]=Expand(cursor);
+                MergedVersion=-1;
+            }
+        }
+
         private static void LoadIndex(Dictionary<string, Log> indexed)
+        {
+            BuildingIndex=false;
+            ReadIndexFrames(IndexPath,indexed);
+            if (!WorkerIndex || !RebuildIndex) return;
+            // Validate incomplete builds with the same checksum, identity and tail checks.
+            ReadOnlyIndex=false;
+            if (!File.Exists(IndexPath+".resume")) return;
+            ReadIndexFrames(IndexPath+".resume",indexed);
+            BuildingIndex=!RebuildIndex;
+        }
+
+        private static void ReadIndexFrames(string path, Dictionary<string, Log> indexed)
         {
             try
             {
                 IndexBytes = 0;
                 RebuildIndex = true;
-                var bytes = File.ReadAllBytes(IndexPath);
-                using (var stream = new MemoryStream(bytes, false))
+                using (var stream = new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read,65536))
                 using (var r = new BinaryReader(stream))
                 {
                     int magic=r.ReadInt32();
-                    if ((magic != IndexMagic && magic != 0x41555143 && magic != 0x39555143 && magic != 0x38555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    // Earlier summaries cannot identify real (non-replayed) turns or missing compactions.
+                    if (magic != IndexMagic || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     // The first field of every frame is its interned file ID. Only the latest
                     // frame for a session is needed, even after many incremental checkpoints.
-                    var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
+                    var latest = new Dictionary<string, long>(StringComparer.Ordinal);
                     while (stream.Position < stream.Length)
                     {
-                        var length = r.ReadInt32();
-                        if (length <= 0 || length > stream.Length-stream.Position-32) throw new InvalidDataException();
-                        stream.Position += 32;
-                        var offset = (int)stream.Position;
-                        if (r.ReadInt32() != 0) throw new InvalidDataException();
-                        var id = r.ReadString();
-                        if (id.Length != 44 || stream.Position > offset + length) throw new InvalidDataException();
-                        latest[id] = new ArraySegment<byte>(bytes, offset, length);
-                        stream.Position = offset + length;
+                        var start=stream.Position;
+                        var length=r.ReadInt32();
+                        if (length<=0 || length>stream.Length-stream.Position-32) throw new InvalidDataException();
+                        stream.Position+=32;
+                        var end=stream.Position+length;
+                        if (r.ReadInt32()!=0) throw new InvalidDataException();
+                        var id=r.ReadString();
+                        if (id.Length!=44 || stream.Position>end) throw new InvalidDataException();
+                        latest[id]=start;
+                        stream.Position=end;
                     }
-                    var frames = latest.Values.ToList();
-                    frames.Sort((a,b) => b.Count.CompareTo(a.Count));
-                    var hydrated = new Log[frames.Count];
-                    System.Threading.Tasks.Parallel.For(0, frames.Count, ScanOptions, i => {
-                        var frame = frames[i];
-                        var checksum = Hasher.ComputeHash(bytes, frame.Offset, frame.Count);
-                        for (int n = 0; n < checksum.Length; n++)
-                            if (checksum[n] != bytes[frame.Offset - checksum.Length + n]) throw new InvalidDataException();
-                        using (var part = new MemoryStream(frame.Array, frame.Offset, frame.Count, false))
-                        using (var input = new BinaryReader(part))
-                        {
-                            var log = new Log(); new IndexCodec(input, magic!=IndexMagic).FileSummary(log);
-                            if (part.Position != part.Length || log.Offset < 0 || log.Offset > log.Length) throw new InvalidDataException();
-                            if (log.VerifyAfter!=0) log.PendingFrame=Convert.ToBase64String(checksum);
-                            hydrated[i] = log;
-                        }
-                    });
-                    foreach (var log in hydrated)
+                    // Reuse one frame buffer. An incremental index can be twice the live size.
+                    var buffer=new byte[0];
+                    var cutoff=DateTimeOffset.UtcNow.AddDays(-94);
+                    foreach (var pair in latest.OrderBy(p=>p.Value))
                     {
-                        // Versions 8/9 could omit the initial baseline gap for an
-                        // unconfirmed event. Reuse unaffected frames unchanged.
-                        if (magic!=IndexMagic)
+                        if (stream.Position!=pair.Value) stream.Position=pair.Value;
+                        int length=r.ReadInt32();
+                        var checksum=r.ReadBytes(32);
+                        if (length>buffer.Length) buffer=new byte[length];
+                        if (r.Read(buffer,0,length)!=length || !checksum.SequenceEqual(Hasher.ComputeHash(buffer,0,length)))
+                            throw new InvalidDataException();
+                        using (var part=new MemoryStream(buffer,0,length,false))
+                        using (var input=new BinaryReader(part))
                         {
-                            if (log.Issues.Any(issue=>issue.Code=="SOURCE_UNCONFIRMED")) continue;
-                            // Before B, a changed cumulative count with zero last usage
-                            // could be silently skipped. Idle repeats need no rescan.
-                            bool rescan = false;
-                            for (int i=0; i<log.Snapshots.Count; i++)
-                            {
-                                var s = log.Snapshots[i];
-                                if (!s.ConfirmedConsumption && s.Key!="0/0/0" && (i==0 || s.Key!=log.Snapshots[i-1].Key))
-                                { rescan = true; break; }
-                            }
-                            if (rescan) continue;
+                            var log=new Log(); new IndexCodec(input).FileSummary(log);
+                            if (part.Position!=part.Length || log.Offset<0 || log.Offset>log.Length) throw new InvalidDataException();
+                            if (log.VerifyAfter!=0) log.PendingFrame=Convert.ToBase64String(checksum);
+                            if (CanPack(log,cutoff)) log=Pack(log,buffer,length,cutoff);
+                            indexed.Add(log.FileId,log);
                         }
-                        if (magic==0x38555143 && (log.PendingTier==TierUnknown && log.PendingTierTicks==0 ||
-                            log.ActiveTier==TierUnknown && log.ActiveTierTicks==0 ||
-                            log.Entries.Any(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0))) continue;
-                        indexed.Add(log.FileId, log);
                     }
-                    IndexBytes = bytes.Length;
-                    RebuildIndex = magic!=IndexMagic;
+                    IndexBytes=stream.Length;
+                    RebuildIndex = false;
                 }
-            }
-            catch (AggregateException error)
-            {
-                error.Handle(e => e is IOException || e is ArgumentException || e is InvalidDataException || e is FormatException);
-                indexed.Clear();
             }
             catch (IOException) { indexed.Clear(); }
             catch (InvalidDataException) { indexed.Clear(); }
@@ -320,7 +411,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (!IndexPending || Root == null) return;
                 IndexPending = false;
                 IndexTimer.Change(Timeout.Infinite, Timeout.Infinite);
-                var path = IndexPath;
+                var path = BuildingIndex ? IndexPath+".resume" : IndexPath;
                 string tmp = null;
                 IdleRoots[LocalOnly ? 1 : 0] = Root;
                 IdleWriteLimits[LocalOnly ? 1 : 0] = IndexClock.ElapsedMilliseconds + IndexIntervalMs;
@@ -341,7 +432,10 @@ internal static partial class CodexNativeQuotaPatch
                         foreach (var log in logs)
                         {
                             frame.SetLength(0);
-                            new IndexCodec(output, log.StringCount).FileSummary(log);
+                            if (log.ColdFrame==null) new IndexCodec(output, log.StringCount).FileSummary(log);
+                            else using (var source=new MemoryStream(log.ColdFrame,false))
+                                using (var zipped=new System.IO.Compression.DeflateStream(source,System.IO.Compression.CompressionMode.Decompress))
+                                    zipped.CopyTo(frame);
                             output.Flush();
                             w.Write((int)frame.Length);
                             var checksum=Hasher.ComputeHash(frame.GetBuffer(), 0, (int)frame.Length);

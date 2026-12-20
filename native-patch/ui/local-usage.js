@@ -436,8 +436,8 @@ export function createLocalUsage(ui) {
     const totals = data.models.reduce((sum,row) => ({input:sum.input+row.inputTokens, cache:sum.cache+row.cachedInputTokens,
       output:sum.output+row.outputTokens, tokens:sum.tokens+row.totalTokens}), {input:0,cache:0,output:0,tokens:0});
     const hasBaselines=ui.pricing.localUsageBaselines.size || ui.pricing.localApiBaselines.size;
-    const estimate=localQuotaEstimate(data.models);
-    const excluded=estimate.excluded;
+    const overall=localQuotaEstimate(data.models);
+    const excluded=overall.excluded;
     const {cost, unpriced, unsupported, missingWrites, partial:apiPartial} = apiPricing(data.models);
     const issues = data.issues || [];
     const addText = (tag, className, text, parent = result) => {const node = document.createElement(tag); node.className = className; node.textContent = text; parent.append(node); return node;};
@@ -452,11 +452,14 @@ export function createLocalUsage(ui) {
     const lastState = billing && inRange(billing.stateAt) ? billing.state : null;
     const planMaps = (billing?.planReference && data.reference?.basis === "unverified" &&
       billing.planReference.selectedPlan === data.reference.selectedPlan && usageReferenceBaselines(billing.planReference, turnPlan())) || undefined;
+    const memberMaps = planMaps || (billing?.groupPlanReference && data.reference?.basis === "unverified" &&
+      billing.groupPlanReference.selectedPlan === data.reference.selectedPlan && usageReferenceBaselines(billing.groupPlanReference, turnPlan())) || undefined;
     const split = billing && data.eventCount ? billingEstimate(ui, billing, totals.tokens, planMaps) : null;
     const planView = lastState === "included" || (split?.plan && !split.hasPaid && !split.pending &&
       lastState !== "credits" && lastState !== "capped");
-    const planEstimate = planView && split?.plan ? localQuotaEstimate(billing.included, planMaps) : null;
-    const primary = billing ? planEstimate : estimate;
+    const planEstimate = planView ? split?.estimate : null;
+    const primary = billing ? planEstimate : overall;
+    const estimate = Array.isArray(billing?.planSlices) && split?.estimate || overall;
     const tokenHeadline = billing && !planEstimate?.range;
     const {budgetPeriod,budgetUnit,budgetLimit,timeZone} = ui.config.preferences;
     const budgetAmount = budgetUnit === "api" ? cost?.[0] : totals.tokens;
@@ -552,10 +555,10 @@ export function createLocalUsage(ui) {
       choose.onclick=()=>openSettings(choose,".cq-local-reference-plan");
     }
     if(primary?.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
-    const partialEstimate=!localOnly && !needsProTier && data.eventCount && (hasBaselines || planMaps) && primary?.partial;
+    const partialEstimate=!localOnly && !needsProTier && data.eventCount && (hasBaselines || planMaps || planEstimate?.range) && primary?.partial;
     if (primary && (partialEstimate || primary.range && (data.partial || primary.partial || split?.pending))) {
       const count=(billing ? billing.included : data.models).length;
-      const note=split?.pending ? words("仅计已确认的套餐用量","Confirmed plan usage only") : primary.covered<count
+      const note=split?.pending || (planEstimate?.partial && billing.planSlices) ? words("仅计已确认的套餐用量","Confirmed plan usage only") : primary.covered<count
         ? words(`${primary.covered} / ${count} 个模型可估算`,`${primary.covered} / ${count} models estimated`) +
           (data.partial ? words(" · 日志不完整"," · Incomplete logs") : "")
         : words("统计不完整","Incomplete");
@@ -652,7 +655,7 @@ export function createLocalUsage(ui) {
     }
     const methods=addText('details','cq-local-estimate-methods','');methods.hidden=localOnly || !estimate.range;
     const methodsLabel=data.partial || estimate.partial ? words('部分周额度等值','Partial weekly equivalent') : words('全量周额度等值','Full weekly equivalent');
-    const methodsSummary=addText('summary','',billing ? methodsLabel : words('估算明细','Estimate details'),methods);methodsSummary.append(toolIcon("chevron","cq-local-detail-arrow"));
+    const methodsSummary=addText('summary','',estimate!==overall ? words('套餐估算明细','Plan estimate details') : billing ? methodsLabel : words('估算明细','Estimate details'),methods);methodsSummary.append(toolIcon("chevron","cq-local-detail-arrow"));
     const methodValues=addText('dl','cq-local-method-values','',methods);
     for(const [label,value] of [[words('加权估算','Weighted est.'),estimate.api ? localEstimateText({range:estimate.api}) : '—'],[words('Token 参考','Token ref.'),estimate.token===null ? '—' : `≈ ${localPercent(estimate.token)}%`]]) {
       const pair=addText('div','','',methodValues);addText('dt','',label,pair);addText('dd','',value,pair);
@@ -862,13 +865,13 @@ export function createLocalUsage(ui) {
       for (const issue of issues) addText("p", "", `${localIssueLabels[issue.code]}: ${numberText(issue.count)}${issue.missingTokens ? ` · ${numberText(issue.missingTokens)} token` : ""}${issue.dateUnknown ? words("（日期未知）", " (date unknown)") : ""}`, details);
     }
     renderSyncMembers(ui, {
-      panel, result, foldStates, shares, hasBaselines, addText, row, inset, planMaps,
+      panel, result, foldStates, shares, hasBaselines, addText, row, inset, planMaps:memberMaps,
     });
     panel.cqUpdateMembers = (fold, interval) => {
       if (interval.start !== row.start || interval.end !== row.end || !fold.parentElement) return;
       const staging = document.createElement("div");
       renderSyncMembers(ui, {panel, result, foldStates:new Map([["cq-group-usage",true]]), shares:new Map(),
-        hasBaselines, addText, row:interval, inset:staging, planMaps});
+        hasBaselines, addText, row:interval, inset:staging, planMaps:memberMaps});
       const body = panel.querySelector(".cq-local-body");
       const top = body.scrollTop;
       const focused = fold.contains(document.activeElement) ? document.activeElement : null;

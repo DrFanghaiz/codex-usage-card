@@ -184,6 +184,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             var extra=OpenAttachment(blob,paidBlob,key,group,member);
             if (extra==null) return;
+            if (Field(extra,"teamRates") is Map) peer["teamRates"]=extra["teamRates"];
             var tag=Str(extra,"retireTag");
             if (tag!=null && tag.Length==43 && SafeId(tag)) peer["retireTag"]=tag;
             var retired=Field(extra,"retired") as Map;
@@ -193,6 +194,22 @@ internal static partial class CodexNativeQuotaPatch
             long clock=Count(Field(extra,"clockFrom") ?? 0);
             if (clock>updated+1) throw new InvalidDataException();
             if (clock>0) peer["clockFrom"]=clock;
+            if (extra.ContainsKey("gapSlots"))
+            {
+                var slots=extra["gapSlots"] as object[];
+                var days=new HashSet<string>(ArrayField(peer,"partialDays").Cast<string>());
+                long previous=updated-91*86400L;
+                if (slots==null || slots.Length>92*288) throw new InvalidDataException();
+                foreach (var raw in slots)
+                {
+                    long slot=Count(raw);
+                    if (slot<=previous || slot%300!=0 || slot>updated+300 || slot>253402300799L ||
+                        !days.Contains(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                    previous=slot;
+                }
+                peer["gapSlots"]=slots;
+            }
             if (Object.Equals(Field(extra,"identityOnly"),true)) return;
             var recent=ReadRanges(extra["ranges"],Math.Max(clock,cutoff),updated);
             long covered=recent.Length==2000 ? Count(((object[])recent[0])[0]) : Math.Max(0,cutoff);
@@ -527,7 +544,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (!Caches.TryGetValue(CachePath(root,account),out cache)) return null;
             var snapshot = new Map { { "account",account } };
             foreach (var name in new[] { "memberId","groupId","lastError","syncDetail","localIncomplete","uploadPending",
-                "heldDays","historyError","billingOmitted","priorIncomplete","presenceReceivedAt","presenceSkewSeconds",
+                "heldDays","usageQuality","historyError","billingOmitted","priorIncomplete","presenceReceivedAt","presenceSkewSeconds",
                 "lastSyncAt","lastScannedAt","lastUploadAt","conditionalWrites" })
                 snapshot[name]=Field(cache,name);
             var presence = new Map();
@@ -1185,9 +1202,36 @@ internal static partial class CodexNativeQuotaPatch
             using (var sha = SHA256.Create())
                 return BitConverter.ToString(sha.ComputeHash(Utf8.GetBytes(Json.Serialize(snapshot)))).Replace("-", "").ToLowerInvariant();
         }
+        public static Func<string,string,Map,Func<Map>,Map> Compute;
+        public static Map ComputeUpload(string root,string logs,string key,Map request,Func<Map> open)
+        {
+            var at=new DateTimeOffset(Convert.ToInt64(request["at"]),TimeSpan.Zero);
+            var upload=new Upload(root,logs,key,at);
+            var previous=Str(request,"eventCheckpoint");
+            bool accepted=previous==null || upload.Reconcile(request,previous,open);
+            return new Map {
+                {"ok",accepted},{"snapshot",upload.Snapshot},{"quality",upload.Quality},
+                {"checkpoint",upload.Checkpoint},{"chains",upload.Chains},{"echoes",upload.Evidence.Echoes},
+                {"tiers",upload.Evidence.TierlessReadings.Select(t=>new object[]{t.Item1,t.Item2,t.Item3,t.Item4}).ToArray()},
+                {"hash",upload.BucketHash},{"history",upload.HistoryError},{"days",upload.HeldDays},
+                {"slots",upload.HeldSlots},{"held",upload.HeldScan},{"from",upload.HeldFrom}
+            };
+        }
+
+        private static Upload ScanUpload(string root,string logs,string key,DateTimeOffset now,Map cache,Func<Map> open)
+        {
+            if (Compute==null) return new Upload(root,logs,key,now);
+            var request=new Map { {"kind","upload"},{"key",key},{"at",now.UtcTicks} };
+            if (open!=null)
+                foreach (var name in new[]{"eventCheckpoint","eventChains","eventEchoes","heldSlots","heldDays","ownPhases"})
+                    if (cache.ContainsKey(name)) request[name]=cache[name];
+            return new Upload(Compute(root,logs,request,open),now);
+        }
+
         private sealed class Upload
         {
             public readonly Map Snapshot;
+            public readonly Map Quality=new Map();
             public LocalUsage.SyncEvidence Evidence { get; private set; }
             public readonly string HistoryError;
             public string BucketHash, Checkpoint, Chains;
@@ -1197,6 +1241,26 @@ internal static partial class CodexNativeQuotaPatch
             public string[] HeldDays = new string[0];
             public object[] HeldSlots;
             public readonly DateTimeOffset ScannedAt;
+            public bool? Reconciled;
+            public Upload(Map result,DateTimeOffset now)
+            {
+                ScannedAt=now;
+                Snapshot=(Map)result["snapshot"];
+                Snapshot["models"]=ArrayField(Snapshot,"models").Cast<string>().ToList();
+                Snapshot["buckets"]=ArrayField(Snapshot,"buckets").Cast<object[]>().Select(row=>row.Select(Count).ToArray()).ToList();
+                Quality=(Map)result["quality"];
+                BucketHash=Str(result,"hash");
+                Checkpoint=Str(result,"checkpoint");
+                Chains=Str(result,"chains");
+                HistoryError=Str(result,"history");
+                HeldDays=ArrayField(result,"days").Cast<string>().ToArray();
+                HeldSlots=Field(result,"slots") as object[];
+                HeldScan=Str(result,"held");
+                HeldFrom=Convert.ToInt64(result["from"]);
+                Reconciled=(bool)result["ok"];
+                Evidence=new LocalUsage.SyncEvidence { Checkpoint=Checkpoint,Chains=Chains,Echoes=Str(result,"echoes"),
+                    TierlessReadings=ArrayField(result,"tiers").Cast<object[]>().Select(t=>Tuple.Create(Count(t[0]),(string)t[1],Count(t[2]),Count(t[3]))) };
+            }
             public Upload(string root, string logs, string accountKey, DateTimeOffset now)
             {
                 ScannedAt = now;
@@ -1212,7 +1276,7 @@ internal static partial class CodexNativeQuotaPatch
                     readings = new object[0][];
                     timeline = null;
                 }
-                Snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey, timeline, proof=>Evidence=proof);
+                Snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey, timeline, proof=>Evidence=proof, quality:Quality);
                 Checkpoint = Evidence.Checkpoint;
                 Chains = Evidence.Chains;
                 if (timeline!=null)
@@ -1322,7 +1386,15 @@ internal static partial class CodexNativeQuotaPatch
                 Snapshot["phases"]=labels.ToString();
                 HeldDays=gaps.Select(t=>Epoch.AddSeconds(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))
                     .Distinct().OrderBy(d=>d,StringComparer.Ordinal).ToArray();
-                Snapshot["partialDays"]=((string[])Snapshot["partialDays"]).Union(HeldDays).ToArray();
+                var partial=(string[])Snapshot["partialDays"];
+                var precise=(long[])Field(Snapshot,"gapSlots") ?? new long[0];
+                var broad=new HashSet<string>(partial);
+                foreach (var slot in precise) broad.Remove(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                var narrowed=precise.Union(gaps.Where(t=>!broad.Contains(Epoch.AddSeconds(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))))
+                    .OrderBy(t=>t).ToArray();
+                if (narrowed.Length>0) Snapshot["gapSlots"]=narrowed;
+                Snapshot["partialDays"]=partial.Union(HeldDays).ToArray();
+                Quality["partialDays"]=((string[])Snapshot["partialDays"]).Length;
                 BucketHash=ContentHash(Snapshot);
                 var stamps=new StringBuilder();
                 var chains=new StringBuilder();
@@ -1397,23 +1469,39 @@ internal static partial class CodexNativeQuotaPatch
             var phases = Str(snapshot, "phases");
             var paid = Field(snapshot, "paidRanges");
             var core = new Map(snapshot);
+            core.Remove("teamRates");
             core.Remove("phases");
             core.Remove("paidRanges");
             core.Remove("priorRanges");
             core.Remove("priorGaps");
+            core.Remove("gapSlots");
             core.Remove("clockFrom");
             core.Remove("retireTag");
             core.Remove("retired");
             core["updatedAt"] = updated;
             var blob = Encrypt(Json.Serialize(core), key, group, member);
             var body = new Map { { "contentHash", hash }, { "blob", blob } };
-            if (phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag")) return body;
+            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots")) return body;
             var extra = new Map { { "snapshot", B64(DigestBlob(blob)) }, { "ranges", paid ?? new long[0][] } };
             if (phases != null) extra["phases"] = phases;
-            if (paid==null && phases==null && snapshot.ContainsKey("retireTag")) extra["identityOnly"]=true;
-            foreach (var field in new[]{"priorRanges","priorGaps","clockFrom","retireTag","retired"})
+            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots"))) extra["identityOnly"]=true;
+            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","clockFrom","retireTag","retired","teamRates"})
                 if (snapshot.ContainsKey(field)) extra[field]=snapshot[field];
             var paidBlob = Encrypt(Json.Serialize(extra), key, group, member);
+            // Optional rates never displace usage, identity or billing evidence.
+            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("teamRates"))
+            {
+                var usageOnly=new Map(snapshot);
+                usageOnly.Remove("teamRates");
+                return UploadBody(usageOnly,updated,key,group,member,previous,out omitted);
+            }
+            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapSlots"))
+            {
+                // Fall back to the same conservative day-level gaps legacy clients see.
+                var coarse=new Map(snapshot);
+                coarse.Remove("gapSlots");
+                return UploadBody(coarse,updated,key,group,member,previous,out omitted);
+            }
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && extra.ContainsKey("priorRanges"))
             {
                 // Prioritize current billing and phases when the extension would exceed the relay limit.
@@ -1495,7 +1583,8 @@ internal static partial class CodexNativeQuotaPatch
                 var scan = !membersOnly && !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
                 // A missing activity header would keep renewing an old "active" state on every panel pull.
                 var recentlyActive = membersOnly ? LocalUsage.IsRecentlyActive(logs, now, accountKey)
-                    : !scan && LocalUsage.RefreshActivity(logs, now, accountKey);
+                    : !scan && (Compute==null ? LocalUsage.RefreshActivity(logs, now, accountKey)
+                        : new DateTimeOffset(Convert.ToInt64(Compute(root,logs,new Map {{"kind","scan"},{"key",accountKey}},null)["last"]),TimeSpan.Zero)>=now.AddMinutes(-3));
                 var localActivity = unpublished ? null : recentlyActive ? "active" : "idle";
                 // A first GET with a receipt can replace the only evidence of
                 // an abandoned join. Check it before writing anything, including
@@ -1552,7 +1641,14 @@ internal static partial class CodexNativeQuotaPatch
                 string detail = "HISTORY";
                 if (scan && upload == null)
                 {
-                    try { upload = new Upload(root, logs, accountKey, now); }
+                    try
+                    {
+                        var blob=Str(cache,"ownBlob");
+                        // Retiring a different device can require a second, independent reconciliation.
+                        if (blob==null && Field(cfg,"retired")!=null) upload=new Upload(root,logs,accountKey,now);
+                        else upload=ScanUpload(root,logs,accountKey,now,cache,blob==null || newGroup ? null :
+                            new Func<Map>(()=>Decrypt(blob,key,group,member,account)));
+                    }
                     catch (IOException error)
                     {
                         detail = "READ";
@@ -1571,7 +1667,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     var checkpoint=Str(cache,"eventCheckpoint");
                     if (previousBlob!=null && (checkpoint!=null
-                        ? !upload.Reconcile(cache,checkpoint,()=>Decrypt(previousBlob,key,group,member,account))
+                        ? !(upload.Reconciled ?? upload.Reconcile(cache,checkpoint,()=>Decrypt(previousBlob,key,group,member,account)))
                         : upload.BucketHash!=Str(cache,"lastBucketHash") && !upload.Covers(Decrypt(previousBlob,key,group,member,account))))
                         unavailable=true;
                     bool changed=upload.BucketHash!=Str(cache,"lastBucketHash");
@@ -1681,6 +1777,8 @@ internal static partial class CodexNativeQuotaPatch
                     snapshot["format"] = "codex-bar-sync"; snapshot["v"] = TierAwareSnapshotVersion;
                     snapshot["accountHash"] = account; snapshot["memberId"] = member; snapshot["nickname"] = cfg["nickname"];
                     snapshot["retireTag"]=RetirementTag(member,RetirementProof(cfg));
+                    var offer=LocalOffer(root,account,accountKey,cfg,now);
+                    if (offer!=null) snapshot["teamRates"]=offer;
                     if (proofs!=null && proofs.Count!=0) snapshot["retired"]=proofs;
                     snapshot["bucketSeconds"] = 300; snapshot["retentionDays"] = 90;
                     if (upload.HistoryError != Str(cache, "historyError"))
@@ -1731,6 +1829,12 @@ internal static partial class CodexNativeQuotaPatch
                         cache["handoffTag"]=snapshot["retireTag"];
                         persist=true;
                     }
+                    var rateHash=offer==null ? null : ContentHash(offer);
+                    if (rateHash!=Str(cache,"sentRates"))
+                    {
+                        if (rateHash==null) cache.Remove("sentRates"); else cache["sentRates"]=rateHash;
+                        persist=true;
+                    }
                     // The signed attachment describes exactly which prior days
                     // are missing. It can still acknowledge a complete token scan.
                     bool gaps=snapshot.ContainsKey("priorGaps");
@@ -1742,6 +1846,8 @@ internal static partial class CodexNativeQuotaPatch
                         persist = true;
                     }
                     if (upload.BucketHash != Str(cache, "lastBucketHash") || previousBlob!=Str(cache,"ownBlob")) persist = true;
+                    if (Json.Serialize(Field(cache,"usageQuality"))!=Json.Serialize(upload.Quality)) persist=true;
+                    cache["usageQuality"]=upload.Quality;
                     cache["lastBucketHash"] = upload.BucketHash;
                     cache["ownBlob"] = previousBlob;
                     if (Str(cache,"eventCheckpoint")!=upload.Checkpoint) persist=true;
@@ -1820,6 +1926,7 @@ internal static partial class CodexNativeQuotaPatch
                     cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
                     CollapseRejoins(cache,cfg,peers,pending);
                     ReplacePeers(root,account,cache,peers.ToArray(),receivedAt);
+                    cache["ownerMemberId"]=Str(pulled,"ownerMemberId");
                     cache["etag"] = pulled["etag"];
                     ApplyPresenceFromBody(cache, pulled, receivedAt);
                     persist = true;
@@ -1906,13 +2013,14 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 DateTimeOffset scanned;
                 Upload upload = null;
-                if (DateTimeOffset.TryParseExact(Str(cache, "lastScannedAt") ?? Str(cache, "lastUploadAt"), "o",
+                var changedRates=RatesPending(root,account,key,cfg,cache);
+                if (!changedRates && DateTimeOffset.TryParseExact(Str(cache, "lastScannedAt") ?? Str(cache, "lastUploadAt"), "o",
                     CultureInfo.InvariantCulture, DateTimeStyles.None, out scanned))
                 {
                     if (last <= scanned)
                     {
                         // Old events can arrive late or be recovered by a parser upgrade.
-                        try { upload = new Upload(root, logs, key, DateTimeOffset.UtcNow); }
+                        try { upload = ScanUpload(root,logs,key,DateTimeOffset.UtcNow,cache,null); }
                         catch (IOException error)
                         {
                             LogStartup("usage-sync-idle-read-failed", 0, error);
@@ -1938,7 +2046,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 // A legacy upload without a timestamp gives no basis for replaying
                 // old activity. A new member still needs its first (possibly empty) snapshot.
-                else if (Str(cache,"lastUploadHash") != null && last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
+                else if (!changedRates && Str(cache,"lastUploadHash") != null && last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
                 if (!online)
                 {
                     if (!cache.ContainsKey("uploadPending") && active())
@@ -1951,7 +2059,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 try
                 {
-                    Sync(root, logs, key, account, path, cfg, cache, true, active, upload: upload);
+                    Sync(root, logs, key, account, path, cfg, cache, true, active, upload: Compute==null ? upload : null);
                     return false;
                 }
                 catch (SyncError e)
@@ -1979,6 +2087,20 @@ internal static partial class CodexNativeQuotaPatch
             private volatile bool disposed;
             private int networkFailures;
             private bool waking;
+            // A large snapshot temporarily holds the old and new JSON buffers.
+            // Only trim after the operation drops both, outside the sync lock.
+            // The worker host normally retains only the relay cache, not the full index.
+            private long trimAt = (Compute==null ? 192L : 40L) * 1024 * 1024;
+            private void TrimSnapshotBuffers(bool largeTransfer)
+            {
+                if (!largeTransfer && GC.GetTotalMemory(false)<trimAt) return;
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                    System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, true);
+                // A legitimately large live index should not trigger collections on every heartbeat.
+                trimAt=Compute==null ? Math.Max(192L*1024*1024,GC.GetTotalMemory(false)+64L*1024*1024)
+                    : Math.Max(40L*1024*1024,GC.GetTotalMemory(false)+16L*1024*1024);
+            }
 
             public SyncScheduler(string root, string logs, string key, string account, Func<bool> active, int initialGraceMs, int? testIntervalMs, bool idle, Action onEnabled)
             {
@@ -2063,7 +2185,9 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             var cfg = Config(root, account);
                             if (disposed || !active() || cfg == null || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return;
-                            Sync(root, logs, key, account, path, cfg, Cache(path, cfg), false, active, idle: true);
+                            var saved=Cache(path,cfg);
+                            var publish=RatesPending(root,account,key,cfg,saved);
+                            Sync(root, logs, key, account, path, cfg, saved, publish, active, idle: !publish);
                             networkFailures = 0;
                         }
                     }
@@ -2081,6 +2205,7 @@ internal static partial class CodexNativeQuotaPatch
                     else finished = null;
                 }
                 if (finished == null) { Arm(false); return; }
+                bool largeTransfer=false;
                 try
                 {
                     lock (Operation(path))
@@ -2090,7 +2215,11 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             var announce = waking;
                             waking = false;
-                            Sync(root, logs, key, account, path, current, Cache(path, current), false, active, scheduled: true, waking: announce);
+                            var cached=Cache(path,current);
+                            var before=Str(cached,"lastScannedAt");
+                            Sync(root, logs, key, account, path, current, cached, false, active, scheduled: true, waking: announce);
+                            largeTransfer=Compute!=null && before!=Str(cached,"lastScannedAt") &&
+                                (Str(cached,"eventCheckpoint")??"").Length>=1024*1024;
                             networkFailures = 0;
                         }
                     }
@@ -2107,6 +2236,7 @@ internal static partial class CodexNativeQuotaPatch
                     lock (StoreGate) Background.Remove(path);
                     finished.SetResult(true);
                     Arm(false);
+                    TrimSnapshotBuffers(largeTransfer);
                 }
             }
 
@@ -2297,13 +2427,12 @@ internal static partial class CodexNativeQuotaPatch
             self["stale"] = false;
             foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
             if (cache.ContainsKey("localIncomplete") || cache.ContainsKey("uploadPending") || Str(cache,"lastError")=="LOCAL_USAGE_UNAVAILABLE") self["partial"]=true;
-            foreach (string day in ArrayField(cache,"heldDays"))
-            {
-                var midnight=DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
-                if (midnight.AddDays(1)>start && midnight<end) self["partial"]=true;
-            }
+            if (end>start && MissingUsage(CalibrationGaps(cache),start.UtcTicks-1,end.UtcTicks-1)) self["partial"]=true;
             if (billing != null) self["billing"] = new Map { { "included", billing.Summary["included"] },
+                { "currentPlan", billing.PlanReferenceStart>0 && billing.FirstIncluded>=billing.PlanReferenceStart && billing.FirstIncluded<=end.UtcTicks },
                 { "credits", billing.Summary["credits"] }, { "unknown", billing.Summary["unknown"] } };
+            if (billing!=null && billing.Summary.ContainsKey("planSlices"))
+                ((Map)self["billing"])["planSlices"]=billing.Summary["planSlices"];
             var members = new List<Map> { self };
             const long bucketTicks = 300 * TimeSpan.TicksPerSecond;
             foreach (var peer in Peers(cache))
@@ -2311,6 +2440,7 @@ internal static partial class CodexNativeQuotaPatch
                 var id = Str(peer,"memberId");
                 var stats = new Totals();
                 var split = billing == null ? null : new[] { new Totals(), new Totals(), new Totals() };
+                var slices = billing==null || billing.PlanWindows.Count==0 ? null : new Totals[billing.PlanWindows.Count];
                 var scoped = AccountScopedSnapshot(peer);
                 var partial = !scoped || start.ToUnixTimeSeconds() < Count(peer["updatedAt"]) - 90 * 86400L;
                 var names = ArrayField(peer,"models");
@@ -2328,7 +2458,7 @@ internal static partial class CodexNativeQuotaPatch
                             classified.Add(Count(((object[])buckets[i])[0]));
                         }
                 int index = -1;
-                long boundaryExcluded = 0, boundaryIncluded = 0;
+                long boundaryExcluded = 0, boundaryIncluded = 0, firstIncluded = Int64.MaxValue;
                 // Legacy peers may have uploaded mixed-account totals. Their member identity and official samples remain usable.
                 if (scoped) foreach (object[] row in buckets)
                 {
@@ -2350,15 +2480,24 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         int phase=billing.BucketPhase(ticks,crosses,seconds<clockFrom,
                             phases==null ? -1 : phases[index]-'0',classified!=null && classified.Contains(seconds));
+                        // Sender phases cannot locate an event within a five-minute reset bucket.
+                        if (phase==0 && model!="codex-auto-review") firstIncluded=Math.Min(firstIncluded,ticks);
                         split[phase].AddModel(model, input, cached, written, writeKnown, output, tier, ticks);
+                        if (slices!=null && phase==0 && model!="codex-auto-review")
+                        {
+                            int i=billing.PlanWindow(ticks,bucketTicks);
+                            if (i>=0)
+                            {
+                                if (slices[i]==null) slices[i]=new Totals();
+                                slices[i].AddModel(model,input,cached,written,writeKnown,output,tier,ticks);
+                            }
+                        }
                     }
                     stats.AddEvents(Count(row[7]), false);
                 }
-                foreach (string day in ArrayField(peer,"partialDays"))
-                {
-                    var midnight = DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
-                    if (midnight.AddDays(1) > start && midnight < end) { partial = true; break; }
-                }
+                var gaps=new GapDays();
+                AddPeerGaps(peer,gaps);
+                if (end>start && MissingUsage(gaps,start.UtcTicks-1,end.UtcTicks-1)) partial=true;
                 stats.AddEvents(0, partial);
                 var item = stats.Payload();
                 item["usageThrough"] = Epoch.AddSeconds(Coverage(peer)).ToString("o", CultureInfo.InvariantCulture);
@@ -2366,7 +2505,12 @@ internal static partial class CodexNativeQuotaPatch
                 item["boundaryIncludedTokens"] = boundaryIncluded;
                 item["billingSource"] = phases != null ? "sender" : "bucket";
                 if (billing != null) item["billing"] = new Map { { "included", split[0].Payload()["models"] },
+                    { "currentPlan", billing.PlanReferenceStart>0 && firstIncluded>=billing.PlanReferenceStart && firstIncluded<=end.UtcTicks },
                     { "credits", split[1].Payload()["models"] }, { "unknown", split[2].Payload()["models"] } };
+                if (slices!=null)
+                    ((Map)item["billing"])["planSlices"]=slices.Select((slice,i)=>slice==null ? null : new Map {
+                        {"models",slice.Payload()["models"]},{"reference",billing.PlanWindows[i].Item3}
+                    }).Where(slice=>slice!=null).ToArray();
                 item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
                 item["updatedAt"] = peer["relayUpdatedAt"];
                 AttachPresence(item, cache, false, localActive, now, fresh);

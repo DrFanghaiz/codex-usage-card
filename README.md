@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.4.2。
+以下安装命令对应 v3.5.0。
 
 ## 一键安装
 
@@ -24,7 +24,7 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.4.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.5.0/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -32,14 +32,14 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.4.2'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.5.0'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
 
-## v3.4.2 成员同步与周额度校准修复（必更）
+## v3.5.0 多设备额度估算与历史统计（必更）
 
-在「设置 → 同步」查看成员上报的控件版本。未上报的设备不显示版本号。断网后，待上传的用量会保留到中继确认收件。周额度校准会重新核对历史记录，Credits 只展示账号余额变化。详见 [v3.4.2 发布记录](docs/releases/v3.4.2.md)。
+成员按同一套每日校准数据估算周额度。无法可靠估算时显示 tokens，Credits 只显示账号余额变化。详见 [v3.5.0 发布记录](docs/releases/v3.5.0.md)。
 
 ## v3.4.1 修复升级后成员同步失败
 

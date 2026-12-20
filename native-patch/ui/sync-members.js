@@ -19,7 +19,7 @@ export function renderSyncMembers(ui, {
     const splitBilling = row.billing != null || members.some(member => member.billing != null);
     const sorted = members.map(member => {
       const count = tokens(member.models);
-      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, member.isLocal ? planMaps : undefined) : null;
+      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, member.billing?.currentPlan === true ? planMaps : undefined) : null;
       return {member, count, split};
     }).sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
     // Only share a unit when every non-empty row uses it.
@@ -317,8 +317,8 @@ export function renderSyncMembers(ui, {
       }
       if (boundary.length) addText("small","cq-mini-tag",words("部分","Partial"),name).title = boundary.join(" · ");
       if (split && member.eventCount !== 0) {
-        if (split.status || split.plan) {
-          const amounts = addText("strong","cq-member-billing",split.status,header);
+        if (split.status || split.plan || split.pending) {
+          const amounts = addText("strong","cq-member-billing",split.plan ? "" : split.status || split.pending,header);
           if (split.plan) addText("span","cq-billing-plan",words("套餐 ", "Plan ") + split.plan,amounts);
           if (split.pending) amounts.title = words("计费未分类 ","Unclassified usage ") + split.pending;
         }

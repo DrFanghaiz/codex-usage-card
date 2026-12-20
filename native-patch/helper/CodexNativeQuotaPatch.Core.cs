@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.4.2";
+    internal const string ProductVersion = "3.5.0";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -25,6 +25,7 @@ internal static partial class CodexNativeQuotaPatch
         var launchRequested = args.Length == 1 && args[0] == "--launch";
         try
         {
+            if (args.Length==1 && args[0]=="--usage-worker") { UsageWorker.Run(); return; }
             if (launchRequested)
             {
                 if (!WithLauncherLock(LaunchCodex))
@@ -40,6 +41,7 @@ internal static partial class CodexNativeQuotaPatch
             using (var instance = new Mutex(true, @"Local\CodexUsageCard.Helper", out firstInstance))
             {
                 if (!firstInstance) return;
+                UsageWorker.Enable();
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                 NativeScript = File.ReadAllText(
                     Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "native_patch.js"),
@@ -58,7 +60,7 @@ internal static partial class CodexNativeQuotaPatch
                 LogStartup("manual-launch-failed", 0, error);
                 MessageBox(IntPtr.Zero, "无法启动 Codex。请确认当前用户已安装 Codex，并可从原入口正常打开。", "Codex（额度卡）", 0x10);
             }
-            else LogStartup("helper-fatal " + error.GetType().Name + " HRESULT=0x" + error.HResult.ToString("X8"), 0);
+            else LogStartup((args.Length==1 && args[0]=="--usage-worker" ? "usage-worker-failed " : "helper-fatal ") + error.GetType().Name + " HRESULT=0x" + error.HResult.ToString("X8"), 0);
             Environment.ExitCode = 1;
         }
     }
@@ -184,9 +186,9 @@ internal static partial class CodexNativeQuotaPatch
                 var watchers = new List<FileSystemWatcher>();
                 try
                 {
-                    LocalUsage.Prewarm(root, login.AccountKey == null);
+                    DateTimeOffset last;
+                    bool readyForCalibration = UsageWorker.Scan(root,login.AccountKey,out last);
                     var now = DateTimeOffset.UtcNow;
-                    var last = LocalUsage.LastActivity(login.AccountKey, now);
                     if (last <= now.AddMinutes(-10))
                     {
                         if (scheduler != null) { scheduler.Dispose(); scheduler = null; }
@@ -199,15 +201,17 @@ internal static partial class CodexNativeQuotaPatch
                         // Arm before releasing the index, then close the scan-to-watch gap.
                         foreach (var path in LocalUsage.ActivityRoots(root))
                         {
-                            var watcher = new FileSystemWatcher(path, "*.jsonl") {
+                            var watcher = new FileSystemWatcher(path, "*.jsonl*") {
                                 // CLI clients can append for hours without closing the log or updating LastWrite.
                                 IncludeSubdirectories = true, NotifyFilter = NotifyFilters.Size | NotifyFilters.LastWrite | NotifyFilters.FileName
                             };
                             watchers.Add(watcher);
                             FileSystemEventHandler written = (sender, e) => {
+                                if (!e.Name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase) &&
+                                    !e.Name.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase)) return;
                                 if (path != root || e.Name.StartsWith("sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
                                     e.Name.StartsWith("archived_sessions" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                                    enqueue(e.FullPath);
+                                    enqueue(e.Name.EndsWith(".zst", StringComparison.OrdinalIgnoreCase) ? null : e.FullPath);
                             };
                             watcher.Created += written;
                             watcher.Changed += written;
@@ -215,10 +219,9 @@ internal static partial class CodexNativeQuotaPatch
                             watcher.Error += (sender, e) => enqueue(null);
                             watcher.EnableRaisingEvents = true;
                         }
-                        var scanComplete = LocalUsage.Prewarm(root, login.AccountKey == null);
                         var probe = LocalUsage.ActivityProbe(root, login.AccountKey);
+                        var scanComplete = UsageWorker.Scan(root,login.AccountKey,out last);
                         var checkedAt = DateTimeOffset.UtcNow;
-                        last = LocalUsage.LastActivity(login.AccountKey, checkedAt);
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
                         bool pendingUpload, verifyIdle = false;
@@ -267,7 +270,7 @@ internal static partial class CodexNativeQuotaPatch
                         var payload = SharedPayload(login.Scope, login.Generation, true);
                         var code = StringValue(payload, "errorCode");
                         if (code != "") LogStartup("background-quota-" + code, 0);
-                        else if (CurrentLogin == login) CalibrateActiveAccount(folder,root,login.AccountKey,StringValue(payload,"planName"));
+                        else if (readyForCalibration && CurrentLogin == login) CalibrateActiveAccount(folder,root,login.AccountKey,StringValue(payload,"planName"));
                     }
                     var untilIdle = last.AddMinutes(10) - now;
                     var interval = TimeSpan.FromMinutes(5);
@@ -297,7 +300,7 @@ internal static partial class CodexNativeQuotaPatch
         var source = ModelDialReferences.Snapshot(plan.ToLowerInvariant(),tier);
         if (source["selectedPlan"] == null) return;
         var now = DateTimeOffset.UtcNow;
-        UsageSync.IntervalReference(folder,logs,key,source,new UsageSync.PeerView(folder,key),now,now,now);
+        UsageSync.WorkerCalibration(folder,key,source,now);
     }
 
     // A pending native window hook survives login changes. Only one desktop loop runs at a time.
