@@ -83,7 +83,7 @@ public static class NativeHelperRegressions
     private static void CalibrateActiveAccount(string folder,string logs,string key,string plan) { calibrations++; }
     private static class UsageSync
     {
-        public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null) { return false; }
+        public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null, bool scanComplete = true) { return false; }
         public static int IdleSchedulers;
         public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active, bool idle = false, Action onEnabled = null)
         {
@@ -621,7 +621,16 @@ public static class NativeHelperRegressions
             { "CardVisible", true }, { "HelperProcessCount", 1 }, { "ActivationState", "Active" }, { "CardKind", "Api" },
             { "TaskState", "Running" }, { "WindowCount", 2 }, { "VisibleCardCount", 1 }, { "UninspectedWindowCount", 0 }, { "StageCodes", new object[] { "CARD_NOT_VISIBLE", "secret" } }, { "token", "secret" }
         };
+        diagnosis["SyncDiagnostics"]=new object[]{new Dictionary<string,object>{
+            {"State","Attention"},{"Detail","secret"},{"Warnings",new object[]{"PEER_COVERAGE_STALE","secret"}},
+            {"Peers",new object[]{"secret"}}}};
+        diagnosis["Calibration"]=new object[]{new Dictionary<string,object>{
+            {"Plan","pro200"},{"Rejections",new Dictionary<string,object>{{"invalid",4},{"secret",7}}},
+            {"Models",new object[]{new Dictionary<string,object>{{"Model","gpt-6.3-astra"},{"ValidDays",2},{"FitDays",2},
+                {"Recent",95},{"History",0},{"ModelDial",5},{"secret","secret"}},new Dictionary<string,object>{{"Model","secret"}}}}}};
         var safe = SanitizeDiagnosis(diagnosis);
+        Check(Json.Serialize(safe).Contains("gpt-6.3-astra") && Json.Serialize(safe).Contains("invalid"), "Doctor passes calibration summary only");
+        Check(Json.Serialize(safe).Contains("PEER_COVERAGE_STALE"), "Doctor returns safe sync health warnings");
         Check((string)safe["ActivationState"] == "Active" && (int)safe["HelperProcessCount"] == 1, "Doctor valid values preserved");
         Check(!Json.Serialize(safe).Contains("secret"), "Doctor must not expose arbitrary values");
         diagnosis["CardKind"] = "Local";

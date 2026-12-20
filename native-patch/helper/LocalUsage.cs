@@ -180,8 +180,15 @@ internal static partial class CodexNativeQuotaPatch
             public string Code, Key, Session, BaselineKey, RootTurn;
             public DateTimeOffset At;
             public long? Missing;
+            public DateTimeOffset? Since;
             public bool Before, AffectsTotals = true, NeedsBaseline;
             public int Line;
+            public Issue WithSince(DateTimeOffset since)
+            {
+                var copy = (Issue)MemberwiseClone();
+                copy.Since = since;
+                return copy;
+            }
         }
         private sealed class Log
         {
@@ -245,6 +252,7 @@ internal static partial class CodexNativeQuotaPatch
         public sealed class Billing
         {
             public Action<DateTimeOffset, DateTimeOffset> LoadHistory;
+            public long FirstIncluded = Int64.MaxValue;
             public Action<List<WeeklyLogSample>> OnReadings { get; set; }
             public DateTimeOffset? ContextStart { get; set; }
             public DateTimeOffset? ContextEnd { get; set; }
@@ -881,7 +889,6 @@ internal static partial class CodexNativeQuotaPatch
         private static Dictionary<string, Entry> Selected;
         private static Dictionary<string, string> History;
         private static HashSet<string> Inherited;
-        private static Dictionary<string, DateTimeOffset> Snapshots;
         private static List<Issue> Issues;
         private static Entry[] Timeline;
         // Local only. 32 base64 characters hold the exact expiry timestamp
@@ -1124,7 +1131,6 @@ internal static partial class CodexNativeQuotaPatch
                 Selected = null;
                 History = null;
                 Inherited = null;
-                Snapshots = null;
                 Issues = null;
                 Timeline = null;
                 Reclassified = null;
@@ -1238,7 +1244,6 @@ internal static partial class CodexNativeQuotaPatch
                 var selected = Selected;
                 var history = History;
                 var inherited = Inherited;
-                var snapshots = Snapshots;
                 var queryIssues = new List<Issue>(Issues);
                 foreach (var path in readErrors.OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
                     queryIssues.Add(new Issue { Code = "FILE_UNREADABLE", Key = path });
@@ -1269,8 +1274,8 @@ internal static partial class CodexNativeQuotaPatch
                         }
                     }
                 }
-                if (turnIds != null) return TurnPayload(turnIds, selected, present, queryIssues, history, inherited, snapshots);
-                if (conversationTurnIds != null) return ConversationPayload(conversationTurnIds, selected, present, queryIssues, history, inherited, snapshots);
+                if (turnIds != null) return TurnPayload(turnIds, selected, present, queryIssues, history, inherited);
+                if (conversationTurnIds != null) return ConversationPayload(conversationTurnIds, selected, present, queryIssues, history, inherited);
                 var overall = new Bucket();
                 var intervalBucket = hasInterval ? new Bucket() : null;
                 var split = billing == null ? null : new[] { new Bucket(), new Bucket(), new Bucket() };
@@ -1396,8 +1401,12 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var issue in queryIssues)
                 {
                     var issueDay = issue.At != default(DateTimeOffset) ? TimeZoneInfo.ConvertTime(issue.At, zone).Date : issue.Day;
-                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last)) &&
-                        !(hasInterval && (issue.Before ? issue.At >= selectedStart : issue.At > selectedStart && issue.At <= selectedEnd))) continue;
+                    var lowerDay = issue.Since.HasValue ? TimeZoneInfo.ConvertTime(issue.Since.Value, zone).Date : issue.Before ? (DateTime?)null : issueDay;
+                    bool inInterval = hasInterval && (!issueDay.HasValue || issue.At > selectedStart &&
+                        (issue.Before ? !issue.Since.HasValue || issue.Since.Value < selectedEnd : issue.At <= selectedEnd));
+                    bool inRange = (!issueDay.HasValue || issueDay.Value >= first) && (!lowerDay.HasValue || lowerDay.Value <= last);
+                    if (!inRange && !inInterval) continue;
+
                     var key = OriginalEventKey(history, issue.Key);
                     if (ResolvedIssue(issue, key)) continue;
                     if (!issueKeys.Add(issue.Code + "/" + key)) continue;
@@ -1407,23 +1416,22 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             var earliest = now.UtcDateTime.AddMinutes(-5).AddDays(-90).Date;
                             var latest = now.UtcDateTime.Date;
-                            var lower = !issueDay.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date;
+                            var lower = issue.Since.HasValue ? issue.Since.Value.UtcDateTime.Date : (!issueDay.HasValue || issue.Before ? earliest : issue.At.UtcDateTime.Date);
                             var upper = issueDay.HasValue && issue.At.UtcDateTime.Date < latest ? issue.At.UtcDateTime.Date : latest;
                             for (var day = lower < earliest ? earliest : lower; day <= upper; day = day.AddDays(1)) syncPartial.Add(day);
                         }
                         continue;
                     }
-                    if (hasInterval && (!issueDay.HasValue || (issue.Before ? issue.At >= selectedStart :
-                        issue.At > selectedStart && issue.At <= selectedEnd)))
+                    if (inInterval)
                     {
                         intervalBucket.Add(issue);
-                        var affectedFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : intervalFirst;
+                        var affectedFirst = lowerDay.HasValue && lowerDay.Value > intervalFirst ? lowerDay.Value : intervalFirst;
                         var affectedLast = issueDay.HasValue && issueDay.Value < intervalLast ? issueDay.Value : intervalLast;
                         for (var day = affectedFirst; day <= affectedLast; day = day.AddDays(1)) DayBucket(intervalDays, day).Add(issue);
                     }
-                    if (issueDay.HasValue && (issueDay.Value < first || (!issue.Before && issueDay.Value > last))) continue;
+                    if (!inRange) continue;
                     overall.Add(issue);
-                    var issueFirst = issueDay.HasValue && !issue.Before ? issueDay.Value : first;
+                    var issueFirst = lowerDay.HasValue && lowerDay.Value > first ? lowerDay.Value : first;
                     var issueLast = issueDay.HasValue ? (issueDay.Value < last ? issueDay.Value : last) : last;
                     // Unknown dates affect every possibly covered day; issue-only days are never represented as confirmed zeroes.
                     for (var day = issueFirst; day <= issueLast; day = day.AddDays(1)) DayBucket(days, day).Add(issue);
@@ -1482,6 +1490,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (billing != null)
                     {
                         var summary = billing.Summary;
+                        billing.FirstIncluded = split[0].FirstUsage;
                         summary["included"] = split[0].Payload()["models"];
                         summary["credits"] = split[1].Payload()["models"];
                         summary["previousCredits"] = previousCredits.Payload()["models"];
@@ -1672,12 +1681,7 @@ internal static partial class CodexNativeQuotaPatch
         // Caller holds Gate over the merged account index.
         private static bool ResolvedIssue(Issue issue, string key)
         {
-            Entry entry;
-            DateTimeOffset predecessor;
             return Inherited.Contains(issue.Key) || Inherited.Contains(key) ||
-                issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
-                    Snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At ||
-                issue.NeedsBaseline && Selected.TryGetValue(key, out entry) && entry.HasBaseline ||
                 issue.Code == "SOURCE_UNCONFIRMED" && Selected.ContainsKey(key);
         }
 
@@ -1686,7 +1690,6 @@ internal static partial class CodexNativeQuotaPatch
             var queryIssues = new List<Issue>();
             var logs = new List<Log>(present.Count);
             int entryCount = 0;
-            var snapshots = new Dictionary<string, DateTimeOffset>();
             var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
             var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var file in present)
@@ -1713,28 +1716,81 @@ internal static partial class CodexNativeQuotaPatch
                         list.AddRange(log.TierChanges);
                     }
                 }
-                queryIssues.AddRange(log.Issues);
                 if (log.Tail != null) queryIssues.Add(log.Tail);
                 entryCount += log.Entries.Count;
+            }
+            var shared = logs.Where(l=>l.Thread!=null).GroupBy(l=>l.Thread)
+                .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
+            // Page evidence belongs only to this merge. Removing or replacing a
+            // supporting page must not leave a certified entry in the file index.
+            var verified = new HashSet<Entry>();
+            var overlaps = new HashSet<Entry>();
+            var pageOwners = new Dictionary<Issue,Log>();
+            foreach (var log in logs)
+            foreach (var issue in log.Issues)
+            {
+                if (issue.NeedsBaseline && issue.Session!=null && log.Thread!=null && shared.ContainsKey(log.Thread) &&
+                    log.Snapshots.Count>0 && log.Snapshots[0].EventKey==issue.Key)
+                {
+                    var pages = shared[log.Thread].Where(p=>p!=log && p.AccountKey==log.AccountKey && p.Session==issue.Session);
+                    // Only the most recent distinct timestamp can anchor this
+                    // page. Equal-time conflicting counters prove no baseline.
+                    Snapshot prior=null;
+                    bool conflict=false;
+                    foreach (var page in pages)
+                    foreach (var s in page.Snapshots)
+                    {
+                        if (s.At>=issue.At || prior!=null && s.At<prior.At) continue;
+                        if (prior==null || s.At>prior.At) { prior=s; conflict=false; }
+                        else if (s.Key!=prior.Key) conflict=true;
+                        else if (s.ConfirmedConsumption) prior=s;
+                    }
+                    var pending=issue;
+                    if (prior!=null && !conflict)
+                    {
+                        var first=log.Snapshots[0];
+                        var entry=first.ConfirmedConsumption ? log.Entries.FirstOrDefault(e=>e.Key==issue.Key) : null;
+                        if (prior.Key==issue.BaselineKey || !issue.Missing.HasValue && prior.ConfirmedConsumption && prior.Key==first.Key)
+                        {
+                            if (entry!=null) verified.Add(entry);
+                            continue;
+                        }
+                        // The reported last response overlaps work already
+                        // counted on another page. Do not invent a smaller
+                        // response from the remaining difference.
+                        if (entry!=null && issue.BaselineKey!=null)
+                        {
+                            var previous=Entry.Counter(prior.Key);
+                            var growth=Entry.Counter(first.Key).Minus(previous);
+                            if (growth!=null && growth.Total>0 && growth.Total<entry.Usage.Total &&
+                                previous.Minus(Entry.Counter(issue.BaselineKey))!=null)
+                            {
+                                overlaps.Add(entry);
+                                pending=issue.WithSince(prior.At);
+                            }
+                        }
+                    }
+                    // A confirmed copy may cover only the last response.
+                    var since = pages.SelectMany(p=>p.Issues).Where(i=>i.Code=="SOURCE_UNCONFIRMED" && i.Key==issue.Key)
+                        .Min(i=>i.Since);
+                    if (since.HasValue && (!pending.Since.HasValue || since<pending.Since)) pending=issue.WithSince(since.Value);
+                    pageOwners[pending]=log;
+                    queryIssues.Add(pending);
+                    continue;
+                }
+                queryIssues.Add(issue);
             }
             foreach (var list in threadTiers.Values)
             {
                 if (list.Count > 1) list.Sort((left, right) => left.UtcTicks.CompareTo(right.UtcTicks));
             }
             var history = new Dictionary<string, string>();
-            var baselines = queryIssues.Where(issue => issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null)
-                .GroupBy(issue => issue.Session).ToDictionary(group => group.Key, group => new HashSet<string>(group.Select(issue => issue.BaselineKey)));
             var startups = new List<Snapshot>();
             foreach (var log in logs)
             foreach (var snapshot in log.Snapshots)
             {
                 if (snapshot.HistoryKey != null) history[snapshot.EventKey] = snapshot.HistoryKey;
                 else if (snapshot.Startup && snapshot.Fingerprint != null) startups.Add(snapshot);
-                HashSet<string> keys;
-                if (snapshot.Session == null || !baselines.TryGetValue(snapshot.Session, out keys) || !keys.Contains(snapshot.Key)) continue;
-                var key = snapshot.Session + "/" + snapshot.Key;
-                DateTimeOffset earliest;
-                if (!snapshots.TryGetValue(key, out earliest) || snapshot.At < earliest) snapshots[key] = snapshot.At;
             }
             var inherited = new HashSet<string>();
             if (startups.Count != 0)
@@ -1755,10 +1811,11 @@ internal static partial class CodexNativeQuotaPatch
             {
                 foreach (var entry in log.Entries)
                 {
-                    if (accountKey != null && history.ContainsKey(entry.Key)) continue;
+                    if (overlaps.Contains(entry) || accountKey != null && history.ContainsKey(entry.Key)) continue;
                     var key = accountKey == null ? OriginalEventKey(history, entry.Key) : entry.Key;
                     if (inherited.Contains(entry.Key) || (key != entry.Key && inherited.Contains(key))) continue;
                     var resolved = ResolveInheritedTier(entry, threadParents, threadTiers, accountKey==null ? null : priorEntries);
+                    if (verified.Contains(entry)) resolved=resolved.WithRange(resolved.Usage);
                     Entry existing;
                     if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
                     else selected[key] = existing.PreferDetail(resolved);
@@ -1768,8 +1825,6 @@ internal static partial class CodexNativeQuotaPatch
             // Independent starts can have identical totals. Keep the original
             // session timestamp for copies that start at the first reading.
             var echoes=new Dictionary<string,Snapshot>();
-            var shared = logs.Where(l=>l.Thread!=null).GroupBy(l=>l.Thread)
-                .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
             var preceding=new Dictionary<string,string>();
             var origins=new Dictionary<string,Log>();
             foreach (var log in logs)
@@ -1882,13 +1937,27 @@ internal static partial class CodexNativeQuotaPatch
                     moves.Add(new KeyValuePair<Entry,Entry>(prior,current));
                 }
             }
+            // Resolve the same sparse reading consistently for totals, turns,
+            // sync and training. Event keys contain the thread but not the
+            // session, so a different session cannot vouch for a duplicate.
+            queryIssues.RemoveAll(issue=>{
+                if (!issue.NeedsBaseline) return false;
+                Entry complete;
+                if (!selected.TryGetValue(OriginalEventKey(history,issue.Key),out complete) || !complete.HasBaseline) return false;
+                Log owner;
+                if (!pageOwners.TryGetValue(issue,out owner)) return true;
+                var pages=shared[owner.Thread];
+                return pages.All(p=>p.AccountKey==owner.AccountKey && p.Session==owner.Session) ||
+                    pages.Any(p=>p.AccountKey==owner.AccountKey && p.Session==owner.Session &&
+                        p.Entries.Any(e=>e.Key==issue.Key && (e.HasBaseline || verified.Contains(e))));
+            });
             Reclassified=moves;
             RepeatedReadings=repeats.Where(pair=>{
                 Entry kept;
                 return selected.TryGetValue(pair.Value.Key,out kept) && kept==pair.Value;
             }).ToList();
             Evidence=null;
-            Selected = selected; History = history; Inherited = inherited; Snapshots = snapshots; Issues = queryIssues;
+            Selected = selected; History = history; Inherited = inherited; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
             Array.Sort(Timeline, (left, right) => {
                 int order=left.At.UtcTicks.CompareTo(right.At.UtcTicks);
@@ -2335,7 +2404,7 @@ internal static partial class CodexNativeQuotaPatch
             log.TurnActivities[root + "/" + operation] = new TurnActivity { Root = root, Active = active,
                 At = timed ? (DateTimeOffset?)at : null };
         }
-        private static Dictionary<string, object> ConversationPayload(string[] anchors, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited, Dictionary<string, DateTimeOffset> snapshots)
+        private static Dictionary<string, object> ConversationPayload(string[] anchors, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited)
         {
             var result = new Dictionary<string, object> { { "conversation", null } };
             var owners = new Dictionary<string, string>();
@@ -2376,11 +2445,11 @@ internal static partial class CodexNativeQuotaPatch
                 else incomplete = true;
             }
             if (tracked.Count == 0) return result;
-            var total = TurnPayload(roots, tracked, files, issues, history, inherited, snapshots, true, incomplete);
+            var total = TurnPayload(roots, tracked, files, issues, history, inherited, true, incomplete);
             result["conversation"] = total;
             return result;
         }
-        private static Dictionary<string, object> TurnPayload(string[] ids, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited, Dictionary<string, DateTimeOffset> snapshots, bool summarize = false, bool incomplete = false)
+        private static Dictionary<string, object> TurnPayload(string[] ids, Dictionary<string, Entry> selected, HashSet<string> present, List<Issue> issues, Dictionary<string, string> history, HashSet<string> inherited, bool summarize = false, bool incomplete = false)
         {
             var wanted = new HashSet<string>(ids);
             var summary = summarize ? new Bucket() : null;
@@ -2447,10 +2516,6 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var issueKey = OriginalEventKey(history, issue.Key);
                 if (inherited.Contains(issue.Key) || inherited.Contains(issueKey)) continue;
-                Entry resolved; DateTimeOffset predecessor;
-                if (issue.NeedsBaseline && !String.IsNullOrEmpty(issue.Session) && issue.BaselineKey != null &&
-                    snapshots.TryGetValue(issue.Session + "/" + issue.BaselineKey, out predecessor) && predecessor < issue.At) continue;
-                if (issue.NeedsBaseline && selected.TryGetValue(issueKey, out resolved) && resolved.HasBaseline) continue;
                 if (issue.Code == "SOURCE_UNCONFIRMED" && selected.ContainsKey(issueKey)) continue;
                 if (!issueKeys.Add(issue.Code + "/" + issueKey)) continue;
                 if (issue.Code == "FILE_UNREADABLE") { partial.UnionWith(ids); continue; }

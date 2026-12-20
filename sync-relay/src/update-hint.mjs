@@ -2,12 +2,19 @@
 // No request headers, group data, or member tokens leave the relay.
 const marker = 'https://github.com/DrFanghaiz/codex-usage-card/releases/latest/download/codex-usage-card.required-update.txt';
 
+const minimum = 'https://github.com/DrFanghaiz/codex-usage-card/releases/download/required-policy/codex-usage-card.required-update.txt';
+
 export function createUpdateHint({ fetchMarker = fetch, now = Date.now, timeoutMs = 2000 } = {}) {
   async function readMarker() {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetchMarker(marker, { signal: controller.signal });
+      let response = await fetchMarker(marker, { signal: controller.signal });
+      // A newer optional release has no marker. Both lookups share one deadline.
+      if (response.status === 404) {
+        await response.body?.cancel();
+        response = await fetchMarker(minimum, { signal: controller.signal });
+      }
       if (response.status !== 200 || !response.body || Number(response.headers.get('content-length')) > 36) {
         await response.body?.cancel();
         return null;

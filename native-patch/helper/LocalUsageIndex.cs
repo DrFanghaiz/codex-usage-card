@@ -59,7 +59,7 @@ internal static partial class CodexNativeQuotaPatch
             IndexTimer.Change(delay, Timeout.Infinite);
         }
         // Version 8 conflated untimed unsupported tiers with absent tiers.
-        private const int IndexMagic = 0x39555143;
+        private const int IndexMagic = 0x42555143;
 
         // Both directions traverse the same explicit schema. Only identifiers, counters and times belong here.
         private sealed class IndexCodec
@@ -68,7 +68,8 @@ internal static partial class CodexNativeQuotaPatch
             private readonly BinaryWriter writer;
             private readonly Dictionary<string, int> ids;
             private readonly List<string> strings;
-            public IndexCodec(BinaryReader input) { reader = input; strings = new List<string>(); }
+            private readonly bool legacy;
+            public IndexCodec(BinaryReader input, bool legacy) { this.legacy = legacy; reader = input; strings = new List<string>(); }
             public IndexCodec(BinaryWriter output, int capacity)
             {
                 writer = output;
@@ -145,6 +146,7 @@ internal static partial class CodexNativeQuotaPatch
                 Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
                 Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
                 Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
+                if (!legacy && v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);
             }
             private void Field(ref Entry v)
             {
@@ -238,7 +240,7 @@ internal static partial class CodexNativeQuotaPatch
                 using (var r = new BinaryReader(stream))
                 {
                     int magic=r.ReadInt32();
-                    if ((magic != IndexMagic && magic != 0x38555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
+                    if ((magic != IndexMagic && magic != 0x41555143 && magic != 0x39555143 && magic != 0x38555143) || r.ReadString() != PathId(Root + (LocalOnly ? "\0local" : "\0account"))) return;
                     // The first field of every frame is its interned file ID. Only the latest
                     // frame for a session is needed, even after many incremental checkpoints.
                     var latest = new Dictionary<string, ArraySegment<byte>>(StringComparer.Ordinal);
@@ -265,17 +267,35 @@ internal static partial class CodexNativeQuotaPatch
                         using (var part = new MemoryStream(frame.Array, frame.Offset, frame.Count, false))
                         using (var input = new BinaryReader(part))
                         {
-                            var log = new Log(); new IndexCodec(input).FileSummary(log);
+                            var log = new Log(); new IndexCodec(input, magic!=IndexMagic).FileSummary(log);
                             if (part.Position != part.Length || log.Offset < 0 || log.Offset > log.Length) throw new InvalidDataException();
                             if (log.VerifyAfter!=0) log.PendingFrame=Convert.ToBase64String(checksum);
                             hydrated[i] = log;
                         }
                     });
                     foreach (var log in hydrated)
-                        if (magic==IndexMagic || !(log.PendingTier==TierUnknown && log.PendingTierTicks==0 ||
+                    {
+                        // Versions 8/9 could omit the initial baseline gap for an
+                        // unconfirmed event. Reuse unaffected frames unchanged.
+                        if (magic!=IndexMagic)
+                        {
+                            if (log.Issues.Any(issue=>issue.Code=="SOURCE_UNCONFIRMED")) continue;
+                            // Before B, a changed cumulative count with zero last usage
+                            // could be silently skipped. Idle repeats need no rescan.
+                            bool rescan = false;
+                            for (int i=0; i<log.Snapshots.Count; i++)
+                            {
+                                var s = log.Snapshots[i];
+                                if (!s.ConfirmedConsumption && s.Key!="0/0/0" && (i==0 || s.Key!=log.Snapshots[i-1].Key))
+                                { rescan = true; break; }
+                            }
+                            if (rescan) continue;
+                        }
+                        if (magic==0x38555143 && (log.PendingTier==TierUnknown && log.PendingTierTicks==0 ||
                             log.ActiveTier==TierUnknown && log.ActiveTierTicks==0 ||
-                            log.Entries.Any(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0)))
-                            indexed.Add(log.FileId, log);
+                            log.Entries.Any(e=>e.ServiceTier==TierUnknown && e.TierAtTicks==0))) continue;
+                        indexed.Add(log.FileId, log);
+                    }
                     IndexBytes = bytes.Length;
                     RebuildIndex = magic!=IndexMagic;
                 }

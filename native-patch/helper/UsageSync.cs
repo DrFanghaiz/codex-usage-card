@@ -32,11 +32,30 @@ internal static partial class CodexNativeQuotaPatch
         private sealed class SyncError : Exception
         {
             public readonly string Code;
-            public SyncError(string code) { Code = code; }
+            public readonly string Detail;
+            public SyncError(string code, string detail=null) { Code = code; Detail = detail; }
         }
         private static string ErrorCode(Exception error)
         {
             return error is SyncError ? ((SyncError)error).Code : "SYNC_NETWORK_ERROR";
+        }
+        private static string SyncStatus(Map cache, string detail)
+        {
+            // Older relays accept only the existing error codes. Never advertise
+            // OK while a failed upload is still awaiting reconciliation.
+            if (detail==null && cache.ContainsKey("uploadPending")) detail=Str(cache,"syncDetail") ?? "NETWORK";
+            DateTimeOffset scanned;
+            var at = DateTimeOffset.TryParseExact(Str(cache,"lastScannedAt"),"o",CultureInfo.InvariantCulture,DateTimeStyles.None,out scanned)
+                ? scanned.ToUnixTimeSeconds() : 0;
+            return ProductVersion + ":" + (detail ?? "OK") + ":" + at.ToString(CultureInfo.InvariantCulture);
+        }
+        private static void ReadStatus(Map entry, string status)
+        {
+            if (status==null || !Regex.IsMatch(status,@"\A\d{1,5}\.\d{1,5}\.\d{1,5}:(?:READ|HISTORY|CONFLICT|NETWORK|TIMEOUT|AUTH|OTHER|OK):(?:0|\d{10})\z")) return;
+            var parts=status.Split(':');
+            entry["clientVersion"]=parts[0];
+            if (parts[1]!="OK") entry["syncError"]=parts[1];
+            if (parts[2]!="0") entry["scannedAt"]=long.Parse(parts[2],CultureInfo.InvariantCulture);
         }
         private static object Field(Map map, string name)
         {
@@ -369,7 +388,7 @@ internal static partial class CodexNativeQuotaPatch
             string unused;
             return Request(url, method, token, body, etag, activity, out unused);
         }
-        private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader, string scanReceipt = null, string joinBlob = null)
+        private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader, string scanReceipt = null, string joinBlob = null, string syncStatus = null)
         {
             presenceHeader = null;
             var req = (HttpWebRequest)WebRequest.Create(url);
@@ -380,6 +399,7 @@ internal static partial class CodexNativeQuotaPatch
             req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
             var snapshots = method == "GET" && url.EndsWith("/snapshots", StringComparison.Ordinal);
             if (snapshots) req.Headers["X-Codex-Update-Hint"] = "1";
+            if (snapshots && syncStatus != null) req.Headers["X-Codex-Sync"] = syncStatus;
             if (snapshots && scanReceipt != null) req.Headers["X-Codex-Scan"] = scanReceipt;
             if (snapshots && joinBlob != null) req.Headers["X-Codex-Join"] = joinBlob;
             if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
@@ -425,7 +445,7 @@ internal static partial class CodexNativeQuotaPatch
                             if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
                             return null;
                         }
-                        if (code == 412 && method == "PUT") throw new SyncError("LOCAL_USAGE_UNAVAILABLE");
+                        if (code == 412 && method == "PUT") throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
                         throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
                     }
                 }
@@ -487,6 +507,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (!Caches.TryGetValue(path, out cache) && File.Exists(path))
                 {
                     cache = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 }.DeserializeObject(File.ReadAllText(path, Utf8)) as Map;
+                    if (cache.ContainsKey("uploadPending") && Str(cache,"lastError")==null) cache["lastError"]="UPLOAD_PENDING";
                     foreach (var peer in Peers(cache))
                         if (peer.ContainsKey("phases")) ValidatePhases(peer, peer["phases"]);
                     Caches[path] = cache;
@@ -494,6 +515,33 @@ internal static partial class CodexNativeQuotaPatch
                 return cache != null && Str(cache, "groupId") == Str(cfg, "groupId") && Str(cache, "memberId") == Str(cfg, "memberId")
                     ? new Map(cache) : new Map { { "groupId", cfg["groupId"] }, { "memberId", cfg["memberId"] } };
             }
+        }
+        // 304 heartbeats only update memory. Pass just the observations needed by
+        // the in-app doctor, never a full cache, config, scan receipt or payload.
+        internal static Map DiagnosisSnapshot(string root, string key)
+        {
+            if (String.IsNullOrEmpty(key)) return null;
+            var account = AccountHash(key);
+            Map cache;
+            lock (StoreGate)
+                if (!Caches.TryGetValue(CachePath(root,account),out cache)) return null;
+            var snapshot = new Map { { "account",account } };
+            foreach (var name in new[] { "memberId","groupId","lastError","syncDetail","localIncomplete","uploadPending",
+                "heldDays","historyError","billingOmitted","priorIncomplete","presenceReceivedAt","presenceSkewSeconds",
+                "lastSyncAt","lastScannedAt","lastUploadAt","conditionalWrites" })
+                snapshot[name]=Field(cache,name);
+            var presence = new Map();
+            var entries = Field(cache,"presence") as Map;
+            if (entries!=null) foreach (var pair in entries)
+            {
+                var row = pair.Value as Map;
+                if (row!=null) presence[pair.Key]=new[] { "lastSeenAt","activity","syncError","clientVersion","scannedAt" }
+                    .ToDictionary(name=>name,name=>Field(row,name));
+            }
+            snapshot["presence"]=presence;
+            snapshot["peers"]=Peers(cache).Select(peer=>new[] { "memberId","relayUpdatedAt","updatedAt","scanClaim","scannedThrough" }
+                .ToDictionary(name=>name,name=>Field(peer,name))).ToArray();
+            return snapshot;
         }
         private static void SaveCache(string path, Map cache)
         {
@@ -750,6 +798,7 @@ internal static partial class CodexNativeQuotaPatch
                 try { seen = Stamp(Field(row, "lastSeenAt")); } catch { }
                 entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(Field(row, "activity")) }, { "scan", Str(row,"scan") },
                     { "scanReceivedAt", Field(row,"scanReceivedAt") } };
+                ReadStatus((Map)entries[id],Str(row,"status"));
             }
             StorePresence(cache, entries, Field(pulled, "serverTime"), receivedAt);
         }
@@ -772,6 +821,7 @@ internal static partial class CodexNativeQuotaPatch
                     try { seen = Stamp(row[1]); } catch { }
                     entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(row[2]) }, { "scan", row.Length > 3 ? row[3] as string : null },
                         { "scanReceivedAt", row.Length > 4 ? row[4] : null } };
+                    ReadStatus((Map)entries[id],row.Length > 5 ? row[5] as string : null);
                 }
                 StorePresence(cache, entries, Field(doc, "serverTime"), receivedAt);
             }
@@ -781,7 +831,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             // A failed local scan can still have a successful relay GET and fresh peer presence.
             var error = Str(cache, "lastError");
-            return object.Equals(Field(cfg, "enabled"), true) && (error == null || error == "LOCAL_USAGE_UNAVAILABLE") &&
+            return object.Equals(Field(cfg, "enabled"), true) && (error == null || error == "LOCAL_USAGE_UNAVAILABLE" || error == "UPLOAD_PENDING") &&
                 !Due(cache, "presenceReceivedAt", now, 720) &&
                 System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
         }
@@ -793,6 +843,9 @@ internal static partial class CodexNativeQuotaPatch
             var entry = id == null ? null : Field(map, id) as Map;
             var seen = Str(entry, "lastSeenAt");
             item["lastSeenAt"] = seen;
+            item["clientVersion"] = isLocal ? ProductVersion : Str(entry,"clientVersion");
+            item["syncError"] = isLocal ? Str(cache,"syncDetail") : Str(entry,"syncError");
+            if (!isLocal) item["scannedAt"] = Field(entry,"scannedAt");
             if (!fresh || (isLocal && seen == null))
             {
                 item["presence"] = "unknown";
@@ -844,7 +897,7 @@ internal static partial class CodexNativeQuotaPatch
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
-                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") },
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
         }
@@ -999,7 +1052,10 @@ internal static partial class CodexNativeQuotaPatch
                                     {
                                         hasPresenceField = true;
                                         if (m["revokedAt"] == null)
+                                        {
                                             presence[id] = new Map { { "lastSeenAt", Stamp(Field(m, "lastSeenAt")) }, { "activity", NormalizeActivity(Field(m, "activity")) } };
+                                            ReadStatus((Map)presence[id],Str(m,"status"));
+                                        }
                                     }
                                 }
                                 if (hasPresenceField) StorePresence(cache, presence, Field(list, "serverTime"), DateTimeOffset.UtcNow);
@@ -1111,7 +1167,12 @@ internal static partial class CodexNativeQuotaPatch
                     if (DateTimeOffset.TryParseExact(Str(peer,"relayUpdatedAt"),"o",CultureInfo.InvariantCulture,DateTimeStyles.None,out arrived))
                         through=Math.Min(through,at-Math.Max(0,Count(peer["updatedAt"])-arrived.ToUnixTimeSeconds()));
                 }
-                if (through <= Coverage(peer)) continue;
+                // The first receipt after a PUT verifies the scan that produced
+                // the snapshot. Remember it for idle display, without moving
+                // coverage past the snapshot's original relay timestamp.
+                var covered = Coverage(peer);
+                if (at == Count(peer["updatedAt"])) through = Math.Min(through, covered);
+                if (through <= 0 || through < covered || (through == covered && peer.ContainsKey("scanClaim"))) continue;
                 // Idle heartbeats repeat the same signed scan with a newer lastSeenAt.
                 peers[i] = new Map(peer) { ["scannedThrough"] = through, ["scanClaim"] = at };
                 changed = true;
@@ -1211,11 +1272,18 @@ internal static partial class CodexNativeQuotaPatch
                         foreach (long t in next) if (gaps.Add(t)) pending.Enqueue(t);
                 }
                 var fresh=(List<long[]>)Snapshot["buckets"];
-                if (fresh.Count==0 || gaps.Max()>=fresh.Last()[0]) return false;
+                if (fresh.Count==0) return false;
                 var prior=ArrayField(old.Value,"buckets").Cast<object[]>().ToArray();
+                if (prior.Length==0) return false;
+                long priorEnd=prior.Max(r=>Count(r[0]));
+                // A displaced endpoint can be the newest row. Keep its entire
+                // linked component frozen, but publish later independent work.
+                if (gaps.Max()>=fresh.Last()[0] &&
+                    !fresh.Any(r=>r[0]>priorEnd && !gaps.Contains(r[0])) &&
+                    !gaps.SetEquals(ArrayField(cache,"heldSlots").Select(Count))) return false;
                 // A replacement in the current scan is not proof of new work.
                 // Wait for a later slot before advancing past a fresh loss.
-                if (prior.Length==0 || !cache.ContainsKey("heldDays") && fresh.Last()[0]<=prior.Max(r=>Count(r[0])) &&
+                if (!cache.ContainsKey("heldDays") && fresh.Last()[0]<=priorEnd &&
                     gaps.Max()>=ScannedAt.AddDays(-1).ToUnixTimeSeconds()) return false;
                 var models=new List<string>((List<string>)Snapshot["models"]);
                 var phases=Str(Snapshot,"phases");
@@ -1404,6 +1472,7 @@ internal static partial class CodexNativeQuotaPatch
             var persist = false;
             string heldPath=null;
             bool incomplete=cache.ContainsKey("localIncomplete") || Str(cache,"lastError")=="LOCAL_USAGE_UNAVAILABLE";
+            bool awaitingWrite=false;
             try
             {
                 CheckLogin(active);
@@ -1416,9 +1485,9 @@ internal static partial class CodexNativeQuotaPatch
                 if (idle)
                 {
                     // A wildcard touches presence without downloading snapshots or advancing lastSyncAt.
-                    Request(url + "/snapshots", "GET", token, null, "*", unpublished ? null : "idle", out presenceHeader, receipt);
+                    Request(url + "/snapshots", "GET", token, null, "*", unpublished ? null : "idle", out presenceHeader, receipt, null, SyncStatus(cache,incomplete ? Str(cache,"syncDetail") : null));
                     ApplyPresenceFromHeader(cache, presenceHeader, DateTimeOffset.UtcNow);
-                    var remaining=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : null;
+                    var remaining=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : cache.ContainsKey("uploadPending") ? "UPLOAD_PENDING" : null;
                     if (Str(cache,"lastError")!=remaining) { cache["lastError"]=remaining; persist=true; }
                     return;
                 }
@@ -1480,11 +1549,13 @@ internal static partial class CodexNativeQuotaPatch
                 // A snapshot replaces all previous buckets. A failed scan must still allow
                 // peer downloads, but cannot establish a new local upload checkpoint.
                 var unavailable = false;
+                string detail = "HISTORY";
                 if (scan && upload == null)
                 {
                     try { upload = new Upload(root, logs, accountKey, now); }
                     catch (IOException error)
                     {
+                        detail = "READ";
                         // A newly joined device may have no Codex directory yet.
                         unavailable = !(error is DirectoryNotFoundException) || Str(cache, "lastUploadHash") != null || cfg.ContainsKey("retired");
                     }
@@ -1510,9 +1581,10 @@ internal static partial class CodexNativeQuotaPatch
                     bool legacy=!object.Equals(Field(cache,"conditionalWrites"),true);
                     bool memberWrite=Str(cfg,"role")=="member";
                     bool writing=changed || Str(cfg,"nickname")!=Str(cache,"uploadedNickname");
+                    awaitingWrite=writing;
                     if (!unavailable && (verify || ((legacy || memberWrite) && writing)))
                     {
-                        preflight=Request(url+"/snapshots","GET",token,null,verify?null:Str(cache,"etag"),localActivity,out presenceHeader,receipt,joinBlob);
+                        preflight=Request(url+"/snapshots","GET",token,null,verify?null:Str(cache,"etag"),localActivity,out presenceHeader,receipt,joinBlob,SyncStatus(cache,Str(cache,"syncDetail")));
                         if (preflight!=null && memberWrite)
                         {
                             var rows=SnapshotRows(preflight,group);
@@ -1645,6 +1717,7 @@ internal static partial class CodexNativeQuotaPatch
                         cache["lastUploadHash"] = hash; cache["lastUploadAt"] = Stamp(sent["updatedAt"]);
                         persist = true;
                     }
+                    awaitingWrite=false;
                     // Keep the current, acknowledged identity across uninstall.
                     // This also seeds existing installs on upgrade and refreshes
                     // a rotated proof after recovery with the same invitation.
@@ -1693,13 +1766,14 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (Str(cache,"uploadedNickname")!=Str(cfg,"nickname")) persist=true;
                     cache["uploadedNickname"]=cfg["nickname"];
-                    if (body == null && upload.HistoryError == null && !omitted)
+                    if (upload.HistoryError == null && !omitted)
                         cache["scanReceipt"] = ScanReceipt(key,group,member,Str(cache,"scanBinding"),upload.ScannedAt.ToUnixTimeSeconds());
                     cache["lastScannedAt"] = upload.ScannedAt.ToString("o", CultureInfo.InvariantCulture);
                 }
                 CheckLogin(active);
                 var pulled = preflight ?? Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"), localActivity, out presenceHeader,
-                    Str(cache,"lastUploadHash")==null ? receipt : Str(cache,"scanReceipt"),Str(cache,"lastUploadHash")==null ? joinBlob : null);
+                    Str(cache,"lastUploadHash")==null ? receipt : Str(cache,"scanReceipt"),Str(cache,"lastUploadHash")==null ? joinBlob : null,
+                    SyncStatus(cache,unavailable ? detail : upload==null && incomplete ? Str(cache,"syncDetail") : null));
                 var receivedAt = DateTimeOffset.UtcNow;
                 if (pulled != null)
                 {
@@ -1725,6 +1799,7 @@ internal static partial class CodexNativeQuotaPatch
                             {
                                 cache["uploadPending"]=true;
                                 cache.Remove("scanReceipt");
+                                if (!unavailable) detail="CONFLICT";
                                 unavailable=true;
                             }
                             continue;
@@ -1754,16 +1829,30 @@ internal static partial class CodexNativeQuotaPatch
                     ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
                 }
                 ApplyScans(cache,key,group,receivedAt);
-                if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE");
+                if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE",detail);
                 cache["lastSyncAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
                 if (upload!=null) incomplete=false;
-                var outstanding=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : null;
+                var outstanding=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : cache.ContainsKey("uploadPending") ? "UPLOAD_PENDING" : null;
                 if (Str(cache,"lastError")!=outstanding) { cache["lastError"]=outstanding; persist=true; }
             }
             catch (Exception e)
             {
                 var code = ErrorCode(e);
+                // Member preflight can fail before the PUT itself starts.
+                if (awaitingWrite && !cache.ContainsKey("uploadPending") &&
+                    (code=="SYNC_NETWORK_ERROR" || code=="REQUEST_TIMEOUT"))
+                {
+                    cache["uploadPending"]=true;
+                    persist=true;
+                }
                 if (code=="LOCAL_USAGE_UNAVAILABLE") incomplete=true;
+                var detail=(e is SyncError ? ((SyncError)e).Detail : null) ?? (code=="SYNC_AUTH_FAILED" ? "AUTH" :
+                    code=="REQUEST_TIMEOUT" ? "TIMEOUT" : e is WebException || e is SyncError && code=="SYNC_NETWORK_ERROR" ? "NETWORK" : "OTHER");
+                if (!incomplete || code=="LOCAL_USAGE_UNAVAILABLE" || Str(cache,"syncDetail")==null)
+                {
+                    if (Str(cache,"syncDetail")!=detail) persist=true;
+                    cache["syncDetail"]=detail;
+                }
                 if (Str(cache, "lastError") != code) persist = true;
                 cache["lastError"] = code;
                 if (code == "SYNC_AUTH_FAILED")
@@ -1778,6 +1867,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 // A transport failure can temporarily mask an incomplete scan.
                 // Only a successful full scan can release the calibration block.
+                if (Str(cache,"lastError")==null && cache.Remove("syncDetail")) persist=true;
                 if (incomplete!=cache.ContainsKey("localIncomplete"))
                 {
                     if (incomplete) cache["localIncomplete"]=true; else cache.Remove("localIncomplete");
@@ -1789,7 +1879,15 @@ internal static partial class CodexNativeQuotaPatch
                 if (heldPath!=null && Str(cache,"ownBlob")!=null && File.Exists(heldPath)) File.Delete(heldPath);
             }
         }
-        public static bool FlushBeforeIdle(string root, string logs, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null)
+        private static void RecordIdleReadFailure(string path, Map cache)
+        {
+            if (Str(cache,"syncDetail")=="READ" && cache.ContainsKey("localIncomplete") && Str(cache,"lastError")=="LOCAL_USAGE_UNAVAILABLE") return;
+            cache["localIncomplete"]=true;
+            cache["syncDetail"]="READ";
+            cache["lastError"]="LOCAL_USAGE_UNAVAILABLE";
+            SaveCache(path,cache);
+        }
+        public static bool FlushBeforeIdle(string root, string logs, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null, bool scanComplete = true)
         {
             if (String.IsNullOrEmpty(key) || !active()) return false;
             var account = AccountHash(key);
@@ -1801,6 +1899,11 @@ internal static partial class CodexNativeQuotaPatch
                 var cache = Cache(path, cfg);
                 if (Str(cache, "lastError") == "SYNC_AUTH_FAILED") return false;
                 if (scheduleCheck != null) scheduleCheck();
+                if (!scanComplete)
+                {
+                    RecordIdleReadFailure(path,cache);
+                    return true;
+                }
                 DateTimeOffset scanned;
                 Upload upload = null;
                 if (DateTimeOffset.TryParseExact(Str(cache, "lastScannedAt") ?? Str(cache, "lastUploadAt"), "o",
@@ -1813,6 +1916,7 @@ internal static partial class CodexNativeQuotaPatch
                         catch (IOException error)
                         {
                             LogStartup("usage-sync-idle-read-failed", 0, error);
+                            if (active()) RecordIdleReadFailure(path,cache);
                             return true;
                         }
                         bool unchanged=cache.ContainsKey("heldScan")
@@ -1835,7 +1939,16 @@ internal static partial class CodexNativeQuotaPatch
                 // A legacy upload without a timestamp gives no basis for replaying
                 // old activity. A new member still needs its first (possibly empty) snapshot.
                 else if (Str(cache,"lastUploadHash") != null && last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
-                if (!online) return true;
+                if (!online)
+                {
+                    if (!cache.ContainsKey("uploadPending") && active())
+                    {
+                        cache["uploadPending"]=true;
+                        if (Str(cache,"lastError")==null) cache["lastError"]="UPLOAD_PENDING";
+                        SaveCache(path,cache);
+                    }
+                    return true;
+                }
                 try
                 {
                     Sync(root, logs, key, account, path, cfg, cache, true, active, upload: upload);
@@ -2183,7 +2296,7 @@ internal static partial class CodexNativeQuotaPatch
             AttachPresence(self, cache, true, localActive, now, fresh);
             self["stale"] = false;
             foreach (var key in new[] { "models","eventCount","partial" }) self[key] = local[key];
-            if (cache.ContainsKey("localIncomplete") || Str(cache,"lastError")=="LOCAL_USAGE_UNAVAILABLE") self["partial"]=true;
+            if (cache.ContainsKey("localIncomplete") || cache.ContainsKey("uploadPending") || Str(cache,"lastError")=="LOCAL_USAGE_UNAVAILABLE") self["partial"]=true;
             foreach (string day in ArrayField(cache,"heldDays"))
             {
                 var midnight=DateTimeOffset.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal);
@@ -2259,9 +2372,11 @@ internal static partial class CodexNativeQuotaPatch
                 AttachPresence(item, cache, false, localActive, now, fresh);
                 // The idle scanner runs hourly. Only change the display tolerance,
                 // never extend the coverage used by calibration.
-                var verifiedIdle = peer.ContainsKey("scannedThrough") && Str(item,"presence") == "online" &&
+                var verifiedScan = peer.ContainsKey("scanClaim") && peer.ContainsKey("scannedThrough");
+                var verifiedIdle = verifiedScan && Str(item,"presence") == "online" &&
                     Str(Field(Field(cache,"presence") as Map,id) as Map,"activity") == "idle";
-                item["stale"] = (!peer.ContainsKey("scannedThrough") && IsStale(Str(peer,"relayUpdatedAt"), end, now)) ||
+                item["stale"] = (Str(item,"syncError")!=null && end>Epoch.AddSeconds(Coverage(peer))) ||
+                    (!verifiedScan && IsStale(Str(peer,"relayUpdatedAt"), end, now)) ||
                     IsStale(Str(item,"usageThrough"), end, now, verifiedIdle ? 70 : 10);
                 members.Add(item);
             }
@@ -2284,7 +2399,7 @@ internal static partial class CodexNativeQuotaPatch
             var totals = combined.Payload();
             totals["staleMembers"] = members.Count(m => (bool)m["stale"]);
             return new Map { { "enabled", true }, { "groupId", cfg["groupId"] }, { "selfMemberId", cfg["memberId"] },
-                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") },
+                { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) }, { "bucketSeconds", 300 },
                 { "members", members }, { "combined", totals } };
         }

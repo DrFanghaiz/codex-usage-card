@@ -370,7 +370,7 @@ export function createOfficialLayout(ui) {
           existing.cqCloseCalendar(false);
           existing.cqSetIntervalEditor(false);
           const result = existing.querySelector(".cq-local-result");
-          const stale = Date.now()-(existing.cqLastReadAt || 0) >= 30000 ||
+          const stale = existing.cqBillingDirty || Date.now()-(existing.cqLastReadAt || 0) >= 30000 ||
             localDate(new Date(existing.cqAppliedInterval.intervalEnd)) !== localDate(new Date());
           if (!existing.hidden && existing.cqPeriod !== "custom" && stale && result.getAttribute("aria-busy") !== "true") requestLocalUsage(existing);
           existing.querySelector(".cq-local-body").scrollTop = 0;

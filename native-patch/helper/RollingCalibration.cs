@@ -34,6 +34,13 @@ internal static partial class CodexNativeQuotaPatch
         private sealed class RollingBook
         {
             public string Zone;
+            public long CycleStart, CycleReset;
+            public string[] Suspect = new string[0];
+            // A correction can pause or restore today's external quote without
+            // changing the saved prediction used for historical scoring.
+            public int QuoteDay;
+            public Dictionary<string,bool> QuoteOverrides = new Dictionary<string,bool>();
+            public RollingBook CopyForDiagnosis() { return (RollingBook)MemberwiseClone(); }
             // Older multi-tier ledgers did not record switch boundaries. Keep
             // the measured totals separate from work after the first known switch.
             public List<MeterDay> MigratedDays = new List<MeterDay>();
@@ -47,6 +54,8 @@ internal static partial class CodexNativeQuotaPatch
             public List<MeterDay> SuspendedHoldouts = new List<MeterDay>();
             public string ComparedOn;
             public Map Comparison = new Map();
+            public Dictionary<string,int> Rejections = new Dictionary<string,int>();
+            public Dictionary<string,int> ClosedRejections = new Dictionary<string,int>();
             // Read-only prior predictions from installations that pinned 20x separately.
             [System.Web.Script.Serialization.ScriptIgnore]
             public RollingBook Prior;
@@ -100,7 +109,7 @@ internal static partial class CodexNativeQuotaPatch
                 var trial=new Trial { Official=billing.Points.ToList(), Complete=true };
                 ScopePlan(trial,billing,changes,plan);
                 view.AddEvidence(billing,first,last);
-                var partial=new HashSet<string>(ArrayField(view.CacheData,"heldDays").Cast<string>());
+                var partial=CalibrationGaps(view.CacheData);
                 var rows=LocalUsage.CalibrationRows(logs,key,first,last,billing,partial);
                 if (rows==null) return false;
                 var samples=billing.Points;
@@ -119,14 +128,26 @@ internal static partial class CodexNativeQuotaPatch
             return cut;
         }
 
-        private static bool ConflictingReading(LocalUsage.WeeklyLogSample p, LocalUsage.Billing billing, long reset)
+        private static bool ConflictingReading(LocalUsage.WeeklyLogSample p, LocalUsage.Billing billing, long reset,
+            List<LocalUsage.WeeklyLogSample> official)
         {
-            return billing.Conflicts.Contains(p.UtcTicks) || p.Used>=100 ||
-                p.ShortReset>(p.UtcTicks-Epoch.UtcTicks)/TimeSpan.TicksPerSecond ||
-                (p.Reset>0 && Math.Abs(p.Reset-reset)>1);
+            long at=(p.UtcTicks-Epoch.UtcTicks)/TimeSpan.TicksPerSecond;
+            if (billing.Conflicts.Contains(p.UtcTicks) || p.Used>=100 || p.ShortReset>at) return true;
+            if (!(p.Reset>0) || Math.Abs(p.Reset-reset)<=1) return false;
+            // Only secondary countdowns can drift. Never merge official reset segments.
+            if (p.Official || Math.Abs(p.Reset-reset)>3 || Math.Min(p.Reset,reset)<=at+3) return true;
+            int lo=0,hi=official.Count;
+            while (lo<hi)
+            {
+                int mid=(lo+hi)/2;
+                if (official[mid].UtcTicks<p.UtcTicks) lo=mid+1; else hi=mid;
+            }
+            if (lo==0 || lo==official.Count) return true;
+            var a=official[lo-1]; var z=official[lo];
+            return Math.Abs(a.Reset-reset)>1 || !ContinuesRun(a,z,reset) || !(p.Used>=a.Used && p.Used<=z.Used);
         }
 
-        private static bool InvalidSavedDay(MeterDay d, LocalUsage.Billing billing, List<LocalUsage.WeeklyLogSample> points, bool weeklyOnly)
+        private static bool InvalidSavedDay(MeterDay d, LocalUsage.Billing billing, List<LocalUsage.WeeklyLogSample> points, bool weeklyOnly, List<LocalUsage.WeeklyLogSample> official)
         {
             // Match DailyWork's (First, Last] rule even after the original
             // contributors have left and we can no longer recompute their cost.
@@ -141,7 +162,7 @@ internal static partial class CodexNativeQuotaPatch
                 else hi=mid;
             }
             for (; lo<points.Count && points[lo].UtcTicks<=d.Last; lo++)
-                if (ConflictingReading(points[lo],billing,d.Reset)) return true;
+                if (ConflictingReading(points[lo],billing,d.Reset,official)) return true;
             return false;
         }
 
@@ -151,19 +172,11 @@ internal static partial class CodexNativeQuotaPatch
                 point.UtcTicks-previous.UtcTicks<=2*TimeSpan.TicksPerHour;
         }
 
-        private static bool MissingUsage(HashSet<string> partialDays, long first, long last)
-        {
-            if (partialDays.Count==0) return false;
-            for (var day=new DateTime(first).Date; day.Ticks<=last; day=day.AddDays(1))
-                if (partialDays.Contains(day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))) return true;
-            return false;
-        }
-
         private static bool InvalidFrozenInterval(MeterDay d, ClosedPeriod period, bool weeklyOnly, bool suspended)
         {
             var billing=period.Billing;
             if (billing.OverlapsPaid(d.First+1,d.Last) || billing.ReportedPaid(d.First+1,d.Last) ||
-                InvalidSavedDay(d,billing,period.Samples,weeklyOnly)) return true;
+                InvalidSavedDay(d,billing,period.Samples,weeklyOnly,period.Trial.Official)) return true;
             if (MissingUsage(period.Partial,d.First,d.Last)) return true;
 
             // A scan that spans the saved run must still prove its measured delta.
@@ -228,12 +241,38 @@ internal static partial class CodexNativeQuotaPatch
         // preferring clean inner endpoints. Bounded costs are training-only.
         private static List<MeterDay> DailyWork(Trial trial, List<LocalUsage.WeeklyLogSample> samples,
             LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, long reset, bool weeklyOnly, int today,
-            HashSet<long> cut, List<MeterDay> migrated, Dictionary<int,long> after = null)
+            HashSet<long> cut, List<MeterDay> migrated, Dictionary<int,long> after = null, Dictionary<string,int> rejected = null)
         {
             var days = new List<MeterDay>();
             const long slot = 300 * TimeSpan.TicksPerSecond;
             var official = trial.Official;
-            int gap = 0, cursor = 0, sample = 0;
+            Action<string> reject=reason=>{
+                if (rejected==null) return;
+                int count;
+                rejected.TryGetValue(reason,out count);
+                rejected[reason]=count+1;
+            };
+            int gap = 0, cursor = 0, sample = 0, badRow=0, badSample=0;
+            // Both inputs are time-sorted. Advance once per invalid record, even if
+            // a five-minute bucket crosses several consecutive official readings.
+            Func<long,long,string> barrier=(start,end)=>{
+                if (MissingUsage(partialDays,start,end)) return "partial";
+                while (badRow<rows.Count)
+                {
+                    var row=rows[badRow];
+                    if (row.Start>end) break;
+                    if (row.End>start && (!(row.Cost>=0) || row.LegacyBucket && !weeklyOnly)) return "invalid";
+                    badRow++;
+                }
+                while (badSample<samples.Count && samples[badSample].UtcTicks<=end)
+                {
+                    var reading=samples[badSample];
+                    if (reading.UtcTicks>=start && ConflictingReading(reading,billing,reset,official)) return "conflict";
+                    badSample++;
+                }
+                if (billing.OverlapsPaid(start+1,end) || billing.ReportedPaid(start+1,end)) return "paid";
+                return null;
+            };
             for (int i = 0; i < official.Count; )
             {
                 var a = official[i++];
@@ -265,13 +304,18 @@ internal static partial class CodexNativeQuotaPatch
                     // A new included span starts one tick after its opening reading.
                     // Close the previous run before a gap and try p as the next opener.
                     if (!weeklyOnly && billing.Phase(a.UtcTicks+1,p.UtcTicks)!=0) break;
+                    var reason=barrier(z.UtcTicks,p.UtcTicks);
+                    if (reason!=null) { if (p.Used>z.Used) reject(reason); break; }
                     z = p;
                     i++;
                 }
                 int left=first, right=i-1;
                 while (left<=right && cut.Contains(official[left].UtcTicks/slot)) left++;
                 while (right>=left && cut.Contains(official[right].UtcTicks/slot)) right--;
-                if (left<right && official[right].Used-official[left].Used>=2)
+                // Trim idle edges of a single step only when the full step remains.
+                // Never downgrade a larger bounded interval to a single step.
+                double innerPoints=left<right ? official[right].Used-official[left].Used : 0;
+                if (innerPoints>=2 || innerPoints==1 && z.Used-a.Used==1 && after==null && prior==null)
                 {
                     a=official[left];
                     z=official[right];
@@ -279,18 +323,18 @@ internal static partial class CodexNativeQuotaPatch
                 else if (after!=null) continue;
                 if (prior!=null && (a.UtcTicks!=prior.First || z.UtcTicks!=prior.Last)) continue;
                 double points = z.Used-a.Used;
-                if (points < 2 || z.UtcTicks > trial.Through || billing.OverlapsPaid(a.UtcTicks+1,z.UtcTicks) ||
-                    billing.ReportedPaid(a.UtcTicks+1,z.UtcTicks)) continue;
-                if (MissingUsage(partialDays,a.UtcTicks,z.UtcTicks)) continue;
+                if (points<=0 || z.UtcTicks>trial.Through) continue;
+                if (points<2 && (points!=1 || after!=null || prior!=null)) { reject("small"); continue; }
+                if (MissingUsage(partialDays,a.UtcTicks,z.UtcTicks)) { reject("partial"); continue; }
                 bool valid = true;
                 // Only the weekly-only Pro case can infer plan usage between sparse
                 // official samples. A 5h limit needs continuous evidence as well.
                 while (sample < samples.Count && samples[sample].UtcTicks < a.UtcTicks) sample++;
                 for (int j=sample; j<samples.Count && samples[j].UtcTicks<=z.UtcTicks; j++)
                 {
-                    if (ConflictingReading(samples[j],billing,reset)) { valid=false; break; }
+                    if (ConflictingReading(samples[j],billing,reset,official)) { valid=false; break; }
                 }
-                if (!valid) continue;
+                if (!valid) { reject("conflict"); continue; }
                 var costs = new Dictionary<string,double>();
                 var edges = new Dictionary<string,double>();
                 while (cursor < rows.Count && rows[cursor].End <= a.UtcTicks) cursor++;
@@ -308,14 +352,14 @@ internal static partial class CodexNativeQuotaPatch
                     target.TryGetValue(row.Model,out value);
                     target[row.Model]=value+row.Cost;
                 }
-                if (!valid || costs.Count == 0) continue;
+                if (!valid || costs.Count == 0) { reject(valid?"empty":"invalid"); continue; }
                 double total = costs.Values.Sum();
                 var main = costs.OrderByDescending(k=>k.Value).First();
                 // Attribute a near-single-model workload only to its dominant model.
                 // The minor models never acquire its coefficient.
                 // Worst case: every minority edge is included and every main edge is outside.
                 double minority=edges.Where(e=>e.Key!=main.Key).Sum(e=>e.Value);
-                if (total <= 0 || main.Value < .95*(total+minority)) continue;
+                if (total <= 0 || main.Value < .95*(total+minority)) { reject("mixed"); continue; }
                 double uncertain=edges.Values.Sum();
                 // Old aggregate intervals can enclose another plan's work. Do
                 // not absorb it when the original cost bounds cannot be matched.
@@ -325,8 +369,9 @@ internal static partial class CodexNativeQuotaPatch
                 // Never infer the distribution of different models inside a bucket.
                 double midpoint=total+uncertain/2;
                 double radius=uncertain/(2*midpoint);
-                if (radius>.10) continue;
-                double weight=uncertain>0 ? .5-2.5*radius : 1;
+                if (radius>.10 || points<2 && (uncertain>0 || costs.Count!=1)) { reject("edge"); continue; }
+                // Half the normal 2pp resolution gives a quarter of the weight.
+                double weight=points<2 ? .25 : uncertain>0 ? .5-2.5*radius : 1;
                 // Save each checked run separately. Later evidence in an idle
                 // gap must not invalidate either run, or affect the day's score.
                 days.Add(new MeterDay {
@@ -335,7 +380,28 @@ internal static partial class CodexNativeQuotaPatch
                     EffectiveCost=midpoint*weight, EffectivePoints=points*weight
                 });
             }
+            foreach (var d in IncompleteSteps(days)) { days.Remove(d); reject("small"); }
             return days;
+        }
+
+        // A later scan can revoke one part of a previously valid group. A larger
+        // interval, a different cycle or a duplicate cannot replace that part.
+        private static List<MeterDay> IncompleteSteps(List<MeterDay> days)
+        {
+            var excluded=new List<MeterDay>();
+            foreach (var group in days.Where(d=>d.Points<2).GroupBy(d=>new {d.Day,d.Model,d.Start,d.Reset}))
+            {
+                long end=0;
+                int count=0;
+                foreach (var d in group.OrderBy(d=>d.First))
+                {
+                    if (d.Points!=1 || d.First<end || d.Last<=d.First) { count=0; break; }
+                    end=d.Last;
+                    count++;
+                }
+                if (count<3) excluded.AddRange(group);
+            }
+            return excluded;
         }
 
         // Keep the original intervals on disk. Only combine disjoint
@@ -526,11 +592,11 @@ internal static partial class CodexNativeQuotaPatch
         private static void AddObservations(Trial trial,List<LocalUsage.WeeklyLogSample> samples,LocalUsage.Billing billing,
             List<Charge> rows,HashSet<string> partialDays,long reset,long cycleStart,bool plus,int today,bool recovered,
             List<Forecast> forecasts,List<MeterDay> retained,List<MeterDay> holdouts,
-            List<MeterDay> migratedDays,List<MeterDay> migratedHoldouts)
+            List<MeterDay> migratedDays,List<MeterDay> migratedHoldouts,Dictionary<string,int> rejected)
         {
             var cut=CutSlots(rows);
             bool weeklyOnly=!plus && !samples.Any(p=>p.ShortReset!=0);
-            var fresh=DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedDays);
+            var fresh=DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedDays,rejected:rejected);
             foreach (var d in fresh) { d.Start=cycleStart; d.Recovered=recovered; }
             retained.AddRange(fresh);
             // A closed period may start at its first surviving reading, after the
@@ -578,9 +644,16 @@ internal static partial class CodexNativeQuotaPatch
                 bookPath=path;
             }
             long cycleStart=from.ToUnixTimeSeconds();
-            if (trial!=null && trial.Complete && trial.Official.Count>0 && now.ToUnixTimeSeconds()<reset)
+            bool currentCycle=trial!=null && now.ToUnixTimeSeconds()<reset;
+            int today=CalendarDay(now.UtcTicks);
+            // Midnight cannot validate a suspended price or invalidate a recovery.
+            // Carry the decision with its forecast until a complete scan replaces it.
+            int quoteDay=book.QuoteDay;
+            var quotes=Math.Abs(book.CycleStart-cycleStart)<=1 && Math.Abs(book.CycleReset-reset)<=1
+                ? book.QuoteOverrides : new Dictionary<string,bool>();
+            RollingBook revised=null;
+            if (currentCycle && trial.Complete && trial.Official.Count>0)
             {
-                int today=CalendarDay(now.UtcTicks);
                 var latest=trial.Official.Last();
                 if (!book.Forecasts.Any(p=>p.At>now.UtcTicks))
                 {
@@ -638,6 +711,7 @@ internal static partial class CodexNativeQuotaPatch
                             d.Last>d.First && d.Last<trial.KnownFrom).ToList();
                     var migratedDays=migrate(book.MigratedDays,book.Days);
                     var migratedHoldouts=migrate(book.MigratedHoldouts,book.Holdouts);
+                    var closed=periods==null ? book.ClosedRejections : new Dictionary<string,int>();
                     if (periods!=null) foreach (var p in periods)
                     {
                         p.Trial.MembershipFrom=trial.MembershipFrom;
@@ -657,10 +731,18 @@ internal static partial class CodexNativeQuotaPatch
                             retained[i].Start=periodStart;
                         }
                         AddObservations(p.Trial,p.Samples,p.Billing,p.Rows,p.Partial,p.Reset,periodStart,
-                            plus,today,true,forecasts,retained,holdouts,migratedDays,migratedHoldouts);
+                            plus,today,true,forecasts,retained,holdouts,migratedDays,migratedHoldouts,closed);
                     }
+                    var rejected=new Dictionary<string,int>(closed);
                     AddObservations(trial,samples,billing,rows,partialDays,reset,
-                        cycleStart,plus,today,false,forecasts,retained,holdouts,migratedDays,migratedHoldouts);
+                        cycleStart,plus,today,false,forecasts,retained,holdouts,migratedDays,migratedHoldouts,rejected);
+                    // Preserve frozen evidence for reinstatement after the missing
+                    // interval is verified again, but keep it out of every fit.
+                    foreach (var d in IncompleteSteps(retained))
+                    {
+                        retained.Remove(d);
+                        suspendedDays.Add(d);
+                    }
                     // Temporary catalog prices are display-only. Keep using this plan's own history.
                     var rates=Field(original,"provisional")!=null ? new Map() : Field(original,"apiModels") as Map ?? new Map();
                     // Freeze during a cap. Completed pre-cap observations can still
@@ -674,6 +756,8 @@ internal static partial class CodexNativeQuotaPatch
                             (Math.Abs(d.Reset-reset)>1 || Math.Abs(d.Start-cycleStart)<=1);
                         var training=CombineDayParts(retained.Where(eligible)).ToList();
                         var validation=CombineDayParts(holdouts.Where(eligible)).ToList();
+                        quoteDay=today;
+                        quotes=new Dictionary<string,bool>();
                         // A complete rescan can withdraw every sample for a model
                         // with no API quote. Supersede yesterday's fit with an empty
                         // forecast instead of silently carrying it into another day.
@@ -687,10 +771,15 @@ internal static partial class CodexNativeQuotaPatch
                                 .GroupBy(d=>d.Day).Select(g=>g.OrderByDescending(d=>d.EffectivePoints).First()).ToList();
                             double dial;
                             if (suspect.Contains(name) || !NumberValue(rates,name,out dial) || dial>=1e9) dial=0;
-                            if (existing!=null && days.Count<2) continue;
                             var candidate=Predict(name,days,validation,today,cycleStart,reset,now.UtcTicks,dial);
                             if (existing!=null)
                             {
+                                if (existing.Recent==0 && existing.History==0 && candidate.Recent==0 && candidate.History==0)
+                                {
+                                    if (dial>0 && ((candidate.Weekly>0)!=(existing.Weekly>0) || existing.Dial==0))
+                                        quotes[name]=candidate.Weekly>0;
+                                    continue;
+                                }
                                 // A rejected fit can recover on new evidence. Repeated
                                 // rejections must never move the original timestamp.
                                 if (candidate.Recent==0 && candidate.History==0) continue;
@@ -704,21 +793,35 @@ internal static partial class CodexNativeQuotaPatch
                     // Rebuild the active cycle from the latest complete snapshot.
                     // Late arrivals change future fits, never a saved forecast.
                     string date=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
-                    if (book.ComparedOn!=date || !book.MigratedDays.SequenceEqual(migratedDays) ||
+                    if (book.ComparedOn!=date || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
                         !book.SuspendedDays.SequenceEqual(suspendedDays,MeterComparer.Instance) ||
                         !book.SuspendedHoldouts.SequenceEqual(suspendedHoldouts,MeterComparer.Instance) ||
                         !book.MigratedHoldouts.SequenceEqual(migratedHoldouts) || !book.Holdouts.SequenceEqual(holdouts,MeterComparer.Instance) ||
                         book.Forecasts.Count!=forecasts.Count || (forecasts.Count>0 && forecasts.Last()!=book.Forecasts.Last()) ||
                         !book.Days.SequenceEqual(retained,MeterComparer.Instance))
                     {
-                        var revised=new RollingBook { Zone=zone, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
+                        revised=new RollingBook { Zone=zone,
+                            Rejections=rejected, ClosedRejections=closed, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
                             SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts,
                             Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };
                         revised.Comparison=CompareWindows(revised,today);
-                        Write(path,revised);
-                        book=revised;
                     }
                 }
+            }
+            // Even without enough synchronized data to train, RollingSelection
+            // already uses the new cycle and suspension state. Keep Doctor aligned.
+            if (revised!=null || currentCycle && (Math.Abs(book.CycleStart-cycleStart)>1 ||
+                Math.Abs(book.CycleReset-reset)>1 || !suspect.SetEquals(book.Suspect) ||
+                !book.QuoteOverrides.SequenceEqual(quotes)))
+            {
+                if (revised==null) revised=book.CopyForDiagnosis();
+                revised.CycleStart=cycleStart;
+                revised.CycleReset=reset;
+                revised.Suspect=suspect.ToArray();
+                revised.QuoteDay=quotes.Count==0 ? 0 : quoteDay;
+                revised.QuoteOverrides=quotes;
+                Write(path,revised);
+                book=revised;
             }
             var previousQuote=Field(original,"previousQuote") as Map;
             if (previousQuote!=null && Field(previousQuote,"provisional")==null && book.Prior==null)
@@ -726,7 +829,7 @@ internal static partial class CodexNativeQuotaPatch
                 var archived=File.Exists(legacyPath)?Json.Deserialize<RollingBook>(File.ReadAllText(legacyPath,Utf8)):null;
                 book.Prior=archived!=null && archived.Zone==zone ? archived : new RollingBook();
             }
-            return RollingSelection(book,original,suspect,start,cycleStart,reset);
+            return RollingSelection(book,original,suspect,start,cycleStart,reset,currentCycle ? today : -1);
         }
 
         private sealed class MeterComparer : IEqualityComparer<MeterDay>
@@ -743,7 +846,7 @@ internal static partial class CodexNativeQuotaPatch
             public int GetHashCode(MeterDay d) { return d.Day; }
         }
 
-        private static Map RollingSelection(RollingBook ledger, Map original, HashSet<string> suspect, DateTimeOffset when, long cycleStart, long reset)
+        private static Map RollingSelection(RollingBook ledger, Map original, HashSet<string> suspect, DateTimeOffset when, long cycleStart, long reset, int? liveDay=null)
         {
             int day=CalendarDay(when.UtcTicks);
             var previous=Field(original,"previousQuote") as Map;
@@ -759,6 +862,13 @@ internal static partial class CodexNativeQuotaPatch
             foreach (var f in ledger.Forecasts.Where(f=>SameCycle(f,cycleStart,reset) && f.Day<=day)
                 .GroupBy(f=>f.Model).Select(g=>g.Last()))
             {
+                bool allowed;
+                if (f.Day==ledger.QuoteDay && day==(liveDay ?? CalendarDay(DateTime.UtcNow.Ticks)) &&
+                    ledger.QuoteOverrides.TryGetValue(f.Model,out allowed))
+                {
+                    if (!allowed) blocked.Add(f.Model);
+                    continue;
+                }
                 if (!(f.Weekly>0))
                 {
                     if (f.Dial>0 || f.Recent>0 || f.History>0) blocked.Add(f.Model);

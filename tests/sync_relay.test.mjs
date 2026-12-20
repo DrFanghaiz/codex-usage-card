@@ -359,6 +359,46 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(changed.presence[0].scanReceivedAt, clock);
   });
 
+  test(backend + ' reports sync failures independently of presence and verified scan coverage', async t => {
+    const { call } = setup(t);
+    const a = await newGroup(call);
+    const pull = headers => call('GET', '/v1/groups/' + a.groupId + '/snapshots', a.memberToken, undefined, headers);
+    const fault = '3.4.1:HISTORY:1700000000';
+    const first = status(await pull({ 'X-Codex-Sync': fault }), 200);
+    assert.equal(first.presence[0].status, fault);
+    assert.ok(!first.presence[0].scan);
+    const recovered = await pull({ 'X-Codex-Sync': '3.4.1:OK:1700000060', 'If-None-Match': first.etag });
+    status(recovered, 304);
+    const row = JSON.parse(Buffer.from(recovered.headers.get('x-codex-presence'), 'base64url')).presence[0];
+    assert.deepEqual(row.slice(3), [null, null, '3.4.1:OK:1700000060']);
+    const adminList = status(await call('GET', '/v1/groups/' + a.groupId + '/members', admin), 200);
+    assert.equal(adminList.members[0].status, row[5]);
+    const bad = status(await pull({ 'X-Codex-Sync': 'private path' }), 200);
+    assert.equal(bad.presence[0].status, row[5]);
+  });
+
+  test(backend + ' legacy heartbeat clears status immediately and preserves verified scan receipt', async t => {
+    let clock = 1700000000000;
+    const { call } = setup(t, { now: () => clock });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId;
+    const pull = headers => call('GET', base + '/snapshots', a.memberToken, undefined, headers);
+    const scan = '1700000000.' + 'a'.repeat(43);
+    const fault = '3.4.1:HISTORY:1700000000';
+    const first = status(await pull({ 'X-Codex-Activity': 'idle', 'X-Codex-Scan': scan, 'X-Codex-Sync': fault }), 200);
+    const scannedAt = clock;
+    clock += 120000;
+    assert.equal(status(await pull({}), 200).presence[0].status, fault);
+    clock += 1000;
+    const heartbeat = await pull({ 'X-Codex-Activity': 'idle', 'If-None-Match': first.etag });
+    status(heartbeat, 304);
+    const row = JSON.parse(Buffer.from(heartbeat.headers.get('x-codex-presence'), 'base64url')).presence[0];
+    assert.deepEqual(row, [a.memberId, clock, 'i', scan, scannedAt]);
+    assert.ok(!status(await call('GET', base + '/members', admin), 200).members[0].status);
+    clock += 86400000;
+    assert.ok(!status(await pull({ 'X-Codex-Activity': 'active' }), 200).presence[0].status);
+  });
+
   test(backend + ' throttles unchanged presence writes to 2 minutes while writing activity changes immediately', async t => {
     let clock = 1700000000000;
     const { call, savedMembers } = setup(t, { now: () => clock });

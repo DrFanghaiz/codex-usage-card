@@ -1039,6 +1039,64 @@ public static class LocalUsageRegressions
         result=Read(recovery);
         Check(Total(result)==0 && (bool)result["partial"] && IssueCount(result,"SOURCE_UNCONFIRMED")==1,"Nullable plan without quota evidence stays excluded");
         Check(!(bool)Read(recovery,"2026-09-02","2026-09-02")["partial"],"Source issue outside requested dates does not contaminate range");
+        File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+E(2,20,C(1000,0,0),C(10,0,0),null),new UTF8Encoding(false));
+        result=Read(recovery);
+        Check(Total(result)==0 && IssueCount(result,"BASELINE_MISSING")==1 && IssueCount(result,"SOURCE_UNCONFIRMED")==1 &&
+            (bool)Read(recovery,"2026-09-01","2026-09-01")["partial"],"Unknown source does not hide the missing initial 990 tokens");
+        {
+            var legacyFlags=System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic;
+            typeof(LocalUsage).GetMethod("SaveIndex",legacyFlags).Invoke(null,null);
+            LocalUsage.ReleaseIdle();
+            var framePath=Path.Combine(TestIndexDirectory,"local-usage-index.v1.bin");
+            var v9=File.ReadAllBytes(framePath);
+            BitConverter.GetBytes(0x39555143).CopyTo(v9,0);
+            File.WriteAllBytes(framePath,v9);
+            var scanField=typeof(LocalUsage).GetField("ScanVersion",legacyFlags);
+            long priorScan=(long)scanField.GetValue(null);
+            Check(IssueCount(Read(recovery),"BASELINE_MISSING")==1 && (long)scanField.GetValue(null)>priorScan,
+                "Version 9 frames with uncertain source are rescanned for missing baselines");
+        }
+        File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+E(1,20,C(990,0,0),C(990,0,0),"pro")+E(2,20,C(1000,0,0),C(10,0,0),null),new UTF8Encoding(false));
+        result=Read(recovery);
+        Check(Total(result)==990 && IssueCount(result,"BASELINE_MISSING")==0 && !(bool)Read(recovery,"2026-09-01","2026-09-01")["partial"],
+            "Recovered predecessor leaves only the unconfirmed event missing");
+        File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+E(1,20,C(800,0,0),C(800,0,0),"pro")+E(2,20,C(1000,0,0),C(10,0,0),null),new UTF8Encoding(false));
+        Check((bool)Read(recovery,"2026-09-01","2026-09-01")["partial"],"Unconfirmed multi-response catch-up cannot be isolated to the final timestamp");
+        File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+E(2,20,C(800,0,0),C(800,0,0),"pro")+E(2,21,C(1000,0,0),C(10,0,0),null),new UTF8Encoding(false));
+        Check(!(bool)Read(recovery,"2026-09-01","2026-09-01")["partial"] && (bool)Read(recovery,"2026-09-02","2026-09-02")["partial"],
+            "Unconfirmed catch-up cannot affect days before its predecessor");
+        typeof(LocalUsage).GetMethod("SaveIndex",System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic).Invoke(null,null);
+        LocalUsage.ReleaseIdle();
+        Check(!(bool)Read(recovery,"2026-09-01","2026-09-01")["partial"] && IssueCount(Read(recovery),"SOURCE_UNCONFIRMED")==1,
+            "Indexed catch-up retains both endpoints");
+        var catchUpAt=DateTimeOffset.Parse(Stamp(2,21));
+        var covered=LocalUsage.ReadSyncBuckets(recovery,catchUpAt.AddMinutes(15));
+        Check(((string[])covered["partialDays"]).SequenceEqual(new[]{catchUpAt.UtcDateTime.ToString("yyyy-MM-dd")}),
+            "Sync publishes the affected date only, not the entire retained history");
+        var earlyRange=LocalUsage.Read(recovery,"2026-09-02","2026-09-02",catchUpAt.AddMinutes(15),Stamp(2,10),Stamp(2,20));
+        Check(!(bool)((Dictionary<string,object>)((Dictionary<string,object>)earlyRange["interval"])["local"])["partial"],
+            "An interval ending at the reliable predecessor is complete");
+        var laterRange=LocalUsage.Read(recovery,"2026-09-02","2026-09-02",catchUpAt.AddMinutes(15),Stamp(2,21),Stamp(2,25));
+        Check(!(bool)((Dictionary<string,object>)((Dictionary<string,object>)laterRange["interval"])["local"])["partial"],
+            "An interval starting exactly at the catch-up excludes that reading");
+        foreach(var firstLast in new[]{C(0,0,0),null}) {
+            File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+E(2,20,C(1000,0,0),firstLast,"pro")+E(2,21,C(1050,0,0),C(50,0,0),"pro"),new UTF8Encoding(false));
+            result=Read(recovery);
+            Check(Total(result)==50 && (bool)result["partial"] && IssueCount(result,"BASELINE_MISSING")==1 &&
+                (bool)Read(recovery,"2026-09-01","2026-09-01")["partial"],"Missing or zero last cannot certify initial cumulative usage");
+            if(firstLast!=null) {
+                // Simulate the silent v10 frame: snapshots survived, the missing baseline did not.
+                var oldLog=((System.Collections.IDictionary)localType.GetField("Logs",flags).GetValue(null))[recoverFile];
+                ((System.Collections.IList)oldLog.GetType().GetField("Issues").GetValue(oldLog)).Clear();
+                localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+                LocalUsage.ReleaseIdle();
+                var oldFile=Path.Combine(TestIndexDirectory,"local-usage-index.v1.bin");
+                var oldBytes=File.ReadAllBytes(oldFile);
+                BitConverter.GetBytes(0x41555143).CopyTo(oldBytes,0);
+                File.WriteAllBytes(oldFile,oldBytes);
+                Check(IssueCount(Read(recovery),"BASELINE_MISSING")==1,"Recover silent zero-last gaps from a version 10 checkpoint");
+            }
+        }
         File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+OfficialWithoutPlan(eventWithoutPlan).Replace("10080","10081"),new UTF8Encoding(false));
         Check(Total(Read(recovery))==0,"Nonstandard window is not guessed to be subscription quota");
         File.WriteAllText(recoverFile,Meta("openai")+Model("gpt-6-astra")+OfficialWithoutPlan(eventWithoutPlan).Replace("\"plan_type\":null","\"plan_type\":\"api\""),new UTF8Encoding(false));
@@ -1077,6 +1135,71 @@ public static class LocalUsageRegressions
         File.WriteAllText(Path.Combine(continuationSessions,"second.jsonl"),segment+Model("gpt-6-astra")+E(2,27,CW(150,30,50,20),CW(50,10,20,10),"pro"));
         result=LocalUsage.Read(continuation,"2026-09-01","2026-09-02",DateTimeOffset.UtcNow,accountKey:AccountFingerprint("page-owner"));
         Check(Total(result)==60 && IssueCount(result,"BASELINE_MISSING")==1,"An earlier segment owned by another account cannot certify missing history");
+        {
+            var pageA=Path.Combine(continuationSessions,"first.jsonl");
+            var pageB=Path.Combine(continuationSessions,"second.jsonl");
+            var pageOwner=AccountFingerprint("page-owner");
+            var prefix=segment+Model("gpt-6-astra");
+            var startCount=C(800,0,0);
+            var startPage=prefix+E(2,20,startCount,startCount,"pro");
+            Func<Dictionary<string,object>> pageRead=()=>LocalUsage.Read(continuation,"2026-09-01","2026-09-02",
+                catchUpAt.AddMinutes(15),accountKey:pageOwner);
+            Func<string[]> gaps=()=>(string[])LocalUsage.ReadSyncBuckets(continuation,catchUpAt.AddMinutes(15),pageOwner)["partialDays"];
+            File.WriteAllText(pageB,prefix+E(2,21,startCount,null,"pro")+E(2,22,C(850,0,0),C(50,0,0),"pro"));
+            foreach(var isolated in new[]{startPage.Replace("page-owner","another-owner"),startPage.Replace("same-session","another-session"),
+                startPage.Replace("segmented","another-thread")}) {
+                File.WriteAllText(pageA,isolated);
+                Check(IssueCount(pageRead(),"BASELINE_MISSING")==1,"A matching counter from another owner, session or thread cannot certify an idle page");
+            }
+            File.WriteAllText(pageA,startPage);
+            var conflictingPage=Path.Combine(continuationSessions,"conflict.jsonl");
+            File.WriteAllText(conflictingPage,prefix+E(2,20,C(815,0,0),C(815,0,0),"pro"));
+            Check(IssueCount(pageRead(),"BASELINE_MISSING")==1,"Conflicting simultaneous counters cannot certify an idle page");
+            File.Delete(conflictingPage);
+            result=pageRead();
+            Check(Total(result)==850 && !(bool)result["partial"] && gaps().Length==0,"A repeated page counter with missing last is not a new gap");
+            File.WriteAllText(pageA,startPage+E(2,21,C(1000,0,0),C(10,0,0),null));
+            File.WriteAllText(pageB,prefix+E(2,21,C(1000,0,0),C(10,0,0),"pro"));
+            result=pageRead();
+            Check(Total(result)==810 && IssueCount(result,"BASELINE_MISSING")==1 && IssueCount(result,"SOURCE_UNCONFIRMED")==0 &&
+                gaps().SequenceEqual(new[]{catchUpAt.UtcDateTime.ToString("yyyy-MM-dd")}),
+                "A sparse confirmed copy preserves the catch-up bound without charging the unknown remainder");
+            localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+            LocalUsage.ReleaseIdle();
+            Check(gaps().Length==1,"Indexed pages preserve the catch-up bound");
+            File.Delete(pageA);
+            Check(gaps().Length>1 && Total(pageRead())==10,"A removed page cannot continue to narrow a missing baseline");
+            var advancing=prefix+E(2,21,C(850,0,0),C(50,0,0),"pro")+E(2,22,C(900,0,0),C(50,0,0),"pro");
+            File.WriteAllText(pageB,advancing);
+            foreach(var isolated in new[]{startPage.Replace("page-owner","another-owner"),startPage.Replace("same-session","another-session"),
+                startPage.Replace("segmented","another-thread")}) {
+                File.WriteAllText(pageA,isolated);
+                Check(IssueCount(pageRead(),"BASELINE_MISSING")==1,"Cross-page response requires the same owner, session and thread");
+            }
+            File.WriteAllText(pageA,prefix+E(2,18,startCount,startCount,"pro")+E(2,20,C(810,0,0),C(10,0,0),"pro"));
+            result=pageRead();
+            Check(Total(result)==860 && (bool)result["partial"] && gaps().Length==1,
+                "An older matching counter cannot authorize a response overlapping the latest reading");
+            var conflictBuckets=(List<long[]>)LocalUsage.ReadSyncBuckets(continuation,catchUpAt.AddMinutes(15),pageOwner)["buckets"];
+            Check(conflictBuckets.Sum(r=>r[2]+r[6])==860,"Overlapping amounts stay out of sync until a consistent reading arrives");
+            File.WriteAllText(pageA,startPage);
+            Check(Total(pageRead())==900 && gaps().Length==0,"A corrected prior page restores its withheld response");
+            var primary=prefix+E(2,21,C(1000,0,0),C(200,0,0),"pro")+E(2,22,C(1050,0,0),C(50,0,0),"pro");
+            var sparse=prefix+E(2,21,C(1000,0,0),null,"pro");
+            foreach(bool reverse in new[]{false,true}) {
+                File.WriteAllText(pageB,reverse?sparse:primary);
+                File.WriteAllText(conflictingPage,reverse?primary:sparse);
+                Check(Total(pageRead())==1050 && gaps().Length==0,"A same-event sparse copy shares verified page evidence in either order");
+            }
+            localType.GetMethod("SaveIndex",flags).Invoke(null,null);
+            LocalUsage.ReleaseIdle();
+            Check(Total(pageRead())==1050 && gaps().Length==0,"Restart reconstructs the page evidence without counting a duplicate");
+            File.Delete(pageA);
+            Check(Total(pageRead())==250 && gaps().Length>1,"Removing the predecessor withdraws all derived baseline proofs");
+            File.WriteAllText(pageA,startPage);
+            File.WriteAllText(pageB,sparse.Replace("same-session","another-session"));
+            Check(IssueCount(pageRead(),"BASELINE_MISSING")==1,"A sparse copy from another session cannot borrow proof from a matched pair");
+        }
         var duplicates=Dir(root,"duplicates");var duplicateSessions=Dir(duplicates,"sessions");
         File.WriteAllText(Path.Combine(duplicateSessions,"unknown.jsonl"),Meta("openai")+Model("gpt-6-astra")+eventWithoutPlan,new UTF8Encoding(false));
         File.WriteAllText(Path.Combine(duplicateSessions,"known.jsonl"),Meta("openai")+Model("gpt-6-astra")+OfficialWithoutPlan(eventWithoutPlan),new UTF8Encoding(false));

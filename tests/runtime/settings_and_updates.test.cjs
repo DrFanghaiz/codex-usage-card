@@ -8,6 +8,17 @@ const {
   releasePayload, releaseProbe, replyRelease, pageFor, sharedPages,
 } = createRuntimeFixture();
 
+test('release check accepts a slow three-request lookup',async()=>{
+  const page=await pageFor();
+  try {
+    await page.clock.install();
+    const id=await releaseProbe(page), data=releasePayload();
+    await page.clock.fastForward(44000);
+    await replyRelease(page,data,id);
+    assert.equal(await page.evaluate(()=>__codexQuotaReleasePayload.latestVersion),data.latestVersion);
+  } finally { await close(page); }
+});
+
 async function openMaintenance(page){
   if(!await page.locator('#codex-quota-popover').evaluate(el=>el.matches(':popover-open')))await open(page);
   await page.locator('.cq-settings-button').click();
@@ -349,7 +360,7 @@ test('self-drawn switches expose only relevant controls and survive host reset a
     await page.locator('.cq-doctor').click();
     await page.evaluate(()=>__codexQuotaUpdateDiagnosis({errorCode:'TIMEOUT'},'stale-request'));
     assert.match(await page.locator('#cq-diagnosis').innerText(),/正在检查/);
-    await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:false,StageCodes:['CARD_NOT_VISIBLE']},testDiagnosisId));assert.match(await page.locator('#cq-diagnosis').innerText(),/CARD_NOT_VISIBLE/);
+    await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:false,StageCodes:['CARD_NOT_VISIBLE'],SyncChecks:[['Attention','PEER_COVERAGE_STALE']]},testDiagnosisId));assert.match(await page.locator('#cq-diagnosis').innerText(),/CARD_NOT_VISIBLE[\s\S]*在线成员用量滞后/);
     assert.equal(await page.locator('.cq-copy').isVisible(),true,'a successful diagnostic response can be copied even when it reports an unhealthy entry');
     const build=await page.evaluate(()=>globalThis.__codexQuotaUiBuild);
     assert.match(build.version,/^\d+\.\d+\.\d+$/);

@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.4.1";
+    internal const string ProductVersion = "3.4.2";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -222,7 +222,7 @@ internal static partial class CodexNativeQuotaPatch
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
                         bool pendingUpload, verifyIdle = false;
-                        try { pendingUpload = scanComplete && UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected, () => verifyIdle = true); }
+                        try { pendingUpload = UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected, () => verifyIdle = true, scanComplete); }
                         catch (Exception error)
                         {
                             LogStartup("usage-sync-idle-failed", 0, error);

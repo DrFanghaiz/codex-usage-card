@@ -1,5 +1,5 @@
 import { releaseDate, compactLocalTokens, decimalText, numberText, localDayIndex, localDayKey, validLocalModels } from "./config.js";
-import { billingEstimate, creditEstimateText, moneyText, localPercent, weeklyBasisText } from "./pricing.js";
+import { billingEstimate, moneyText, localPercent, weeklyBasisText } from "./pricing.js";
 import { renderSyncMembers } from "./sync-members.js";
 
 export function createLocalUsage(ui) {
@@ -12,7 +12,7 @@ export function createLocalUsage(ui) {
     validLocalIssues, validLocalDaily} = ui.config;
   const {reducedMotion, motions, showTriggerHint, stopMotion, move, finishLocalLayout, toolIcon,
     animateLocalLayout, localDetailBodies, installLocalDetails, stopLocalMotions} = ui.motion;
-  const {localApiPriceCheckedAt, apiPricing, speedTierSummary, localQuotaEstimate,
+  const {localApiPriceCheckedAt, apiPricing, localQuotaEstimate,
     localEstimateText, referenceMaps, usageReferenceBaselines, turnPlan} = ui.pricing;
   const {hasNewRelease, syncReleaseUI} = ui.release;
   const {openSettings} = ui.settings;
@@ -200,6 +200,7 @@ export function createLocalUsage(ui) {
   };
   const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false, refreshReference = false) => {
     memberRequestId = null;
+    panel.cqBillingDirty = false;
     if(panel.cqPeriod!=="custom") {
       const end=new Date(), today=localDayIndex(localDate(end));
       const weekday=new Date(today*86400000).getUTCDay();
@@ -273,6 +274,10 @@ export function createLocalUsage(ui) {
     if (reply?.referencePlanSaveError || range?.saveReferencePlan && reply?.errorCode && reply?.referencePlanSaved !== true) {
       const note=document.querySelector('.cq-local-reference-status');
       if(note) {note.textContent=reply?.referencePlanSaveError ? words('套餐保存失败，请重新选择。','Could not save tier; choose it again.') : words('套餐保存状态未知，请重新选择。','Tier save status unknown; choose it again.');note.setAttribute('data-cq-warning','');}
+    }
+    if (panel.cqBillingDirty && panel.cqPeriod !== "custom" && !result.hidden && !panel.hidden && panel.closest(":popover-open")) {
+      requestLocalUsage(panel);
+      return;
     }
     const cycleStart = range?.period === "cycle" && releaseDate(reply?.cycle?.startAt) ? reply.cycle.startAt : null;
     const expectedIntervalStart = cycleStart || range?.intervalStart;
@@ -441,9 +446,18 @@ export function createLocalUsage(ui) {
     recent.setAttribute("aria-label",words("区间额度摘要", "Interval quota summary"));
     const row = data.interval;
     const billing = !localOnly && row.billing;
-    const split = billing && data.eventCount ? billingEstimate(ui, billing, totals.tokens, row) : null;
     const inRange = seconds => Number.isSafeInteger(seconds) && seconds >= Math.floor(Date.parse(row.start)/1000) &&
       seconds <= Date.parse(row.end)/1000;
+    // The terminal sample controls the badge. The split describes historical usage only.
+    const lastState = billing && inRange(billing.stateAt) ? billing.state : null;
+    const planMaps = (billing?.planReference && data.reference?.basis === "unverified" &&
+      billing.planReference.selectedPlan === data.reference.selectedPlan && usageReferenceBaselines(billing.planReference, turnPlan())) || undefined;
+    const split = billing && data.eventCount ? billingEstimate(ui, billing, totals.tokens, planMaps) : null;
+    const planView = lastState === "included" || (split?.plan && !split.hasPaid && !split.pending &&
+      lastState !== "credits" && lastState !== "capped");
+    const planEstimate = planView && split?.plan ? localQuotaEstimate(billing.included, planMaps) : null;
+    const primary = billing ? planEstimate : estimate;
+    const tokenHeadline = billing && !planEstimate?.range;
     const {budgetPeriod,budgetUnit,budgetLimit,timeZone} = ui.config.preferences;
     const budgetAmount = budgetUnit === "api" ? cost?.[0] : totals.tokens;
     if (["today","week"].includes(budgetPeriod) && panel.cqPeriod === budgetPeriod &&
@@ -509,14 +523,14 @@ export function createLocalUsage(ui) {
       globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
     const intervalValue=addText("strong","cq-local-primary-estimate","",recent);
     intervalValue.hidden=localOnly && Boolean(data.eventCount);
-    if (billing && data.eventCount) {
+    if (tokenHeadline && data.eventCount) {
       addText("span", "", compactLocalTokens(totals.tokens).text, intervalValue).title = `${numberText(totals.tokens)} token`;
       addText("span", "cq-local-estimate-unit", "tokens", intervalValue);
     } else if(needsProTier) {
       intervalValue.textContent="—";
       intervalValue.dataset.unavailable="";
-    } else if(estimate.range) {
-      const [low,high]=estimate.range.map(localPercent);
+    } else if(primary?.range) {
+      const [low,high]=primary.range.map(localPercent);
       addText("span","cq-local-approx","≈ ",intervalValue);
       addText("span","",low,intervalValue);
       if(low!==high) {
@@ -537,16 +551,16 @@ export function createLocalUsage(ui) {
       choose.append(toolIcon("chevron","cq-local-detail-arrow"));
       choose.onclick=()=>openSettings(choose,".cq-local-reference-plan");
     }
-    if(!billing && estimate.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
-    const partialEstimate=!localOnly && !needsProTier && data.eventCount && hasBaselines && estimate.partial;
-    if (!billing && (partialEstimate || estimate.range && (data.partial || estimate.partial))) {
-      const count=data.models.length;
-      const note=estimate.covered<count
-        ? words(`${estimate.covered} / ${count} 个模型可估算`,`${estimate.covered} / ${count} models estimated`) +
+    if(primary?.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
+    const partialEstimate=!localOnly && !needsProTier && data.eventCount && (hasBaselines || planMaps) && primary?.partial;
+    if (primary && (partialEstimate || primary.range && (data.partial || primary.partial || split?.pending))) {
+      const count=(billing ? billing.included : data.models).length;
+      const note=split?.pending ? words("仅计已确认的套餐用量","Confirmed plan usage only") : primary.covered<count
+        ? words(`${primary.covered} / ${count} 个模型可估算`,`${primary.covered} / ${count} models estimated`) +
           (data.partial ? words(" · 日志不完整"," · Incomplete logs") : "")
         : words("统计不完整","Incomplete");
       intervalValue.title=note;
-      if(partialEstimate) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
+      if(partialEstimate || split?.pending) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
     }
     if(intervalValue.title)intervalValue.setAttribute("aria-description",intervalValue.title);
     const account = row.account, used = account?.usedPercent;
@@ -568,22 +582,12 @@ export function createLocalUsage(ui) {
       (account.crossReset===true || segments?.length
         ? account.status==="partial" && account.fullWindow!==true && validSegments && Math.abs(sum-used)<=1e-8*Math.max(1,sum)
         : used<=100);
-    // State describes the last sample, while split describes the entire selection.
-    // Neither a positive weekly delta nor a falling balance alone proves paid usage.
-    const lastState = billing && inRange(billing.stateAt) ? billing.state : null;
     const peers = billing && row.group?.enabled === true && row.group.lastError !== "SYNC_AUTH_FAILED" &&
       Array.isArray(row.group.members) && validLocalModels(row.group.combined?.models)
       ? row.group.members.filter(member=>member?.isLocal === false && validLocalModels(member.models)) : [];
-    const peerCredits = !split?.paid && peers.some(member=>member.eventCount > 0 && member.billing?.credits?.length &&
-      billingEstimate(ui, member.billing, member.models.reduce((n,r)=>n+r.totalTokens,0), row).paid);
-    const renderSampling = (showWeekly, peerPaid) => {
-      let label = "";
-      if (peerPaid) label = words("成员 Credits","Peer Credits");
-      else if (split?.paid || lastState === "credits") {
-        if (split?.paid && split.plan) label = words("套餐 + Credits","Plan + Credits");
-        else if (split?.paid && !split.pending && !data.partial && !(showWeekly && used > 0)) label = "Credits";
-        else label = words("含 Credits","Incl. Credits");
-      } else if (lastState === "capped") label = words("已达限额","Limit reached");
+    const renderSampling = showWeekly => {
+      const label = lastState === "credits" ? "Credits" :
+        lastState === "capped" ? words("已达限额","Limit reached") : "";
       if (!showWeekly && !label) return;
       const change = showWeekly ? (used > 0 ? "+" : "") + localPercent(used) : "";
       if (label) {
@@ -628,10 +632,10 @@ export function createLocalUsage(ui) {
       else if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
       if (notes.length) addText("span","",notes.join(" · "),sampling);
     };
-    const billingLabel = renderSampling(accountAvailable, peerCredits);
+    const billingLabel = renderSampling(accountAvailable);
     let logQuota;
     const observed = row.logQuota;
-    if (!billingLabel && observed && releaseDate(observed.firstAt) && releaseDate(observed.lastAt) &&
+    if (!billingLabel && lastState !== "included" && observed && releaseDate(observed.firstAt) && releaseDate(observed.lastAt) &&
         Date.parse(row.start) <= Date.parse(observed.firstAt) && Date.parse(observed.firstAt) <= Date.parse(observed.lastAt) &&
         Date.parse(observed.lastAt) <= Date.parse(row.end) &&
         (observed.latestUsedPercent === null || Number.isFinite(observed.latestUsedPercent) && observed.latestUsedPercent >= 0 && observed.latestUsedPercent <= 100)) {
@@ -670,30 +674,23 @@ export function createLocalUsage(ui) {
     const cacheLabel = cacheRate === null ? "—" : `${localPercent(cacheRate)}%`;
     let costRow;
     if (data.eventCount && (billing || !needsProTier)) {
-      const support=addText("div",billing ? "cq-local-billing" : "cq-local-highlight-metrics","",recent);
-      if (billing) {
+      const support=addText("div",tokenHeadline && !planView ? "cq-local-billing" : "cq-local-highlight-metrics","",recent);
+      if (tokenHeadline && !planView) {
         if (split.status) support.textContent = split.status;
-        for (const [key, label] of [["plan", words("套餐内", "Plan")], ["paid", words("本机 Credits", "Local Credits")]]) {
-          if (!split[key]) continue;
-          const line = addText("div", "cq-billing-" + key, "", support);
-          addText("span", "", label, line);
-          addText("strong", "", split[key], line);
+        if (split.plan) {
+          const line = addText("div", "cq-billing-plan", "", support);
+          addText("span", "", words("套餐内", "Plan"), line);
+          addText("strong", "", split.plan, line);
         }
-        if (split.pending) {
-          support.title=(split.range && split.paid
-            ? words("上限包含未分类用量 ","Upper value includes unclassified usage ")
-            : words("未分类 ","Unclassified usage ")) + split.pending;
-          support.setAttribute("aria-description",support.title);
-        }
-      } else {
+      } else if (!tokenHeadline) {
         const tokenRow=addText("span","cq-local-total","",support);
         const totalValue=addText("strong","",compactLocalTokens(totals.tokens).text,tokenRow);
         totalValue.title=`${numberText(totals.tokens)} token`;
         addText("span",""," tokens",tokenRow);
       }
-      if (!billing) addText("span","cq-local-separator","·",support);
+      if (!tokenHeadline) addText("span","cq-local-separator","·",support);
       costRow=addText("span","cq-local-cost","",support);
-      if (billing) addText("span","","API ",costRow);
+      if (tokenHeadline) addText("span","","API ",costRow);
       const costValue=addText("span","",cost
         ? `≈ ${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
         : words("未计价","Not priced"),costRow);
@@ -706,18 +703,19 @@ export function createLocalUsage(ui) {
     if (!localOnly && data.reference?.basis && !needsProTier) {
       const models = billing ? [billing, ...peers.map(member=>member.billing)]
         .flatMap(part => validLocalModels(part?.included) ? part.included : []) : row.group?.enabled && row.group.combined?.models;
-      const basis = validLocalModels(models) ? localQuotaEstimate(models) : estimate;
+      const basis = planEstimate || (validLocalModels(models) ? localQuotaEstimate(models) : estimate);
       const label = billing && !models.length ? "" : weeklyBasisText(words, basis);
       if (label) addText("div","cq-weekly-basis",label,recent)
         .toggleAttribute("data-cq-warning",basis.suspect || basis.basis === "unverified");
     }
+    let balanceLine;
     if (billing) {
       const {firstAt, lastAt, balanceDrop} = billing;
       const measured = inRange(firstAt) && inRange(lastAt) && firstAt < lastAt && Number.isFinite(balanceDrop);
-      if (measured && (balanceDrop !== 0 || split?.paid || lastState === "credits")) {
+      if (measured && (balanceDrop !== 0 || lastState === "credits" || lastState === "capped")) {
         const line = addText("div","cq-billing-account","",recent);
-        const label = addText("span","",split?.paid || lastState === "credits" || peerCredits
-          ? words("账号余额变化","Balance change") : words("Credits 余额变化","Credits balance change"),line);
+        balanceLine = line;
+        const label = addText("span","",words("账号 Credits","Account Credits"),line);
         if (billing.partial) addText("small","cq-mini-tag",words("部分","Partial"),label);
         const sign = balanceDrop > 0 ? "−" : balanceDrop < 0 ? "+" : "";
         addText("strong","",sign + localPercent(Math.abs(balanceDrop)),line);
@@ -753,22 +751,13 @@ export function createLocalUsage(ui) {
         addText("span","",value,line);
         return line;
       };
+      if (planView && balanceLine) usageDetails.append(balanceLine);
       if (split?.pending) {
         const line=billingDetail("pending",words("计费未分类","Unclassified usage"),split.pending);
         line.title=words("已计入总量，无法区分套餐与 Credits","Included in total tokens. Plan or Credits unknown.");
         line.setAttribute("aria-description",line.title);
-        if (split.range && !split.paid) billingDetail("range",words("可能使用 Credits","Possible Credits"),split.range);
-        if (split.coverage) billingDetail("coverage",words("已分类金额占比","Value classified"),split.coverage).title=
-          words("按可计价请求的 Credits 等值计算","Based on the Credits equivalent of priceable requests");
       }
       if (split && !split.status) {
-        const unpricedCredits=ui.pricing.creditEquivalent(data.models,row).unpriced;
-        if (unpricedCredits) billingDetail("unpriced",words("Credits 未计价","Unpriced for Credits"),compactLocalTokens(unpricedCredits).text+" tokens");
-        if (validLocalModels(billing.previousCredits)) {
-          const previous=creditEstimateText(ui,billing.previousCredits,false,row);
-          if (previous!==creditEstimateText(ui,billing.credits,false,row))
-            billingDetail("previous",words("调整前 Credits","Prior split · Credits"),previous);
-        }
         const trial=data.reference?.trialApiModels;
         const included=billing.included.filter(item=>item.model!==ui.pricing.quotaExemptModel && item.totalTokens>0);
         if (trial && included.length && !data.partial && included.every(item=>
@@ -780,16 +769,10 @@ export function createLocalUsage(ui) {
       }
       const detailFoot=addText("div","cq-local-detail-foot","",usageDetails);
       if (!localOnly) {
-        const acceleratedCredits = speedTierSummary(data.models).hasAccelerated;
         const credits=addText("div","cq-local-credits","",detailFoot);
-        if (billing) credits.append(costRow);
+        if (tokenHeadline && !planView) credits.append(costRow);
         const creditRow=addText("div","cq-local-credit-row","",credits);
-        const creditText=creditEstimateText(ui, data.models, row.local.partial, row);
-        const officialUsage=addText("a","cq-official-usage-link",billing ? words("全量折算 ", "Full equivalent ") : words("折算 ", "Equivalent "),creditRow);
-        addText("span","",`${creditText} Credits`,officialUsage);
-        officialUsage.title=acceleratedCredits
-          ? words("按公开费率与加速档倍率折算 · 查看账号实扣明细","Includes speed-tier multipliers · View official account charges")
-          : words("本机用量的 Standard 等值 · 查看账号实扣明细","Local usage at Standard rates · View official account charges");
+        const officialUsage=addText("a","cq-official-usage-link",words("查看账号用量","View account usage"),creditRow);
         officialUsage.href="https://chatgpt.com/codex/settings/usage";
         officialUsage.target="_blank";
         officialUsage.rel="noopener noreferrer";
@@ -879,13 +862,13 @@ export function createLocalUsage(ui) {
       for (const issue of issues) addText("p", "", `${localIssueLabels[issue.code]}: ${numberText(issue.count)}${issue.missingTokens ? ` · ${numberText(issue.missingTokens)} token` : ""}${issue.dateUnknown ? words("（日期未知）", " (date unknown)") : ""}`, details);
     }
     renderSyncMembers(ui, {
-      panel, result, foldStates, shares, hasBaselines, addText, row, inset,
+      panel, result, foldStates, shares, hasBaselines, addText, row, inset, planMaps,
     });
     panel.cqUpdateMembers = (fold, interval) => {
       if (interval.start !== row.start || interval.end !== row.end || !fold.parentElement) return;
       const staging = document.createElement("div");
       renderSyncMembers(ui, {panel, result, foldStates:new Map([["cq-group-usage",true]]), shares:new Map(),
-        hasBaselines, addText, row:interval, inset:staging});
+        hasBaselines, addText, row:interval, inset:staging, planMaps});
       const body = panel.querySelector(".cq-local-body");
       const top = body.scrollTop;
       const focused = fold.contains(document.activeElement) ? document.activeElement : null;
@@ -896,9 +879,9 @@ export function createLocalUsage(ui) {
         localDetailBodies(inset);
       } else {
         fold.remove();
-        if (peerCredits || account?.mergedFromSync === true) {
+        if (account?.mergedFromSync === true) {
           recent.querySelector(".cq-account-sampling")?.remove();
-          renderSampling(accountAvailable && !account.mergedFromSync, false);
+          renderSampling(false);
           localDetailBodies(recent);
         }
         if (!inset.childElementCount) rows.remove();
@@ -1051,6 +1034,7 @@ export function createLocalUsage(ui) {
           if(open)panel.cqSetInterval(range);
         });
         if(open)form.elements.intervalStart.focus({preventScroll:true});
+        else if(panel.cqBillingDirty && !localUsageTimer) requestLocalUsage(panel);
         return;
       }
       panel.cqPeriod=period;
@@ -1084,6 +1068,7 @@ export function createLocalUsage(ui) {
   };
 
   return {
+    get readingUsage() { return !!localUsageTimer; },
     syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, sparkbarPlanKey,
     sparkbarDays, renderSparkbar, openLocalUsage,
     get sparkbar() { return sparkbar; },

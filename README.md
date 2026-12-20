@@ -2,7 +2,7 @@
 
 Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
 
-以下安装命令对应 v3.4.1。
+以下安装命令对应 v3.4.2。
 
 ## 一键安装
 
@@ -24,7 +24,7 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.4.1/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.4.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
@@ -32,10 +32,14 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 如果只安装 Skill，不立即部署控件：
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.4.1'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.4.2'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.4.2 成员同步与周额度校准修复（必更）
+
+在「设置 → 同步」查看成员上报的控件版本。未上报的设备不显示版本号。断网后，待上传的用量会保留到中继确认收件。周额度校准会重新核对历史记录，Credits 只展示账号余额变化。详见 [v3.4.2 发布记录](docs/releases/v3.4.2.md)。
 
 ## v3.4.1 修复升级后成员同步失败
 
@@ -80,11 +84,11 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 - 对照结果仅保存在本机校准文件 `rolling-v1.json` 的 `Comparison` 中，旧版 20x 套餐使用 `rolling-legacy-v1.json`。按模型统计最近 14 个已结束自然日内共同可核对天数、预测有差异的天数、平均绝对误差和平均有符号误差（百分点，正值代表高估）。有差异时，实验权重按 `1 / (1 + 平均绝对误差)` 归一化。所有窗口都相同时不分配权重。建议积累两到三个额度周期再决定是否调整正式估算。
 - 核对本机用量时，按账号内的响应标识去重，并用累计计数核对。没有档位证据或档位不受支持时，保留 tokens 并标为未计价。升级会重建一次本地索引。
 - 在同一限额周期持续封顶、采样间隔不超过 10 分钟且余额至少 4 次降至新低时，试算会纳入中途短暂回升的部分，从首次下降算到最后一次新低。首次下降前的平账时段保持未分类。触顶边界、重置、余额不足和全额返还单独处理。这个阈值仍需用真实消费记录验证。
-- 本机 Credits 按已记录的请求计价。可计价但归属不明时，范围两端分别表示这部分全用套餐和全用 Credits 的结果。旧归类的对照数放在「用量明细」中。账号余额净变化不分摊给设备。
+- Credits 只显示所选时段内账号首末余额的净变化，负数表示减少，正数表示增加。充值、退款及其他产品消费也会影响结果。各设备保留 Token 和套餐内用量，不分摊 Credits。
 - 新客户端在本机逐条归类，通过原加密附件同步五分钟内的分项。缺少分项的旧设备沿用整桶判定。选区截断桶时，成员用量可能不完整。
 - 周额度试算只在「用量明细」显示。仅用同账号、套餐和周期内查询开始前已保存的系数，至少需要两个互不重叠、各增长 5 个百分点的完整单模型窗口。试算结果只供对照，补传不会改写已记录的历史预测。
-- Credits 时段分行显示本机估算与账号余额净变化。缺少首末余额时省略账号行。悬停在账号行可看采样时间，悬停在计费标签可看该时段的周额度增量。API 折算价移入「用量明细」。
-- 「用量明细」中的「计费未分类」已计入总 tokens，因缺少对应时段的计费依据，暂未计入套餐或 Credits 估算。成员没有用量记录时只显示一行，保留在线状态。
+- 缺少两次有效余额采样时省略账号行。悬停可查看采样时间。套餐恢复后，历史余额变化移入「用量明细」。
+- 「计费未分类」已计入总 tokens，不计入套餐估算。
 - 新版客户端和中继都升级后，已开启定时同步的设备会在现有心跳中接收必更提示，正常联网时活跃约每 2 分钟一次，休眠约每 5 分钟一次。中继按需缓存提示 60 秒。提示只让客户端提前向 GitHub 复查，仍由 GitHub 发布信息和安装包校验决定是否安装。重复提示最多每 15 分钟触发一次复查。
 - 原有每小时检查继续运行。未开启定时同步的设备没有后台心跳，旧版客户端首次升级仍按原有方式检查。网络故障或更新检查退避期间可能延迟。
 
@@ -96,7 +100,7 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 
 - 活跃时，后台复用本轮日志扫描，按当前账号的整个额度周期检查校准条件。打开短时段也可使用同一基准。仅有成员周额度读数时，可以提醒参考值可能偏高，不能据此认定五小时额度可用或校准费率。
 - 成员记录以五分钟为一组，归入包含该组起点的区间，含开始、不含结束。切到记录中间时会标为部分，连续查看两个相邻区间不会重复计数。成员用量或分账证据变化后会重算当前选区。
-- 单轮和会话展示全量用量的周额度等值，可能包含 Credits 和待确认用量。核对套餐消耗请看统计页的分账和账号实测。6.2 Ultrafast 的 Credits 优惠按用量发生时间计算。
+- 单轮和会话展示全量用量的周额度等值，可能包含 Credits 和待确认用量。核对套餐消耗请看统计页的套餐用量和账号实测。
 
 ## v3.3.2 套餐和 Credits 分账（必更）
 
@@ -120,7 +124,11 @@ python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-s
 ./scripts/require_update.ps1
 ```
 
-v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。支持后台检查的新版 Helper 在启动约 15 秒后读取检查记录，无需打开 Codex 或登录账号。正常每小时检查一次，与窗口共享检查记录。无可用网络或连接失败时约 15 分钟后重试。普通更新仅提示，必更版本自动安装。v3.2.28 及更早版本仍需打开 Codex 检查更新或手动升级一次。旧版客户端仍可通过卡片手动升级。要撤回尚未被设备接收的必更指令，从发布页删除 `codex-usage-card.required-update.txt` 附件。
+v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。支持后台检查的新版 Helper 在启动约 15 秒后读取检查记录，无需打开 Codex 或登录账号。正常每小时检查一次，与窗口共享检查记录。无可用网络或连接失败时约 15 分钟后重试。普通更新仅提示，必更版本自动安装。v3.2.28 及更早版本仍需打开 Codex 检查更新或手动升级一次。旧版客户端仍可通过卡片手动升级。
+
+维护脚本还会把最低必更版本写入独立预发布 `required-policy` 的同名附件。支持此策略的客户端在出现更高的普通版本后，仍只自动安装尚未达到的最低版本，并核验对应正式版仍有标记和安装包。旧客户端只识别最新正式版的附件。已有必更版本可用 `./scripts/require_update.ps1 -ExistingTag v3.4.0` 补建指针，不会标记后续普通版本。
+
+撤回尚未接收的必更指令时，先删除目标正式版的 `codex-usage-card.required-update.txt`，再删除指向该版本的 `required-policy` 同名附件以停止心跳提醒。
 
 ## v3.3.1 长会话用量与历史补传修复（必更）
 

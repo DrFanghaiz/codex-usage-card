@@ -88,6 +88,7 @@ $windowsRegressions = @(
   'self_update_regressions.ps1',
   'shortcut_monitor_regressions.ps1',
   'startup_window_regressions.ps1',
+  'calibration_gap_regressions.ps1',
   'usage_sync_regressions.ps1'
 )
 

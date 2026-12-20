@@ -23,6 +23,7 @@ $code += @'
     static int requests, uploads;
     static bool failNextUpload, loseUploadReply, failNextRead, failJoinRead, legacyRelay, noReceipts;
     static int hints;
+    const string ProductVersion="3.4.1";
     static void NotifyUpdateHint(string version) {
         if (version == "99.0.0") Interlocked.Increment(ref hints);
     }
@@ -52,6 +53,93 @@ $code += @'
                 var tag=mac.ComputeHash(Encoding.UTF8.GetBytes("v1|"+group+"|"+member+"|").Concat(aes.IV).Concat(cipher).ToArray());
                 return "e1."+B64(aes.IV)+"."+B64(cipher)+"."+B64(tag);
             }
+        }
+    }
+    private static partial class UsageSync
+    {
+        public static void SplitChecks(string root)
+        {
+            var at=new DateTimeOffset(new DateTime(2026,12,2,8,0,0,DateTimeKind.Local));
+            long reset=at.AddDays(5).ToUnixTimeSeconds();
+            const string model="gpt-6.3-astra";
+            Func<string,List<MeterDay>> replay=mode=>{
+                var b=new LocalUsage.Billing();
+                var rows=new List<Charge>();
+                bool small=mode.StartsWith("tiny");
+                for(int i=0;i<(small?3:2);i++) {
+                    var t=at.AddMinutes(i*(small?180:20));
+                    b.Observe(t,i*3,reset,0);
+                    b.Observe(t.AddMinutes(10),i*3+(small?1:3),reset,0);
+                    rows.Add(new Charge(t.AddMinutes(4).UtcTicks,mode=="tinyMixed" && i==2?"gpt-6-astra":model,1000000,0,0,0,0));
+                    if(i==0 && (mode=="tinyIdle" || mode=="tinyWide")) {
+                        b.Observe(t.AddMinutes(16),mode=="tinyIdle"?1:2,reset,0);
+                        rows.Add(new Charge(t.AddMinutes(15).UtcTicks,model,125000,0,0,0,0,true));
+                    }
+                    if(i==0 && mode=="gap") rows.Add(new Charge(t.AddMinutes(12).UtcTicks,model,1000000,0,0,0,0,true,false));
+                }
+                var official=b.Points.ToList();
+                var samples=b.Points;
+                b.Resolve(at,at.AddHours(8));
+                if(mode.StartsWith("drift")) {
+                    samples.Add(new LocalUsage.WeeklyLogSample {UtcTicks=at.AddMinutes(5).UtcTicks,
+                        Used=mode=="driftBackward"?9:1,Reset=reset+(mode=="driftLarge"?4:3)});
+                    samples.Sort((a,z)=>a.UtcTicks.CompareTo(z.UtcTicks));
+                }
+                var trial=new Trial{Official=official,Through=at.AddHours(8).UtcTicks};
+                return DailyWork(trial,samples,b,rows,new HashSet<string>(),reset,true,CalendarDay(at.UtcTicks),CutSlots(rows),new List<MeterDay>());
+            };
+            var parts=replay("gap");
+            Check(parts.Count==2 && parts.Sum(d=>d.Points)==6 && parts[0].Last<parts[1].First,"Unknown peer bucket splits without bridging");
+            Check(replay("drift").Single().Points==6,"Bracketed 3s secondary jitter");
+            Check(replay("driftLarge").Sum(d=>d.Points)==3 && replay("driftBackward").Sum(d=>d.Points)==3,"Reset conflict or inconsistent progress still vetoes affected part");
+            Check(replay("tiny").Sum(d=>d.EffectivePoints)==.75 && !replay("tinyMixed").Any(),"Only three same-model single steps can pool at reduced weight");
+            var idleSteps=replay("tinyIdle");
+            Check(idleSteps.Sum(d=>d.EffectivePoints)==.75 && idleSteps[0].Last==at.AddMinutes(10).UtcTicks,
+                "A redundant reading inside a peer bucket preserves three clean single steps");
+            Check(replay("tinyWide").Single().Points==2,"A bounded two-point interval must not shrink to one point");
+            var dir=Directory.CreateDirectory(Path.Combine(root,"tiny-withdrawal")).FullName;
+            var now=at.AddDays(1);
+            var b2=new LocalUsage.Billing();
+            var charges=new List<Charge>();
+            for(int i=0;i<3;i++) {
+                var t=at.AddHours(i*3);
+                b2.Observe(t,i,reset,0);
+                b2.Observe(t.AddMinutes(10),i+1,reset,0);
+                charges.Add(new Charge(t.AddMinutes(4).UtcTicks,model,1000000,0,0,0,0));
+            }
+            b2.Observe(now,3,reset,0);
+            var samples2=b2.Points;
+            var trial2=new Trial{Official=samples2.ToList(),Complete=true,Through=now.UtcTicks};
+            b2.Resolve(at,now);
+            var gaps=new GapDays();
+            Action refresh=()=>RollingReference(dir,new Map(),new HashSet<string>(),now,now,at,reset,
+                trial2,samples2,b2,charges,gaps,null,false);
+            refresh();
+            Check(book.Days.Count==3 && book.CycleStart==at.ToUnixTimeSeconds() && book.CycleReset==reset,
+                "Record complete single-step group and its current cycle");
+            trial2.MembershipFrom=now.UtcTicks;
+            gaps.Slots.Add(at.AddMinutes(4).UtcTicks/(5*TimeSpan.TicksPerMinute));
+            refresh();
+            Check(book.Days.Count==0 && book.SuspendedDays.Count==3,"One withdrawn step suspends the two frozen survivors");
+            book=null;
+            refresh();
+            Check(book.Days.Count==0 && book.SuspendedDays.Count==3,"Reload cannot revive an incomplete group");
+            gaps.Slots.Clear();
+            refresh();
+            Check(book.Days.Count==3 && book.SuspendedDays.Count==0 && book.Days.Sum(d=>d.EffectivePoints)==.75,
+                "Repair restores all three original steps exactly once");
+            var fragments=book.Days.Select(d=>d.Copy()).ToList();
+            fragments[2].Start+=3600;
+            Check(IncompleteSteps(fragments).Count==3,"Separate cycles cannot complete a single-step group");
+            fragments[2]=fragments[1].Copy();
+            Check(IncompleteSteps(fragments).Count==3,"Duplicated steps cannot complete a group");
+            trial2.Complete=false;
+            long newReset=now.AddDays(7).ToUnixTimeSeconds();
+            RollingReference(dir,new Map(),new HashSet<string>{model},now,now,now,newReset,
+                trial2,samples2,b2,charges,gaps,null,false);
+            var saved=Json.Deserialize<RollingBook>(File.ReadAllText(Path.Combine(dir,"rolling-v1.json")));
+            Check(saved.CycleStart==now.ToUnixTimeSeconds() && saved.CycleReset==newReset &&
+                saved.Suspect.Single()==model && saved.Days.Count==3,"Incomplete sync updates diagnosis without withdrawing history");
         }
     }
     static void RollingBoundaryChecks(string root) {
@@ -192,6 +280,7 @@ $code += @'
         }
     }
     static void RollingChecks(string root) {
+        UsageSync.SplitChecks(root);
         RollingBoundaryChecks(root);
         StabilityChecks(root);
         const string model="gpt-6.3-astra";
@@ -530,17 +619,22 @@ $code += @'
         view=snapshot(true);
         // Only vary the device watermark. Its paid evidence already exists,
         // but coverage has not yet reached the new cycle.
-        var beforeLag=File.ReadAllText(path);
+        Func<string> training=()=>{
+            var state=ledger();
+            state.Remove("CycleStart"); state.Remove("CycleReset"); state.Remove("Suspect");
+            return Json.Serialize(state);
+        };
+        var beforeLag=training();
         var lagged=view.Members.Single();
         var stamp=lagged["updatedAt"];
         lagged["updatedAt"]=now.AddDays(-3).ToUnixTimeSeconds();
         var deferred=read(now);
-        Check(((Map)deferred["rollingEvidence"]).Count==0 && File.ReadAllText(path)==beforeLag,
+        Check(((Map)deferred["rollingEvidence"]).Count==0 && training()==beforeLag,
             "No new daily pin or partial ledger replacement before the lagging peer reaches the cycle");
         lagged["relayUpdatedAt"]=now.AddDays(-2).AddMinutes(-15).ToString("o");
         lagged["updatedAt"]=now.AddDays(-2).AddMinutes(15).ToUnixTimeSeconds();
         var skewed=read(now);
-        Check(((Map)skewed["rollingEvidence"]).Count==0 && File.ReadAllText(path)==beforeLag,
+        Check(((Map)skewed["rollingEvidence"]).Count==0 && training()==beforeLag,
             "A fast device clock cannot qualify a snapshot received before the weekly boundary");
         lagged.Remove("relayUpdatedAt");
         Check(UsageSync.Coverage(lagged)==0,"No peer coverage without a relay timestamp or verified scan");
@@ -746,6 +840,70 @@ $code += @'
             rows.Add(new UsageSync.Charge(t.UtcTicks,model,20000000,0,0,0,0));
         var source=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{model,2000d}}},{"status","ok"}};
         var cycle=new Map{{"startAt",first.ToString("o")},{"resetAt",reset},{"kind","weekly"}};
+        // A late upload may pause the daily external quote even without
+        // enough points for a local fit. Corrections must also lift the veto.
+        var lateKey=AccountFingerprint("late-quote");
+        var lateFile=Path.Combine(root,"account-calibration",B64(Convert.FromBase64String(lateKey)),"pro200","rolling-v1.json");
+        Func<int,DateTimeOffset,bool,bool,bool> pausedQuote=(stage,at,complete,historical)=>{
+            var b=new LocalUsage.Billing();
+            var charges=new List<UsageSync.Charge>();
+            for(int n=0;n<2;n++){
+                var day=first.AddDays(n);
+                b.Observe(day,2*n,reset,-1);
+                b.Observe(day.AddMinutes(5),2*n+2,reset,-1);
+                if(n==0 || stage!=0) charges.Add(new UsageSync.Charge(day.AddMinutes(2).UtcTicks,model,
+                    stage==2 ? 5000000 : 10000000,0,0,0,0));
+            }
+            b.Observe(at,4,reset,-1);
+            var local=b.Points;
+            var recorded=local.ToList();
+            b.Resolve(first,at);
+            var selected=historical ? now : at;
+            var current=UsageSync.ApplyCycle(root,lateKey,source,cycle,selected,selected,at,local,b,charges,new Map[0],complete,new HashSet<string>(),recorded);
+            return ((string[])current["suspect"]).Contains(model);
+        };
+        Check(!pausedQuote(0,now,true,false),"One prior day retains the external quote");
+        Func<string> latePins=()=>Json.Serialize(((Map)Json.DeserializeObject(File.ReadAllText(lateFile)))["Forecasts"]);
+        var originalPins=latePins();
+        Check(pausedQuote(1,now.AddMinutes(1),true,false) && latePins()==originalPins,"A second biased day pauses the quote without rewriting history");
+        Check(!pausedQuote(2,now.AddMinutes(2),true,false) && latePins()==originalPins,"A corrected upload restores the quote and original pin");
+        foreach(bool pause in new[]{true,false}) {
+            lateKey=AccountFingerprint("carry-"+pause);
+            lateFile=Path.Combine(root,"account-calibration",B64(Convert.FromBase64String(lateKey)),"pro200","rolling-v1.json");
+            int initial=pause?2:1, revised=pause?1:2;
+            Check(pausedQuote(initial,now,true,false)!=pause,"Set the original price decision");
+            var before=latePins();
+            Check(pausedQuote(revised,now.AddMinutes(1),true,false)==pause,"A same-day correction changes the decision");
+            // Switch accounts to force a cold read of the saved ledger.
+            var keyBefore=lateKey;
+            lateKey=AccountFingerprint("unrelated-quote");
+            pausedQuote(0,now.AddMinutes(2),true,false);
+            lateKey=keyBefore;
+            var tomorrow=now.AddDays(1);
+            Check(pausedQuote(revised,tomorrow,false,false)==pause && latePins()==before,
+                "An incomplete scan after midnight preserves the last verified pause or recovery across reload");
+            Check(pausedQuote(revised,tomorrow,false,true)!=pause,"Historical selection retains the original price decision");
+            Check(pausedQuote(initial,tomorrow.AddMinutes(1),true,false)!=pause,"Fresh evidence supersedes the carried decision");
+        }
+        var retryKey=AccountFingerprint("initial-warning");
+        foreach(bool corrected in new[]{false,true}) {
+            var b=new LocalUsage.Billing();
+            b.Observe(now.AddMinutes(-10),1,reset,-1);
+            b.Observe(now.AddMinutes(-5),5,reset,-1);
+            b.Observe(now,9,reset,-1);
+            var local=b.Points;
+            var recorded=local.ToList();
+            b.Resolve(first,now);
+            var charges=new List<UsageSync.Charge>{
+                new UsageSync.Charge(now.AddMinutes(-8).UtcTicks,model,corrected?10000000:20000000,0,0,0,0),
+                new UsageSync.Charge(now.AddMinutes(-3).UtcTicks,model,corrected?10000000:40000000,0,0,0,0)};
+            var current=UsageSync.ApplyCycle(root,retryKey,source,cycle,now,now,now,local,b,charges,new Map[0],true,new HashSet<string>(),recorded);
+            Check(((string[])current["suspect"]).Contains(model)!=corrected,"Same-day correction clears the original warning");
+        }
+        var retryFile=Path.Combine(root,"account-calibration",B64(Convert.FromBase64String(retryKey)),"pro200","rolling-v1.json");
+        var retryBook=(Map)Json.DeserializeObject(File.ReadAllText(retryFile));
+        Check((bool)((Map)retryBook["QuoteOverrides"])[model] && Convert.ToDouble(((Map)((object[])retryBook["Forecasts"]).Single())["Weekly"])==0,
+            "Doctor sees the restored external quote without modifying the original empty forecast");
         var result=UsageSync.ApplyCycle(root,AccountFingerprint("suspect-fit"),source,cycle,now,now,now,points,bill,rows,new Map[0],true,new HashSet<string>(),official);
         var fit=(Map)((Map)result["rollingEvidence"])[model];
         Check(((string[])result["suspect"]).Contains(model) && (double)((Map)fit["weights"])["modeldial"]==0 &&
@@ -1002,6 +1160,15 @@ $code += @'
         var preview=UsageSync.PreviewReference(home,keyA,source,stop.AddMinutes(-1).UtcTicks,stop.UtcTicks);
         Check((string)background["basis"]=="cycle" && Convert.ToDouble(((Map)preview["apiModels"])[model])==500,
             "Background scans and turn previews must not fit today's own usage before the day closes");
+        var afterReset=new LocalUsage.Billing { FirstIncluded=stop.UtcTicks };
+        var oldStart=start.AddDays(-8);
+        var mixedReference=UsageSync.IntervalReference(home,logs,keyA,source,view,oldStart,stop,stop,null,afterReset,true);
+        Check((string)mixedReference["basis"]=="unverified" && (string)((Map)afterReset.Summary["planReference"])["basis"]=="cycle",
+            "Only current-cycle plan rows can be priced after an earlier Credits interval");
+        var twoCycles=new LocalUsage.Billing { FirstIncluded=oldStart.UtcTicks };
+        var blockedReference=UsageSync.IntervalReference(home,logs,keyA,source,view,oldStart,stop,stop,null,twoCycles,true);
+        Check((string)blockedReference["basis"]=="unverified" && !twoCycles.Summary.ContainsKey("planReference"),
+            "A new cycle cannot price plan usage from two cycles");
         var revised=new LocalUsage.Billing();
         var revisedSamples=revised.Points;
         for(int i=0;i<=8;i++)revised.ObservePeer(start.AddMinutes(5*i),10+i,reset);
@@ -1287,7 +1454,10 @@ $code += @'
             pending=UsageSync.AttachInterval(root,Path.Combine(root,"nonexistent-log-root"),keyA,range,from,to,()=>true);
             return (Map)range["group"];
         };
-        var peer=(Map)((object[])cache["peers"])[0];var originalTime=peer["relayUpdatedAt"];
+        // Model a sender without a verified receipt for the 10-minute cutoff.
+        var peer=new Map((Map)((object[])cache["peers"])[0]);var originalTime=peer["relayUpdatedAt"];
+        peer.Remove("scanClaim"); peer.Remove("scannedThrough");
+        cache["peers"]=new object[]{peer};
         foreach(var offset in new[]{-601,-600}) {
             peer["relayUpdatedAt"]=to.AddSeconds(offset).ToString("o");
             var payload=UsageSync.BuildGroupPayload(cfg,cache,local,from,to);
@@ -1415,9 +1585,9 @@ $code += @'
             if(minutes==15) hbCache["lastUploadAt"]=DateTimeOffset.UtcNow.AddDays(-4).ToString("o");
             else hbCache.Remove("lastUploadAt");
             File.WriteAllText(hbPath,Json.Serialize(hbCache));
-            var written=File.GetLastWriteTimeUtc(hbPath);
             Check(UsageSync.FlushBeforeIdle(hbRoot,logsA,keyA,DateTimeOffset.UtcNow.AddDays(-3),()=>true,false)==(minutes==15),
                 "Old activity is queued only when newer than a known successful upload");
+            var written=File.GetLastWriteTimeUtc(hbPath);
             Func<Map> hbStatus=()=>UsageSync.Handle(hbRoot,"",keyA,new Map{{"action","status"}},()=>true);
             var hbBefore=hbStatus()["lastSyncAt"];
             var hbLogs=Path.Combine(hbRoot,"logs");
@@ -1430,8 +1600,9 @@ $code += @'
             }
             var uploadCount=uploads;
             using(var sched=UsageSync.StartScheduler(hbRoot,hbLogs,keyA,()=>true,initialGraceMs:30)) {
-                Check(SpinWait.SpinUntil(()=>!object.Equals(hbStatus()["lastSyncAt"],hbBefore),5000) && hbStatus()["lastError"]==null,
-                    "A short session gets a presence probe within two minutes even on long upload intervals");
+                Check(SpinWait.SpinUntil(()=>!object.Equals(hbStatus()["lastSyncAt"],hbBefore),5000) &&
+                    object.Equals(hbStatus()["lastError"],minutes==15?"UPLOAD_PENDING":null),
+                    "A presence probe preserves queued offline usage even on long upload intervals");
                 Check(File.GetLastWriteTimeUtc(hbPath)==written && uploads==uploadCount,"Heartbeat skips snapshot upload and cache rewrite");
                 if(minutes==5) {
                     var seen=((Map[])Act("B","sync_now")["members"]).Single(m=>!(bool)m["isLocal"]);
@@ -1537,8 +1708,11 @@ $code += @'
             prior[0].Replace("PRIVATE-THREAD","LATE-THREAD").Replace("PRIVATE-SESSION","LATE-SESSION"),
             prior[1].Replace("PRIVATE-TURN","LATE-TURN"),Event(bucket.AddDays(-1),10,1)},new UTF8Encoding(false));
         LocalUsage.ReleaseIdle();
-        Check(flush(false) && requests==count && File.GetLastWriteTimeUtc(path)==write,
+        Check(flush(false) && requests==count && Cache("upgrade").ContainsKey("uploadPending"),
             "An older event discovered offline stays pending despite an unchanged newest timestamp");
+        write=File.GetLastWriteTimeUtc(path);
+        Check(flush(false) && requests==count && File.GetLastWriteTimeUtc(path)==write,
+            "Repeated offline checks do not rewrite the pending cache");
         Check(!flush(true) && uploads==puts+1 && !flush(false),
             "Reconnect uploads recovered history exactly once");
         var sent = uploads;
@@ -1558,9 +1732,14 @@ $code += @'
         Check(!flush(true) && uploads==sent && Act("upgrade","status")["lastError"]==null,
             "An identical successful scan clears a read failure without re-uploading");
         var delayed=Path.Combine(dir,"late.jsonl");
+        Check(UsageSync.FlushBeforeIdle(root,logs,keyA,last,()=>true,false,null,false) &&
+            object.Equals(Cache("upgrade")["syncDetail"],"READ") && !flush(true),
+            "Idle prewarm failure is visible until a complete scan");
         LocalUsage.ReleaseIdle();
         using(var locked=File.Open(delayed,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
         {
+            Check(flush(true) && object.Equals(Cache("upgrade")["syncDetail"],"READ"),
+                "Idle read failure marks the heartbeat before a manual sync");
             var failed=UsageSync.Handle(root,logs,keyA,new Map{{"action","sync_now"}},()=>true);
             Check(object.Equals(failed["errorCode"],"LOCAL_USAGE_UNAVAILABLE") &&
                 flush(true) && UsageSync.FlushBeforeIdle(root,logs,keyA,DateTimeOffset.UtcNow,()=>true,true),
@@ -2239,12 +2418,17 @@ $code += @'
         Act("chainOwner","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","Owner"}});
         Func<string,Map> invite=label=>Act("chainOwner","create_invite",new Map{{"label",label}});
         Func<string,Map,Map> join=(device,i)=>Act(device,"join_invite",new Map{{"inviteCode",i["inviteCode"]}});
+        bool conflict=false;
         Action<string,long> verify=(device,n)=>{
             Act(device,"sync_now");
             var combined=(Map)((Map)Interval(device,q,q.AddMinutes(5))["group"])["combined"];
+            var view=new UsageSync.PeerView(Path.Combine(baseRoot,device),keyA);
             Check(((IEnumerable<Map>)combined["models"]).Sum(m=>Convert.ToInt64(m["totalTokens"]))==n &&
-                !(bool)combined["partial"] && new UsageSync.PeerView(Path.Combine(baseRoot,device),keyA).Complete,
+                !(bool)combined["partial"] && view.Complete==!conflict,
                 "Consistent verified group total "+n+" on "+device);
+            if (conflict) Check(((Map)view.CacheData["presence"]).Values.Cast<Map>().Any(p=>
+                p.ContainsKey("syncError") && object.Equals(p["syncError"],legacyRelay?"HISTORY":"CONFLICT")),
+                "A stale installation blocks new calibration but preserves the verified interval");
         };
         var first=invite("First");
         join("chainUser",first);
@@ -2282,8 +2466,10 @@ $code += @'
         Act("chainUser","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
         Check(uploads==sent+(legacyRelay?0:1),"Legacy checks before writing, upgraded relay rejects stale revision atomically");
         Act("chainUser","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        conflict=true;
         verify("chainOwner",145);
         verify("newPeer",145);
+        conflict=false;
         File.AppendAllText(Path.Combine(baseRoot,"chainUser","logs","sessions","PRIVATE-FILENAME.jsonl"),Event(q.AddSeconds(106),30,3)+"\n");
         LocalUsage.ReleaseIdle();
         verify("chainUser",145);
@@ -2522,6 +2708,23 @@ $code += @'
         Act("moved","sync_now"); Act("movedR","sync_now");
         var all=(Map)((Map)Interval("movedR",old,q.AddMinutes(15))["group"])["combined"];
         Check((long)all["eventCount"]==5,"A moved tail cannot block new usage on the same stream");
+        // The latest reading is a shifted copy, but a different stream added
+        // a verified request between the original tail and its new timestamp.
+        var extra=Path.Combine(root,"sessions","other.jsonl");
+        File.WriteAllLines(extra,new[]{header.Replace("alpha","independent"),ctx,Event(q.AddMinutes(18),40,1)},utf);
+        File.WriteAllLines(g,new[]{header,ctx,a,b,c,Event(q.AddMinutes(6),30,4),Event(q.AddMinutes(24),30,5)},utf);
+        foreach (var step in new[]{"shifted","retry","restored"}) {
+            if(step=="restored")
+                File.WriteAllLines(g,new[]{header,ctx,a,b,c,Event(q,30,4),Event(q.AddMinutes(12),30,5)},utf);
+            LocalUsage.ReleaseIdle();
+            var sent=uploads;
+            Act("moved","sync_now"); Act("movedR","sync_now");
+            var view=(Map)((Map)Interval("movedR",old,q.AddMinutes(29))["group"])["combined"];
+            Check((long)view["eventCount"]==6 && ((IEnumerable<Map>)view["models"]).Sum(m=>Convert.ToInt64(m["totalTokens"]))==208,
+                "Only independent usage passes an unresolved tail "+step);
+            Check(Cache("moved").ContainsKey("heldDays")==(step!="restored") && (step!="retry" || uploads==sent),
+                "Preserve the shifted tail until restored without repeated writes "+step);
+        }
     }
     static void ArchiveContinuity() {
         var now=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()/300*300-1800);
@@ -3128,6 +3331,53 @@ $code += @'
             "A pre-rollback report can veto training but cannot confirm a new charge");
         Console.WriteLine("PASS two-client encrypted Credits sync and balance privacy");
     }
+    static void PendingUploadChecks() {
+        var bucket=Epoch.AddSeconds(((long)(DateTimeOffset.UtcNow-Epoch).TotalSeconds/300-4)*300);
+        foreach (var mode in new[]{"offline","preflight","put","lost"}) {
+            var sender="writer-"+mode;
+            var reader="reader-"+mode;
+            var owner=mode=="preflight"?reader:sender;
+            Logs(sender,"gpt-6-astra",20,bucket);
+            var home=Path.Combine(baseRoot,sender);
+            var logs=Path.Combine(home,"logs");
+            var observer=Path.Combine(baseRoot,reader);
+            Directory.CreateDirectory(Path.Combine(observer,"logs"));
+            Act(owner,"create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","owner"}});
+            var invite=Act(owner,"create_invite",new Map{{"label","member"}});
+            Act(owner==sender?reader:sender,"join_invite",new Map{{"inviteCode",invite["inviteCode"]}});
+            Act(sender,"sync_now");
+            File.AppendAllText(Path.Combine(logs,"sessions","PRIVATE-FILENAME.jsonl"),Event(bucket.AddMinutes(5),20,3)+"\n");
+            failNextUpload=mode=="put"; failNextRead=mode=="preflight"; loseUploadReply=mode=="lost";
+            Check(UsageSync.FlushBeforeIdle(home,logs,keyA,bucket.AddMinutes(5),()=>true,mode!="offline") &&
+                !failNextUpload && !failNextRead && !loseUploadReply && Cache(sender).ContainsKey("uploadPending"),
+                mode+" persists outstanding usage");
+            var caches=(System.Collections.IDictionary)typeof(UsageSync).GetField("Caches",
+                System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static).GetValue(null);
+            caches.Remove(Path.Combine(home,"sync-cache",account+".json"));
+            int puts=uploads;
+            for(int i=0;i<2;i++) {
+                var prior=new UsageSync.PeerView(home,keyA).CacheData["presenceReceivedAt"];
+                using(UsageSync.StartScheduler(home,logs,keyA,()=>true,initialGraceMs:20,idle:true)) {
+                    Check(SpinWait.SpinUntil(()=>!object.Equals(prior,new UsageSync.PeerView(home,keyA).CacheData["presenceReceivedAt"]),5000),
+                        mode+" idle heartbeat completes");
+                }
+                Check(uploads==puts && object.Equals(Act(sender,"status")["lastError"],"UPLOAD_PENDING") &&
+                    !new UsageSync.PeerView(home,keyA).Complete,mode+" heartbeats cannot certify delivery");
+                Act(reader,"sync_now");
+                var remote=new UsageSync.PeerView(observer,keyA);
+                var group=UsageSync.BuildGroupPayload(remote.ConfigData,remote.CacheData,
+                    new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},bucket.AddHours(-1),DateTimeOffset.UtcNow);
+                var total=(Map)group["combined"];
+                Check(!remote.Complete && (bool)total["partial"] && Convert.ToInt64(total["eventCount"])==(mode=="lost"?3:2),
+                    mode+" reader retains last acknowledged rows and warns until retry");
+            }
+            Act(sender,"sync_now"); Act(reader,"sync_now");
+            var recovered=new UsageSync.PeerView(observer,keyA);
+            Check(Act(sender,"status")["lastError"]==null && !Cache(sender).ContainsKey("uploadPending") &&
+                recovered.Complete && ((object[])recovered.Members.Single()["buckets"]).Cast<object[]>().Sum(r=>Convert.ToInt64(r[7]))==3,
+                mode+" successful retry restores both sides exactly once");
+        }
+    }
     static void Run(string[] args) {
         baseRoot=args[0];url=args[1];admin=args[2];
         WebRequest.DefaultWebProxy=new WebProxy();
@@ -3176,6 +3426,12 @@ $code += @'
         UsageSync.ApplyScans(proofCache,scanKey,"G",stamp);
         Check(UsageSync.Coverage((Map)((object[])proofCache["peers"])[0])==scanned-200,
             "Old relay idle heartbeats cannot restore a known sender clock lead");
+        receiptRow["scanReceivedAt"]=stamp.ToUnixTimeMilliseconds();
+        proofCache["peers"]=new object[]{new Map(proofPeer){["updatedAt"]=scanned,["relayUpdatedAt"]=stamp.AddSeconds(-20).ToString("o")}};
+        UsageSync.ApplyScans(proofCache,scanKey,"G",stamp);
+        var sameScan=(Map)((object[])proofCache["peers"])[0];
+        Check(sameScan.ContainsKey("scanClaim") && UsageSync.Coverage(sameScan)==scanned-20,
+            "A receipt for the uploaded scan cannot recover sender clock lead");
         Crypto(account); Console.WriteLine("PASS authenticated encryption, independent wire format, input bounds");
         foreach(var relay in new[]{"https://example.test/base/","http://localhost:555","http://[::1]:555/",url})
             Check(UsageSync.RelayUrl(relay)==relay.TrimEnd('/'),"Allowed relay URL");
@@ -3253,6 +3509,10 @@ $code += @'
         Check(hints==beforeHint+1,"Unchanged 304 delivers the update hint exactly once");
         Check(File.GetLastWriteTimeUtc(aPath)==written && !object.Equals(Act("A","status")["lastSyncAt"],cache["lastSyncAt"]),
             "304 advances in-memory freshness without rewriting the snapshot cache");
+        var diagnosis=UsageSync.DiagnosisSnapshot(aRoot,keyA);
+        Check(object.Equals(diagnosis["lastSyncAt"],Act("A","status")["lastSyncAt"]) &&
+            !diagnosis.ContainsKey("ownBlob") && !Json.Serialize(diagnosis).Contains("buckets"),
+            "Doctor reads current heartbeat timing without exposing payloads");
         var next=Cache("A");
         Check((string)next["lastUploadHash"]==hash && (string)next["lastUploadAt"]==uploaded && (string)next["etag"]==(string)cache["etag"] && ((object[])next["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
         Check(next.ContainsKey("presence"),"304 response updates piggybacked presence map");
@@ -3260,6 +3520,8 @@ $code += @'
         var presenceMembers=((IEnumerable<Map>)groupWithPresence["members"]).ToArray();
         Check((string)presenceMembers[0]["presence"]=="online" || (string)presenceMembers[0]["presence"]=="active","Local device reports online/active presence");
         Check((string)presenceMembers[1]["presence"]=="online" || (string)presenceMembers[1]["presence"]=="active","Recently synced peer reports online/active presence");
+        Check((string)presenceMembers[1]["clientVersion"]==ProductVersion && presenceMembers[1]["syncError"]==null,
+            "304 presence carries peer version independently of the snapshot");
         var busyCache=new Map(next);busyCache["lastError"]="LOCAL_USAGE_UNAVAILABLE";
         var busy=UsageSync.BuildGroupPayload(config,busyCache,(Map)Interval("A",from,to)["local"],from,to);
         Check(object.Equals(((IEnumerable<Map>)busy["members"]).ElementAt(1)["presence"],presenceMembers[1]["presence"]),
@@ -3405,13 +3667,46 @@ $code += @'
         noReceipts=false;
         baseRoot=originalRoot;
         legacyRelay=false;
+        {
+            var idleBucket=bucket.AddMinutes(-20);
+            Logs("idleWriter","gpt-6-astra",20,idleBucket);
+            Act("idleWriter","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","idle"}});
+            var idleInvite=Act("idleWriter","create_invite",new Map{{"label","idleReader"}});
+            var reader=Path.Combine(baseRoot,"idleReader");
+            Directory.CreateDirectory(Path.Combine(reader,"logs"));
+            Act("idleReader","join_invite",new Map{{"inviteCode",idleInvite["inviteCode"]}});
+            var writer=Path.Combine(baseRoot,"idleWriter");
+            var logs=Path.Combine(writer,"logs");
+            File.AppendAllText(Path.Combine(logs,"sessions","PRIVATE-FILENAME.jsonl"),Event(idleBucket.AddMinutes(5),20,3)+"\n");
+            int beforeIdle=uploads;
+            Check(!UsageSync.FlushBeforeIdle(writer,logs,keyA,idleBucket.AddMinutes(5),()=>true,true) && uploads==beforeIdle+1,
+                "Last activity is uploaded before sleeping");
+            Act("idleReader","sync_now");
+            var received=new UsageSync.PeerView(reader,keyA).Members.Single();
+            Check(received.ContainsKey("scanClaim") && UsageSync.Coverage(received)==Convert.ToInt64(received["updatedAt"]),
+                "An idle upload publishes its receipt immediately, without a second sender scan");
+            var priorPresence=new UsageSync.PeerView(writer,keyA).CacheData["presenceReceivedAt"];
+            using(UsageSync.StartScheduler(writer,logs,keyA,()=>true,initialGraceMs:20,idle:true)) {
+                Check(SpinWait.SpinUntil(()=>!object.Equals(priorPresence,new UsageSync.PeerView(writer,keyA).CacheData["presenceReceivedAt"]),5000),
+                    "Idle sender repeats its receipt");
+            }
+            Act("idleReader","sync_now");
+            var repeated=new UsageSync.PeerView(reader,keyA).Members.Single();
+            Check(uploads==beforeIdle+1 && object.Equals(received["scanClaim"],repeated["scanClaim"]) &&
+                UsageSync.Coverage(received)==UsageSync.Coverage(repeated),"Idle heartbeat retains proof without extending coverage");
+        }
         Directory.CreateDirectory(Path.Combine(baseRoot,"scanReader","logs"));
         Logs("scanSender","gpt-6-astra",20,bucket);
+        // Start from a snapshot without a receipt. The relay coalesces changes
+        // to an existing receipt inside its presence write interval.
+        noReceipts=true;
         Act("scanSender","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","scanner"}});
         var scanInvite=Act("scanSender","create_invite",new Map{{"label","reader"}});
+        noReceipts=false;
         Act("scanReader","join_invite",new Map{{"inviteCode",scanInvite["inviteCode"]}});
         var scanHome=Path.Combine(baseRoot,"scanReader");
         var peerBefore=new UsageSync.PeerView(scanHome,keyA).Members.Single();
+        Check(!peerBefore.ContainsKey("scanClaim"),"Initial snapshot has no receipt before the first 304 scan");
         bool verifyEmpty=false;
         Check(!UsageSync.FlushBeforeIdle(scanHome,Path.Combine(scanHome,"logs"),keyA,DateTimeOffset.MinValue,()=>true,true,()=>verifyEmpty=true)
             && verifyEmpty,"A readable, unchanged empty device schedules a coverage check");
@@ -3447,6 +3742,10 @@ $code += @'
         Check(warns(),"An idle heartbeat cannot keep an old scan fresh forever");
         activePeer.Remove("scannedThrough");
         Check(warns(),"An older client without a receipt does not get the idle grace period");
+        activePeer.Remove("scanClaim");
+        activePeer["scannedThrough"]=observed.ToUnixTimeSeconds();
+        activePeer["updatedAt"]=observed.AddMinutes(-20).ToUnixTimeSeconds();
+        Check(warns(),"Legacy scan timestamps alone cannot unlock the idle grace period");
 
         var unused=Act("scanSender","create_invite",new Map{{"label","unused"}});
         Action pullBoth=()=>{Act("scanSender","sync_now"); Act("scanReader","sync_now");};
@@ -3528,7 +3827,8 @@ $code += @'
         var putsBeforeUpgrade=uploads;
         meta.Remove("service_tier");
         writeUpgrade("gpt-6-astra",1);
-        Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        var mismatch=Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        Check(object.Equals(mismatch["syncDetail"],"HISTORY"),"Missing history is distinct from unreadable logs and network failures");
         writeUpgrade("gpt-6-sol",2);
         Act("tierUpgrade","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
         writeUpgrade("gpt-6-astra",3);
@@ -3545,8 +3845,9 @@ $code += @'
         Act("tierUpgrade","sync_now");
         var upgraded=Cache("tierUpgrade");
         Check(uploads==putsBeforeUpgrade+1 && ((string)upgraded["eventCheckpoint"]).Length==64 &&
-            !upgraded.ContainsKey("localIncomplete") && Act("tierUpgrade","status")["lastError"]==null,
+            !upgraded.ContainsKey("localIncomplete") && !upgraded.ContainsKey("syncDetail") && Act("tierUpgrade","status")["lastError"]==null,
             "Matching tierless events restore legacy sync and establish a checkpoint");
+        PendingUploadChecks();
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
     }
 }

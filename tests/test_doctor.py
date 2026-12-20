@@ -1,4 +1,5 @@
 import unittest
+import tempfile
 import base64
 import json
 import ipaddress
@@ -52,6 +53,99 @@ ConvertTo-Json -Compress -InputObject $results
         values = json.loads(result.stdout)
         self.assertEqual([row['visible'] for row in values], [True, False, None, False, None, None])
         self.assertEqual(values[0]['kind'], 'Official')
+
+    @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('pwsh'), 'Both PowerShell versions required')
+    def test_calibration_report_only_counts_completed_days_for_active_account(self):
+        import datetime
+        today = datetime.date.today().toordinal() - 1
+        helpers = ROOT_DOCTOR[ROOT_DOCTOR.index('function Get-CalibrationDiagnosis'):ROOT_DOCTOR.index('$liveSnapshot =')]
+        with tempfile.TemporaryDirectory() as folder:
+            model = "gpt-6.3-astra"
+            for account in ('a'*43,'b'*43):
+                base = Path(folder)/'account-calibration'/account/'pro200'
+                base.mkdir(parents=True)
+                days = [dict(Model=model,Day=today-i) for i in (0,1,1,2,29)]
+                now = int(datetime.datetime.now().timestamp())
+                start, reset = now-2*86400, now+5*86400
+                forecast = dict(Model=model,Day=today-1,Days=2,Weekly=1800,RecentWeight=.95,HistoryWeight=0,
+                                DialWeight=.05,Start=start,Reset=reset)
+                cold = dict(forecast,Model='gpt-6.2-sol',Day=today,Days=0,Weekly=1096,RecentWeight=0,DialWeight=1)
+                forecasts = [forecast, cold, dict(forecast,Day=today,Start=start-3600,Days=4),
+                             dict(forecast,Day=today,Reset=reset-3600,Days=5),dict(forecast,Day=today+1,Days=6)]
+                zone = subprocess.check_output(['pwsh','-NoProfile','-Command','[TimeZoneInfo]::Local.Id'],text=True).strip()
+                book = dict(Zone=zone, CycleStart=start,CycleReset=reset,Days=days,Forecasts=forecasts,Rejections=dict(small=7,private=5))
+                (base/'rolling-v1.json').write_text(json.dumps(book))
+                flagged = base.parent/'pro500'
+                flagged.mkdir()
+                # The last complete scan may have been yesterday.
+                restored = dict(cold,Model='gpt-6.2-astra',Day=today-1,Weekly=0,DialWeight=0)
+                paused = dict(cold,Model='gpt-6-astra',Day=today-1)
+                overrides = {restored['Model']:True,paused['Model']:False}
+                (flagged/'rolling-v1.json').write_text(json.dumps(dict(book,Suspect=[model,cold['Model']],
+                    QuoteDay=today-1,QuoteOverrides=overrides,Forecasts=forecasts+[restored,paused])))
+                for plan, cycle in [('plus',{}),('pro100',dict(CycleStart=start,CycleReset=now-3600))]:
+                    sibling = base.parent/plan
+                    sibling.mkdir()
+                    (sibling/'rolling-v1.json').write_text(json.dumps(dict(Zone=zone,Forecasts=[dict(cold, Reset=now-3600)],**cycle)))
+            command = "$ErrorActionPreference='Stop'\n$jsonReadOptions=@{}\n" + helpers + \
+                "Get-CalibrationDiagnosis '" + folder.replace("'", "''") + "' '" + 'a'*43 + "' | ConvertTo-Json -Depth 6 -Compress"
+            for shell in ('powershell.exe', 'pwsh'):
+                output = subprocess.check_output([shell, '-NoProfile', '-Command', command], text=True, timeout=15)
+                report = json.loads(output)
+                self.assertEqual([row["Models"] for row in report[:2]], [[],[]])
+                self.assertEqual(len(report),4)
+                report[2]["Models"].sort(key=lambda m: m["Model"],reverse=True)
+                self.assertEqual(report[2],dict(Plan="pro200",Rejections=dict(small=7),Models=[
+                    dict(Model=model,ValidDays=2,FitDays=2,Recent=95,History=0,ModelDial=5),
+                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100)]))
+                self.assertCountEqual(report[3]["Models"], [
+                    report[2]["Models"][0],
+                    dict(Model='gpt-6.2-astra',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100),
+                    dict(Model='gpt-6-astra',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=0),
+                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=0)])
+
+    @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('pwsh'), 'Both PowerShell versions required')
+    def test_sync_diagnosis_separates_heartbeat_claim_and_confirmed_coverage(self):
+        helpers = ROOT_DOCTOR[ROOT_DOCTOR.index('function Get-SyncDiagnosis'):ROOT_DOCTOR.index('$syncDiagnostics =')]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            account = 'a' * 43
+            config = dict(memberId='private-self', groupId='private-group', enabled=True)
+            (root / 'sync-config.json').write_text(json.dumps(dict(version=1, accounts={account: config})))
+            (root / 'sync-cache').mkdir()
+            path = root / 'sync-cache' / (account + '.json')
+            import time
+            now = int(time.time())
+            stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
+            cache = dict(config, lastError='LOCAL_USAGE_UNAVAILABLE', syncDetail='HISTORY', presenceReceivedAt=stamp,
+                         ownBlob='private-data', peers=[dict(memberId='private-peer', relayUpdatedAt=stamp, updatedAt=now-3600)],
+                         presence={'private-peer': dict(lastSeenAt=stamp, activity='idle', clientVersion='3.4.1',
+                                                        syncError='private-error', scannedAt=now)})
+            command = "$ErrorActionPreference='Stop'\n$jsonReadOptions=@{}\n" + helpers + \
+                "Get-SyncDiagnosis '" + folder.replace("'", "''") + "' | ConvertTo-Json -Depth 6 -Compress"
+            for shell in ('powershell.exe', 'pwsh'):
+                for verified in (False, True):
+                    cache['peers'][0].update(scanClaim=now if verified else None, scannedThrough=now-3600)
+                    path.write_text(json.dumps(cache))
+                    output = subprocess.check_output([shell, '-NoProfile', '-Command', command], text=True, timeout=15)
+                    self.assertNotIn('private-', output)
+                    self.assertNotIn(account, output)
+                    report = json.loads(output)
+                    self.assertEqual(report['Detail'], 'HISTORY')
+                    self.assertIsNone(report['LastScanMinutes'])
+                    self.assertIn('LOCAL_USAGE_UNAVAILABLE', report['Warnings'])
+                    self.assertEqual('PEER_COVERAGE_STALE' in report['Warnings'], not verified)
+                    self.assertEqual(report['Peers'][0]['Version'], '3.4.1')
+                    self.assertEqual(report['Peers'][0]['Error'], 'UNKNOWN')
+                    self.assertTrue(report['Peers'][0]['Online'])
+                live = dict(cache, account=account, lastError=None, syncDetail=None)
+                for group, source in [('private-group', 'Helper'), ('other', 'Disk')]:
+                    live['groupId'] = group
+                    query = command.replace(' | ConvertTo-Json -Depth 6', " -Live (ConvertFrom-Json '" +
+                                            json.dumps(live) + "') | ConvertTo-Json -Depth 6")
+                    report = json.loads(subprocess.check_output([shell, '-NoProfile', '-Command', query], text=True, timeout=15))
+                    self.assertEqual(report['Source'], source)
+                    self.assertEqual(report['Detail'], None if source == 'Helper' else 'HISTORY')
 
     def test_root_and_skill_doctors_are_exact_mirrors(self):
         self.assertEqual(ROOT_DOCTOR, SKILL_DOCTOR)
@@ -225,7 +319,11 @@ ConvertTo-Json -Compress -Depth 4 -InputObject $results
         start = ROOT_DOCTOR.index('function Test-StartupPromptWindow')
         end = ROOT_DOCTOR.index('$InstallRoot = ', start)
         legacy_source = ROOT_DOCTOR[:start] + 'function Test-StartupPromptWindow { param($ProcessId) $false }\n' + ROOT_DOCTOR[end:]
-        source = base64.b64encode(legacy_source.encode('utf-8')).decode('ascii')
+        fixture = tempfile.TemporaryDirectory()
+        self.addCleanup(fixture.cleanup)
+        script = Path(fixture.name) / "doctor.ps1"
+        script.write_text(legacy_source, encoding="utf-8-sig")
+        source = str(script).replace("'", "''")
         command = '''$ErrorActionPreference = 'Stop'
 $testRoot = 'C:\\IsolatedDoctorTest'
 $testDirectory = Join-Path $testRoot 'native-patch'
@@ -254,7 +352,7 @@ $cases = @(@(0, '', 'absent'), @(1, $prompt, 'absent'), @(1, 'Unexpected window'
   @(0, '', 'helper.exe --launch'), @(1, 'Unexpected window', 'helper.exe --launch'), @(0, '', ''), @(0, '', 'helper.exe --launch-other'), @(0, '', 'helper.exe "--launch"'), @(0, '', 'exited.exe --launch'))
 $results = @(foreach ($case in $cases) {
   $testHandle, $testTitle, $testSecondCommand = $case
-  & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__SOURCE__')))) -InstallRoot $testRoot
+  & ([scriptblock]::Create([IO.File]::ReadAllText('__SOURCE__'))) -InstallRoot $testRoot
 })
 ConvertTo-Json -Compress -Depth 4 -InputObject $results
 '''.replace('__SOURCE__', source)

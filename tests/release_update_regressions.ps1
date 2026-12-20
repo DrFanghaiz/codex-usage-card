@@ -151,6 +151,30 @@ public static class ReleaseUpdateRegressions
         Check(requiredTarget == null, "An offline check cannot revive a cached marker");
         ReleaseUpdates.Check(requiredRoot, now.AddHours(1).AddMinutes(15), () => Release("99.0.0"), false, out requiredTarget);
         Check(requiredTarget == null, "A release with the marker removed does not auto-install");
+        var policyRoot = Directory.CreateDirectory(Path.Combine(root,"policy")).FullName;
+        var pointer = new Dictionary<string,object> { {"name","codex-usage-card.required-update.txt"},{"state","uploaded"},{"label","v99.0.0"} };
+        var policy = new Dictionary<string,object> { {"tag_name","required-policy"}, {"assets",new object[]{pointer}} };
+        Func<string, Dictionary<string,object>> readTag = url => url.EndsWith("/required-policy") ? policy : marked;
+        var partialRoot = Directory.CreateDirectory(Path.Combine(root,"policy-timeout")).FullName;
+        var partial = ReleaseUpdates.Check(partialRoot,now,()=>Release("99.1.0"),false,out requiredTarget,false,
+            url=>{throw new WebException("policy", WebExceptionStatus.Timeout);});
+        Check(requiredTarget==null && (string)partial["errorCode"]=="UPDATE_OFFLINE" &&
+            (string)partial["latestVersion"]=="99.1.0" && ReleaseUpdates.IsConfirmed(partialRoot,"99.1.0") &&
+            (string)partial["nextCheckAt"]==now.AddMinutes(15).ToString("o"),"Policy timeout retains latest without auto-install");
+        ReleaseUpdates.Check(partialRoot,now.AddMinutes(15),()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
+        Check(requiredTarget=="99.0.0","Recovered policy queues the verified minimum");
+        var optional = ReleaseUpdates.Check(policyRoot,now,()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
+        Check(requiredTarget=="99.0.0" && (string)optional["latestVersion"]=="99.1.0" &&
+            ReleaseUpdates.IsConfirmed(policyRoot,requiredTarget),"Only the independently marked minimum is queued under a newer optional release");
+        ReleaseUpdates.Check(policyRoot,now.AddHours(1),()=>Release("99.1.0"),false,out requiredTarget,false,
+            url=>url.EndsWith("/required-policy") ? policy : Release("99.0.0"));
+        Check(requiredTarget==null && !ReleaseUpdates.IsConfirmed(policyRoot,"99.0.0"),"Removing the original marker revokes the minimum");
+        foreach(var label in new[]{"v"+ProductVersion,"v99.1.0","v100.0.0","v99.0.0/other","v98.0.0"}) {
+            pointer["label"]=label;
+            ReleaseUpdates.Check(Directory.CreateDirectory(Path.Combine(root,Guid.NewGuid().ToString())).FullName,
+                now,()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
+            Check(requiredTarget==null,"Satisfied, invalid or mismatched policy ignored: "+label);
+        }
         marked["tag_name"] = "v" + ProductVersion;
         marked["html_url"] = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v" + ProductVersion;
         ReleaseUpdates.Check(requiredRoot, now.AddHours(2).AddMinutes(15), () => marked, false, out requiredTarget);
@@ -233,7 +257,7 @@ public static class ReleaseUpdateRegressions
 __METHODS__
 }
 '@
-$harness = $harness.Replace('__VERSION__', $version).Replace('__METHODS__', $methods.Replace('WebRequest.Create(Endpoint)', 'WebRequest.Create(TestEndpoint)'))
+$harness = $harness.Replace('__VERSION__', $version).Replace('__METHODS__', $methods.Replace('ReadRelease(Endpoint)', 'ReadRelease(TestEndpoint)').Replace('readTag ?? ReadRelease', 'readTag ?? (url => null)'))
 Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll,System.Security.dll
 $root = Join-Path ([IO.Path]::GetTempPath()) ('quota-release-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null

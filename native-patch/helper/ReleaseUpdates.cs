@@ -14,6 +14,8 @@ internal static partial class CodexNativeQuotaPatch
     {
         private const string ReleaseRoot = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v";
         private const string Endpoint = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/latest";
+        private const string Tags = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/tags/";
+        private static string confirmedMinimum;
         private const int MaximumResponse = 262144;
         private const string RequiredUpdateAsset = "codex-usage-card.required-update.txt";
         private const string ArchiveAsset = "codex-usage-card.skill.zip";
@@ -113,7 +115,12 @@ internal static partial class CodexNativeQuotaPatch
 
         public static Dictionary<string, object> Fetch()
         {
-            var request = (HttpWebRequest)WebRequest.Create(Endpoint);
+            return ReadRelease(Endpoint);
+        }
+
+        private static Dictionary<string, object> ReadRelease(string url)
+        {
+            var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET"; request.AllowAutoRedirect = false;
             request.Proxy = SettingsProxy(ReadNetworkSettings(), null);
             request.Timeout = 10000; request.ReadWriteTimeout = 10000;
@@ -157,7 +164,42 @@ internal static partial class CodexNativeQuotaPatch
 
         public static bool IsConfirmed(string root, string version)
         {
-            return StringValue(Load(Path.Combine(root, "release-state.json"), DateTimeOffset.UtcNow), "latestVersion") == version;
+            lock (Gate)
+                return (confirmedMinimum != null && confirmedMinimum == version) ||
+                    StringValue(Load(Path.Combine(root, "release-state.json"), DateTimeOffset.UtcNow), "latestVersion") == version;
+        }
+
+        // The policy only points to a release. The stable tag itself must still
+        // carry both uploaded assets, so removing its marker revokes the order.
+        private static string Minimum(string latest, Func<string, Dictionary<string, object>> read)
+        {
+            try
+            {
+                var policy = read(Tags + "required-policy");
+                object assets;
+                if (policy == null || StringValue(policy,"tag_name") != "required-policy" ||
+                    !policy.TryGetValue("assets",out assets) || !(assets is object[])) return null;
+                foreach (var item in (object[])assets)
+                {
+                    var asset = item as Dictionary<string, object>;
+                    if (asset == null || StringValue(asset,"name") != RequiredUpdateAsset ||
+                        StringValue(asset,"state") != "uploaded") continue;
+                    var tag = StringValue(asset,"label");
+                    var minimum = tag != null && tag.StartsWith("v",StringComparison.Ordinal) ? tag.Substring(1) : null;
+                    if (!ValidVersion(minimum) || new Version(minimum) <= new Version(ProductVersion) ||
+                        new Version(minimum) >= new Version(latest)) return null;
+                    var target = Parse(read(Tags + tag));
+                    return (string)target["latestVersion"] == minimum && (bool)target["requiredUpdate"] ? minimum : null;
+                }
+                return null;
+            }
+            catch (WebException error)
+            {
+                var response = error.Response as HttpWebResponse;
+                if (response == null || response.StatusCode != HttpStatusCode.NotFound) throw;
+                response.Dispose();
+                return null;
+            }
         }
 
         public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch, bool force)
@@ -167,7 +209,7 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<Dictionary<string, object>> fetch,
-            bool force, out string requiredTarget, bool hinted = false)
+            bool force, out string requiredTarget, bool hinted = false, Func<string, Dictionary<string, object>> readTag = null)
         {
             requiredTarget = null;
             lock (Gate)
@@ -190,17 +232,19 @@ internal static partial class CodexNativeQuotaPatch
                         state["errorCode"] = "UPDATE_CHECK_FAILED";
                         // Persist the attempt before HTTP so restarts respect the release check deadline.
                         Save(path, state);
+                        string version = null, target = null;
                         try
                         {
+                            confirmedMinimum = null;
                             var release = Parse(fetch());
-                            var successful = new Dictionary<string, object>(state);
-                            successful["latestVersion"] = release["latestVersion"]; successful["releaseUrl"] = release["releaseUrl"];
-                            successful["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture); successful["errorCode"] = null;
-                            Save(path, successful); state = successful;
-                            var version = (string)release["latestVersion"];
-                            // A withdrawn marker must not trigger an installation from stale or offline cache.
-                            if (object.Equals(release["requiredUpdate"], true) && new Version(version) > new Version(ProductVersion))
-                                requiredTarget = version;
+                            // The latest release is independently verified even if policy lookup fails.
+                            version = (string)release["latestVersion"];
+                            state["latestVersion"] = version;
+                            state["releaseUrl"] = release["releaseUrl"];
+                            state["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture);
+                            if (new Version(version) > new Version(ProductVersion))
+                                target = (bool)release["requiredUpdate"] ? version : Minimum(version, readTag ?? ReadRelease);
+                            state["errorCode"] = null;
                         }
                         catch (WebException error)
                         {
@@ -218,10 +262,14 @@ internal static partial class CodexNativeQuotaPatch
                                     break;
                                 default: throw;
                             }
-                            var offline = new Dictionary<string, object>(state);
-                            offline["errorCode"] = "UPDATE_OFFLINE";
-                            Save(path, offline); state = offline;
+                            state["errorCode"] = "UPDATE_OFFLINE";
                         }
+                        finally
+                        {
+                            if (version != null || (string)state["errorCode"] == "UPDATE_OFFLINE") Save(path, state);
+                        }
+                        requiredTarget = target;
+                        if (target != version) confirmedMinimum = target;
                     }
                 }
                 catch (Exception error)

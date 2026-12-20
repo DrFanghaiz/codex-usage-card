@@ -3,7 +3,7 @@ const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const {
-  source, officialPayload, settle, open, collapse, close, geometry, localUsagePayload,
+  source, officialPayload, settle, update, open, collapse, close, geometry, localUsagePayload,
   localUsageRequest, showLocalUsage, updateLocalUsage, pageFor, sharedPages,
 } = createRuntimeFixture();
 
@@ -27,7 +27,7 @@ test('group-free and disabled replies keep the original statistics and geometry'
   } finally { await close(page); }
 });
 
-test('long Credits ranges stay intact under one unit, with fresh presence independent of stale usage', async () => {
+test('one account balance covers both machines, independent of stale usage', async () => {
   for (const width of [252, 320]) {
     const page = await pageFor(officialPayload(),{width,height:850});
     try {
@@ -39,22 +39,17 @@ test('long Credits ranges stay intact under one unit, with fresh presence indepe
         models:[model(825625000)],billing:{included:[],credits:[model(781275000)],unknown:[model(44350000)]}
       }));
       const data=localUsagePayload(range,{models:members[0].models});
-      data.interval.billing=members[0].billing;
+      const end=Math.floor(Date.parse(range.intervalEnd)/1000);
+      data.interval.billing={...members[0].billing,firstAt:end-60,lastAt:end,balanceDrop:3000};
       data.interval.group={enabled:true,members,combined:{models:[model(1651250000)],staleMembers:1}};
       await updateLocalUsage(page,data,id);
       await page.locator('.cq-group-usage > summary').click();
       const drawer=page.locator('.cq-group-drawer');
-      assert.equal(await drawer.locator('.cq-group-columns > span').innerText(),'Credits');
-      assert.deepEqual(await drawer.locator('.cq-member-billing').allInnerTexts(),['≈ 7,812.75–8,256.25','≈ 7,812.75–8,256.25']);
+      assert.doesNotMatch(await drawer.innerText(),/Credits/);
+      assert.equal(await page.locator('.cq-billing-account strong').innerText(),'−3,000');
+      assert.equal(await drawer.locator('.cq-group-member').count(),2);
       assert.equal(await drawer.locator('.cq-group-member:has(.cq-usage-stale) .cq-group-meta [data-presence=online]').innerText(),'在线');
-      assert.ok(await drawer.evaluate(el=>{
-        const right=el.getBoundingClientRect().right;
-        return el.scrollWidth<=el.clientWidth && [...el.querySelectorAll('.cq-billing-paid')].every(n=>{
-          const range=document.createRange();
-          range.selectNodeContents(n);
-          return range.getClientRects().length===1 && Math.abs(n.getBoundingClientRect().right-right)<1;
-        });
-      }));
+      assert.ok(await drawer.evaluate(el=>el.scrollWidth<=el.clientWidth));
     } finally {await close(page);}
   }
 });
@@ -83,7 +78,7 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       const zh = locale === 'zh-CN';
       assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^3M\s*tokens$/);
       const badge = page.locator('.cq-local-recent-account');
-      assert.equal(await badge.innerText(),zh ? '套餐 + Credits' : 'Plan + Credits');
+      assert.equal(await badge.innerText(),'Credits');
       assert.doesNotMatch(await page.locator('.cq-local-recent').innerText(),/\+20 pp/);
       assert.ok(await badge.evaluate(el=>el.getBoundingClientRect().left >= document.querySelector('.cq-range-dates').getBoundingClientRect().right));
       assert.match(await badge.getAttribute('title'),zh ? /账号周额度变化 \+20 pp/ : /Weekly change \+20 pp/);
@@ -93,26 +88,24 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       const pending = page.locator('.cq-local-usage-details .cq-billing-pending');
       assert.match(await pending.innerText(),zh ? /计费未分类\s*1M tokens/ : /Unclassified usage\s*1M tokens/);
       assert.match(await pending.getAttribute('title'),zh ? /已计入总量/ : /Included in total/);
-      assert.match(await page.locator('.cq-billing-coverage').innerText(),/75%/);
-      assert.match(await page.locator('.cq-billing-previous').innerText(),/≈ 10/);
+      assert.equal(await page.locator('.cq-billing-coverage,.cq-billing-previous').count(),0);
       await page.locator('.cq-local-usage-details > summary').click();
       const details = page.locator('.cq-local-billing');
       assert.equal(await details.locator('.cq-billing-plan strong').innerText(),'≈ 1%');
-      assert.equal(await details.locator('.cq-billing-paid strong').innerText(),'≈ 20–30');
-      assert.match(await details.locator('.cq-billing-paid').innerText(),/Credits/);
+      assert.equal(await details.locator('.cq-billing-paid').count(),0);
       assert.equal(await details.evaluate(el=>new Set([...el.querySelectorAll('strong')].map(n=>n.getBoundingClientRect().right)).size),1);
       await page.locator('.cq-group-usage > summary').click();
       assert.match(await page.locator('.cq-group-total').innerText(),/3M tokens/);
       const memberBilling = page.locator('.cq-member-billing');
       assert.match(await memberBilling.locator('.cq-billing-plan').innerText(),/≈ 1%/);
-      assert.equal(await memberBilling.locator('.cq-billing-paid').innerText(),'Credits ≈ 20–30');
+      assert.doesNotMatch(await memberBilling.innerText(),/Credits/);
       assert.equal(await page.locator('.cq-local-recent .cq-billing-pending,.cq-group-member .cq-billing-pending').count(),0);
       assert.match(await memberBilling.getAttribute('title'),/1M tokens/);
       assert.ok(await pending.isHidden());
       const balance = page.locator('.cq-billing-account');
       assert.equal(await balance.locator('strong').innerText(),'−711.32');
       assert.equal(await balance.locator('strong').evaluate(el=>el.getBoundingClientRect().right),
-        await details.locator('.cq-billing-paid strong').evaluate(el=>el.getBoundingClientRect().right));
+        await details.locator('.cq-billing-plan strong').evaluate(el=>el.getBoundingClientRect().right));
       assert.equal(await page.locator('.cq-local-result').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       billing.balanceDrop = 12711.32;
       await updateLocalUsage(page,data,id);
@@ -121,12 +114,100 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       member.billing = {...split,credits:[{...model(1e6),model:'unknown'}]};
       await updateLocalUsage(page,data,id);
       assert.equal(await balance.locator('strong').innerText(),'+50');
-      assert.match(await page.locator('.cq-member-billing').textContent(),zh ? /未计价/ : /Not priced/);
+      assert.doesNotMatch(await memberBilling.innerText(),/Credits/);
+      billing.state='included';
+      await updateLocalUsage(page,data,id);
+      assert.match(await badge.innerText(),/\+20 pp/);
+      assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈\s*1%/);
+      assert.equal(await page.locator('.cq-local-primary-estimate .cq-mini-tag').count(),1);
+      assert.doesNotMatch(await page.locator('.cq-local-recent').innerText(),/Credits/);
+      assert.equal(await page.locator('.cq-billing-paid').count(),0);
+      assert.equal(await page.locator('.cq-local-usage-details .cq-billing-account').count(),1);
+      billing.planReference={...data.reference,planName:'plus',selectedPlan:'plus',basis:'cycle'};
+      data.reference={...billing.planReference,basis:'unverified'};
+      data.interval.group.members.push({...member,isLocal:false,memberId:'second',nickname:'Other'});
+      await updateLocalUsage(page,data,id);
+      assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈\s*1%/);
+      assert.match(await page.locator('.cq-group-member[data-self] .cq-billing-plan').textContent(),/1%/);
+      assert.doesNotMatch(await page.locator('.cq-group-member:not([data-self]) .cq-billing-plan').textContent(),/%/);
       billing.lastAt = end+1;
       await updateLocalUsage(page,data,id);
       assert.equal(await balance.count(),0);
     } finally { await close(page); }
   }
+});
+test('billing transitions during an outstanding query coalesce and discard stale replies',async()=>{
+  for (const initial of [100,99]) {
+    const official=officialPayload(),week=official.windows.find(w=>w.label==='Weekly');
+    week.usedPercent=initial;
+    const page=await pageFor(official);
+    try {
+      await showLocalUsage(page);
+      const {range,id}=await localUsageRequest(page);
+      week.usedPercent=initial===100?1:100;
+      await update(page,official);
+      assert.equal((await localUsageRequest(page)).id,id);
+      const old=localUsagePayload(range);
+      old.interval.billing={included:[],credits:old.models,unknown:[],state:'credits',stateAt:Math.floor(Date.parse(range.intervalEnd)/1000)};
+      await updateLocalUsage(page,old,id);
+      const next=await localUsageRequest(page);
+      assert.notEqual(next.id,id);
+      await updateLocalUsage(page,localUsagePayload(next.range),next.id);
+      await updateLocalUsage(page,old,id);
+      await update(page,official);
+      assert.equal((await localUsageRequest(page)).id,next.id);
+      assert.doesNotMatch(await page.locator('.cq-local-recent').innerText(),/Credits/);
+    } finally {await close(page);}
+  }
+});
+
+
+test('an open capped interval picks up changed account balance with no per-device price',async()=>{
+  const official=officialPayload();
+  official.windows.find(w=>w.label==='Weekly').usedPercent=100;
+  const page=await pageFor(official);
+  try {
+    await page.clock.install({time:new Date('2026-12-18T15:01:20Z')});
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    await updateLocalUsage(page,localUsagePayload(range),id);
+    await update(page,official);
+    assert.equal((await localUsageRequest(page)).id,id);
+    await page.clock.fastForward(61000);
+    await update(page,official);
+    const next=await localUsageRequest(page);
+    assert.notEqual(next.id,id);
+    const data=localUsagePayload(next.range);
+    const end=Math.floor(Date.parse(next.range.intervalEnd)/1000);
+    data.interval.billing={included:[],credits:data.models,unknown:[],state:'credits',stateAt:end,firstAt:end-60,lastAt:end,balanceDrop:17};
+    await updateLocalUsage(page,data,next.id);
+    assert.equal(await page.locator('.cq-billing-account strong').innerText(),'−17');
+    assert.equal(await page.locator('.cq-billing-paid').count(),0);
+  } finally {await close(page);}
+});
+
+test('an open Today view rechecks the billing split on weekly recovery without changing plans',async()=>{
+  const official=officialPayload();
+  const week=official.windows.find(w=>w.label==='Weekly');
+  week.usedPercent=100;
+  const page=await pageFor(official);
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const data=localUsagePayload(range);
+    data.interval.billing={included:[],credits:data.models,unknown:[],state:'credits',stateAt:Math.floor(Date.parse(range.intervalEnd)/1000)};
+    await updateLocalUsage(page,data,id);
+    assert.equal(await page.locator('.cq-local-recent-account').innerText(),'Credits');
+    week.usedPercent=1;
+    await update(page,official);
+    const next=await localUsageRequest(page);
+    assert.notEqual(next.id,id);
+    const fresh=localUsagePayload(next.range);
+    fresh.interval.billing={included:fresh.models,credits:[],unknown:[],state:'included',stateAt:Math.floor(Date.parse(next.range.intervalEnd)/1000)};
+    await updateLocalUsage(page,fresh,next.id);
+    assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/%/);
+    assert.doesNotMatch(await page.locator('.cq-local-recent').innerText(),/Credits/);
+  } finally {await close(page);}
 });
 
 test('peer-only Credits never become local charges or survive paused sync',async()=>{
@@ -145,9 +226,9 @@ test('peer-only Credits never become local charges or survive paused sync',async
     row.group={enabled:true,members:[peer],combined:{models}};
     await updateLocalUsage(page,data,id);
     const account=page.locator('.cq-local-recent-account');
-    assert.equal(await account.innerText(),'成员 Credits');
+    assert.equal(await account.innerText(),'周实测 +20 pp');
     assert.equal(await page.locator('.cq-local-billing .cq-billing-paid').count(),0);
-    assert.equal(await page.locator('.cq-local-recent details').count(),0);
+    assert.equal(await page.locator('.cq-local-recent .cq-account-sampling').count(),1);
     await page.locator('.cq-group-usage > summary').click();
     await settle(page);
     await page.clock.fastForward(61000);
@@ -183,8 +264,10 @@ test('Credits, weekly allowance and uncertain intervals only surface verified bi
       row.account.usedPercent=20;
       row.billing={...paid,state:'included',stateAt:end};
       await updateLocalUsage(page,data,id);
-      assert.equal(await badge.innerText(),zh?'含 Credits':'Incl. Credits');
-      assert.doesNotMatch(await recent.innerText(),/\+20 pp/);
+      assert.match(await badge.innerText(),/\+20 pp/);
+      assert.doesNotMatch(await recent.innerText(),/Credits/);
+      assert.equal(await page.locator('.cq-local-usage-details .cq-billing-paid').count(),0);
+      assert.equal(await recent.locator('.cq-local-total').count(),0);
       row.billing={...pending,state:'capped',stateAt:end,balanceDrop:20,firstAt:end-30,lastAt:end};
       await updateLocalUsage(page,data,id);
       assert.equal(await badge.innerText(),zh?'已达限额':'Limit reached');
@@ -201,7 +284,7 @@ test('Credits, weekly allowance and uncertain intervals only surface verified bi
       assert.equal(await badge.count(),0);
       row.billing={...pending,state:'credits',stateAt:end};
       await updateLocalUsage(page,data,id);
-      assert.equal(await badge.innerText(),zh?'含 Credits':'Incl. Credits');
+      assert.equal(await badge.innerText(),'Credits');
       assert.equal(await recent.locator('details, .cq-billing-account').count(),0);
       assert.equal(await recent.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
     } finally {await close(page);}
@@ -619,6 +702,15 @@ async function syncReply(page, query, response) {
   await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
 }
 
+test('lost credentials take precedence over a previous incomplete local scan',async()=>{
+  const page=await pageFor(officialPayload());
+  try {
+    await openSync(page);
+    await syncReply(page,{action:'status'},{...syncOn,lastError:'SYNC_AUTH_FAILED',syncDetail:'HISTORY'});
+    assert.match(await page.locator('.cq-sync [data-cq-warning]').first().innerText(),/密钥无效或已移出/);
+  } finally {await close(page);}
+});
+
 test('four settings segments fit in both locales and an invited teammate can retry and join', async () => {
   for (const locale of ['zh-CN', 'en-US']) for (const width of [228, 260]) {
     const page = await pageFor(officialPayload(), {width:width+24, height:720}, {locale});
@@ -824,13 +916,17 @@ test('sync motion, clipboard denial and forced colors work in the narrow popover
     await openSync(page);
     await syncReply(page,{action:'status'},{...syncOn,members:[
       {...syncSelf,presence:'active'},
-      {memberId:'peer-online',nickname:'Peer Online',isLocal:false,updatedAt:new Date().toISOString(),presence:'online'},
+      {memberId:'peer-online',nickname:'Peer Online',clientVersion:'3.4.1',syncError:'HISTORY',isLocal:false,updatedAt:new Date().toISOString(),presence:'online'},
       {memberId:'peer-offline',nickname:'Peer Offline',isLocal:false,updatedAt:new Date(Date.now()-3600000).toISOString(),presence:'offline'},
       {memberId:'peer-unknown',nickname:'Peer Unknown',isLocal:false,updatedAt:new Date().toISOString(),presence:'unknown'}
     ]});
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=active]').count(),1);
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=online]').count(),1);
     assert.equal(await page.locator('.cq-sync-member .cq-presence-dot[data-presence=offline]').count(),1);
+    const fault = page.locator('.cq-sync-member').filter({hasText:'Peer Online'});
+    assert.match(await fault.textContent(),/v3\.4\.1/);
+    assert.equal(await fault.locator('small[data-cq-warning]').textContent(),'Sync error');
+    assert.match(await fault.locator('small').getAttribute('title'),/History mismatch/);
     assert.equal(await page.locator('.cq-sync-member small').last().textContent(),'Unknown');
     assert.ok(await page.locator('.cq-sync').evaluate(el => el.scrollWidth <= el.clientWidth));
     const section = page.locator('.cq-sync'), more = section.locator('.cq-sync-more');
@@ -1064,6 +1160,11 @@ test('open members refresh cached presence without changing applied dates or pol
     assert.match(await fold.innerText(),/同步失败，显示缓存/);
     assert.doesNotMatch(await fold.innerText(),/官方额度历史暂不可用/);
     await page.clock.fastForward(61000);
+    group.lastError = 'UPLOAD_PENDING';
+    await updateLocalUsage(page, {interval:{start,end,group}}, (await localUsageRequest(page)).id);
+    assert.match(await fold.innerText(),/本机用量待上传/);
+    assert.doesNotMatch(await fold.innerText(),/同步失败，显示缓存/);
+    await page.clock.fastForward(61000);
     group.lastError = 'LOCAL_USAGE_UNAVAILABLE';
     peer.presence = 'active';
     await updateLocalUsage(page, {interval:{start,end,group}}, (await localUsageRequest(page)).id);
@@ -1080,17 +1181,18 @@ test('open members refresh cached presence without changing applied dates or pol
     assert.equal((await localUsageRequest(page)).id,rebuilt);
     data.interval.billing = peer.billing = {included:[],credits:data.models,unknown:[]};
     await updateLocalUsage(page,data,rebuilt);
-    assert.equal(await fold.locator('.cq-group-columns > span').innerText(),'Credits');
-    assert.match(await fold.locator('.cq-member-billing .cq-billing-paid').getAttribute('aria-label'),/^Credits ≈ /);
-    assert.match(await page.locator('.cq-local-billing').innerText(),/Credits/);
+    assert.doesNotMatch(await fold.innerText(),/Credits/);
+    assert.equal(await page.locator('.cq-billing-account,.cq-billing-paid').count(),0);
     await page.clock.fastForward(61000);
     await updateLocalUsage(page, {interval:{start,end}}, (await localUsageRequest(page)).id);
     assert.equal(await fold.count(),0);
     assert.equal(await page.locator('.cq-account-sampling').count(),1);
     assert.equal(await page.locator('.cq-local-refresh:focus').count(),1);
     assert.equal(await page.locator('.cq-local-usage-details').count(),1);
+    const beforeIdle = await page.evaluate(()=>cacheQueries.length);
+    assert.equal(beforeIdle,8);
     await page.clock.fastForward(61000);
-    assert.equal(await page.evaluate(()=>cacheQueries.length),7);
+    assert.equal(await page.evaluate(()=>cacheQueries.length),beforeIdle);
   } finally { await close(page); }
 });
 

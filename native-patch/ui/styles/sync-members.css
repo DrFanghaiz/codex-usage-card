@@ -2,8 +2,6 @@
 #cq-local-usage .cq-group-drawer > :not([hidden]) ~ :not([hidden]) { border-top:0; }
 #cq-local-usage .cq-group-drawer > :is(.cq-group-more,.cq-group-reconciliation) { border-top:1px solid var(--p-line); }
 #cq-local-usage .cq-group-legend { display:flex; flex-wrap:wrap; align-items:center; gap:2px 7px; padding-bottom:6px; border-bottom:1px solid var(--p-line); }
-#cq-local-usage .cq-group-columns { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:8px; padding-bottom:6px; border-bottom:1px solid var(--p-line); font-size:9.5px; line-height:15px; color:var(--p-ink-2); }
-#cq-local-usage .cq-group-columns .cq-group-legend { padding:0; border:0; }
 #cq-local-usage .cq-group-legend:is([data-measuring],[data-collapsed]) { flex-wrap:nowrap; overflow:hidden; }
 #cq-local-usage .cq-group-legend[data-measuring] button { flex:none; max-width:none; }
 #cq-local-usage .cq-group-legend[data-collapsed] button { flex:0 1 auto; }
@@ -23,7 +21,6 @@
 #cq-local-usage .cq-member-name > :not(.cq-member-nickname) { flex:none; }
 #cq-local-usage .cq-group-heading strong { margin-inline-start:auto; max-width:100%; font-size:10.5px; font-weight:600; overflow-wrap:anywhere; }
 #cq-local-usage .cq-member-billing { display:grid; gap:1px; }
-#cq-local-usage .cq-member-billing .cq-billing-plan:has(+ .cq-billing-paid) { color:var(--p-ink-2); font-weight:500; }
 #cq-local-usage .cq-group-member[data-empty] .cq-group-heading strong { color:var(--p-ink-2); font-size:10px; font-weight:450; }
 #cq-local-usage .cq-group-meta { align-items:center; font-size:9.5px; line-height:1.3; color:var(--p-ink-2); }
 #cq-local-usage .cq-group-meta > span:first-child { margin-inline-end:auto; }

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
   [string]$TaskName = 'Codex Usage Card',
-  [string]$InstallRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexUsageCard')
+  [string]$InstallRoot = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexUsageCard'),
+  [string]$SyncSnapshot
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +52,7 @@ function Select-NetworkDiagnosis($Current, $Candidate) {
 
 function Get-CodexUnreportedPorts([int[]]$ProcessIds) {
   try {
-    $rows = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -Filter '(State = 0 OR State = 2) AND RemotePort = 0' -ErrorAction Stop)
+    $rows = @(Get-CimInstance -Namespace 'root/StandardCimv2' -ClassName 'MSFT_NetTCPConnection' -OperationTimeoutSec 2 -Filter '(State = 0 OR State = 2) AND RemotePort = 0' -ErrorAction Stop)
   } catch { return } # This optional source must not break ordinary netstat discovery.
   foreach ($row in $rows) {
     $state = -1; $remotePort = -1; $localPort = -1; $owner = -1
@@ -258,8 +259,10 @@ if (-not $codexInspectionFailed -and -not $codexRunning) {
   $stageCodes += 'CODEX_NOT_RUNNING'
 } elseif (-not $codexInspectionFailed) {
   try {
-    $ports = @(Get-CodexUnreportedPorts $codexProcessIds | Select-Object -Unique)
-    if ($ports.Count -eq 0) {
+    # Prefer the bounded listener listing. The optional CIM provider can stall
+    # beyond the in-app diagnosis deadline on busy Windows hosts.
+    $ports = @()
+    try {
       $startInfo = [Diagnostics.ProcessStartInfo]::new((Join-Path ([Environment]::GetFolderPath('System')) 'netstat.exe'), '-ano -p tcp')
       $startInfo.UseShellExecute = $false
       $startInfo.CreateNoWindow = $true
@@ -282,6 +285,9 @@ if (-not $codexInspectionFailed -and -not $codexRunning) {
           }
         } | Select-Object -Unique)
       } finally { $netstat.Dispose() }
+    } catch { $ports = @() }
+    if ($ports.Count -eq 0) {
+      $ports = @(Get-CodexUnreportedPorts $codexProcessIds | Select-Object -Unique)
     }
     if ($ports.Count -eq 0) {
       $stageCodes += 'CDP_PORT_UNAVAILABLE'
@@ -518,8 +524,165 @@ $activationState = if ($inspectionFailed) {
   'InstalledCardMissing'
 }
 
+# The helper can provide its current heartbeat observations over stdin.
+function Get-SyncDiagnosis($Directory, $Live) {
+  $now = [DateTimeOffset]::UtcNow
+  function AgeMinutes($Stamp) {
+    if ($null -ne $Stamp) { return [Math]::Floor(($now - [DateTimeOffset]$Stamp).TotalMinutes) } else { return $null }
+  }
+  function SafeCode($Value) {
+    if (!$Value) { return $null }
+    if ($Value -is [string] -and $Value -cin @('READ','HISTORY','CONFLICT','NETWORK','TIMEOUT','AUTH','OTHER',
+        'LOCAL_USAGE_UNAVAILABLE','UPLOAD_PENDING','SYNC_AUTH_FAILED','SYNC_NETWORK_ERROR','REQUEST_TIMEOUT','SYNC_ACCOUNT_MISMATCH',
+        'SYNC_ACCOUNT_REQUIRED','SYNC_RELAY_URL_INVALID','HISTORY_READ_FAILED','HISTORY_CORRUPT')) { return $Value }
+    return 'UNKNOWN'
+  }
+  $file = Join-Path $Directory 'sync-config.json'
+  if (![IO.File]::Exists($file)) { return [pscustomobject]@{ State = 'NotConfigured' } }
+  try {
+    $doc = ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($file))
+    if ($doc.version -ne 1 -or $doc.accounts -isnot [pscustomobject]) { throw 'Invalid configuration' }
+    $accounts = @($doc.accounts.PSObject.Properties | Where-Object MemberType -eq NoteProperty)
+  } catch { return [pscustomobject]@{ State = 'ConfigUnreadable' } }
+  if (!$accounts.Count) { return [pscustomobject]@{ State = 'NotConfigured' } }
+  $number = 0
+  foreach ($entry in $accounts) {
+    $number++
+    $cfg = $entry.Value
+    if ($entry.Name -cnotmatch '\A[A-Za-z0-9_-]{43}\z' -or !$cfg.groupId -or !$cfg.memberId -or $cfg.enabled -isnot [bool]) {
+      [pscustomobject]@{ Account = $number; State = 'ConfigInvalid' }
+      continue
+    }
+    if (!$cfg.enabled) { [pscustomobject]@{ Account = $number; State = 'Disabled' }; continue }
+    $path = Join-Path $Directory ('sync-cache\' + $entry.Name + '.json')
+    $useLive = $Live.account -ceq $entry.Name -and $Live.groupId -ceq $cfg.groupId -and $Live.memberId -ceq $cfg.memberId
+    if (!$useLive -and ![IO.File]::Exists($path)) { [pscustomobject]@{ Account = $number; State = 'NoCache' }; continue }
+    try {
+      $cache = if ($useLive) { $Live } else { ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($path)) }
+      if ($cache.groupId -cne $cfg.groupId -or $cache.memberId -cne $cfg.memberId) {
+        [pscustomobject]@{ Account = $number; State = 'CacheMismatch' }
+        continue
+      }
+      $warnings = @()
+      $syncError = SafeCode $cache.lastError
+      if ($syncError) { $warnings += $syncError }
+      if ($cache.localIncomplete) { $warnings += 'SCAN_INCOMPLETE' }
+      if ($cache.uploadPending) { $warnings += 'UPLOAD_PENDING' }
+      if ($cache.heldDays) { $warnings += 'HISTORY_HELD' }
+      if ($cache.historyError) { $warnings += SafeCode $cache.historyError }
+      if ($cache.billingOmitted -or $cache.priorIncomplete) { $warnings += 'BILLING_PARTIAL' }
+      $received = AgeMinutes $cache.presenceReceivedAt
+      $fresh = $null -ne $received -and $received -ge 0 -and $received -lt 12 -and (!$syncError -or $syncError -in 'LOCAL_USAGE_UNAVAILABLE','UPLOAD_PENDING')
+      $peers = @{}
+      foreach ($peer in $cache.peers) { $peers[$peer.memberId] = $peer }
+      $remote = @()
+      foreach ($row in $cache.presence.PSObject.Properties) {
+        if ($row.Name -ceq $cfg.memberId -or !$row.Value.lastSeenAt) { continue }
+        $status = $row.Value
+        $peer = $peers[$row.Name]
+        $seen = AgeMinutes ([DateTimeOffset]$status.lastSeenAt).AddSeconds(-[double]$cache.presenceSkewSeconds)
+        $online = $fresh -and $seen -ge -5 -and $seen -lt 12
+        # Only authenticated scan claims extend coverage. Diagnostic timestamps never do.
+        $through = 0L
+        if ($peer.relayUpdatedAt) {
+          $through = [Math]::Min([long]$peer.updatedAt, ([DateTimeOffset]$peer.relayUpdatedAt).ToUnixTimeSeconds())
+          if ($peer.scanClaim) { $through = [Math]::Max($through,[long]$peer.scannedThrough) }
+        }
+        $age = if ($through) { AgeMinutes ([DateTimeOffset]::FromUnixTimeSeconds($through)) } else { $null }
+        $limit = if ($peer.scanClaim -and $status.activity -ceq 'idle') { 70 } else { 10 }
+        $problem = SafeCode $status.syncError
+        if ($online -and $problem) { $warnings += 'PEER_ERROR' }
+        if ($online -and (!$through -or $age -gt $limit)) { $warnings += 'PEER_COVERAGE_STALE' }
+        $remote += [pscustomobject]@{
+          SeenMinutes = $seen
+          Online = $(if ($fresh) { $online } else { $null })
+          Version = $(if ($status.clientVersion -is [string] -and $status.clientVersion -cmatch '\A[0-9]{1,10}(\.[0-9]{1,10}){2}\z') { $status.clientVersion } else { $null })
+          Error = $problem
+          ReportedScanMinutes = $(if ($status.scannedAt) { AgeMinutes ([DateTimeOffset]::FromUnixTimeSeconds($status.scannedAt)) } else { $null })
+          CoverageMinutes = $age
+        }
+      }
+      [pscustomobject]@{
+        Account = $number
+        Source = $(if ($useLive) { 'Helper' } else { 'Disk' })
+        State = $(if ($warnings) { 'Attention' } elseif ($cfg.syncIntervalMinutes -eq 0) { 'Manual' } elseif (!$fresh) { 'NoRecentPresence' } else { 'RecentPresence' })
+        Warnings = @($warnings | Select-Object -Unique)
+        Detail = SafeCode $cache.syncDetail
+        LastSyncMinutes = AgeMinutes $cache.lastSyncAt
+        LastScanMinutes = AgeMinutes $cache.lastScannedAt
+        LastUploadMinutes = AgeMinutes $cache.lastUploadAt
+        HeldDays = @($cache.heldDays | Where-Object { $_ }).Count
+        ConditionalWrites = $cache.conditionalWrites -is [bool] -and $cache.conditionalWrites
+        Peers = $remote
+      }
+    } catch { [pscustomobject]@{ Account = $number; State = 'CacheUnreadable' } }
+  }
+}
+
+function Get-CalibrationDiagnosis($Directory, $Account) {
+  $base = Join-Path $Directory 'account-calibration'
+  if (![IO.Directory]::Exists($base)) { return }
+  $now = [datetimeoffset]::Now
+  $today = [int]($now.Date.Ticks / [timespan]::TicksPerDay)
+  foreach ($folder in Get-ChildItem -LiteralPath $base -Directory) {
+    if ($folder.Name -cnotmatch '\A[A-Za-z0-9_-]{43}\z' -or ($Account -and $folder.Name -cne $Account)) { continue }
+    foreach ($plan in 'plus','pro100','pro200','pro500') {
+      $file = Join-Path $folder.FullName "$plan/rolling-v1.json"
+      if (![IO.File]::Exists($file)) { continue }
+      try {
+        $book = ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($file))
+        $counts = @{}
+        foreach ($reason in 'small','partial','conflict','invalid','empty','mixed','edge','paid') {
+          $n = $book.Rejections.$reason
+          if ($n -is [int] -or $n -is [long]) { if ($n -gt 0) { $counts[$reason] = $n } }
+        }
+        $days = @($book.Days | Where-Object { $_.Day -ge ($today-28) -and $_.Day -lt $today })
+        # Match RollingSelection and SameCycle. A date alone cannot identify an early reset.
+        $start = [long]$book.CycleStart
+        $reset = [long]$book.CycleReset
+        $forecasts = @()
+        if ($start -gt 0 -and $start -le $now.ToUnixTimeSeconds() -and $reset -gt $now.ToUnixTimeSeconds() -and
+            $book.Zone -ceq [TimeZoneInfo]::Local.Id) {
+          $firstTick = [datetimeoffset]::FromUnixTimeSeconds($start).UtcTicks
+          $forecasts = @($book.Forecasts | Where-Object {
+            $_.Day -le $today -and $_.Model -cmatch '\Agpt-\d(?:\.\d)?-(astra|sol|terra|luna)\z' -and
+            [Math]::Abs([long]$_.Reset - $reset) -le 1 -and
+            $(if ($_.Start) { [Math]::Abs([long]$_.Start - $start) -le 1 } else { $_.At -ge $firstTick })
+          })
+        }
+        $models = foreach ($group in $forecasts | Group-Object Model) {
+          $f = $group.Group[-1]
+          $valid = @($days | Where-Object Model -CEQ $f.Model | Select-Object -ExpandProperty Day -Unique).Count
+          # A warning blocks the external quote, but not a calibrated account fit.
+          $quote = if (!$f.Days -and $f.Day -eq $book.QuoteDay) { $book.QuoteOverrides.($f.Model) }
+          $blocked = !$f.Days -and ($book.Suspect -ccontains $f.Model -or $quote -eq $false)
+          if (!$blocked -and !$valid -and !$f.Days -and !$quote -and !($f.Weekly -gt 0 -and $f.DialWeight -gt 0)) { continue }
+          $usable = !$blocked -and ($quote -or $f.Weekly -gt 0)
+          [pscustomobject]@{
+            Model = $f.Model
+            ValidDays = $valid
+            FitDays = $(if ($usable) { [int]$f.Days } else { 0 })
+            Recent = $(if ($usable) { [int](100 * $f.RecentWeight) } else { 0 })
+            History = $(if ($usable) { [int](100 * $f.HistoryWeight) } else { 0 })
+            ModelDial = $(if (!$usable) { 0 } elseif ($quote) { 100 } else { [int](100 * $f.DialWeight) })
+          }
+        }
+        [pscustomobject]@{ Plan = $plan; Models = @($models); Rejections = $counts }
+      } catch { [pscustomobject]@{ Plan = $plan; Error = 'Unreadable' } }
+    }
+  }
+}
+
+$liveSnapshot = if ($SyncSnapshot) { ConvertFrom-Json @jsonReadOptions -InputObject $SyncSnapshot }
+$syncDiagnostics = @(Get-SyncDiagnosis $installDirectory $liveSnapshot)
+$calibration = @(if (!$SyncSnapshot -or $liveSnapshot.account) { Get-CalibrationDiagnosis $installDirectory $liveSnapshot.account })
+$helperVersion = if ([IO.File]::Exists($executable)) { [Diagnostics.FileVersionInfo]::GetVersionInfo($executable).ProductVersion }
+
 [pscustomobject]@{
   Installed = $installed
+  HelperVersion = $helperVersion
+  SyncDiagnostics = $syncDiagnostics
+  Calibration = $calibration
   ActivationState = $activationState
   StageCodes = [string[]]@($stageCodes | Select-Object -Unique)
   TaskFound = $taskFound

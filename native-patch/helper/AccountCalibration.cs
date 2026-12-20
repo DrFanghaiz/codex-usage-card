@@ -38,7 +38,7 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var issue in Issues)
                     if (issue.AffectsTotals && (issue.Before || issue.At.UtcDateTime.Date<=new DateTime(until).Date) &&
                         !ResolvedIssue(issue,OriginalEventKey(History,issue.Key)))
-                    { add(issue.At.UtcTicks); add(issue.Before?1:0); }
+                    { add(issue.At.UtcTicks); add(issue.Before?1:0); if (issue.Since.HasValue) add(issue.Since.Value.UtcTicks); add(issue.Code=="SOURCE_UNCONFIRMED"?1:0); }
                 return h;
             }
         }
@@ -60,8 +60,16 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var issue in Issues)
                 {
                     if (!issue.AffectsTotals || ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
+                    // Only a decoded event has a reliable timestamp. Malformed lines,
+                    // missing baselines and unknown dates retain the full-day veto.
+                    var precise = partialDays as UsageSync.GapDays;
+                    if (precise != null && !issue.Before && issue.Code=="SOURCE_UNCONFIRMED" && issue.At!=default(DateTimeOffset))
+                    {
+                        precise.Slots.Add(issue.At.UtcTicks / TimeSpan.TicksPerMinute / 5);
+                        continue;
+                    }
                     var day = issue.At == default(DateTimeOffset) ? (DateTime?)null : issue.At.UtcDateTime.Date;
-                    var first = issue.Before || !day.HasValue ? start.UtcDateTime.Date : day.Value;
+                    var first = issue.Since?.UtcDateTime.Date ?? (issue.Before || !day.HasValue ? start.UtcDateTime.Date : day.Value);
                     var last = day ?? end.UtcDateTime.Date;
                     for (var d = first; d <= last && d <= end.UtcDateTime.Date; d = d.AddDays(1))
                         if (d >= start.UtcDateTime.Date) partialDays.Add(d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
@@ -81,6 +89,51 @@ internal static partial class CodexNativeQuotaPatch
 
     private static partial class UsageSync
     {
+        public sealed class GapDays : HashSet<string>
+        {
+            public readonly HashSet<long> Slots = new HashSet<long>();
+        }
+
+        private static GapDays CalibrationGaps(Map cache)
+        {
+            var gaps = new GapDays();
+            var covered = new HashSet<string>();
+            foreach (var raw in ArrayField(cache,"heldSlots"))
+            {
+                long at = Count(raw);
+                if (at % 300 != 0) continue;
+                var slot = DateTimeOffset.FromUnixTimeSeconds(at);
+                covered.Add(slot.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                gaps.Slots.Add(slot.UtcTicks / TimeSpan.TicksPerMinute / 5);
+            }
+            // HeldDays is derived from HeldSlots. Old caches may only have dates.
+            // Peer partialDays and priorGaps are added independently by MergeCharges.
+            foreach (string day in ArrayField(cache,"heldDays"))
+                if (!covered.Contains(day)) gaps.Add(day);
+            return gaps;
+        }
+
+        private static bool MissingUsage(HashSet<string> partialDays, long first, long last)
+        {
+            var gaps = partialDays as GapDays;
+            if (gaps != null && gaps.Slots.Count != 0)
+            {
+                const long width = 5 * TimeSpan.TicksPerMinute;
+                for (long slot = (first + 1) / width; slot <= last / width; slot++)
+                    if (gaps.Slots.Contains(slot)) return true;
+            }
+            if (partialDays.Count==0) return false;
+            for (var day=new DateTime(first).Date; day.Ticks<=last; day=day.AddDays(1))
+                if (partialDays.Contains(day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))) return true;
+            return false;
+        }
+
+        private static string HeldRevision(Map cache)
+        {
+            return String.Join(",",ArrayField(cache,"heldDays").Cast<string>()) + "/" +
+                String.Join(",",ArrayField(cache,"heldSlots"));
+        }
+
         // Use the same API-equivalent units as pricing.js. Never substitute a proxy model or a cache-write price range.
         public struct Charge
         {
@@ -221,9 +274,7 @@ internal static partial class CodexNativeQuotaPatch
                 var delta = p.Used - a.Used;
                 if (delta < (trial == null ? 4 : 5)) continue;
                 while (cursor < rows.Count && rows[cursor].End <= a.UtcTicks) cursor++;
-                bool exact = complete && p.UtcTicks <= through;
-                for (var day = new DateTime(a.UtcTicks).Date; day.Ticks <= p.UtcTicks; day = day.AddDays(1))
-                    if (partialDays.Contains(day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))) exact = false;
+                bool exact = complete && p.UtcTicks <= through && !MissingUsage(partialDays,a.UtcTicks,p.UtcTicks);
                 string model = null;
                 double cost = 0;
                 for (int n = cursor; n < rows.Count && rows[n].Start <= p.UtcTicks; n++)
@@ -438,7 +489,7 @@ internal static partial class CodexNativeQuotaPatch
                     RecentUsage.ClosedRevision(root,key,since,from,now)+"/"+LocalUsage.ClosedRevision(key,since.UtcTicks,from.UtcTicks)+"/"+
                     Str(view.ConfigData,"groupId")+"/"+Str(view.ConfigData,"memberId")+"/"+CalendarDay(now.UtcTicks)+"/"+from.ToUnixTimeSeconds()+"/"+reset+"/"+
                     Str(view.CacheData,"etag")+"/"+String.Join(",",view.Members.Select(p=>Count(p["updatedAt"])))+"/"+
-                    String.Join(",",ArrayField(view.CacheData,"heldDays").Cast<string>());
+                    HeldRevision(view.CacheData);
                 if (scanKey!=lastHistoryScan)
                 {
                     if (!TryReadClosedPeriods(root,logs,key,view,since,from,now,changes,plan,out periods))
@@ -624,11 +675,14 @@ internal static partial class CodexNativeQuotaPatch
                     CacheData = ConfigData==null ? null : Cache(CachePath(root,account),ConfigData);
                     Members = enabled ? Peers(CacheData).ToArray() : new Map[0];
                     Samples = Members.SelectMany(p=>ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
+                    var presence=Field(CacheData,"presence") as Map;
                     Complete = ConfigData == null || enabled && Str(CacheData,"lastError") == null &&
-                        Str(CacheData,"lastSyncAt") != null && !MissingMembers(CacheData,Str(ConfigData,"memberId")).Any();
+                        !CacheData.ContainsKey("uploadPending") && Str(CacheData,"lastSyncAt") != null &&
+                        !MissingMembers(CacheData,Str(ConfigData,"memberId")).Any() &&
+                        !Members.Any(p=>Str(Field(presence,Str(p,"memberId")) as Map,"syncError")!=null);
                     Revision = Str(ConfigData,"groupId") + "/" + Str(ConfigData,"memberId") + "/" + enabled + "/" +
                         Str(CacheData,"etag") + "/" + Complete + "/" + Members.Select(Coverage).DefaultIfEmpty().Min() +
-                        "/" + String.Join(",",ArrayField(CacheData,"heldDays").Cast<string>());
+                        "/" + HeldRevision(CacheData);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                     e is InvalidOperationException || e is InvalidCastException || e is InvalidDataException ||
@@ -707,7 +761,7 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         public static Map IntervalReference(string root, string logs, string key, Map source, PeerView view,
-            DateTimeOffset start, DateTimeOffset end, DateTimeOffset now, Map cycle = null)
+            DateTimeOffset start, DateTimeOffset end, DateTimeOffset now, Map cycle = null, LocalUsage.Billing selection = null, bool crossReset = false)
         {
             var fallback = new Map(source) { ["basis"] = "unverified" };
             if (Str(source,"selectedPlan") == null || view.Error != null) return fallback;
@@ -718,6 +772,11 @@ internal static partial class CodexNativeQuotaPatch
                 var current = RecentUsage.CurrentCycle(root,key,now,null,view.Samples);
                 if (current == null) return fallback;
                 var first = DateTimeOffset.Parse(Str(current,"startAt"),CultureInfo.InvariantCulture);
+                // A selection can start in the previous Credits period. Only the
+                // verified local plan rows may use this cycle's reference.
+                bool planOnly = start < first && end > first && selection != null &&
+                    selection.FirstIncluded >= first.UtcTicks && selection.FirstIncluded <= end.UtcTicks;
+                if (crossReset && !planOnly) return fallback;
                 if (end < first)
                 {
                     var historical = cycle ?? RecentUsage.CurrentCycle(root,key,end,null,view.Samples);
@@ -732,13 +791,16 @@ internal static partial class CodexNativeQuotaPatch
                 if ((bool)history["clockChanged"] || (bool)history["crossReset"]) return fallback;
                 var official = new List<LocalUsage.WeeklyLogSample>(billing.Points);
                 view.AddEvidence(billing,first,now);
-                var partialDays = new HashSet<string>(ArrayField(view.CacheData,"heldDays").Cast<string>());
+                var partialDays = CalibrationGaps(view.CacheData);
                 var rows = LocalUsage.CalibrationRows(logs,key,first,now,billing,partialDays);
                 var points = billing.Points;
                 billing.Resolve(first,now);
                 var complete = view.Complete && history["historyError"] == null &&
                     Str(history,"status") != "counter_decreased";
-                return ApplyCycle(root,key,source,current,start,end,now,points,billing,rows,view.Members,complete,partialDays,official,logs,view);
+                var reference = ApplyCycle(root,key,source,current,planOnly ? first : start,end,now,points,billing,rows,view.Members,complete,partialDays,official,logs,view);
+                if (!planOnly) return reference;
+                selection.Summary["planReference"] = reference;
+                return fallback;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                 e is InvalidDataException || e is InvalidOperationException || e is FormatException || e is InvalidCastException ||

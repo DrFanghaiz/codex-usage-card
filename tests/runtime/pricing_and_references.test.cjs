@@ -8,7 +8,7 @@ const {
   openReferences, sparkbarModel, pageFor, applyCustom,
 } = createRuntimeFixture();
 
-test('weekly estimates honor the account cycle, quarantine suspect models and preserve token and credit totals', async()=>{
+test('weekly estimates honor the account cycle, quarantine suspect models and preserve token totals without per-device charges', async()=>{
  for (const locale of ['zh-CN','en-US']) {
   const page=await pageFor(officialPayload(),{width:252,height:850},{locale});
   try {
@@ -29,7 +29,7 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
     const checkSplit = async plan => {
       for (const line of [local,peer]) {
         assert.ok((await line.locator('.cq-billing-plan').innerText()).endsWith(plan));
-        assert.match(await line.locator('.cq-billing-paid').innerText(),/Credits.*≈ 200/s);
+        assert.equal(await line.locator('.cq-billing-paid').count(),0);
       }
     };
     await checkSplit('≈ 1%');
@@ -89,10 +89,11 @@ test('one paused model leaves the calibrated share visible for the local device 
     data.interval.group={enabled:true,members:[peer],combined:{models:data.models}};
     await updateLocalUsage(page,data,id);
     await page.locator('.cq-group-usage > summary').click();
-    for(const selector of ['.cq-local-billing','.cq-member-billing']) {
-      const plan=page.locator(selector+' .cq-billing-plan');
-      assert.ok((await plan.innerText()).endsWith(zh ? '≈ 0.4%（部分）' : '≈ 0.4% (partial)'));
-    }
+    const headline=page.locator('.cq-local-primary-estimate');
+    assert.match(await headline.textContent(),/^≈ 0\.4%/);
+    assert.equal(await headline.locator('.cq-mini-tag').innerText(),zh?'部分':'Partial');
+    const plan=page.locator('.cq-member-billing .cq-billing-plan');
+    assert.ok((await plan.innerText()).endsWith(zh ? '≈ 0.4%（部分）' : '≈ 0.4% (partial)'));
     const note=page.locator('.cq-weekly-basis');
     assert.match(await note.innerText(),zh ? /账号校准.*部分模型暂停/ : /Account calibrated.*Some models paused/);
     assert.match(await page.locator('.cq-local-estimate-methods > summary').textContent(),zh ? /部分周额度/ : /Partial weekly/);
@@ -123,10 +124,10 @@ test('rolling calibration prices the matching model, keeps weights in settings a
     data.interval.billing={included:[],credits:[row],unknown:[]};
     await render();
     assert.equal(await note.count(),0);
-    assert.match(await page.locator('.cq-local-billing').innerText(),/Credits.*≈ 200/s);
+    assert.equal(await page.locator('.cq-billing-paid,.cq-billing-account').count(),0);
     data.interval.billing={included:[row],credits:[],unknown:[]};
     await render();
-    assert.match(await page.locator('.cq-local-billing').innerText(),/≈ 0\.4%/);
+    assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/≈\s*0\.4%/);
     assert.equal(await note.innerText(),zh?'滑动校准':'Rolling calibration');
     assert.equal(await note.getAttribute('data-cq-warning'),null);
     await openReferences(page);
@@ -232,9 +233,9 @@ test('6.3 Astra prefers direct then 3x weekly references, with an older Astra US
   };
   const hero=page.locator('.cq-local-primary-estimate'),badge=hero.locator('.cq-mini-tag');
   const group=page.locator('.cq-group-usage > summary .cq-mini-tag');
-  for(const [models,expected,total,cost,credits] of [
-    [[astra],'≈ 2.03–3.2%','4,000,000','≈ $58.40 – $68.40','1,410'],
-    [[astra,sol],'≈ 4.03–5.2%','5,000,000','≈ $60.40 – $70.40','1,460'],
+  for(const [models,expected,total,cost] of [
+    [[astra],'≈ 2.03–3.2%','4,000,000','≈ $58.40 – $68.40'],
+    [[astra,sol],'≈ 4.03–5.2%','5,000,000','≈ $60.40 – $70.40'],
   ]){
     await render(models);
     assert.equal(await hero.textContent(),expected);
@@ -243,7 +244,7 @@ test('6.3 Astra prefers direct then 3x weekly references, with an older Astra US
     assert.equal(await page.locator('.cq-local-weekly-reference .cq-local-excluded').count(),0);
     assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),total+' token');
     assert.equal(await page.locator('.cq-local-cost').textContent(),cost);
-    assert.equal(await page.locator('.cq-local-credit-row a').textContent(),'折算 ≈ '+credits+' Credits');
+    assert.doesNotMatch(await page.locator('.cq-local-credit-row a').textContent(),/Credits/);
   }
   const calibrated={...reference,models:{...reference.models,'gpt-6.2-astra':100000000},apiModels:{...reference.apiModels,'gpt-6.2-astra':500}};
   await render([astra],calibrated);
@@ -417,7 +418,7 @@ test('API equivalent retains cache-read/write ranges, rejects inconsistent count
  }finally{await close(page);}
 });
 
-test('local Standard credit equivalents stay separate from account charges and weekly sampling',async()=>{
+test('account usage link never estimates Credits from local requests',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
   const astra={model:'gpt-6.2-astra',inputTokens:2000000,cachedInputTokens:1000000,cacheWriteInputTokens:500000,cacheWriteKnown:true,outputTokens:100000,totalTokens:2100000};
@@ -430,15 +431,14 @@ test('local Standard credit equivalents stay separate from account charges and w
     data.interval.account={status:'ok',usedPercent:2,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
     await updateLocalUsage(page,data,id);
   };
-  for(const [models,partial,expected] of [
-    [[astra,sol,review],false,'≈ 387.5'], [[astra,unpriced],false,'≈ 310（部分）'],
-    [[astra],true,'≈ 310（部分）'], [[review],false,'≈ 0'], [[unpriced],false,'未计价'],
+  for(const [models,partial] of [
+    [[astra,sol,review],false], [[astra,unpriced],false],
+    [[astra],true], [[review],false], [[unpriced],false],
   ]){
     await render(models,partial);
     const details=page.locator('.cq-local-highlights');
     if (!await rows.first().isVisible()) await details.click();
-    assert.equal((await rows.locator('a').innerText()).replace(/\s+/g,' '), '折算 '+expected+' Credits');
-    assert.match(await rows.locator('a').getAttribute('title'),/查看账号实扣明细/);
+    assert.equal(await rows.locator('a').innerText(),'查看账号用量');
     assert.equal(await page.locator('.cq-local-recent-account').innerText(),'实测 +2%');
   }
   const link=rows.locator('.cq-official-usage-link');
@@ -550,7 +550,7 @@ test('account tier survives helper reinjection and stays isolated between accoun
  }finally{await close(page)}
 });
 
-test('6.2 Ultrafast Credits follow event dates across the cutoff for local and peer usage',async()=>{
+test('Ultrafast promo metadata never creates local or peer charges',async()=>{
  const page=await pageFor(officialPayload(),{width:460,height:870},{timezoneId:'UTC'});try{
   await page.clock.install({time:new Date('2027-03-02T13:00:00Z')});
   await showLocalUsage(page);
@@ -563,18 +563,16 @@ test('6.2 Ultrafast Credits follow event dates across the cutoff for local and p
   data.interval.group={enabled:true,members:[peer],combined:{models:data.models}};
   await updateLocalUsage(page,data,id);
   await page.locator('.cq-group-usage > summary').click();
-  for(const [amount,expected] of [[undefined,/未计价/],[1e6,/Credits.*≈ 1800/s],[0,/Credits.*≈ 2400/s],[3e6,/未计价/]]){
+  for(const amount of [undefined,1e6,0,3e6]){
     if(amount!==undefined) row.promoUltrafast={inputTokens:amount,cachedInputTokens:0,outputTokens:0};
     await updateLocalUsage(page,data,id);
-    assert.match((await page.locator('.cq-local-billing').innerText()).replaceAll(',',''),expected);
-    const unit=await page.locator('.cq-group-columns > span').innerText();
-    assert.equal(unit,'Credits');
-    assert.match(unit+' '+(await page.locator('.cq-member-billing').innerText()).replaceAll(',',''),expected);
+    assert.equal(await page.locator('.cq-billing-paid,.cq-billing-account,.cq-group-columns').count(),0);
+    assert.doesNotMatch(await page.locator('.cq-group-usage').innerText(),/Credits/);
   }
  }finally{await close(page);}
 });
 
-test('speed tiers apply official quota, API and credit multipliers and validate tier breakdowns strictly',async()=>{
+test('speed tiers apply quota and API multipliers and validate tier breakdowns strictly',async()=>{
  const page=await pageFor();try{
   await page.clock.install({time:new Date('2026-12-18T12:30:00Z')});
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);
@@ -582,7 +580,7 @@ test('speed tiers apply official quota, API and credit multipliers and validate 
     models:{'gpt-6.2-sol':5000000000,'gpt-6.3-astra':2500000000},
     apiModels:{'gpt-6.2-sol':1000,'gpt-6.3-astra':2000}};
   // 10M cached gpt-6.2-sol: 5M default ($0.50 -> 0.05%, 12.5 cr) + 3M fast ($0.30*2=$0.60 -> 0.06%, 15 cr) + 2M ultrafast ($0.20*6=$1.20 -> 0.12%, promo 3x=15 cr).
-  // Total: quota = 0.23%, API = $2.30, Credits = 42.5.
+  // Total: quota = 0.23%, API = $2.30.
   const solMixed={
     model:'gpt-6.2-sol',inputTokens:10000000,cachedInputTokens:10000000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:10000000,
     tiers:{
@@ -598,8 +596,7 @@ test('speed tiers apply official quota, API and credit multipliers and validate 
   assert.equal(await page.locator('.cq-local-cost > span:first-child').textContent(),'≈ $2.30');
   assert.match(await page.locator('.cq-local-method-note').textContent(),/Ultrafast 20%.*Fast 30%/);
   await page.locator('.cq-local-highlights').click();
-  assert.equal((await page.locator('.cq-local-credit-row a').innerText()).replace(/\s+/g,' '),'折算 ≈ 42.5 Credits');
-  assert.match(await page.locator('.cq-local-credit-row a').getAttribute('title'),/加速档倍率/);
+  assert.doesNotMatch(await page.locator('.cq-local-credit-row a').innerText(),/Credits/);
   assert.match(await page.locator('.cq-local-model').getAttribute('title'),/加速档 Ultrafast 20% \/ Fast 30%/);
 
   // Unsupported and unknown speeds have no verified execution rate.
@@ -610,7 +607,6 @@ test('speed tiers apply official quota, API and credit multipliers and validate 
   await updateLocalUsage(page,localUsagePayload(range,{models:[astraUltra],eventCount:1,reference}),id);
   assert.equal(await page.locator('.cq-local-primary-estimate > span').count(),0);
   assert.equal(await page.locator('.cq-local-cost > span:first-child').textContent(),'未计价');
-  assert.match(await page.locator('.cq-local-credit-row a').innerText(),/未计价/);
   const mixed={...solMixed,tiers:{...solMixed.tiers,unknown:solMixed.tiers.ultrafast}};
   delete mixed.tiers.ultrafast;
   await updateLocalUsage(page,localUsagePayload(range,{models:[mixed],eventCount:3,reference}),id);
@@ -621,16 +617,14 @@ test('speed tiers apply official quota, API and credit multipliers and validate 
   const partial=localUsagePayload(range,{models:[mixed],eventCount:3,reference});
   partial.interval.billing={included:[],credits:[mixed],unknown:[]};
   await updateLocalUsage(page,partial,id);
-  assert.equal(await page.locator('.cq-billing-paid strong').innerText(),'≈ 27.5（部分）');
-  assert.match(await page.locator('.cq-billing-unpriced').innerText(),/2M tokens/);
+  assert.equal(await page.locator('.cq-billing-paid,.cq-billing-unpriced').count(),0);
 
-  // Earlier Ultrafast tiers use 8x for the weekly allowance but 6x for purchased Credits.
-  for(const [model,weekly,paid] of [['gpt-6-astra','≈ 8%','≈ 1500'],['gpt-6.1-sol','≈ 0.8%','≈ 150']]){
+  // Earlier Ultrafast tiers use 8x for the weekly allowance.
+  for(const [model,weekly] of [['gpt-6-astra','≈ 8%'],['gpt-6.1-sol','≈ 0.8%']]){
     const old={...astraUltra,model};
     const plan={planName:'pro',selectedPlan:'pro500',status:'ok',apiModels:{[model]:1000}};
     await updateLocalUsage(page,localUsagePayload(range,{models:[old],eventCount:1,reference:plan}),id);
     assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),weekly);
-    assert.equal((await page.locator('.cq-local-credit-row a').innerText()).replace(/\s+/g,' ').replaceAll(',',''),'折算 '+paid+' Credits');
   }
 
   // Mismatched tier totals must be rejected by validLocalModels.

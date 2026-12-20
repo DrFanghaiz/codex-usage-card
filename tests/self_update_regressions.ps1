@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
-$release = (Get-HelperModuleBody ReleaseUpdates).Replace('WebRequest.Create(Endpoint)', 'WebRequest.Create(testEndpoint)')
+$release = (Get-HelperModuleBody ReleaseUpdates).Replace('ReadRelease(Endpoint)', 'ReadRelease(testEndpoint)').Replace('readTag ?? ReadRelease', 'readTag ?? (url => null)')
 $engine = (Get-HelperModuleBody SelfUpdates).Replace('CodexUsageCard.SelfUpdateInstaller', ('CodexUsageCard.SelfUpdateFixture-' + [guid]::NewGuid()))
 $console = Get-HelperModuleSection PageSessions 'Console requests'
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value

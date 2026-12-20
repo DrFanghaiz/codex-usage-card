@@ -7,12 +7,12 @@ export function createD1Store(db) {
 
   async function ensurePresenceColumns(error) {
     const text = `${error?.message ?? error ?? ''} ${error?.cause?.message ?? ''}`;
-    if (presenceMigrated || !/no such column:\s*(?:m\.)?(?:last_seen_at|last_activity|scan_receipt|scan_received_at|join_blob)\b/i.test(text)) {
+    if (presenceMigrated || !/no such column:\s*(?:m\.)?(?:last_seen_at|last_activity|scan_receipt|scan_received_at|join_blob|sync_status)\b/i.test(text)) {
       throw error;
     }
     if (!migrationPromise) {
       migrationPromise = (async () => {
-        for (const column of ['last_seen_at INTEGER', 'last_activity TEXT', 'scan_receipt TEXT', 'scan_received_at INTEGER', 'join_blob TEXT']) {
+        for (const column of ['last_seen_at INTEGER', 'last_activity TEXT', 'scan_receipt TEXT', 'scan_received_at INTEGER', 'join_blob TEXT', 'sync_status TEXT']) {
           try {
             await query(`ALTER TABLE members ADD COLUMN ${column}`).run();
           } catch (alterError) {
@@ -62,10 +62,11 @@ export function createD1Store(db) {
       return withPresenceSchema(async () => {
         const { results } = await query(`
           SELECT m.member_id AS memberId, m.label, m.created_at AS createdAt, m.revoked_at AS revokedAt,
-                 s.updated_at AS lastSyncedAt, m.last_seen_at AS lastSeenAt, m.last_activity AS activity
+                 s.updated_at AS lastSyncedAt, m.last_seen_at AS lastSeenAt, m.last_activity AS activity, CASE WHEN m.revoked_at IS NULL THEN m.sync_status END AS status
           FROM members m LEFT JOIN snapshots s USING (group_id, member_id)
           WHERE m.group_id = ? ORDER BY m.created_at, m.member_id
         `, groupId).all();
+        for (const member of results) if (!member.status) delete member.status;
         return results;
       });
     },
@@ -113,6 +114,9 @@ export function createD1Store(db) {
         if (presenceTouch && Number.isFinite(presenceTouch.now)) {
           const now = presenceTouch.now;
           const activity = presenceTouch.activity ?? null;
+          const status = presenceTouch.status ?? null;
+          // Legacy heartbeats replace prior diagnostics. Plain snapshot reads do not.
+          const clearStatus = activity && !status ? 1 : 0;
           const pending = presenceTouch.scan?.startsWith('0000000000.');
           const scan = pending ? null : presenceTouch.scan ?? null;
           // A join is write-once until its first successful snapshot. Keep
@@ -127,12 +131,14 @@ export function createD1Store(db) {
           statements.push(query(`
             UPDATE members
             SET last_seen_at = ?, last_activity = COALESCE(?, last_activity),
+                sync_status = CASE WHEN ? THEN NULL ELSE COALESCE(?, sync_status) END,
                 scan_received_at = CASE WHEN substr(scan_receipt, 1, 11) IS NOT '0000000000.'
                                         AND ? IS NOT NULL AND scan_receipt IS NOT ? THEN ? ELSE scan_received_at END,
                 scan_receipt = CASE WHEN substr(scan_receipt, 1, 11) = '0000000000.' THEN scan_receipt ELSE COALESCE(?, scan_receipt) END
             WHERE group_id = ? AND member_id = ? AND revoked_at IS NULL
-              AND ((scan_receipt IS NULL AND ? IS NOT NULL) OR last_seen_at IS NULL OR last_seen_at <= ? OR (? IS NOT NULL AND COALESCE(last_activity, '') != ?))
-          `, now, activity, scan, scan, now, scan, groupId, memberId, scan, now - PRESENCE_WRITE_INTERVAL_MS, activity, activity));
+              AND ((? AND sync_status IS NOT NULL) OR (? IS NOT NULL AND COALESCE(sync_status, '') NOT LIKE ?)
+                   OR (scan_receipt IS NULL AND ? IS NOT NULL) OR last_seen_at IS NULL OR last_seen_at <= ? OR (? IS NOT NULL AND COALESCE(last_activity, '') != ?))
+          `, now, activity, clearStatus, status, scan, scan, now, scan, groupId, memberId, clearStatus, status, status && status.slice(0,status.lastIndexOf(':')+1) + '%', scan, now - PRESENCE_WRITE_INTERVAL_MS, activity, activity));
         }
         const offset = statements.length;
         statements.push(
@@ -140,7 +146,7 @@ export function createD1Store(db) {
           query(`SELECT s.member_id AS memberId, s.updated_at AS updatedAt, s.content_hash AS contentHash, s.blob
                  FROM snapshots s JOIN members m USING (group_id, member_id)
                  WHERE s.group_id = ? AND m.revoked_at IS NULL ORDER BY s.member_id`, groupId),
-          query(`SELECT member_id AS memberId, last_seen_at AS lastSeenAt, last_activity AS activity, scan_receipt AS scan, scan_received_at AS scanReceivedAt
+          query(`SELECT member_id AS memberId, last_seen_at AS lastSeenAt, last_activity AS activity, scan_receipt AS scan, scan_received_at AS scanReceivedAt, sync_status AS status
                  FROM members WHERE group_id = ? AND revoked_at IS NULL ORDER BY created_at, member_id`, groupId),
         );
         const results = await db.batch(statements);

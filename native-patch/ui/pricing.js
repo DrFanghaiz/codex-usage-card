@@ -18,19 +18,9 @@ export function weeklyBasisText(words, estimate) {
   return suspect ? label + words(" · 第三方基准偏差大", " · Third-party mismatch") : label;
 }
 
-function creditAmount(words, {value, unpriced}, partial) {
-  if (!value && unpriced) return words("未计价", "Not priced");
-  const amount = value > 0 && value < .01 ? "<0.01" : `≈ ${decimalText(value)}`;
-  return amount + (partial || unpriced ? words("（部分）", " (partial)") : "");
-}
-
-export function creditEstimateText(ui, models, partial, interval) {
-  return creditAmount(ui.config.words, ui.pricing.creditEquivalent(models, interval), partial);
-}
-
-export function billingEstimate(ui, billing, total, interval) {
+export function billingEstimate(ui, billing, total, planMaps) {
   const {words} = ui.config;
-  const {quotaExemptModel, localQuotaEstimate, localEstimateText, creditEquivalent} = ui.pricing;
+  const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
   const phases = [billing?.included, billing?.credits, billing?.unknown];
   const tokens = rows => rows.reduce((sum, row) => sum + row.totalTokens, 0);
   if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
@@ -38,20 +28,13 @@ export function billingEstimate(ui, billing, total, interval) {
   const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0));
   let plan = "";
   if (included.length) {
-    const estimate = localQuotaEstimate(included);
+    const estimate = localQuotaEstimate(included, planMaps);
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
     plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(tokens(included)).text + " tokens";
   }
-  const charge = creditEquivalent(credits, interval);
-  const uncertain = creditEquivalent(unknown, interval);
-  const covered = charge.value + creditEquivalent(included, interval).value;
-  const coverage = uncertain.value ? localPercent(100 * covered / (covered + uncertain.value)) + "%" : "";
-  // The two scenarios differ only by assignment of recorded, priceable usage.
-  const range = uncertain.value && !charge.unpriced && !uncertain.unpriced
-    ? `≈ ${localPercent(charge.value)}–${localPercent(charge.value + uncertain.value)}` : "";
-  const paid = credits.length ? range || creditAmount(words, charge, unknown.length > 0) : "";
   const pending = unknown.length ? compactLocalTokens(tokens(unknown)).text + " tokens" : "";
-  return {plan, paid, pending, range, coverage, status:plan || paid || pending ? "" : words("免计费", "Exempt")};
+  return {plan, hasPaid:credits.length > 0, pending,
+    status:plan || credits.length || pending ? "" : words("免计费", "Exempt")};
 }
 
 export function createPricing() {
@@ -72,16 +55,14 @@ export function createPricing() {
     ["gpt-6-sol", [2, .2, 10, 2.5, 5]], ["gpt-5.6-sol", [5, .5, 30, 6.25, 12.5]],
     ["gpt-5.6-terra", [2, .2, 12, 2.5, 5]], ["gpt-5.6-luna", [.2, .02, 1.2, .25, .5]],
   ]);
-  // Purchased Credits and included usage have different Ultrafast multipliers.
   const modernSpeedModels = new Set(["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]);
   const promoModels = new Set(["gpt-6.2-astra", "gpt-6.2-sol"]);
-  const ultrafastCreditPromoEndMs = Date.parse("2027-03-01T00:00:00-08:00");
-  const speedMultiplier = (model, tier, purchased = false) => {
+  const speedMultiplier = (model, tier) => {
     if (tier === "default" || model === quotaExemptModel) return 1;
     if (tier === "fast" || tier === "priority") return modernSpeedModels.has(model) ? 2 : 2.5;
     if (tier === "ultrafast") {
       if (promoModels.has(model)) return 6;
-      if (model === "gpt-6-astra" || model === "gpt-6.1-sol") return purchased ? 6 : 8;
+      if (model === "gpt-6-astra" || model === "gpt-6.1-sol") return 8;
     }
     return null;
   };
@@ -149,44 +130,6 @@ export function createPricing() {
   const apiEquivalent = row => apiPricing([row]).cost;
   const apiEquivalentStandard = row => apiPricing([row], false).cost;
   const quotaExemptModel = 'codex-auto-review';
-  // Codex purchased-credit Standard rates per million tokens, checked 2026-12-13.
-  const localCreditRates = new Map([
-    ["gpt-6.3-astra", [200, 10, 1000]],
-    ["gpt-6.2-astra", [200, 10, 1000]], ["gpt-6-astra", [250, 25, 1250]],
-    ["gpt-6.2-sol", [50, 2.5, 250]], ["gpt-6.1-sol", [50, 2.5, 250]],
-    ["gpt-6.1-terra", [25, 1.25, 125]], ["gpt-6-sol", [50, 5, 250]], ["gpt-6-luna", [2.5, .25, 12.5]],
-    ["gpt-5.6-sol", [125, 12.5, 750]], ["gpt-5.6-terra", [50, 5, 300]], ["gpt-5.6-luna", [5, .5, 30]],
-    [quotaExemptModel, [0, 0, 0]],
-  ]);
-  const creditSlice = (row, slice, interval) => {
-    const rates = localCreditRates.get(row.model);
-    const mult = speedMultiplier(row.model, slice.tier, true);
-    if (!rates || mult === null) return null;
-    const cost = counts => ((counts.inputTokens - counts.cachedInputTokens) * rates[0] +
-      counts.cachedInputTokens * rates[1] + counts.outputTokens * rates[2]) / 1e6;
-    let total = mult * cost(slice);
-    if (slice.tier === "ultrafast" && promoModels.has(row.model)) {
-      const promo = row.promoUltrafast;
-      if (promo != null) {
-        if (!["inputTokens","cachedInputTokens","outputTokens"].every(k =>
-          Number.isSafeInteger(promo[k]) && promo[k] >= 0 && promo[k] <= slice[k]) ||
-          promo.cachedInputTokens > promo.inputTokens ||
-          promo.inputTokens - promo.cachedInputTokens > slice.inputTokens - slice.cachedInputTokens) return null;
-        total -= (mult - 3) * cost(promo);
-      } else if (Date.parse(interval?.end) < ultrafastCreditPromoEndMs) total -= (mult - 3) * cost(slice);
-      else if (!(Date.parse(interval?.start) >= ultrafastCreditPromoEndMs)) return null;
-    }
-    return total;
-  };
-  const creditEquivalent = (models, interval) => {
-    let value = 0, unpriced = 0;
-    for (const row of models) for (const slice of rowTierSlices(row)) {
-      const amount = creditSlice(row, slice, interval);
-      if (amount === null) unpriced += slice.totalTokens;
-      else value += amount;
-    }
-    return {value, unpriced};
-  };
   const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps) => {
     const exempt = models.filter(row => row.model === quotaExemptModel);
     // Calibration belongs to one model. Never use it to extrapolate another model's allowance.
@@ -319,7 +262,7 @@ export function createPricing() {
 
   return {
     localApiPriceCheckedAt, localApiPrices, speedMultiplier, rowTierSlices, speedTierSummary,
-    apiPricing, apiEquivalent, apiEquivalentStandard, quotaExemptModel, localCreditRates, creditEquivalent,
+    apiPricing, apiEquivalent, apiEquivalentStandard, quotaExemptModel,
     localQuotaEstimate, localEstimateText, referenceMaps, usageReferenceBaselines, turnPlan,
     get localUsageBaselines() { return localMaps[0]; },
     get localApiBaselines() { return localMaps[1]; },

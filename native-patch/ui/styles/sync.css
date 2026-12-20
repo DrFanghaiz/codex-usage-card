@@ -77,4 +77,4 @@
 @media (prefers-reduced-motion:reduce) {
   #cq-settings .cq-sync button, #cq-local-usage :is(.cq-group-track i,.cq-group-legend button,.cq-group-seg) { transition:none; }
 }
-#cq-local-usage .cq-group-meta [data-cq-warning] { color:var(--cq-warning); }
+#cq-local-usage .cq-group-heading [data-cq-warning], #cq-local-usage .cq-group-meta [data-cq-warning] { color:var(--cq-warning); }

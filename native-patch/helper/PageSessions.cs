@@ -438,9 +438,9 @@ internal static partial class CodexNativeQuotaPatch
                             var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
                             var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
                             interval["account"] = account;
-                            if (!billing.ClockChanged && !(bool)account["crossReset"])
+                            if (!billing.ClockChanged)
                                 payload["reference"] = UsageSync.IntervalReference(root,ConfigurationRoot(),accountKey,
-                                    (Map)payload["reference"],peers,from,to,now,cycle);
+                                    (Map)payload["reference"],peers,from,to,now,cycle,billing,(bool)account["crossReset"]);
                             else ((Map)payload["reference"])["basis"] = "unverified";
                             Func<bool> active = () => CurrentLogin == socket.Login;
                             if (active()) pending = UsageSync.AttachInterval(root,ConfigurationRoot(),accountKey,interval,from,to,active,
@@ -678,6 +678,56 @@ internal static partial class CodexNativeQuotaPatch
         if (codes != null) foreach (var code in codes)
             if (code is string && allowedCodes.Contains((string)code)) safeCodes.Add((string)code);
         result["StageCodes"] = safeCodes;
+        var sync = raw.ContainsKey("SyncDiagnostics") ? raw["SyncDiagnostics"] as object[] : null;
+        if (sync != null)
+        {
+            var allowed = new HashSet<string>(new[] { "NotConfigured", "ConfigUnreadable", "ConfigInvalid", "Disabled", "NoCache",
+                "CacheMismatch", "CacheUnreadable", "Attention", "Manual", "RecentPresence", "NoRecentPresence",
+                "READ", "HISTORY", "CONFLICT", "NETWORK", "TIMEOUT", "AUTH", "OTHER", "SCAN_INCOMPLETE", "UPLOAD_PENDING",
+                "HISTORY_HELD", "BILLING_PARTIAL", "PEER_ERROR", "PEER_COVERAGE_STALE", "LOCAL_USAGE_UNAVAILABLE",
+                "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
+            var summaries = new List<string[]>();
+            foreach (var account in sync.OfType<Dictionary<string,object>>())
+            {
+                var warnings = account.ContainsKey("Warnings") ? account["Warnings"] as object[] : null;
+                var values = new[] { StringValue(account,"State"), StringValue(account,"Detail") }
+                    .Concat((warnings ?? new object[0]).OfType<string>()).Where(allowed.Contains).Distinct().ToArray();
+                if (values.Length>0) summaries.Add(values);
+            }
+            result["SyncChecks"] = summaries;
+        }
+        var calibration = raw.ContainsKey("Calibration") ? raw["Calibration"] as object[] : null;
+        if (calibration != null)
+        {
+            var checks = new List<Dictionary<string,object>>();
+            foreach (var item in calibration.OfType<Dictionary<string,object>>())
+            {
+                var plan = StringValue(item,"Plan");
+                if (!new[] {"pro100","pro200","pro500","plus"}.Contains(plan)) continue;
+                var check = new Dictionary<string,object> { { "Plan",plan } };
+                checks.Add(check);
+                if (StringValue(item,"Error")=="Unreadable") { check["Error"]="Unreadable"; continue; }
+                var counts = new Dictionary<string,int>();
+                var rawCounts = item.ContainsKey("Rejections") ? item["Rejections"] as Dictionary<string,object> : null;
+                if (rawCounts!=null) foreach (var key in new[] {"small","partial","conflict","invalid","empty","mixed","edge","paid"})
+                    if (rawCounts.ContainsKey(key) && rawCounts[key] is int && (int)rawCounts[key]>0) counts[key]=(int)rawCounts[key];
+                check["Rejections"]=counts;
+                var models = new List<Dictionary<string,object>>();
+                var rows = item.ContainsKey("Models") ? item["Models"] as object[] : null;
+                if (rows!=null) foreach (var row in rows.OfType<Dictionary<string,object>>())
+                {
+                    var name = StringValue(row,"Model");
+                    if (!Regex.IsMatch(name ?? "",@"\Agpt-\d(?:\.\d)?-(astra|sol|terra|luna)\z")) continue;
+                    var fields = new[] {"ValidDays","FitDays","Recent","History","ModelDial"};
+                    if (!fields.All(k=>row.ContainsKey(k) && row[k] is int && (int)row[k]>=0 && (int)row[k]<=100)) continue;
+                    var model=fields.ToDictionary(k=>k,k=>row[k]);
+                    model["Model"]=name;
+                    models.Add(model);
+                }
+                check["Models"]=models;
+            }
+            result["Calibration"]=checks;
+        }
         foreach (var entry in SanitizeNetworkDiagnosis(raw)) result[entry.Key] = entry.Value;
         return result;
     }
@@ -715,8 +765,11 @@ internal static partial class CodexNativeQuotaPatch
             var script = Path.Combine(root, "scripts", "doctor.ps1");
             if (!File.Exists(script)) script = Path.Combine(root, "scripts", "doctor_usage_card.ps1");
             if (!File.Exists(script)) throw new FileNotFoundException();
+            var live = UsageSync.DiagnosisSnapshot(AppDomain.CurrentDomain.BaseDirectory, socket.Login.AccountKey);
+            if (live == null && socket.Login.AccountKey != null)
+                live = new Dictionary<string,object> { ["account"] = socket.Login.AccountKey.Replace('+','-').Replace('/','_').TrimEnd('=') };
             var command = "if ($PSVersionTable.PSVersion.Major -lt 7) { exit 7 }; $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; & '" +
-                script.Replace("'", "''") + "' -InstallRoot '" + root.Replace("'", "''") + "' | ConvertTo-Json -Compress -Depth 4";
+                script.Replace("'", "''") + "' -InstallRoot '" + root.Replace("'", "''") + "' -SyncSnapshot ([Console]::ReadLine()) | ConvertTo-Json -Compress -Depth 7";
             var pwsh = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"PowerShell\7\pwsh.exe");
             if (!File.Exists(pwsh))
             {
@@ -734,13 +787,14 @@ internal static partial class CodexNativeQuotaPatch
                 FileName = pwsh,
                 Arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command)),
                 UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
-                RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8
             }))
             {
                 if (process == null) throw new InvalidOperationException();
                 var output = process.StandardOutput.ReadToEndAsync();
                 process.ErrorDataReceived += (sender, line) => { }; // Drain, never log raw diagnostic errors.
                 process.BeginErrorReadLine();
+                var input = process.StandardInput.WriteLineAsync(Json.Serialize(live));
                 if (!process.WaitForExit(15000))
                 {
                     process.Kill();
@@ -750,6 +804,7 @@ internal static partial class CodexNativeQuotaPatch
                 else
                 {
                     if (process.ExitCode != 0) throw new InvalidOperationException();
+                    input.GetAwaiter().GetResult();
                     payload = SanitizeDiagnosis(Json.DeserializeObject(output.GetAwaiter().GetResult()) as Dictionary<string, object>);
                 }
             }

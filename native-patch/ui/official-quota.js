@@ -190,7 +190,8 @@ export function createOfficialQuota(ui) {
 
   globalThis.__codexQuotaUpdateOfficial = (data, requestId) => {
     if (!acceptQuotaResponse("official", requestId)) return;
-    const previousTurnPlan = globalThis.__codexQuotaOfficialPayload?.planName;
+    const previous = globalThis.__codexQuotaOfficialPayload;
+    const previousTurnPlan = previous?.planName;
     if (data && Object.hasOwn(data, "network")) globalThis.__codexQuotaNetworkDiagnosis = sanitizeNetworkDiagnosis(data.network);
     const awaitingSession = globalThis.__codexQuotaAwaitingFreshSession;
     globalThis.__codexQuotaOfficialNeedsData = false;
@@ -217,13 +218,22 @@ export function createOfficialQuota(ui) {
       pruneInlineQueue();
       syncInlineAlert();
       void checkAlerts("official", data);
-      if (previousTurnPlan !== data.planName) {
-        ui.turns.resetTurnUsage();
-        const local = document.getElementById("cq-local-usage");
-        if (data.planName && local?.querySelector(".cq-local-result")?.dataset.loaded === "true" &&
-            !ui.pricing.localUsageBaselines.size && !ui.pricing.localApiBaselines.size && local.querySelector(".cq-local-result").getAttribute("aria-busy") !== "true")
-          requestLocalUsage(local);
+      const changedPlan = previousTurnPlan !== data.planName;
+      if (changedPlan) ui.turns.resetTurnUsage();
+      const local = document.getElementById("cq-local-usage");
+      const result = local?.querySelector(".cq-local-result");
+      if (result && local.cqPeriod !== "custom") {
+        const capped = windows => windows.filter(w => w.usedPercent === 100).map(w => w.label).sort().join(",");
+        const limits = capped(data.windows);
+        // While capped, balance samples can change even when the percentages stay fixed.
+        if (limits !== capped(previous?.windows || []) ||
+            (limits && local.cqLastReadAt && now - local.cqLastReadAt >= 60000))
+          local.cqBillingDirty = true;
       }
+      if (result && !ui.usage.readingUsage &&
+          ((local.cqBillingDirty && !local.hidden && !result.hidden && local.closest(":popover-open")) ||
+           (result.dataset.loaded === "true" && changedPlan && data.planName && !ui.pricing.localUsageBaselines.size && !ui.pricing.localApiBaselines.size)))
+        requestLocalUsage(local);
       globalThis.__codexQuotaOfficialErrorCode = null;
       globalThis.__codexQuotaOfficialError = null;
       globalThis.__codexQuotaOfficialLastSuccessAt = now;

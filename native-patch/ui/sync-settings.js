@@ -24,8 +24,11 @@ export function createSyncSettings(ui) {
     const at = checked ? member.usageThrough : member.updatedAt;
     if (!state) return {text:syncAge(at), title:releaseDate(at) ? at : ""};
     const lastSeen = (state === "offline" || state === "unknown") && releaseDate(member.lastSeenAt) && syncAge(member.lastSeenAt);
-    const text = state === "offline" && lastSeen ? lastSeen : syncPresenceLabel(state);
+    const issue = member.syncError && (state === "active" || state === "online");
+    const text = issue ? words("同步异常", "Sync error") : state === "offline" && lastSeen ? lastSeen : syncPresenceLabel(state);
     const title = [syncPresenceLabel(state)];
+    if (member.clientVersion) title.push("v" + member.clientVersion);
+    if (issue) title.push(syncError(member.syncError));
     if (lastSeen) title.push(words("最后在线 ", "Last seen ") + lastSeen);
     title.push((checked ? words("用量核对至 ", "Usage checked through ") : words("用量更新 ", "Usage updated ")) + syncAge(at));
     return {text, title:title.join(" · ")};
@@ -50,6 +53,12 @@ export function createSyncSettings(ui) {
       case "SYNC_AUTH_FAILED": return words("密钥无效或已移出", "Invalid key or removed");
       case "SYNC_MEMBER_LIMIT": return words("成员数已达上限", "Member limit reached");
       case "SYNC_DISABLED": return words("同步已关闭", "Sync is off");
+      case "UPLOAD_PENDING": return words("本机用量待上传", "Local usage pending upload");
+      case "HISTORY": return words("历史用量不匹配，已保留旧记录", "History mismatch. Previous usage retained.");
+      case "CONFLICT": return words("远端用量已变化，等待重新核对", "Remote usage changed. Pending reconciliation.");
+      case "AUTH": return words("同步凭据无效", "Invalid credentials");
+      case "NETWORK": return words("中继连接失败", "Relay unreachable");
+      case "READ":
       case "LOCAL_USAGE_UNAVAILABLE": return words("本机日志暂时无法读取，已保留上次用量", "Local logs unavailable. Previous usage retained.");
       case "SYNC_NETWORK_ERROR": case "REQUEST_TIMEOUT": case "TIMEOUT":
         return words("连接失败，请检查网络或代理", "Connection failed; check network");
@@ -214,7 +223,8 @@ export function createSyncSettings(ui) {
       add(title, "span", words("同步用量", "Shared sync"));
       const bottom = add(card, "div");
       bottom.className = "cq-setting-row";
-      const lastSync = add(bottom, "small", data.lastError ? syncError(data.lastError) :
+      const error = data.lastError === "LOCAL_USAGE_UNAVAILABLE" ? data.syncDetail || data.lastError : data.lastError;
+      const lastSync = add(bottom, "small", error ? syncError(error) :
         releaseDate(data.lastSyncAt) ? words("上次同步 ", "Last sync ") + syncAge(data.lastSyncAt) : syncAge(data.lastSyncAt));
       lastSync.toggleAttribute("data-cq-warning", !!data.lastError);
       const refresh = (parent, label, action, iconOnly) => {
@@ -279,10 +289,12 @@ export function createSyncSettings(ui) {
           const name = add(item, "span", member.nickname || words("成员", "Member"));
           appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
+          if (member.clientVersion) add(name, "span", "v" + member.clientVersion).className = "cq-mini-tag";
           const {text, title} = memberStatus(member);
           const status=add(item,"small",text);
           status.title=title;
-          if(presence==="active")status.dataset.presence=presence;
+          if (member.syncError && ["active","online"].includes(presence)) status.setAttribute("data-cq-warning","");
+          else if(presence==="active")status.dataset.presence=presence;
           if (isAdmin && !member.isLocal) button(item, words("移出", "Remove"), event =>
             confirmAction(event.currentTarget, words("一并移出已验证的旧身份", "Includes verified prior IDs"), words("确认移出", "Confirm removal"),
               () => send({action:"revoke_member", memberId:member.memberId})));
@@ -341,7 +353,7 @@ export function createSyncSettings(ui) {
         controls.disabled = false;
         if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
           settingsLayout(section, () => {
-            feedback.textContent = syncError(data?.errorCode);
+            feedback.textContent = syncError(data?.errorCode === "LOCAL_USAGE_UNAVAILABLE" ? data.syncDetail || data.errorCode : data?.errorCode);
             if (data?.errorCode === "SYNC_AUTH_FAILED") {
               controls.querySelector(".cq-sync-admin")?.remove();
               inviteCode = "";

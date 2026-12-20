@@ -85,7 +85,48 @@ export function createSettings(ui) {
     const labels = {TaskActionMatches: words("启动任务", "Startup task"), HelperWindowless: words("无窗口 Helper", "Windowless helper"),
       CdpEndpointFound: words("调试连接", "Debug connection"), MainPageFound: words("主页面", "Main page"), CardVisible: words("入口可见", "Entry visible")};
     const network = sanitizeNetworkDiagnosis(data);
+    const syncLabels = {
+      NotConfigured: words("未配置","Not configured"), Disabled: words("已停用","Disabled"),
+      RecentPresence: words("近期有心跳","Recent heartbeat"), NoRecentPresence: words("缓存无近期心跳","No recent cached heartbeat"),
+      Manual: words("手动","Manual"), Attention: words("需检查","Attention"),
+      PEER_COVERAGE_STALE: words("在线成员用量滞后","Online peer usage stale"),
+      PEER_ERROR: words("成员同步异常","Peer sync error"), HISTORY_HELD: words("部分历史保留旧值","History held"),
+      SCAN_INCOMPLETE: words("扫描不完整","Scan incomplete"), UPLOAD_PENDING: words("等待上传","Upload pending"),
+      BILLING_PARTIAL: words("计费数据不完整","Partial billing"), HISTORY: words("历史不匹配","History mismatch"),
+      CONFLICT: words("远端记录变化","Remote conflict"), READ: words("日志读取失败","Log read failed"),
+    };
+    const syncChecks = Array.isArray(data.SyncChecks) ? data.SyncChecks.filter(Array.isArray) : [];
+    const calibration = [];
+    for (const check of data.Calibration || []) {
+      const label = words("校准 ", "Calibration ") + check.Plan;
+      if (check.Error) {
+        calibration.push([label,words("记录读取失败","Ledger unavailable")]);
+        continue;
+      }
+      const initial = [];
+      for (const m of check.Models) {
+        if (!m.ValidDays && !m.FitDays && m.ModelDial === 100) {
+          initial.push(m.Model.slice(4));
+          continue;
+        }
+        const weights = m.Recent || m.History || m.ModelDial
+          ? words(`近期 ${m.Recent}% · 历史 ${m.History}% · ModelDial ${m.ModelDial}%`,
+                  `Recent ${m.Recent}% · History ${m.History}% · ModelDial ${m.ModelDial}%`)
+          : words("暂停估算","Paused");
+        calibration.push([label+" "+m.Model.slice(4),words(`有效 ${m.ValidDays} 天 · 参与 ${m.FitDays} 天`,
+          `${m.ValidDays} valid days · ${m.FitDays} fit days`) + " · " + weights]);
+      }
+      if (initial.length) calibration.push([label+" · ModelDial 100%",initial.join(" · ")]);
+      const reasons = {small:words("增量小","Small"),partial:words("缺记录","Gaps"),conflict:words("采样冲突","Conflicts"),
+        invalid:words("计费不明","Unpriced"),empty:words("无用量","Empty"),mixed:words("混合模型","Mixed"),
+        edge:words("边界误差","Edges"),paid:"Credits"};
+      const excluded=Object.entries(check.Rejections).map(([key,n])=>reasons[key]+" "+n);
+      if (excluded.length) calibration.push([words("截断或跳过次数 ","Cuts or skips ")+check.Plan,excluded.join(" · ")]);
+    }
     const networkLines = [
+      ...calibration,
+      ...syncChecks.map((codes,i) => [words("同步缓存","Sync cache") + (syncChecks.length>1 ? " " + (i+1) : ""),
+        codes.map(code => syncLabels[code] || code).join(" · ")]),
       [words("网络模式", "Network mode"), network?.NetworkMode === "system" ? words("系统网络", "System network") : network?.NetworkMode === "proxy" ? words("指定代理", "Explicit proxy") : unknown],
       [words("代理来源", "Proxy source"), network ? networkSources[network.ProxySource] : unknown],
       [words("代理地址", "Proxy endpoint"), network?.ProxyEndpoint || (network?.NetworkMode === "system" ? words("由 Windows 决定", "Managed by Windows") : unknown)],
@@ -317,7 +358,7 @@ export function createSettings(ui) {
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
       diagnosisRequest = null;
       animatePane(host, panel, false);
-      if (refreshAfterSync) ui.usage.requestLocalUsage(host);
+      if (refreshAfterSync || (host.cqBillingDirty && !ui.usage.readingUsage && host.cqPeriod !== "custom")) ui.usage.requestLocalUsage(host);
       (opener.isConnected ? opener : host.querySelector(".cq-settings-button"))?.focus({preventScroll: true});
     };
     panel.querySelector("form").onsubmit = event => {

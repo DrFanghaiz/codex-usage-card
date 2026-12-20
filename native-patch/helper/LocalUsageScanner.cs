@@ -676,25 +676,36 @@ internal static partial class CodexNativeQuotaPatch
                     delta = new Counts { Input = total.Input - previous.Input, Cached = total.Cached - previous.Cached, Output = total.Output - previous.Output,
                         Written = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written ? total.Written - previous.Written : 0,
                         WriteKnown = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written };
-                else if (current != null) delta = current;
+                else if (current != null || total.Total > 0) delta = current ?? new Counts();
                 else { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
                 if (!delta.WriteKnown && current != null && current.WriteKnown && current.SameTokens(delta))
                 { delta.Written = current.Written; delta.WriteKnown = true; }
                 if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
-                if (delta.Total == 0) return;
+                if (delta.Total == 0 && (hasBaseline || total.Total == 0)) return;
                 var key = eventKey;
-                bool excluded;
-                if (!LocalOnly && !OfficialEvent(log, data, out excluded))
-                {
-                    if (!excluded) log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = key, Day = day, At = stamp, Missing = delta.Total, Line = log.Line, RootTurn = log.RootTurn });
-                    return;
-                }
+                bool excluded = false;
+                bool confirmed = LocalOnly || OfficialEvent(log, data, out excluded);
+                if (excluded) return;
+                // An unknown source and a missing predecessor are independent. A later
+                // matching snapshot may resolve one without resolving the other.
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP")); return; }
                 if (!hasBaseline && (current == null || !total.SameTokens(current)))
                     log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
+                if (delta.Total == 0) return;
+                if (!confirmed)
+                {
+                    // A catch-up delta may cover multiple earlier requests. Only a
+                    // single known event can safely use the narrow calibration gap.
+                    bool catchUp = hasBaseline && (current == null || !current.SameTokens(delta));
+                    var prior = catchUp && log.Snapshots.Count >= 2 ? log.Snapshots[log.Snapshots.Count - 2] : null;
+                    log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = key, Day = day, At = stamp,
+                        Before = catchUp, Since = prior != null && prior.Key == previous.Key && prior.At < stamp ? prior.At : (DateTimeOffset?)null,
+                        Missing = delta.Total, Line = log.Line, RootTurn = log.RootTurn });
+                    return;
+                }
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
                 // A cumulative catch-up may cover several responses. Never give such a

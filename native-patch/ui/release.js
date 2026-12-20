@@ -125,7 +125,7 @@ export function createRelease(ui) {
       link.href=available?releaseBase+"tag/v"+releaseState.latestVersion:releaseBase+"latest";
       link.firstElementChild.textContent=releaseVersion(installedVersion()) ? `v${installedVersion()}` : words("版本更新","Updates");
       link.lastElementChild.textContent=available ? words(`发现新版本 v${releaseState.latestVersion}`, `New version v${releaseState.latestVersion}`) : words("版本说明","Release notes");
-      link.title=releaseCheckFailed?words("暂未确认最新版本；保留上次成功结果。","Latest version not confirmed; previous result retained.")
+      link.title=releaseCheckFailed?words("更新检查未完成，显示最近确认的版本。","Check incomplete. Showing the last verified release.")
         :releaseState?.lastSuccessAt && Date.now()<Date.parse(releaseState.nextCheckAt)?available?words("查看更新说明与安装方式","View release notes and installation instructions")
         :newerRelease(releaseState.currentVersion,releaseState.latestVersion)?words("当前版本较新","Current version is newer")
         :words("已是最新稳定版","Latest stable version"):words("暂未确认最新版本","Latest version not confirmed");
@@ -199,12 +199,13 @@ export function createRelease(ui) {
     releaseRequest=`release-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
     syncReleaseUI();
     const id=releaseRequest;
+    // Latest release, policy and minimum tag each have a 15s helper deadline.
     releaseDeadline=setTimeout(()=>{
       if(releaseRequest!==id)return;
-      releaseRequest=null;releaseCheckFailed=true;releaseDue=Date.now()+releaseCheckIntervalMs;
+      releaseRequest=null;releaseCheckFailed=true;releaseDue=Date.now()+15*60*1000;
       if(releaseState) {releaseState={...releaseState,errorCode:"UPDATE_CHECK_FAILED",nextCheckAt:new Date(releaseDue).toISOString()};globalThis.__codexQuotaReleasePayload=releaseState;}
       syncReleaseUI();scheduleReleaseCheck();
-    },20000);
+    },50000);
     if(force) console.info("__codexQuotaReleaseRequest__",id,"force");
     else console.info("__codexQuotaReleaseRequest__",id);
   };

@@ -47,7 +47,8 @@ function encodePresenceHeader(serverTime, presence) {
     p.memberId,
     p.lastSeenAt ?? null,
     p.activity === 'active' ? 'a' : p.activity === 'idle' ? 'i' : '',
-    ...(p.scan ? [p.scan, p.scanReceivedAt ?? null] : []),
+    ...(p.scan || p.status ? [p.scan ?? null, p.scanReceivedAt ?? null] : []),
+    ...(p.status ? [p.status] : []),
   ]);
   return encodeBase64Url(JSON.stringify({ serverTime, presence: compact }));
 }
@@ -188,6 +189,9 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       }
 
       const serverTime = now();
+      // Advisory only. Never use reported timestamps to extend verified usage coverage.
+      const raw = request.headers.get('X-Codex-Sync');
+      const status = /^\d{1,5}\.\d{1,5}\.\d{1,5}:(?:READ|HISTORY|CONFLICT|NETWORK|TIMEOUT|AUTH|OTHER|OK):(?:0|\d{10})$/.test(raw) ? raw : null;
       const receipt = request.headers.get('X-Codex-Scan');
       const scan = /^[0-9]{10}\.[A-Za-z0-9_-]{43}$/.test(receipt ?? '') ? receipt : null;
       const joinBlob = request.headers.get('X-Codex-Join');
@@ -196,7 +200,7 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
         if (!scan?.startsWith('0000000000.') || !validEnvelope(joinBlob)) return fail(400, 'INVALID_JOIN_BLOB');
       }
       const [listed, version] = await Promise.all([
-        store.listSnapshots(groupId, memberId, { now: serverTime, activity, scan, joinBlob }),
+        store.listSnapshots(groupId, memberId, { now: serverTime, activity, scan, joinBlob, status }),
         request.headers.get('X-Codex-Update-Hint') === '1' && updateHint?.(),
       ]);
       if (listed === null) return fail(403, 'FORBIDDEN');
