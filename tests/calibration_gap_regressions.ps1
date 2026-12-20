@@ -1,5 +1,5 @@
-# Run with Windows PowerShell after scripts/sync_and_verify.ps1. Synthetic cache only.
-param([string]$Helper = (Join-Path $PSScriptRoot '../native-patch/CodexNativeQuotaPatch.next.exe'))
+# Run with Windows PowerShell against the packaged Helper. Synthetic cache only.
+param([string]$Helper = (Join-Path $PSScriptRoot '../skills/codex-usage-card/assets/native-patch/CodexNativeQuotaPatch.next.exe'))
 $ErrorActionPreference = 'Stop'
 $type = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Resolve-Path $Helper).Path)).GetType('CodexNativeQuotaPatch+UsageSync', $true)
 $fromCache = $type.GetMethod('CalibrationGaps', [Reflection.BindingFlags]'Static,NonPublic')
