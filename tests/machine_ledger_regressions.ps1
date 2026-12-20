@@ -1,0 +1,411 @@
+# Synthetic logs only. Each phase runs in a new process against the previous phase's ledger.
+[CmdletBinding()]
+param([string]$CompilerPath)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
+$modules = Get-HelperModuleBody LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger
+$code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
+    $modules.Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory') +
+    (Get-HelperModuleSection JsonHelpers 'Value readers') + @'
+    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+    private static string TestIndexDirectory, home, sessions;
+    private static readonly DateTimeOffset Start = new DateTimeOffset(2026,12,19,15,37,0,TimeSpan.Zero);
+    private static readonly DateTimeOffset Now = Start.AddMinutes(22);
+    private static readonly long A = Start.AddDays(3).ToUnixTimeSeconds(), B = Start.AddDays(5).ToUnixTimeSeconds();
+    private static readonly string KeyA = AccountFingerprint("fixture-a"), KeyB = AccountFingerprint("fixture-b");
+    private static int checks;
+
+    private static void Expect(long actual, long expected, string name)
+    {
+        if (actual != expected) throw new Exception(name + ": expected " + expected + ", got " + actual);
+        checks++;
+    }
+    private static string Line(string type, int second, object payload)
+    {
+        return Json.Serialize(new {type=type, timestamp=Start.AddSeconds(second).ToString("o"), payload=payload}) + "\n";
+    }
+    private static string Meta(string id, string owner="fixture-a", bool scoped=true, string provider="openai")
+    {
+        var data = new Map { {"id",id}, {"model_provider",provider}, {"account_scoped",scoped} };
+        if (owner!=null) data.Add("creator_account_id",owner);
+        return Line("session_meta",0,data);
+    }
+    private static object Tokens(int input, int cached=0, int output=0)
+    {
+        return new {input_tokens=input,cached_input_tokens=cached,output_tokens=output,total_tokens=input+output};
+    }
+    private static string Point(int second, object total, object last, long reset=0, string plan="pro")
+    {
+        var limits = new Map { {"limit_id","codex"}, {"plan_type",plan} };
+        if (reset>0) limits.Add("secondary",new {used_percent=6,window_minutes=10080,resets_at=reset});
+        return Line("event_msg",second,new {type="token_count",info=new {total_token_usage=total,last_token_usage=last},
+            rate_limits=plan==null ? null : limits});
+    }
+    private static string Anchor(string key, int second, long reset,string segment="fixture",int percent=6)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"account-usage-history",
+            key.TrimEnd('=').Replace('+','-').Replace('/','_')));
+        var at = Start.AddSeconds(second);
+        var path = Path.Combine(dir.FullName,at.ToString("yyyy-MM-dd")+".jsonl");
+        File.AppendAllText(path,Json.Serialize(new {at=at.ToString("o"),used=percent,reset=reset,segment=segment})+"\n");
+        return path;
+    }
+    private static void Scan()
+    {
+        if (!LocalUsage.Prewarm(home,false)) throw new Exception("Ledger scan failed");
+    }
+    private static Map Read(string key)
+    {
+        return LocalUsage.Read(home,"2026-12-19","2026-12-19",Now,localOnly:key==null,
+            timeZone:"Asia/Shanghai",accountKey:key);
+    }
+    private static long Sum(Map view, string counter="totalTokens")
+    {
+        return ((List<Map>)view["models"]).Sum(row=>Convert.ToInt64(row[counter]));
+    }
+    private static long Synced(string key)
+    {
+        return ((List<long[]>)LocalUsage.ReadSyncBuckets(home,Now,key)["buckets"]).Sum(row=>row[2]+row[6]);
+    }
+    private static void Verify(long machine, long a, long b)
+    {
+        Expect(Sum(Read(null)),machine,"Machine total");
+        Expect(Sum(Read(KeyB)),b,"B total");
+        Expect(Sum(Read(KeyA)),a,"A total");
+        Expect(Synced(KeyA),a,"Only confirmed A usage may sync");
+        Expect(Synced(KeyB),b,"Only confirmed B usage may sync");
+        Expect(Sum(Read(null)),machine,"Machine total after account changes");
+    }
+    private static LocalUsage.SyncEvidence Proof(string key)
+    {
+        LocalUsage.SyncEvidence proof = null;
+        LocalUsage.ReadSyncBuckets(home,Now,key,capture:e=>proof=e);
+        return proof;
+    }
+
+    // Keep a subscription, an explicit API request and an unclassified request in
+    // one counter stream. Only the first 37 out of 79 tokens can ever be assigned.
+    private static void Evidence(string phase)
+    {
+        var file = Path.Combine(sessions,"late.jsonl");
+        if (phase=="future")
+        {
+            File.WriteAllText(file,Meta("late")+Point(30,Tokens(37),Tokens(37),A)+
+                Point(31,Tokens(56),Tokens(19),A,"api")+Point(32,Tokens(79),Tokens(23),0,null));
+            Anchor(KeyA,60,A);
+            Scan();
+            Verify(79,0,0);
+            Expect(Convert.ToInt64(Read(null)["eventCount"]),3,"Machine kept all three origins");
+            Expect(Proof(KeyA).Checkpoint.Length,0,"Creator and future evidence cannot authorize an earlier call");
+            File.Delete(file);
+            return;
+        }
+        if (File.Exists(file)) throw new Exception("Late evidence must work without the original log");
+        if (phase=="recover")
+        {
+            var history = Anchor(KeyA,20,A);
+            Scan();
+            Verify(79,37,0);
+            var first = Proof(KeyA);
+            Expect(first.Checkpoint.Length,32,"Only the official call gained an account");
+
+            // Correct the ownership of the authenticated samples while the log
+            // remains absent. The old account must have an exact transfer proof.
+            File.Delete(history);
+            Anchor(KeyB,20,A); Anchor(KeyB,60,A);
+            Scan();
+            Verify(79,0,37);
+            var former = Proof(KeyA);
+            Expect(former.Checkpoint.Length,0,"Old account no longer publishes the transferred event");
+            Expect(former.Reassigned.Count,1,"One proof for the removed event");
+            if (!former.Covers(first.Checkpoint,Start) || Proof(KeyB).Checkpoint!=first.Checkpoint)
+                throw new Exception("The transferred event did not reconcile with the old checkpoint");
+            checks++;
+            return;
+        }
+        Scan();
+        Verify(79,0,37);
+        var transferred = Proof(KeyB).Checkpoint;
+        if (!Proof(KeyA).Covers(transferred,Start)) throw new Exception("Lost transfer proof on restart");
+        checks++;
+        Anchor(KeyA,90,A);
+        Scan();
+        Verify(79,0,0);
+        Expect(Proof(KeyA).Reassigned.Count,0,"Conflicting evidence invalidates prior transfer proof");
+        if (Proof(KeyB).Covers(transferred,Start)) throw new Exception("Uncertain ownership cannot authorize a remote deletion");
+        checks++;
+    }
+
+    private static void Recovery()
+    {
+        Anchor(KeyA,0,A); Anchor(KeyA,80,A);
+        var file=Path.Combine(sessions,"bounds.jsonl");
+        string turn=Line("event_msg",2,new {type="task_started",root_turn_id="bounded",turn_id="bounded"});
+        File.WriteAllText(file,Meta("bounds")+turn+Point(10,Tokens(100),Tokens(100),A)+Point(20,Tokens(160),Tokens(60),A+1));
+        Scan();
+        Verify(160,100,0);
+        var rev=Proof(KeyA).LedgerRevision;
+        File.AppendAllText(file,Point(30,Tokens(200),Tokens(40),A));
+        using (var locked=File.Open(file,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            bool failed=false;
+            try { Scan(); } catch (IOException) { failed=true; }
+            Expect(failed ? 1:0,1,"Locked log not ignored");
+            Expect(Sum(Read(null)),160,"Previous revision still readable");
+            failed=false;
+            try { Proof(KeyA); } catch (IOException) { failed=true; }
+            Expect(failed ? 1:0,1,"Incomplete scan blocks snapshot replacement");
+        }
+        Scan();
+        Verify(200,200,0);
+        bool stale=false;
+        try { LocalUsage.CheckLedgerUpload(home,KeyA,rev,false); } catch (IOException) { stale=true; }
+        Expect(stale ? 1:0,1,"An older snapshot cannot overwrite a revision");
+        LocalUsage.CheckLedgerUpload(home,KeyA,rev,true);
+        Expect((long)LocalUsage.LedgerSummary(home)["ChangedSlots"],1,"Later change survives earlier ack");
+        var reply=LocalUsage.Read(home,"2026-12-19","2026-12-19",Now,turnIds:new[]{"bounded"},accountKey:KeyA);
+        Expect(Sum(((List<Map>)reply["turns"]).Single()),200,"Turn query returns confirmed amount");
+        File.AppendAllText(file,Point(40,Tokens(250),Tokens(50),B));
+        Anchor(KeyA,32,A);
+        Anchor(KeyB,35,B);
+        Scan();
+        Verify(250,140,0);
+        Anchor(KeyB,60,B);
+        Scan();
+        Verify(250,140,50);
+    }
+    private static void Switch(string phase)
+    {
+        var file = Path.Combine(sessions,"ongoing.jsonl");
+        var next = Point(240,Tokens(35),Tokens(7),A);
+        if (phase=="initial")
+        {
+            Anchor(KeyA,0,A); Anchor(KeyA,60,A);
+            Anchor(KeyB,80,B); Anchor(KeyB,120,B);
+            Anchor(KeyA,140,A); Anchor(KeyA,300,A);
+            File.WriteAllText(file,Meta("ongoing")+Point(30,Tokens(10),Tokens(10),A)+
+                Point(100,Tokens(23),Tokens(13),B,"plus")+Point(150,Tokens(28),Tokens(5),A));
+            File.WriteAllText(Path.Combine(sessions,"unknown.jsonl"),Meta("unknown",null)+Point(25,Tokens(17),Tokens(17)));
+            File.WriteAllText(Path.Combine(sessions,"blocked.jsonl"),Meta("blocked","fixture-a",false)+Point(35,Tokens(19),Tokens(19),A));
+            File.WriteAllText(Path.Combine(sessions,"api.jsonl"),Meta("api")+Point(36,Tokens(20),Tokens(20),0,"api"));
+            File.WriteAllText(Path.Combine(sessions,"other.jsonl"),Meta("other","fixture-a",true,"thirdparty")+Point(38,Tokens(23),Tokens(23),A));
+            File.WriteAllText(Path.Combine(sessions,"unproved.jsonl"),Meta("unproved")+Point(39,Tokens(29),Tokens(29),0,null));
+            Scan();
+            Verify(136,15,13);
+            File.AppendAllText(file,next.Substring(0,next.Length/2));
+            Scan();
+            Verify(136,15,13);
+        }
+        if (phase=="resume")
+        {
+            File.AppendAllText(file,next.Substring(next.Length/2));
+            Scan();
+            Verify(143,22,13);
+            var archive = Directory.CreateDirectory(Path.Combine(home,"archived_sessions"));
+            File.Copy(file,Path.Combine(archive.FullName,"copy.jsonl"));
+            Scan();
+            Verify(143,22,13);
+            File.Delete(file);
+            File.Delete(Path.Combine(archive.FullName,"copy.jsonl"));
+        }
+        if (phase=="removed")
+        {
+            Scan();
+            Verify(143,22,13);
+            Scan();
+            Verify(143,22,13);
+            var other = Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"other-home"));
+            home = other.FullName;
+            Directory.CreateDirectory(Path.Combine(home,"sessions"));
+            Scan();
+            Verify(0,0,0);
+        }
+    }
+
+    // Use synthetic per-call deltas to exercise a multi-model thread. The old
+    // session has no creator and the zero-delta compaction snapshot has no limits.
+    private static void LegacyThread(string phase)
+    {
+        var file = Path.Combine(sessions,"legacy.jsonl");
+        var turn = Line("event_msg",2,new {type="task_started",root_turn_id="legacy-turn",turn_id="legacy-turn"});
+        if (phase=="head")
+        {
+            File.WriteAllText(file,Meta("legacy",null)+Point(1,Tokens(0),Tokens(0),0,null)+turn+
+                Line("token_usage_record",32,new {thread_id="legacy",root_turn_id="legacy-turn",response_id="compressed",
+                    model="gpt-6.1-terra",usage=Tokens(400000,12000,700)})+Line("compacted",32,new {})+
+                Point(33,Tokens(0),Tokens(0),0,null));
+            Scan();
+            Verify(400700,0,0);
+            return;
+        }
+        if (phase=="tail")
+        {
+            for (int t=0;t<=1200;t+=60) Anchor(KeyA,t,A);
+            int input=0,cached=0,output=0,second=39;
+            var parent = new StringBuilder();
+            Action<string,int,int,int,int> calls = (model,count,i,c,o)=>{
+                parent.Append(Line("turn_context",second,new {model=model}));
+                for(int n=count;n>0;n--)
+                {
+                    int x=i/n,y=c/n,z=o/n;
+                    i-=x; c-=y; o-=z;
+                    input+=x; cached+=y; output+=z;
+                    parent.Append(Point(second,Tokens(input,cached,output),Tokens(x,y,z),A));
+                    second+=13;
+                }
+            };
+            calls("gpt-6.1-terra",15,720000,660000,3600);
+            calls("gpt-6.2-astra",6,450000,390000,840);
+            calls("gpt-6.3-astra",54,5600000,5500000,13000);
+            Expect(input+output,6787440,"legacy raw 75-call fixture before compaction and guardian");
+            File.AppendAllText(file,parent.ToString());
+            var child = Line("session_meta",348,new {id="guardian",parent_thread_id="legacy",model_provider="openai",
+                creator_account_id="fixture-a",source=new {subagent="guardian"}})+
+                Line("event_msg",349,new {type="task_started",root_turn_id="legacy-turn",turn_id="review"})+
+                Line("turn_context",350,new {model="codex-auto-review"})+
+                Point(353,Tokens(38000,22000,120),Tokens(38000,22000,120),A)+
+                Point(560,Tokens(76000,44000,240),Tokens(38000,22000,120),A)+
+                Point(783,Tokens(114000,66000,360),Tokens(38000,22000,120),A);
+            File.WriteAllText(Path.Combine(sessions,"guardian.jsonl"),child);
+        }
+        Scan();
+        Verify(7302500,7302500,0);
+        var machine = Read(null);
+        Expect(Convert.ToInt64(machine["eventCount"]),79,"legacy call count including compaction");
+        Expect(Sum(machine,"inputTokens"),7284000,"legacy input");
+        Expect(Sum(machine,"cachedInputTokens"),6628000,"legacy cached");
+        Expect(Sum(machine,"outputTokens"),18500,"legacy output");
+    }
+    private static void GapEvidence()
+    {
+        Anchor(KeyA,0,A,"early",5);
+        string day=Anchor(KeyA,60,A,"late",7);
+        File.WriteAllText(Path.Combine(sessions,"same.jsonl"),Meta("same")+Point(30,Tokens(12),Tokens(12),A));
+        File.WriteAllText(Path.Combine(sessions,"wrong.jsonl"),Meta("wrong","fixture-b")+Point(30,Tokens(34),Tokens(34),A));
+        File.WriteAllText(Path.Combine(sessions,"missing.jsonl"),Meta("missing",null)+Point(30,Tokens(56),Tokens(56),A));
+        Scan();
+        Verify(102,12,0);
+        Anchor(KeyA,120,A,"late",7);
+        using (var locked=File.Open(day,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
+        {
+            bool failed=false;
+            try { Scan(); } catch (IOException) { failed=true; }
+            Expect(failed ? 1:0,1,"Unreadable authentication history stops scanning");
+            Expect(Sum(Read(null)),102,"A history lock preserves machine usage");
+            failed=false;
+            try { Proof(KeyA); } catch (IOException) { failed=true; }
+            Expect(failed ? 1:0,1,"Unreadable history blocks uploads across reads");
+        }
+        // Withdraw only the corroborating percentage. The login, timestamps
+        // and exact deadlines stay unchanged.
+        File.Delete(day);
+        Anchor(KeyA,0,A,"early",1); Anchor(KeyA,60,A,"late",4);
+        Scan();
+        Verify(102,0,0);
+        // One continuous authenticated run can directly identify the switch.
+        Anchor(KeyA,40,A,"early",6);
+        Scan();
+        Verify(102,102,0);
+
+        // A restart splits a long turn. A call on each side of the break
+        // cannot bracket the unknown deadline. Two in the new run can.
+        Anchor(KeyA,100,A,"late",7);
+        var file=Path.Combine(sessions,"split-turn.jsonl");
+        string turn=Line("event_msg",2,new {type="task_started",root_turn_id="long",turn_id="long"});
+        File.WriteAllText(file,Meta("split-turn")+turn+Point(15,Tokens(10),Tokens(10),A)+
+            Point(65,Tokens(30),Tokens(20),A+1)+Point(70,Tokens(60),Tokens(30),A));
+        Scan();
+        Verify(162,142,0);
+        File.AppendAllText(file,Point(75,Tokens(100),Tokens(40),A+1)+Point(80,Tokens(150),Tokens(50),A));
+        Scan();
+        Verify(252,232,0);
+    }
+
+    private static void Boundaries()
+    {
+        var path=Path.Combine(sessions,"split.jsonl");
+        Anchor(KeyA,0,A,"first");
+        Anchor(KeyA,80,A,"after-restart",5);
+        File.WriteAllText(path,Meta("same")+Point(30,Tokens(100),Tokens(100),A));
+        Scan();
+        Verify(100,0,0);
+        Expect(LocalUsage.PendingObservation(home,Start.AddSeconds(90)),Start.AddSeconds(30).UtcTicks,"New pending activity requests sampling");
+        Expect(LocalUsage.PendingObservation(home,Now),0,"History backfill does not wake the sampler");
+        Anchor(KeyA,50,A,"first");
+        Scan();
+        Verify(100,100,0);
+        Expect(LocalUsage.PendingObservation(home,Start.AddSeconds(90)),0,"Confirmed reading needs no retry");
+        Anchor(KeyA,700,A,"after-restart");
+        for(int i=1;i<=131;i++)
+        {
+            File.AppendAllText(path,Point(100+i,Tokens(100+2*i),Tokens(2),A));
+            Scan();
+            if (i==1 || i==127 || i==128 || i==131) Verify(100+2*i,100+2*i,0);
+        }
+        var last=Proof(KeyA);
+        File.WriteAllText(path,Meta("replacement")+Point(401,Tokens(9),Tokens(9),A));
+        Scan();
+        Verify(9,9,0);
+        Expect(Proof(KeyA).Covers(last.Checkpoint,Start)?1:0,0,"Replacement cannot authorize deleting an old tail");
+        File.AppendAllText(path,Point(402,Tokens(16),Tokens(7),0,"api"));
+        Scan();
+        Verify(16,9,0);
+        // A turn completed in a later tail must appear complete after reading
+        // both the original page and its incremental observations.
+        string start=Line("event_msg",410,new {type="task_started",root_turn_id="finish",turn_id="finish"});
+        File.AppendAllText(path,start+Point(411,Tokens(25),Tokens(9),A));
+        Scan();
+        File.AppendAllText(path,Line("event_msg",412,new {type="task_complete",root_turn_id="finish",turn_id="finish"}));
+        Scan();
+        var reply=LocalUsage.Read(home,"2026-12-19","2026-12-19",Now,turnIds:new[]{"finish"},accountKey:KeyA);
+        var turn=((List<Map>)reply["turns"]).Single();
+        Expect(Sum(turn),9,"Verified turn includes tail");
+        Expect((string)turn["status"]=="complete"?1:0,1,"Complete status persisted in tail");
+    }
+    public static int Main(string[] args)
+    {
+        LocalUsage.UseLedger=true;
+        TestIndexDirectory=Directory.CreateDirectory(Path.Combine(args[0],args[1])).FullName;
+        home=Path.Combine(TestIndexDirectory,"home");
+        sessions=Directory.CreateDirectory(Path.Combine(home,"sessions")).FullName;
+        try
+        {
+            if (args[1]=="legacy") LegacyThread(args[2]);
+            else if (args[1]=="evidence") Evidence(args[2]);
+            else if (args[1]=="recovery") Recovery();
+            else if (args[1]=="boundary") Boundaries();
+            else if (args[1]=="segments") GapEvidence();
+            else Switch(args[2]);
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine("{0}: {1}",error.GetType().Name,error.Message);
+            return 1;
+        }
+        Console.WriteLine("{0}/{1}: {2} checks passed",args[1],args[2],checks);
+        return 0;
+    }
+}
+'@
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('codex-machine-ledger-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -Path $stage -ItemType Directory
+try {
+    $source = Join-Path $stage 'tests.cs'
+    $exe = Join-Path $stage 'tests.exe'
+    [IO.File]::WriteAllText($source,$code)
+    $compiler = Resolve-RoslynCsc $CompilerPath
+    & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
+    if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
+    foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence') {
+        $argv = $phase.Split(' ')
+        & $exe $stage @argv
+        if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }
+    }
+} finally {
+    $path = [IO.Path]::GetFullPath($stage)
+    if ([IO.Path]::GetDirectoryName($path) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+        [IO.Path]::GetFileName($path) -match '^codex-machine-ledger-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $path -Recurse -Force
+    }
+}

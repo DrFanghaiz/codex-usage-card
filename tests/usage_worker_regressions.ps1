@@ -22,6 +22,7 @@ function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
         $lines=$reader.Result -split '\r?\n'
         if ($p.ExitCode -ne 0 -or $lines[1] -ne '-' -or $lines[2] -ne '-' -or
             ($lines[0] | ConvertFrom-Json).complete -ne $expected) { throw "$kind reply invalid: $lines" }
+        if ($kind -ne 'ledger-scan' -and ($lines[0] | ConvertFrom-Json).ledger -ne [bool]$request.ledger) { throw 'Worker used wrong backend' }
         if ($request.key) { return $codec.DeserializeObject($lines[0]) }
     } finally { $p.Dispose() }
 }
@@ -40,6 +41,14 @@ try {
     } finally { $handle.Dispose() }
     Invoke-WorkerScan scan $true
     $bytes=[IO.File]::ReadAllBytes($index)
+    Invoke-WorkerScan ledger-scan $true
+    Invoke-WorkerScan scan $true @{kind='scan';key=$null;ledger=$true}
+    $shadow=Get-Content -LiteralPath "$tmp/ledger-shadow.json" -Raw | ConvertFrom-Json
+    if ($shadow.Sources -ne 129 -or $shadow.Events -ne 0 -or
+        (Get-ChildItem -LiteralPath $tmp -Filter 'machine-usage.*.sqlite').Length -le 0 -or
+        [Convert]::ToBase64String($bytes) -ne [Convert]::ToBase64String([IO.File]::ReadAllBytes($index))) {
+        throw 'Shadow scan changed the production index or failed to persist the ledger'
+    }
     if ((Test-Path "$index.resume") -or $prefix.Length -lt 1000 -or $bytes.Length -le $prefix.Length -or
         [Convert]::ToBase64String($prefix) -ne [Convert]::ToBase64String($bytes,0,$prefix.Length)) {
         throw 'Expected resumed build to append the unlocked file'
@@ -49,6 +58,9 @@ try {
     $assembly=[IO.File]::ReadAllBytes($exe)
     $parent=[Reflection.Assembly]::Load($assembly).GetType('CodexNativeQuotaPatch')
     $parent.GetNestedType('UsageWorker','NonPublic').GetMethod('Enable').Invoke($null,$null)
+    if (!$parent.GetNestedType('LocalUsage','NonPublic').GetProperty('UseLedger').GetValue($null,$null)) {
+        throw 'The shipped helper must use the ledger without a trial file'
+    }
     $sync=$parent.GetNestedType('UsageSync','NonPublic')
     $flags=[Reflection.BindingFlags]'Static,NonPublic'
     $panel=$sync.GetMethod('PlanHistory',$flags)
@@ -79,6 +91,10 @@ try {
     $reply=Invoke-WorkerScan calibrate $true @{kind='calibrate';key=$key;source=$source;at=$now.UtcTicks}
     if ($reply.reference.apiModels.test -ne 1 -or $reply.reset -ne $reset -or !$reply.preview) {
         throw 'Missing calibration preview on the worker pipe'
+    }
+    $reply=Invoke-WorkerScan calibrate $true @{kind='calibrate';key=$key;source=$source;at=$now.UtcTicks;ledger=$true}
+    if ($reply.reference.apiModels.test -ne 1 -or $reply.reset -ne $reset -or !$reply.preview) {
+        throw 'Missing calibration preview on the ledger worker pipe'
     }
     # Add a dated forecast to exercise the typed JSON conversion and as-of lookup.
     $reply['preview']['Forecasts']=$codec.DeserializeObject((@{rows=@(@{Day=$day;Days=3;Start=($reset-604800);Reset=$reset;Model='test';Weekly=52.5})}|ConvertTo-Json -Depth 5)).rows

@@ -16,6 +16,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             lock (Gate)
             {
+                if (UseLedger && Root!=null) LoadLedger(Root,key,first,until);
                 if (Timeline==null || MergedAccountKey!=key || MergedVersion!=ScanVersion) return -1;
                 long h=17;
                 Action<long> add=v=>h=unchecked((h^v)*1099511628211L);
@@ -27,9 +28,9 @@ internal static partial class CodexNativeQuotaPatch
                     add(v.Input); add(v.Cached); add(v.Output); add(v.Written); add(v.WriteKnown?1:0);
                 }
                 foreach (var log in Logs.Values)
-                    if (log.AccountKey==key && log.WeeklySamples!=null)
+                    if (log.WeeklySamples!=null)
                         foreach (var p in log.WeeklySamples)
-                            if (p.UtcTicks>=first && p.UtcTicks<until)
+                            if (p.UtcTicks>=first && p.UtcTicks<until && SampleOwner(log,p)==key)
                             {
                                 add(p.UtcTicks); add(BitConverter.DoubleToInt64Bits(p.Used));
                                 add(BitConverter.DoubleToInt64Bits(p.Reset)); add(BitConverter.DoubleToInt64Bits(p.ShortReset));
@@ -51,14 +52,23 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (LocalOnly || !LastScanComplete || !String.Equals(Root,Path.GetFullPath(logs),StringComparison.OrdinalIgnoreCase))
                     return null;
-                ResumeLogs();
-                RestoreArchives(start.UtcTicks);
-                if (MergedVersion != ScanVersion || MergedAccountKey != key)
-                    Merge(new HashSet<string>(Logs.Keys, StringComparer.OrdinalIgnoreCase), key);
+                if (UseLedger)
+                {
+                    LoadLedger(Root,key,start.UtcTicks,end.UtcTicks+1);
+                    if (!LastScanComplete) return null;
+                }
+                else
+                {
+                    ResumeLogs();
+                    RestoreArchives(start.UtcTicks);
+                    RefreshCycles(key);
+                    if (MergedVersion != ScanVersion || MergedAccountKey != key)
+                        Merge(new HashSet<string>(Logs.Keys, StringComparer.OrdinalIgnoreCase), key);
+                }
                 foreach (var log in Logs.Values)
-                    if (log.AccountKey == key && log.WeeklySamples != null)
+                    if (log.WeeklySamples != null)
                         foreach (var p in log.WeeklySamples)
-                            if (p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks) billing.Points.Add(p);
+                            if (p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks && SampleOwner(log,p)==key) billing.Points.Add(p);
                 foreach (var issue in Issues)
                 {
                     if (!issue.AffectsTotals || ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;

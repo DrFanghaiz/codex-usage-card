@@ -150,6 +150,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (reset)
                 {
                     log.ColdFrame=null;
+                    log.BaseEntries=log.BaseSnapshots=log.BaseRecords=log.BaseSamples=0;
                     log.Ranges.Clear();
                     log.VerifyAfter = 0;
                     log.Length = 0;
@@ -478,19 +479,19 @@ internal static partial class CodexNativeQuotaPatch
                 Number(window, "used_percent", out used) && used >= 0 && used <= 100 &&
                 Number(window, "resets_at", out reset) && reset > at.ToUnixTimeSeconds();
         }
-        private static void ObserveWeeklyLogQuota(Log log, Dictionary<string, object> data, string timestamp, DateTimeOffset at)
+        private static double ObserveWeeklyLogQuota(Log log, Dictionary<string, object> data, string timestamp, DateTimeOffset at)
         {
-            if (log.Provider != "openai" || (log.Subagent && !log.NewRequestSeen && log.HistoryStart >= log.Line)) return;
+            if (log.Provider != "openai" || (log.Subagent && !log.NewRequestSeen && log.HistoryStart >= log.Line)) return 0;
             object raw;
             var limits = data.TryGetValue("rate_limits", out raw) ? raw as Dictionary<string, object> : null;
-            if (limits == null || StringValue(limits, "limit_id") != "codex") return;
+            if (limits == null || StringValue(limits, "limit_id") != "codex") return 0;
             var plan = StringValue(limits, "plan_type");
             if ((!String.IsNullOrEmpty(plan) && !IsSubscriptionPlan(plan)) ||
-                !Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase)) return;
+                !Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase)) return 0;
             double primary, secondary, pm, sm, pr, sr;
             var hasPrimary = TryLogWindow(limits, "primary", at, out primary, out pm, out pr);
             var hasSecondary = TryLogWindow(limits, "secondary", at, out secondary, out sm, out sr);
-            if (!hasPrimary && !hasSecondary || hasPrimary && hasSecondary && pm == sm) return;
+            if (!hasPrimary && !hasSecondary || hasPrimary && hasSecondary && pm == sm) return 0;
             var sample = new WeeklyLogSample { UtcTicks = at.UtcTicks, Used = Double.NaN, Balance = Double.NaN };
             if (hasPrimary && pm == 10080) { sample.Used = primary; sample.Reset = pr; }
             if (hasSecondary && sm == 10080) { sample.Used = secondary; sample.Reset = sr; }
@@ -507,6 +508,7 @@ internal static partial class CodexNativeQuotaPatch
             var samples = log.WeeklySamples ?? (log.WeeklySamples = new List<WeeklyLogSample>());
             if (samples.Count == 0 || !samples[samples.Count - 1].Equals(sample))
                 samples.Add(sample);
+            return sample.Reset;
         }
         private static void ApplyServiceTier(Log log, byte tier, string timestamp)
         {
@@ -574,6 +576,8 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (type == "session_meta")
                 {
+                    // A later metadata record may change the source or parent.
+                    log.BaseEntries=0;
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
                     if (replayedHistory)
                     {
@@ -722,9 +726,10 @@ internal static partial class CodexNativeQuotaPatch
                 DateTimeOffset stamp;
                 var hasStamp = DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out stamp);
                 bool excluded = false;
-                bool confirmed = LocalOnly || OfficialEvent(log, data, out excluded);
+                bool confirmed = !log.Neutral && LocalOnly || OfficialEvent(log, data, out excluded);
                 if (excluded && !replayedHistory && log.InTurn && log.RootTurn != null) log.ExcludedRoots.Add(log.RootTurn);
-                if (hasStamp && !LocalOnly) ObserveWeeklyLogQuota(log, data, timestamp, stamp);
+                var resetAt = hasStamp && (log.Neutral || !LocalOnly) ? ObserveWeeklyLogQuota(log, data, timestamp, stamp) : 0;
+                var origin = excluded ? OtherOrigin : confirmed ? OfficialOrigin : UnknownOrigin;
                 var info = data.TryGetValue("info", out raw) ? raw as Dictionary<string, object> : null;
                 if (info == null) return; // A limit-only update reports no token consumption.
                 var day = hasStamp ? (DateTime?)stamp.UtcDateTime.Date : null;
@@ -751,10 +756,17 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     // Compression can leave the cumulative counters unchanged. The reported last
                     // total may be the new context length, so check actual input/output instead.
-                    if (!excluded && compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
+                    if ((log.Neutral || !excluded) && compression != null && current != null && current.Total == 0 && hasStamp && stamp >= compression.At &&
                         !log.TurnRecords.Take(log.TurnRecords.Count - 1).Any(r => compression.Key.EndsWith(r.Response, StringComparison.Ordinal)))
                     {
-                        if (confirmed) log.Entries.Add(compression);
+                        if (log.Neutral)
+                        {
+                            compression.Origin = origin;
+                            compression.Reset = resetAt;
+                            compression.ObservedAt = stamp.UtcTicks;
+                            log.Entries.Add(compression);
+                        }
+                        else if (confirmed) log.Entries.Add(compression);
                         else if (log.Provider == "openai" && log.InTurn && compression.RootTurn == log.RootTurn &&
                             (!data.TryGetValue("rate_limits", out raw) || raw == null))
                             log.DeferredCompressions.Add(compression);
@@ -776,7 +788,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
                 if (delta.Total == 0 && (hasBaseline || total.Total == 0)) return;
                 var key = eventKey;
-                if (excluded) return;
+                if (excluded && !log.Neutral) return;
                 // An unknown source and a missing predecessor are independent. A later
                 // matching snapshot may resolve one without resolving the other.
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP")); return; }
@@ -786,7 +798,7 @@ internal static partial class CodexNativeQuotaPatch
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
                 if (delta.Total == 0) return;
-                if (!confirmed)
+                if (!confirmed && !log.Neutral)
                 {
                     // A catch-up delta may cover multiple earlier requests. Only a
                     // single known event can safely use the narrow calibration gap.
@@ -797,7 +809,7 @@ internal static partial class CodexNativeQuotaPatch
                         Missing = delta.Total, Line = log.Line, RootTurn = log.RootTurn });
                     return;
                 }
-                if (!replayedHistory && log.InTurn && log.OwnRoots.Contains(log.RootTurn) &&
+                if (confirmed && !replayedHistory && log.InTurn && log.OwnRoots.Contains(log.RootTurn) &&
                     current != null && current.SameTokens(delta)) log.OfficialRoots.Add(log.RootTurn);
                 snapshot.ConfirmedConsumption = true;
                 log.TurnSawToken = true;
@@ -808,7 +820,7 @@ internal static partial class CodexNativeQuotaPatch
                     current != null && current.SameTokens(delta) && responseUsage.Usage.SameTokens(delta);
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
-                    Usage = delta, Key = key, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
+                    Usage = delta, Key = key, Origin = origin, Reset = resetAt, ObservedAt = stamp.UtcTicks, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
                     RootTurn = log.LegacyOwner && !log.InTurn ? null : log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
                     Response = paired ? responseUsage.Response : null,
                     ServiceTier = aggregate ? TierUnknown : paired ? responseUsage.ServiceTier : log.ActiveTier,

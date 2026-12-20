@@ -93,6 +93,10 @@ internal static partial class CodexNativeQuotaPatch
             public string Model, Key, RootTurn, Thread, LastKey, Response;
             public Counts Usage;
             public bool HasBaseline;
+            // Stored only in the neutral scanner frame. Classification never changes the counter chain.
+            public byte Origin;
+            public double Reset;
+            public long ObservedAt;
             public byte ServiceTier;
             public long TierAtTicks;
 
@@ -195,6 +199,10 @@ internal static partial class CodexNativeQuotaPatch
             public long Offset, Length;
             // Last encoded sizes are allocation hints only. They are not part of the index schema.
             public int FrameLength, StringCount;
+            // Prefix already durable in the immutable ledger page. A truncated
+            // or rewritten file discards all four counts in Update.
+            public int BaseEntries, BaseSnapshots, BaseRecords, BaseSamples;
+            public int PreviousEntries, PreviousSamples;
             public byte[] ColdFrame, CachedFrame;
             public DateTimeOffset ColdUntil;
             public bool AnchorHashed, Updating, IndexDirty;
@@ -217,7 +225,7 @@ internal static partial class CodexNativeQuotaPatch
             public Issue Tail;
             public List<WeeklyLogSample> WeeklySamples;
             public List<TierChange> TierChanges;
-            public bool LegacyOwner;
+            public bool LegacyOwner, Neutral;
             public readonly HashSet<string> OwnRoots = new HashSet<string>();
             public readonly HashSet<string> OfficialRoots = new HashSet<string>();
             public readonly HashSet<string> ExcludedRoots = new HashSet<string>();
@@ -261,11 +269,12 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (LocalOnly) return new long[0][];
                 ResumeLogs();
+                if (!UseLedger) RefreshCycles(accountKey);
                 foreach (var log in Logs.Values)
                 {
-                    if (log.AccountKey != accountKey || log.WeeklySamples == null) continue;
+                    if (log.WeeklySamples == null) continue;
                     foreach (var point in log.WeeklySamples)
-                        if (point.UtcTicks >= first.UtcTicks && point.UtcTicks <= now.UtcTicks) billing.Points.Add(point);
+                        if (point.UtcTicks >= first.UtcTicks && point.UtcTicks <= now.UtcTicks && SampleOwner(log,point)==accountKey) billing.Points.Add(point);
                 }
             }
             if (!classifyBuckets && !billing.Points.Any(p => p.Used >= 100 || p.ShortReset > 0)) return new long[0][];
@@ -970,6 +979,8 @@ internal static partial class CodexNativeQuotaPatch
         internal sealed class SyncEvidence
         {
             public string Checkpoint, Echoes;
+            public long LedgerRevision;
+            public HashSet<string> Reassigned, Pending;
             public IEnumerable<Tuple<long,string,long,long>> TierlessReadings;
             // Local-only companion to each 32-character stamp. Keep the counter
             // stream identifiable even when its endpoint disappears on rescan.
@@ -1004,9 +1015,17 @@ internal static partial class CodexNativeQuotaPatch
                 for (int i=0;i<previous.Length;i+=32)
                 {
                     string id=previous.Substring(i,32), corrected;
-                    if (available.Remove(id)) continue;
+                    if (available.Remove(id) || Reassigned!=null && Reassigned.Contains(id)) continue;
                     long ticks=BitConverter.ToInt64(Convert.FromBase64String(id),16);
                     if (ticks<cutoff.UtcTicks) continue;
+                    // The exact original receipt still exists. Its missing owner
+                    // freezes this slot, not the subsequent cumulative stream.
+                    if (Pending!=null && Pending.Contains(id))
+                    {
+                        if (gaps==null) return false;
+                        gaps.Add(new DateTimeOffset(ticks,TimeSpan.Zero).ToUnixTimeSeconds()/300*300);
+                        continue;
+                    }
                     long kept;
                     if (Repeated.TryGetValue(id,out kept))
                     {
@@ -1135,6 +1154,7 @@ internal static partial class CodexNativeQuotaPatch
         }
         private static List<KeyValuePair<Entry,Entry>> Reclassified;
         private static List<KeyValuePair<Entry,Entry>> RepeatedReadings;
+        private static HashSet<string> reassigned, pendingStamps;
         private static SyncEvidence Evidence;
         private static int BucketStart, BucketEnd;
         private static long[] BucketBoundaries;
@@ -1154,6 +1174,7 @@ internal static partial class CodexNativeQuotaPatch
             Inherited = null;
             Issues = null;
             Timeline = null;
+            reassigned = pendingStamps = null;
             Reclassified = null;
             RepeatedReadings = null;
             Evidence = null;
@@ -1179,6 +1200,7 @@ internal static partial class CodexNativeQuotaPatch
                 // Workers own the durable checkpoint, so drop this temporary view completely.
                 if (ReadOnlyIndex && !WorkerIndex)
                 {
+                    if (UseLedger) CloseLedgerQuery();
                     Root=null;
                     Logs.Clear();
                     ScanDirectories=new string[0];
@@ -1243,6 +1265,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     Idle = false;
                     ManualCacheTimer.Change(Timeout.Infinite, Timeout.Infinite);
+                    if (UseLedger) { LocalOnly=localOnly; return ScanLedger(Path.GetFullPath(root)); }
                     var errors = new System.Collections.Concurrent.ConcurrentBag<string>();
                     RefreshLogs(Path.GetFullPath(root), localOnly, errors);
                     return errors.IsEmpty;
@@ -1267,6 +1290,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (remaining > 0) { ManualCacheTimer.Change((int)remaining, Timeout.Infinite); return; }
                 }
                 Idle = true;
+                if (UseLedger) CloseLedgerQuery();
                 if (Root == null) return;
                 FinishIndexSession();
                 Root = null;
@@ -1366,19 +1390,27 @@ internal static partial class CodexNativeQuotaPatch
             var latestDay = last.AddDays(2).Ticks;
             var left = hasInterval ? Math.Min(earliestDay, selectedStart.UtcTicks) : earliestDay;
             var right = hasInterval ? Math.Max(latestDay, selectedEnd.UtcTicks + 1) : latestDay;
-            var held=retained==null || syncBuckets || accountKey==null || localOnly ? null : retained(left,right);
+            // Remote history is protected independently. Never use an old account's
+            // aggregate to replace an exact local ledger query.
+            var held=UseLedger || retained==null || syncBuckets || accountKey==null || localOnly ? null : retained(left,right);
             lock (Gate)
             {
                 root = Path.GetFullPath(root);
                 if (!localOnly && !Directory.Exists(root)) throw new DirectoryNotFoundException();
                 LocalZone = zone;
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
-                var present = RefreshLogs(root, localOnly, readErrors);
-                // A PUT replaces the entire remote snapshot. Never publish a partial filesystem scan.
-                if (syncBuckets && !readErrors.IsEmpty) throw new IOException("Usage logs unavailable");
-                RestoreArchives(accountKey==null || requestedIds!=null ? 0 : left);
-                if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
-                    Merge(present, accountKey);
+                HashSet<string> present;
+                if (UseLedger) present=LoadLedger(root,accountKey,left,right,requestedIds,syncBuckets);
+                else
+                {
+                    present = RefreshLogs(root, localOnly, readErrors);
+                    // A PUT replaces the entire remote snapshot. Never publish a partial filesystem scan.
+                    if (syncBuckets && !readErrors.IsEmpty) throw new IOException("Usage logs unavailable");
+                    RestoreArchives(accountKey==null || requestedIds!=null ? 0 : left);
+                    if (accountKey!=null) RefreshCycles(accountKey);
+                    if (MergedVersion != ScanVersion || MergedAccountKey != accountKey)
+                        Merge(present, accountKey);
+                }
                 var selected = Selected;
                 var history = History;
                 var inherited = Inherited;
@@ -1394,10 +1426,11 @@ internal static partial class CodexNativeQuotaPatch
                 var contextEnd = billing == null ? endTicks : billing.ContextEnd.Value.UtcTicks;
                 if (hasInterval) foreach (var log in Logs.Values)
                 {
-                    if ((accountKey == null || log.AccountKey == accountKey) && log.WeeklySamples != null)
+                    if (log.WeeklySamples != null)
                     {
                         foreach (var sample in log.WeeklySamples)
                         {
+                            if (accountKey!=null && SampleOwner(log,sample)!=accountKey) continue;
                             if (billing != null && sample.UtcTicks >= contextStart && sample.UtcTicks <= contextEnd)
                                 billing.Points.Add(sample);
                             if (sample.UtcTicks < startTicks || sample.UtcTicks > endTicks) continue;
@@ -1451,6 +1484,11 @@ internal static partial class CodexNativeQuotaPatch
                         for (int i=LowerBound(at.UtcTicks);i<Timeline.Length && Timeline[i].At<until;i++)
                             if (saved.ContainsKey(AcceptedStamp(Timeline[i]))) exact.Add(Timeline[i]);
                     }
+                    // Never replay a held aggregate that includes an event proven to
+                    // belong to a different account. Keep unrelated gaps protected.
+                    if (reassigned.Count>0)
+                        foreach (var pair in receipts)
+                            if (pair.Value.Keys.Any(reassigned.Contains)) held.Slots.Remove(pair.Key);
                     // Release a restored archive even while sharing is paused.
                     // Until then, an extra entry may be a move from another slot.
                     if (totals.Count>0 && totals.All(p=>verified.ContainsKey(p.Key) && verified[p.Key].Count==p.Value))
@@ -1617,7 +1655,7 @@ internal static partial class CodexNativeQuotaPatch
                         quality["accountEvents"]=accountEvents; quality["accountTokens"]=accountTokens;
                         quality["sourceEvents"]=sourceEvents; quality["sourceTokens"]=sourceTokens;
                         quality["partialDays"]=syncPartial.Count;
-                        quality["compressedFiles"]=present.Count(path=>path.EndsWith(".jsonl.zst",StringComparison.OrdinalIgnoreCase));
+                        quality["compressedFiles"]=UseLedger ? LedgerArchiveCount : present.Count(path=>path.EndsWith(".jsonl.zst",StringComparison.OrdinalIgnoreCase));
                     }
                     return result;
                 }
@@ -1919,6 +1957,185 @@ internal static partial class CodexNativeQuotaPatch
                 At = e.At, Missing = e.Usage.Total, RootTurn = e.RootTurn };
         }
 
+        // Only local authenticated quota readings can identify a cycle. Never use
+        // peer data, session creator tags or the currently selected login as proof.
+        private sealed class CycleDay
+        {
+            public long Size, Modified;
+            public readonly List<KeyValuePair<long,double>> Changes = new List<KeyValuePair<long,double>>();
+            public readonly List<string> Segments = new List<string>();
+            public readonly List<double> Used = new List<double>();
+        }
+        private static Dictionary<string,CycleDay> cycleDays = new Dictionary<string,CycleDay>();
+        private static Dictionary<double,string> cycles = new Dictionary<double,string>();
+        private static SortedList<long,double> observations = new SortedList<long,double>();
+        // Only the two endpoint percentages at a break are needed for the
+        // independent per-call check. No account name or login token is stored.
+        private static readonly Dictionary<long,Tuple<long,double,double>> cycleBreaks=new Dictionary<long,Tuple<long,double,double>>();
+        private static DateTime nextCycleRead;
+
+        private static CycleDay ReadCycleDay(FileInfo file)
+        {
+            CycleDay day;
+            if (cycleDays.TryGetValue(file.FullName,out day) && day.Size==file.Length &&
+                day.Modified==file.LastWriteTimeUtc.Ticks) return day;
+            day=new CycleDay { Size=file.Length, Modified=file.LastWriteTimeUtc.Ticks };
+            using (var reader = new StreamReader(new FileStream(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    Dictionary<string,object> row;
+                    try { row = Parser.DeserializeObject(line) as Dictionary<string,object>; }
+                    catch (ArgumentException) { continue; }
+                    catch (InvalidOperationException) { continue; }
+                    DateTimeOffset at;
+                    double reset, used;
+                    if (row == null || !DateTimeOffset.TryParseExact(StringValue(row,"at"),"o",CultureInfo.InvariantCulture,DateTimeStyles.None,out at) ||
+                        at.UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)+".jsonl" != file.Name ||
+                        !Number(row,"used",out used) || used<0 || used>100 || !Number(row,"reset",out reset) ||
+                        reset<=at.ToUnixTimeSeconds() || reset>at.ToUnixTimeSeconds()+604800) continue;
+                    day.Changes.Add(new KeyValuePair<long,double>(at.UtcTicks,reset));
+                    var segment=StringValue(row,"segment");
+                    day.Segments.Add(segment.Length<=128 ? segment : "");
+                    day.Used.Add(used);
+                }
+            }
+            return day;
+        }
+
+        private static string cycleAccount;
+        private static bool cycleLedger;
+        private static void RefreshCycles(string keyForRead)
+        {
+            if (cycleAccount==keyForRead && cycleLedger==UseLedger && DateTime.UtcNow < nextCycleRead) return;
+            var folder = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "account-usage-history");
+            var days=new Dictionary<string,CycleDay>();
+            if (Directory.Exists(folder))
+            foreach (var dir in new DirectoryInfo(folder).EnumerateDirectories())
+            {
+                if (IsReparsePoint(dir) || !Regex.IsMatch(dir.Name, @"^[A-Za-z0-9_-]{43}$")) continue;
+                var active=dir.EnumerateDirectories("clock-*").Where(d=>!IsReparsePoint(d) &&
+                    Regex.IsMatch(d.Name,@"^clock-\d{8}-\d{19}$")).OrderByDescending(d=>d.Name).FirstOrDefault() ?? dir;
+                foreach (var file in active.EnumerateFiles("*.jsonl"))
+                    if (!IsReparsePoint(file)) days[file.FullName]=ReadCycleDay(file);
+            }
+            cycleAccount=keyForRead;
+            nextCycleRead = DateTime.UtcNow.AddSeconds(30);
+            if (cycleLedger==UseLedger && days.Count==cycleDays.Count && days.All(pair=>cycleDays.ContainsKey(pair.Key) && cycleDays[pair.Key]==pair.Value)) return;
+            cycleLedger=UseLedger;
+            var segments=new Dictionary<long,string>();
+            var percentages=new Dictionary<long,double>();
+            cycleBreaks.Clear();
+            var found = new Dictionary<double,string>();
+            var readings=new List<KeyValuePair<long,double>>();
+            foreach (var pair in days)
+            {
+                var dir=Directory.GetParent(pair.Key);
+                if (dir.Name.StartsWith("clock-",StringComparison.Ordinal)) dir=dir.Parent;
+                var key=dir.Name.Replace('-', '+').Replace('_', '/') + "=";
+                int index=0;
+                foreach (var row in pair.Value.Changes)
+                {
+                    if (UseLedger)
+                    {
+                        string segment=pair.Value.Segments[index],existing;
+                        double used=pair.Value.Used[index++],priorUsed;
+                        segments[row.Key]=segments.TryGetValue(row.Key,out existing) && existing!=segment ? "" : segment;
+                        percentages[row.Key]=percentages.TryGetValue(row.Key,out priorUsed) && priorUsed!=used ? double.NaN : used;
+                    }
+                    string prior;
+                    found[row.Value]=found.TryGetValue(row.Value,out prior) && prior!=key ? null : key;
+                    readings.Add(row);
+                }
+            }
+            // Consecutive samples from one account/cycle have the same meaning.
+            var timeline=new SortedList<long,double>();
+            long previous=0;
+            foreach (var group in readings.GroupBy(r=>r.Key).OrderBy(g=>g.Key))
+            {
+                var reset=group.First().Value;
+                if (group.Any(r=>r.Value!=reset)) reset=0;
+                // The history writer rotates segments on a login change,
+                // restart or sampling failure, even for an identical deadline.
+                bool boundary=UseLedger && previous!=0 && (segments[previous].Length==0 ||
+                    segments[previous]!=segments[group.Key]);
+                if (timeline.Count==0 || timeline.Values[timeline.Count-1]!=reset || boundary)
+                {
+                    if (UseLedger && previous!=0 && previous!=timeline.Keys[timeline.Count-1])
+                        timeline.Add(previous,timeline.Values[timeline.Count-1]);
+                    if (boundary && group.Key-previous>1)
+                    {
+                        timeline.Add(group.Key-1,0);
+                        if (segments[previous].Length!=0 && segments[group.Key].Length!=0 &&
+                            percentages[previous]<=percentages[group.Key])
+                            cycleBreaks[previous]=Tuple.Create(group.Key,percentages[previous],percentages[group.Key]);
+                    }
+                    timeline.Add(group.Key,reset);
+                }
+                previous=group.Key;
+            }
+            // Keep both authenticated boundaries of each uninterrupted run.
+            if (UseLedger && previous!=0 && previous!=timeline.Keys[timeline.Count-1])
+                timeline.Add(previous,timeline.Values[timeline.Count-1]);
+            cycleDays=days;
+            if (found.Count==cycles.Count && found.All(pair=>cycles.ContainsKey(pair.Key) &&
+                cycles[pair.Key]==pair.Value) && observations.SequenceEqual(timeline)) return;
+            cycles=found;
+            observations=timeline;
+            MergedVersion=-1;
+        }
+
+        // A different creator can only be overridden when a unique weekly reset
+        // agrees with the last authenticated account observation before this call.
+        private static string SampleOwner(Log log, WeeklyLogSample sample)
+        {
+            if (UseLedger && !log.Neutral) return log.AccountKey;
+            string owner;
+            if (log.AccountKey==null && !log.LegacyOwner) return null;
+            if (!cycles.TryGetValue(sample.Reset,out owner)) return log.AccountKey;
+            if (owner==log.AccountKey || owner==null) return owner;
+            int lo=0, hi=observations.Count;
+            while (lo<hi)
+            {
+                int mid=(lo+hi)/2;
+                if (observations.Keys[mid]<=sample.UtcTicks) lo=mid+1; else hi=mid;
+            }
+            return lo>0 && observations.Values[lo-1]==sample.Reset ? owner : null;
+        }
+
+        private sealed class Ownership
+        {
+            private readonly Dictionary<long,string> byTime=new Dictionary<long,string>();
+            private readonly Dictionary<string,string> byTurn=new Dictionary<string,string>();
+            public static Ownership Split(Log log)
+            {
+                if (log.WeeklySamples==null || cycles.Count==0 || !log.WeeklySamples.Any(p=>SampleOwner(log,p)!=log.AccountKey)) return null;
+                var split=new Ownership();
+                foreach (var point in log.WeeklySamples)
+                {
+                    if (point.Reset<=0) continue;
+                    string prior, key=SampleOwner(log,point);
+                    split.byTime[point.UtcTicks]=split.byTime.TryGetValue(point.UtcTicks,out prior) && prior!=key ? null : key;
+                }
+                foreach (var e in log.Entries)
+                {
+                    string prior,key;
+                    if (e.RootTurn==null || !split.byTime.TryGetValue(e.At.UtcTicks,out key)) continue;
+                    split.byTurn[e.RootTurn]=split.byTurn.TryGetValue(e.RootTurn,out prior) && prior!=key ? null : key;
+                }
+                return split;
+            }
+            public string Owner(Entry e)
+            {
+                string key;
+                if (e.HasBaseline && e.LastKey!=e.Usage.Key) return null;
+                if (byTime.TryGetValue(e.At.UtcTicks,out key)) return key;
+                if (e.RootTurn!=null && byTurn.TryGetValue(e.RootTurn,out key)) return key;
+                return null;
+            }
+        }
+
         // Use only direct, explicitly owned pages and children. An inferred owner
         // never becomes evidence for a second turn, another thread or another scan.
         private static Dictionary<string, string> TurnOwners(IEnumerable<Log> logs)
@@ -1930,7 +2147,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (log.AccountKey == null || log.Provider != "openai" || log.Thread == null) continue;
                 string thread = log.Subagent ? log.Parent : log.Thread;
-                if (!wanted.Contains(thread) || log.Subagent && thread == log.Thread) continue;
+                if (!wanted.Contains(thread) || log.Subagent && thread == log.Thread || Ownership.Split(log)!=null) continue;
                 foreach (var root in log.OwnRoots)
                 {
                     string key = thread + "/" + (log.Subagent ? "" : log.Session) + "/" + root, prior;
@@ -1953,27 +2170,39 @@ internal static partial class CodexNativeQuotaPatch
             return hasChild ? child : page;
         }
 
-        private static void Merge(HashSet<string> present, string accountKey)
+        private static void Merge(HashSet<string> present, string accountKey, bool machine=false)
         {
             var queryIssues = new List<Issue>();
             var logs = new List<Log>(present.Count);
             int entryCount = 0;
             var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
             var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
+            var transfers=new HashSet<string>(StringComparer.Ordinal);
             var available = present.Where(Logs.ContainsKey).Select(file => Logs[file]).ToList();
             var owners = accountKey == null ? null : TurnOwners(available);
             foreach (var original in available)
             {
-                if (accountKey != null && original.AccountKey != null && original.AccountKey != accountKey) continue;
+                var split=accountKey==null ? null : Ownership.Split(original);
+                if (split==null && accountKey != null && original.AccountKey != null && original.AccountKey != accountKey) continue;
                 var log = original.ResolveCompressions(queryIssues);
-                if (accountKey != null && log.AccountKey == null)
+                if (accountKey != null && (log.AccountKey == null || split!=null))
                 {
                     var scoped = new Log { Thread = log.Thread, Session = log.Session, AccountKey = accountKey };
                     int snapshotIndex = 0;
                     foreach (var entry in log.Entries)
                     {
-                        var owner = LegacyTurnOwner(log, entry, owners);
-                        if (owner == accountKey) scoped.Entries.Add(entry.TierAtTicks == 0 ? entry.WithTier(TierUnknown, 0) : entry);
+                        var owner = split==null ? log.AccountKey : split.Owner(entry);
+                        if (log.LegacyOwner)
+                        {
+                            var linked=LegacyTurnOwner(log,entry,owners);
+                            owner=owner==null ? linked : linked!=null && linked!=owner ? null : owner;
+                        }
+                        if (owner == accountKey) scoped.Entries.Add(log.LegacyOwner && entry.TierAtTicks == 0 ? entry.WithTier(TierUnknown, 0) : entry);
+                        else if (owner!=null && log.AccountKey==accountKey && split!=null)
+                        {
+                            // Only an exact old receipt may leave its former account.
+                            transfers.Add(AcceptedStamp(entry));
+                        }
                         else if (owner == null)
                         {
                             var problem = Unconfirmed(entry, "ACCOUNT_UNCONFIRMED");
@@ -2108,10 +2337,10 @@ internal static partial class CodexNativeQuotaPatch
             {
                 foreach (var entry in log.Entries)
                 {
-                    if (overlaps.Contains(entry) || accountKey != null && history.ContainsKey(entry.Key)) continue;
+                    if (overlaps.Contains(entry) || (machine || accountKey != null) && history.ContainsKey(entry.Key)) continue;
                     var key = accountKey == null ? OriginalEventKey(history, entry.Key) : entry.Key;
                     if (inherited.Contains(entry.Key) || (key != entry.Key && inherited.Contains(key))) continue;
-                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers, accountKey==null ? null : priorEntries);
+                    var resolved = ResolveInheritedTier(entry, threadParents, threadTiers, accountKey==null && !machine ? null : priorEntries);
                     if (verified.Contains(entry)) resolved=resolved.WithRange(resolved.Usage);
                     Entry existing;
                     if (!selected.TryGetValue(key, out existing)) selected[key] = resolved;
@@ -2138,7 +2367,7 @@ internal static partial class CodexNativeQuotaPatch
                         // A legacy checkpoint may still include a second charge
                         // after the sparse copy has been removed.
                         Entry first;
-                        if (accountKey!=null && sample.Fingerprint!=null && sample.Fingerprint==previous.Fingerprint &&
+                        if ((machine || accountKey!=null) && sample.Fingerprint!=null && sample.Fingerprint==previous.Fingerprint &&
                             selected.TryGetValue(previous.EventKey,out first) && first.Response==null)
                             repeats.Add(new KeyValuePair<Entry,Entry>(first.AtReading(sample.EventKey,sample.At),first));
                     }
@@ -2209,7 +2438,7 @@ internal static partial class CodexNativeQuotaPatch
             // A replay can have a new timestamp and cumulative counter. Only deduplicate
             // verified one-response deltas within the selected account, never by amount.
             var moves=new List<KeyValuePair<Entry,Entry>>();
-            if (accountKey != null)
+            if (machine || accountKey != null)
             {
                 var seen = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var pair in selected.Where(p => p.Value.Response != null).ToArray())
@@ -2248,6 +2477,7 @@ internal static partial class CodexNativeQuotaPatch
                     pages.Any(p=>p.AccountKey==owner.AccountKey && p.Session==owner.Session &&
                         p.Entries.Any(e=>e.Key==issue.Key && (e.HasBaseline || verified.Contains(e))));
             });
+            reassigned=transfers;
             Reclassified=moves;
             RepeatedReadings=repeats.Where(pair=>{
                 Entry kept;
@@ -2256,6 +2486,14 @@ internal static partial class CodexNativeQuotaPatch
             Evidence=null;
             Selected = selected; History = history; Inherited = inherited; Issues = queryIssues;
             Timeline = selected.Values.ToArray();
+            SortTimeline();
+            BucketRows = null;
+            BucketBoundaries = null;
+            MergedVersion = ScanVersion;
+            MergedAccountKey = accountKey;
+        }
+        private static void SortTimeline()
+        {
             Array.Sort(Timeline, (left, right) => {
                 int order=left.At.UtcTicks.CompareTo(right.At.UtcTicks);
                 if (order!=0) return order;
@@ -2265,10 +2503,6 @@ internal static partial class CodexNativeQuotaPatch
                 var b=right.Cumulative();
                 return (a==null ? 0 : a.Total).CompareTo(b==null ? 0 : b.Total);
             });
-            BucketRows = null;
-            BucketBoundaries = null;
-            MergedVersion = ScanVersion;
-            MergedAccountKey = accountKey;
         }
         private static Entry ResolveInheritedTier(Entry entry, Dictionary<string, string> threadParents,
             Dictionary<string, List<TierChange>> threadTiers, List<Entry> priorEntries)
@@ -2385,6 +2619,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 lock (Gate)
                 {
+                    if (UseLedger) return true;
                     Log log;
                     long scanned = 0;
                     if (!cursors.TryGetValue(path, out log))
@@ -2406,8 +2641,10 @@ internal static partial class CodexNativeQuotaPatch
                     // Backdated appends can change a sync bucket without changing LastActivity.
                     var since = key == null ? now.AddMinutes(-10) : now.AddDays(-90);
                     // Waking requests a real scan. Only Merge may assign a legacy turn.
-                    return (key == null || log.AccountKey == key || log.LegacyOwner) &&
-                        log.Entries.Concat(log.DeferredCompressions).Any(e => e.At > since && e.At <= now.AddMinutes(5));
+                    if (key!=null) RefreshCycles(key);
+                    var split=key==null ? null : Ownership.Split(log);
+                    return (key == null || log.AccountKey == key || log.LegacyOwner || split!=null) &&
+                        log.Entries.Concat(log.DeferredCompressions).Any(e => e.At > since && e.At <= now.AddMinutes(5) && (split==null || log.LegacyOwner || split.Owner(e)==key));
                 }
             };
         }
@@ -2416,14 +2653,27 @@ internal static partial class CodexNativeQuotaPatch
         {
             lock (Gate)
             {
+                if (UseLedger)
+                {
+                    if (Root==null) return DateTimeOffset.MinValue;
+                    using (var db=new LedgerDb(LedgerPath(Root),true))
+                    using (var r=db.Prepare("SELECT max(at) FROM events WHERE at<=?"+(key==null ? "" : " AND owner=?")))
+                    {
+                        if (key==null) r.Bind(now.AddMinutes(5).UtcTicks);
+                        else r.Bind(now.AddMinutes(5).UtcTicks,key);
+                        return r.Step() && !r.Null(0) ? new DateTimeOffset(r.Int(0),TimeSpan.Zero) : DateTimeOffset.MinValue;
+                    }
+                }
                 ResumeLogs();
                 RestoreArchives(key==null ? 0 : now.UtcTicks);
+                if (key!=null) RefreshCycles(key);
                 var latest = DateTimeOffset.MinValue;
                 var upperBound = now.AddMinutes(5);
                 Dictionary<string, string> owners = null;
                 foreach (var log in Logs.Values)
                 {
-                    if (key != null && log.AccountKey != key && !log.LegacyOwner) continue;
+                    var split=key==null ? null : Ownership.Split(log);
+                    if (split==null && key != null && log.AccountKey != key && !log.LegacyOwner) continue;
                     // Appended history and clock jumps can put older or invalid timestamps at EOF.
                     IEnumerable<Entry> entries = log.Entries;
                     if (log.DeferredCompressions.Count != 0)
@@ -2432,10 +2682,13 @@ internal static partial class CodexNativeQuotaPatch
                     foreach (var entry in entries)
                     {
                         if (entry.At <= latest || entry.At > upperBound) continue;
+                        if (split!=null && log.AccountKey!=null && split.Owner(entry)!=key) continue;
                         if (key != null && log.AccountKey == null)
                         {
                             if (owners == null) owners = TurnOwners(Logs.Values);
-                            if (LegacyTurnOwner(log, entry, owners) != key) continue;
+                            var linked=LegacyTurnOwner(log,entry,owners);
+                            var observed=split==null ? null : split.Owner(entry);
+                            if ((observed ?? linked)!=key || linked!=null && linked!=key) continue;
                         }
                         latest = entry.At;
                     }
@@ -2451,7 +2704,7 @@ internal static partial class CodexNativeQuotaPatch
                 // A heartbeat racing idle cleanup must never reload a released or local-only index.
                 if (Root == null || LocalOnly || String.IsNullOrEmpty(accountKey) ||
                     !String.Equals(Root, root, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(root)) return false;
-                RefreshLogs(root, false, new System.Collections.Concurrent.ConcurrentBag<string>());
+                if (!UseLedger) RefreshLogs(root, false, new System.Collections.Concurrent.ConcurrentBag<string>());
                 return LastActivity(accountKey, now) >= now.AddMinutes(-3);
             }
         }
@@ -2490,7 +2743,7 @@ internal static partial class CodexNativeQuotaPatch
                     var repeats=RepeatedReadings;
                     int first=BucketStart, end=BucketEnd;
                     var stamps=new System.Text.StringBuilder((end-first)*32);
-                    var proof=new SyncEvidence();
+                    var proof=new SyncEvidence { Reassigned=reassigned, Pending=pendingStamps, LedgerRevision=UseLedger ? ScanVersion : 0 };
                     // v3.3.3 grouped these single responses by model. Keep that
                     // evidence local so older readers never price an unknown tier.
                     proof.TierlessReadings=events.Skip(first).Take(end-first)

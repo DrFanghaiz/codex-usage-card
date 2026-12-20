@@ -92,7 +92,8 @@ public static class NativeHelperRegressions
         }
     }
     private static class UsageWorker {
-        public static bool Scan(string root,string key,out DateTimeOffset last) {
+        public static bool Scan(string root,string key,out DateTimeOffset last,out long pending) {
+            pending=0;
             bool ok=LocalUsage.Prewarm(root,key==null);
             last=LocalUsage.LastActivity(key,DateTimeOffset.UtcNow);
             return ok;

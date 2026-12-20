@@ -142,6 +142,13 @@ if ($task) { Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm
 if ($shortcutMatches) { Remove-Item -LiteralPath $ShortcutPath -Force }
 
 if ($Purge) {
+  if ([IO.Directory]::Exists($installDirectory)) {
+    foreach ($file in (Get-ChildItem -LiteralPath $installDirectory -File -Force)) {
+      if ($file.Name -cnotmatch '^machine-usage\.[A-Za-z0-9_-]{43}\.v1\.sqlite(?:-wal|-shm|-journal)?$|^ledger-shadow\.json(?:\.[a-f0-9]{32}\.tmp)?$|^ledger-trial\.[0-9]+\.[0-9]+\.[0-9]+$') { continue }
+      if (Test-CodexShortcutReparsePath $file.FullName) { throw 'A ledger data file is linked.' }
+      Remove-Item -LiteralPath $file.FullName -Force
+    }
+  }
   foreach ($name in @('account-usage-history','account-reference-plans','account-calibration','sync-cache')) { Remove-CodexDataTree (Join-Path $installDirectory $name) }
   foreach ($name in @('local-usage-index.v1.bin','local-usage-index.local.v1.bin','sync-config.json','network-settings.json','api-proxy.dat','startup.log','modeldial-state.json','release-state.json','self-update-status.json')) {
     $path = Join-Path $installDirectory $name

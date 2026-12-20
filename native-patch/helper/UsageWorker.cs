@@ -15,19 +15,23 @@ internal static partial class CodexNativeQuotaPatch
     private static class UsageWorker
     {
         private static readonly object Gate=new object();
+        private static readonly HashSet<string> Verified=new HashSet<string>();
         private static readonly UTF8Encoding Encoding8=new UTF8Encoding(false);
         private static JavaScriptSerializer Codec { get { return new JavaScriptSerializer { MaxJsonLength=80*1024*1024 }; } }
 
         public static void Enable()
         {
+            // The host and all its workers must read the same committed ledger.
+            LocalUsage.UseLedger=true;
             LocalUsage.ReadOnlyIndex=true;
             UsageSync.Compute=(root,logs,request,previous)=>Call(request,previous);
         }
 
-        public static bool Scan(string root,string key,out DateTimeOffset last)
+        public static bool Scan(string root,string key,out DateTimeOffset last,out long pending)
         {
             var reply=Call(new Map { {"kind","scan"},{"key",key} },null);
             last=new DateTimeOffset(Convert.ToInt64(reply["last"]),TimeSpan.Zero);
+            pending=reply.ContainsKey("pendingAt") ? Convert.ToInt64(reply["pendingAt"]) : 0;
             return (bool)reply["complete"];
         }
 
@@ -71,6 +75,8 @@ internal static partial class CodexNativeQuotaPatch
                 var login=CurrentLogin;
                 string key=(string)request["key"];
                 if (login.AccountKey!=key) throw new IOException("Login changed");
+                string kind=(string)request["kind"];
+                request["ledger"]=LocalUsage.UseLedger;
                 var start=new ProcessStartInfo {
                     FileName=System.Reflection.Assembly.GetExecutingAssembly().Location,
                     Arguments="--usage-worker",UseShellExecute=false,CreateNoWindow=true,
@@ -101,6 +107,10 @@ internal static partial class CodexNativeQuotaPatch
                             if (!child.WaitForExit(5000) || child.ExitCode!=0 || CurrentLogin!=login)
                                 throw new IOException("Incomplete usage computation");
                             if (reply==null || !reply.ContainsKey("last")) throw new InvalidDataException();
+                            if (!Object.Equals(reply["ledger"],LocalUsage.UseLedger)) throw new InvalidDataException("Usage backend mismatch");
+                            if (LocalUsage.UseLedger && (kind=="upload" ? (bool)reply["ok"] : (bool)reply["complete"]) &&
+                                (kind!="calibrate" || reply.ContainsKey("reference")) && Verified.Add(kind))
+                                LogStartup("ledger-"+kind,Process.GetCurrentProcess().Id);
                             LocalUsage.SetWorkerActivity(key,new DateTimeOffset(Convert.ToInt64(reply["last"]),TimeSpan.Zero));
                             return reply;
                         }
@@ -126,10 +136,16 @@ internal static partial class CodexNativeQuotaPatch
                 var codec=Codec;
                 var request=Receive(input,input.ReadLine(),"eventCheckpoint","eventChains");
                 var key=(string)request["key"];
-                if (!TryLoadLoginConfiguration(true) || CurrentLogin.AccountKey!=key) throw new IOException("Login changed");
+                var kind=(string)request["kind"];
                 var root=AppDomain.CurrentDomain.BaseDirectory;
                 var logs=ConfigurationRoot();
-                LocalUsage.StartWorkerIndex(key==null);
+                if (kind!="ledger-scan")
+                {
+                    object ledger;
+                    LocalUsage.UseLedger=request.TryGetValue("ledger",out ledger) && Object.Equals(ledger,true);
+                    if (!TryLoadLoginConfiguration(true) || CurrentLogin.AccountKey!=key) throw new IOException("Login changed");
+                    if (!LocalUsage.UseLedger) LocalUsage.StartWorkerIndex(key==null);
+                }
                 // Bound stalled work, not the total duration of a progressing cold scan.
                 var pulse=Stopwatch.StartNew();
                 LocalUsage.WorkerProgress=()=>{
@@ -140,25 +156,62 @@ internal static partial class CodexNativeQuotaPatch
                         pulse.Restart();
                     }
                 };
-                var kind=(string)request["kind"];
+                // An explicit, offline shadow scan. Never open sync credentials,
+                // send a snapshot or alter the active binary index from this path.
+                if (kind=="ledger-scan")
+                {
+                    LocalUsage.UseLedger=true;
+                    var result=new Map { {"complete",false} };
+                    try
+                    {
+                        if (LocalUsage.Prewarm(logs,false))
+                        {
+                            result=LocalUsage.LedgerSummary(logs);
+                            result["complete"]=true;
+                        }
+                    }
+                    catch (IOException) { result["error"]="LEDGER_IO"; }
+                    catch (UnauthorizedAccessException) { result["error"]="LEDGER_ACCESS"; }
+                    var status=Path.Combine(root,"ledger-shadow.json");
+                    var content=codec.Serialize(result);
+                    if (!File.Exists(status) || File.ReadAllText(status)!=content)
+                    {
+                        var tmp=status+"."+Guid.NewGuid().ToString("N")+".tmp";
+                        try
+                        {
+                            File.WriteAllText(tmp,content,Encoding8);
+                            if (File.Exists(status)) File.Replace(tmp,status,null); else File.Move(tmp,status);
+                        }
+                        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                    }
+                    Send(output,result,"checkpoint","chains");
+                    return;
+                }
                 Map reply;
                 if (kind=="upload")
+                {
+                    if (LocalUsage.UseLedger && !LocalUsage.Prewarm(logs,false)) throw new IOException("Incomplete ledger scan");
                     reply=UsageSync.ComputeUpload(root,logs,key,request,()=>{
                         output.WriteLine("previous"); output.Flush();
                         return (Map)codec.DeserializeObject(input.ReadLine());
                     });
+                }
                 else
                 {
                     bool complete=LocalUsage.Prewarm(logs,key==null);
                     reply=new Map { {"complete",complete} };
+                    if (complete && kind=="scan" && key!=null && LocalUsage.UseLedger)
+                        reply["pendingAt"]=LocalUsage.PendingObservation(logs,DateTimeOffset.UtcNow);
                     if (kind=="calibrate")
                     {
                         if (complete) UsageSync.ComputeCalibration(root,logs,key,request,reply);
                     }
                     else if (kind!="scan") throw new InvalidDataException();
                 }
+                reply["ledger"]=LocalUsage.UseLedger;
                 reply["last"]=LocalUsage.LastActivity(key,DateTimeOffset.UtcNow).UtcTicks;
-                LocalUsage.FinishWorkerIndex();
+                if (LocalUsage.UseLedger) LocalUsage.CloseLedgerQuery();
+                else LocalUsage.FinishWorkerIndex();
                 Send(output,reply,"checkpoint","chains");
             }
         }

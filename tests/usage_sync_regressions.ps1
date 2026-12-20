@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
-    (Get-HelperModuleBody UsageSync,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,JsonHelpers) +
+    (Get-HelperModuleBody UsageSync,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger,JsonHelpers) +
     (Get-HelperModuleSection PageSessions 'Sync requests','Console requests') +
     (Get-HelperModuleSection CdpClient 'Page URL') +
     (Get-HelperModuleSection RecentUsage 'Reference plans','Account history') +
@@ -3493,6 +3493,164 @@ $code += @'
                 mode+" successful retry restores both sides exactly once");
         }
     }
+    static void LedgerMigrationChecks() {
+        const string owner="ledgerLegacy", reader="ledgerObserver";
+        const int archived=1024;
+        var at=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()/300*300).AddMinutes(-90);
+        var old=at.AddDays(-28);
+        long oldReset=old.AddDays(5).ToUnixTimeSeconds(), activeReset=at.AddDays(3).ToUnixTimeSeconds();
+        var logs=Path.Combine(baseRoot,owner,"logs");
+        var second=Path.Combine(baseRoot,reader,"logs");
+        Directory.CreateDirectory(second);
+        var file=Path.Combine(Directory.CreateDirectory(Path.Combine(logs,"sessions")).FullName,"long.jsonl");
+        var meta=Json.Serialize(new {type="session_meta",payload=new {id="long",model_provider="openai",
+            creator_account_id="fixture-account-a",account_scoped=true,service_tier="default"}});
+        var ctx=Json.Serialize(new {type="turn_context",payload=new {model="gpt-6.3-astra"}});
+        Func<DateTimeOffset,int,long,string> point=(time,n,reset)=>{
+            var row=(Map)Json.DeserializeObject(Event(time,120,n));
+            ((Map)row["payload"])["rate_limits"]=new {plan_type="pro",limit_id="codex",
+                secondary=new {used_percent=10,window_minutes=10080,resets_at=reset}};
+            return Json.Serialize(row);
+        };
+        LocalUsage.ReleaseIdle();
+        LocalUsage.UseLedger=false;
+        File.WriteAllLines(file,new[]{meta,ctx}.Concat(Enumerable.Range(1,archived)
+            .Select(n=>point(old.AddMinutes((n-1)*5).AddSeconds(1),n,oldReset))));
+        Act(owner,"create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","owner"}});
+        var invite=Act(owner,"create_invite",new Map{{"label","reader"}});
+        Act(reader,"join_invite",new Map{{"inviteCode",invite["inviteCode"]}});
+        Act(owner,"sync_now");
+        string original=(string)Cache(owner)["eventCheckpoint"];
+        Check(original.Length==archived*32,"Legacy account established a checkpoint for each old reading");
+        Action<int,bool> verify=(recent,held)=>{
+            Act(reader,"sync_now");
+            var peer=new UsageSync.PeerView(Path.Combine(baseRoot,reader),keyA).Members.Single();
+            var rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+            Check(rows.Length==archived+recent && rows.All(r=>Convert.ToInt64(r[7])==1 &&
+                Convert.ToInt64(r[2])==120 && Convert.ToInt64(r[3])==2 && Convert.ToInt64(r[6])==3),
+                "Reader retains each legacy bucket and every independent new reading exactly once");
+            Check(rows.Take(archived).Select(r=>Convert.ToInt64(r[0])).SequenceEqual(
+                Enumerable.Range(0,archived).Select(n=>old.ToUnixTimeSeconds()+n*300L)),
+                "Migrating the ledger must not move a legacy reading");
+            var saved=Cache(owner);
+            Check(held==saved.ContainsKey("heldDays") && (held ?
+                ((object[])saved["heldSlots"]).Length==archived && ((object[])peer["gapSlots"]).Length==archived :
+                ((object[])peer["partialDays"]).Length==0),"Only unconfirmed historical slots are held");
+            string all=(string)saved["eventCheckpoint"];
+            Check(all.Length==(archived+recent)*32 && all.Contains(original),"Original receipts survive migration");
+        };
+        verify(0,false);
+
+        // A single cumulative stream continues after upgrade. The first 1,024
+        // calls still exist in the machine ledger but lack authenticated history.
+        LocalUsage.ReleaseIdle();
+        LocalUsage.UseLedger=true;
+        var history=Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"account-usage-history",account));
+        Action<DateTimeOffset,long> sample=(time,reset)=>File.AppendAllText(Path.Combine(history.FullName,time.ToString("yyyy-MM-dd")+".jsonl"),
+            Json.Serialize(new {at=time.ToString("o"),used=10,reset=reset,segment="ledger-fixture"})+"\n");
+        sample(at.AddMinutes(-1),activeReset); sample(at.AddMinutes(15),activeReset);
+        File.AppendAllText(file,point(at.AddSeconds(1),archived+1,activeReset)+"\n");
+        Check(LocalUsage.Prewarm(logs,false) && LocalUsage.Prewarm(second,false),"Both ledger scans completed");
+        Act(owner,"sync_now");
+        verify(1,true);
+        var heldView=(Map)Interval(owner,old,old.AddDays(4))["local"];
+        Check(Convert.ToInt64(heldView["eventCount"])==0 && (bool)heldView["partial"],
+            "A held remote snapshot is not fresh account evidence for the local view");
+        var charges=LocalUsage.CalibrationRows(logs,keyA,old,at.AddMinutes(1),new LocalUsage.Billing(),new UsageSync.GapDays());
+        Check(charges!=null && charges.Sum(c=>c.Tokens)==123,"Only confirmed ledger events reach calibration");
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==0,
+            "An unrelated held archive does not prevent acknowledging newer slots");
+        int sent=uploads;
+        Act(owner,"sync_now");
+        Check(uploads==sent,"An unchanged held archive does not trigger an upload");
+        File.AppendAllText(file,point(at.AddMinutes(5).AddSeconds(1),archived+2,activeReset)+"\n");
+        Check(LocalUsage.Prewarm(logs,false),"A further event arrived in the same long conversation");
+        failNextUpload=true;
+        Act(owner,"sync_now",error:"SYNC_NETWORK_ERROR");
+        verify(1,true);
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==1,"Retry must keep the new slot pending");
+        Act(owner,"sync_now");
+        verify(2,true);
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==0,"Retry only clears acknowledged changes");
+        sample(old.AddSeconds(-1),oldReset); sample(old.AddDays(4),oldReset);
+        Check(LocalUsage.Prewarm(logs,false),"Historical account evidence restored");
+        Act(owner,"sync_now");
+        verify(2,false);
+        // Now withdraw evidence for already acknowledged slots. The next PUT
+        // confirms only the third current reading, leaving every old change due.
+        var other=Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"account-usage-history",
+            B64(Convert.FromBase64String(keyOther))));
+        var conflict=Path.Combine(other.FullName,old.ToString("yyyy-MM-dd")+".jsonl");
+        File.WriteAllText(conflict,Json.Serialize(new {at=old.ToString("o"),used=10,reset=oldReset,segment="ledger-fixture"})+"\n");
+        File.AppendAllText(file,point(at.AddMinutes(10).AddSeconds(1),archived+3,activeReset)+"\n");
+        Check(LocalUsage.Prewarm(logs,false),"Conflicting historical evidence and an independent new reading");
+        Act(owner,"sync_now");
+        verify(3,true);
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==archived,
+            "An acknowledgement leaves exactly the unconfirmed changes pending");
+        File.Delete(conflict);
+        Check(LocalUsage.Prewarm(logs,false),"Conflict withdrawn");
+        Act(owner,"sync_now");
+        verify(3,false);
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==0,
+            "All slots released after reconfirmation");
+        Console.WriteLine("PASS legacy-to-ledger migration, same conversation, held timestamps, retries and recovery");
+    }
+    static void LedgerGroupChecks() {
+        LocalUsage.ReleaseIdle();
+        LocalUsage.UseLedger=true;
+        var now=DateTimeOffset.UtcNow;
+        var at=now.AddMinutes(-20);
+        long reset=now.AddDays(2).ToUnixTimeSeconds();
+        string history=Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"account-usage-history",account)).FullName;
+        foreach (var point in new[]{at.AddMinutes(-1),at.AddMinutes(2)})
+            File.AppendAllText(Path.Combine(history,point.ToString("yyyy-MM-dd")+".jsonl"),
+                Json.Serialize(new {at=point.ToString("o"),used=10,reset=reset,segment="ledger-fixture"})+"\n");
+        foreach (var device in new[]{"ledgerOwner","ledgerReader"}) {
+            string root=Path.Combine(baseRoot,device,"logs");
+            var sessions=Directory.CreateDirectory(Path.Combine(root,"sessions"));
+            if (device=="ledgerOwner") {
+                var meta=Json.Serialize(new {type="session_meta",payload=new {id="source",model_provider="openai",
+                    creator_account_id="fixture-account-a",account_scoped=true}});
+                var row=(Map)Json.DeserializeObject(Event(at,120,1));
+                ((Map)row["payload"])["rate_limits"]=new {plan_type="pro",limit_id="codex",
+                    secondary=new {used_percent=10,window_minutes=10080,resets_at=reset}};
+                var api=(Map)Json.DeserializeObject(Event(at.AddSeconds(10),120,2));
+                ((Map)api["payload"])["rate_limits"]=new {plan_type="api"};
+                File.WriteAllLines(Path.Combine(sessions.FullName,"fixture.jsonl"),new[]{meta,Json.Serialize(row),Json.Serialize(api)});
+            }
+            Check(LocalUsage.Prewarm(root,false),"Ledger scan before group sync");
+            var charges=LocalUsage.CalibrationRows(root,keyA,at.AddMinutes(-1),now,new LocalUsage.Billing(),new UsageSync.GapDays());
+            Check(charges!=null && charges.Sum(c=>c.Tokens)==(device=="ledgerOwner"?123:0),"Ledger calibration excludes API, isolates roots");
+        }
+        Act("ledgerOwner","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","owner"}});
+        var invite=Act("ledgerOwner","create_invite",new Map{{"label","reader"}});
+        Act("ledgerReader","join_invite",new Map{{"inviteCode",invite["inviteCode"]}});
+        Act("ledgerOwner","sync_now"); Act("ledgerReader","sync_now");
+        var peer=new UsageSync.PeerView(Path.Combine(baseRoot,"ledgerReader"),keyA).Members.Single();
+        var rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+        Check(rows.Length==1 && Convert.ToInt64(rows[0][2])+Convert.ToInt64(rows[0][6])==123,"Only confirmed events reach encrypted peer snapshot");
+        Check(Convert.ToInt64(LocalUsage.LedgerSummary(Path.Combine(baseRoot,"ledgerOwner","logs"))["ChangedSlots"])==0,
+            "Successful upload acknowledges the correct root and revision");
+        // Lose the corroborating sample after a successful upload. A locally
+        // pending call is not evidence for deleting a peer's last good snapshot.
+        string logs=Path.Combine(baseRoot,"ledgerOwner","logs");
+        string day=Path.Combine(history,at.AddMinutes(2).ToString("yyyy-MM-dd")+".jsonl");
+        string prior=(string)Cache("ledgerOwner")["eventCheckpoint"];
+        int sent=uploads;
+        File.Move(day,day+".fixture");
+        Check(LocalUsage.Prewarm(logs,false),"Withdrawal committed");
+        Act("ledgerOwner","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        Check(uploads==sent && (string)Cache("ledgerOwner")["eventCheckpoint"]==prior &&
+            Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==1,
+            "Missing ownership cannot replace the remote checkpoint or consume its pending change");
+        File.Move(day+".fixture",day);
+        Check(LocalUsage.Prewarm(logs,false),"Confirmation restored");
+        Act("ledgerOwner","sync_now");
+        Check((string)Cache("ledgerOwner")["eventCheckpoint"]==prior &&
+            Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==0,
+            "The exact recovered snapshot is acknowledged without counting twice");
+    }
     static void Run(string[] args) {
         baseRoot=args[0];url=args[1];admin=args[2];
         WebRequest.DefaultWebProxy=new WebProxy();
@@ -3997,6 +4155,8 @@ $code += @'
             !upgraded.ContainsKey("localIncomplete") && !upgraded.ContainsKey("syncDetail") && Act("tierUpgrade","status")["lastError"]==null,
             "Matching tierless events restore legacy sync and establish a checkpoint");
         PendingUploadChecks();
+        LedgerMigrationChecks();
+        LedgerGroupChecks();
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
     }
 }

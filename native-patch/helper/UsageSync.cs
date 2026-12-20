@@ -1210,7 +1210,7 @@ internal static partial class CodexNativeQuotaPatch
             var previous=Str(request,"eventCheckpoint");
             bool accepted=previous==null || upload.Reconcile(request,previous,open);
             return new Map {
-                {"ok",accepted},{"snapshot",upload.Snapshot},{"quality",upload.Quality},
+                {"ok",accepted},{"snapshot",upload.Snapshot},{"quality",upload.Quality},{"ledgerRevision",upload.Evidence.LedgerRevision},
                 {"checkpoint",upload.Checkpoint},{"chains",upload.Chains},{"echoes",upload.Evidence.Echoes},
                 {"tiers",upload.Evidence.TierlessReadings.Select(t=>new object[]{t.Item1,t.Item2,t.Item3,t.Item4}).ToArray()},
                 {"hash",upload.BucketHash},{"history",upload.HistoryError},{"days",upload.HeldDays},
@@ -1259,6 +1259,7 @@ internal static partial class CodexNativeQuotaPatch
                 HeldFrom=Convert.ToInt64(result["from"]);
                 Reconciled=(bool)result["ok"];
                 Evidence=new LocalUsage.SyncEvidence { Checkpoint=Checkpoint,Chains=Chains,Echoes=Str(result,"echoes"),
+                    LedgerRevision=Convert.ToInt64(Field(result,"ledgerRevision")),
                     TierlessReadings=ArrayField(result,"tiers").Cast<object[]>().Select(t=>Tuple.Create(Count(t[0]),(string)t[1],Count(t[2]),Count(t[3]))) };
             }
             public Upload(string root, string logs, string accountKey, DateTimeOffset now)
@@ -1797,6 +1798,7 @@ internal static partial class CodexNativeQuotaPatch
                         cache["uploadPending"]=true;
                         persist=true;
                         body["expectedHash"]=expectedHash;
+                        LocalUsage.CheckLedgerUpload(logs,accountKey,upload.Evidence.LedgerRevision,false);
                         var sent = Request(url + "/snapshot", "PUT", token, body, null, localActivity);
                         if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
@@ -1937,6 +1939,12 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 ApplyScans(cache,key,group,receivedAt);
                 if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE",detail);
+                if (upload!=null && upload.Evidence.LedgerRevision!=0 &&
+                    !cache.ContainsKey("uploadPending") && Str(cache,"eventCheckpoint")==upload.Checkpoint)
+                {
+                    CheckLogin(active);
+                    LocalUsage.CheckLedgerUpload(logs,accountKey,upload.Evidence.LedgerRevision,true,upload.HeldSlots);
+                }
                 cache["lastSyncAt"] = receivedAt.ToString("o", CultureInfo.InvariantCulture);
                 if (upload!=null) incomplete=false;
                 var outstanding=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : cache.ContainsKey("uploadPending") ? "UPLOAD_PENDING" : null;

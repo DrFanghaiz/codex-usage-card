@@ -704,14 +704,45 @@ function Get-CalibrationDiagnosis($Directory, $Account) {
   }
 }
 
+function Get-LedgerDiagnosis($Directory) {
+  $ledgerReport = Join-Path $Directory 'ledger-shadow.json'
+  if (![IO.File]::Exists($ledgerReport)) { return $null }
+  try {
+    $summary = ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($ledgerReport))
+    if ($summary.complete -ne $true) { throw 'Incomplete shadow scan' }
+    $report = [ordered]@{ State='Shadow'; LastChangeUtc=[IO.File]::GetLastWriteTimeUtc($ledgerReport) }
+    foreach ($name in 'Revision','Sources','Archives','Gaps','Transfers','ChangedSlots','Events','Tokens','PendingEvents','PendingTokens') {
+      if ($null -eq $summary.$name -or [long]$summary.$name -lt 0) { throw 'Invalid shadow report' }
+      $report[$name] = [long]$summary.$name
+    }
+    return [pscustomobject]$report
+  } catch { return [pscustomobject]@{ State='Incomplete' } }
+}
+
 $liveSnapshot = if ($SyncSnapshot) { ConvertFrom-Json @jsonReadOptions -InputObject $SyncSnapshot }
 $syncDiagnostics = @(Get-SyncDiagnosis $installDirectory $liveSnapshot)
 $calibration = @(if (!$SyncSnapshot -or $liveSnapshot.account) { Get-CalibrationDiagnosis $installDirectory $liveSnapshot.account })
 $helperVersion = if ([IO.File]::Exists($executable)) { [Diagnostics.FileVersionInfo]::GetVersionInfo($executable).ProductVersion }
+$ledgerStatus = if ($helperVersion -and [version]$helperVersion -ge [version]'3.6.0') {
+  try {
+    $log = Join-Path $InstallRoot 'startup.log'
+    # Report successful computations for this process, not a relay acknowledgement.
+    $observed = if ($helperProcessCount -eq 1 -and [IO.File]::Exists($log)) {
+      $started = $helperProcess.StartTime.ToUniversalTime()
+      foreach ($line in [IO.File]::ReadLines($log)) {
+        if ($line -cmatch "^([^ ]+) ledger-(scan|calibrate|upload) pid=$($helperProcess.Id)$" -and
+            [DateTimeOffset]::Parse($Matches[1]).UtcDateTime -ge $started) { $Matches[2] }
+      }
+    }
+    [pscustomobject]@{ ObservedWorkers = @($observed | Select-Object -Unique) }
+  } catch { [pscustomobject]@{ State = 'Unreadable' } }
+}
 
 [pscustomobject]@{
   Installed = $installed
   HelperVersion = $helperVersion
+  LedgerShadow = Get-LedgerDiagnosis $installDirectory
+  Ledger = $ledgerStatus
   SyncDiagnostics = $syncDiagnostics
   Calibration = $calibration
   ActivationState = $activationState

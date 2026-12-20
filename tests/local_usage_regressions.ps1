@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
-$methods = (Get-HelperModuleBody LocalUsage,LocalUsageIndex,LocalUsageScanner).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory')
+$methods = (Get-HelperModuleBody LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger).Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestIndexDirectory')
 $values = Get-HelperModuleSection JsonHelpers 'Value readers'
 $harness = @'
 using System;
@@ -12,6 +12,8 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Security.Cryptography;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Threading;
 using System.Web.Script.Serialization;
 public static class LocalUsageRegressions
@@ -679,6 +681,51 @@ public static class LocalUsageRegressions
             "Legacy activity wakes scanning without marking an unverified account active");
     }
 
+    private static void SwitchedAccount(string root)
+    {
+        var a=AccountFingerprint("switch-a");
+        var b=AccountFingerprint("switch-b");
+        var file=Path.Combine(Dir(root,"sessions"),"mixed.jsonl");
+        var now=DateTimeOffset.UtcNow;
+        var from=now.AddMinutes(-9);
+        var ra=now.AddDays(3).ToUnixTimeSeconds();
+        var rb=now.AddDays(5).ToUnixTimeSeconds();
+        Func<int,int,long,string> point=(i,totalTokens,reset)=>Json.Serialize(new {type="event_msg",timestamp=from.AddMinutes(i).ToString("o"),
+            payload=new { type="token_count", info=new {total_token_usage=C(totalTokens,0,0),last_token_usage=C(100,0,0)},
+                rate_limits=new {limit_id="codex",plan_type=reset==ra?"pro":"plus",
+                    secondary=new {used_percent=i,window_minutes=10080,resets_at=reset}}}})+"\n";
+        File.WriteAllText(file,Json.Serialize(new {type="session_meta",payload=new {id="mixed-thread",creator_account_id="switch-a",
+            account_scoped=true,model_provider="openai"}})+"\n"+Model("gpt-6.1-sol")+point(1,100,ra)+point(3,200,rb));
+        LocalUsage.SyncEvidence old=null,corrected=null;
+        LocalUsage.ReadSyncBuckets(root,now,a,capture:e=>old=e);
+        Check(old.Checkpoint.Length==64,"Legacy checkpoint includes both events");
+        var history=Dir(TestIndexDirectory,"account-usage-history");
+        Action<string,int,long> anchor=(key,i,reset)=>{
+            var dir=Dir(history,key.TrimEnd('=').Replace('+','-').Replace('/','_'));
+            var at=from.AddMinutes(i);
+            File.AppendAllText(Path.Combine(dir,at.ToString("yyyy-MM-dd")+".jsonl"),Json.Serialize(new {at=at.ToString("o"),used=i,reset=reset,segment="fixture"})+"\n");
+            typeof(LocalUsage).GetField("nextCycleRead",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Static).SetValue(null,DateTime.MinValue);
+        };
+        anchor(a,0,ra);anchor(b,2,rb);
+        Func<string,long> total=key=>((List<long[]>)LocalUsage.ReadSyncBuckets(root,now,key)["buckets"]).Sum(row=>row[2]+row[6]);
+        Check(total(b)==100 && total(a)==100 && total(b)==100,"Mixed account reads isolate one shared thread");
+        LocalUsage.ReadSyncBuckets(root,now,a,capture:e=>corrected=e);
+        Check(corrected.Checkpoint.Length==32 && corrected.Covers(old.Checkpoint,from) &&
+            !corrected.Covers(old.Checkpoint+old.Checkpoint.Substring(0,32),from),"Exact transferred receipt may leave old account without forgiving missing work");
+        Check(LocalUsage.LastActivity(b,now)==from.AddMinutes(3) && LocalUsage.LastActivity(a,now)==from.AddMinutes(1),"Last activity follows the call");
+        var probe=LocalUsage.ActivityProbe(root,b);
+        File.AppendAllText(file,point(4,300,rb));
+        Check(probe(file),"An appended call wakes the new account");
+        anchor(a,5,ra);
+        File.AppendAllText(file,point(6,400,ra));
+        LocalUsage.ReleaseIdle();
+        Check(total(a)==200 && total(b)==200 && total(null)==400,"A/B/A switch and index reload conserve machine tokens");
+        File.AppendAllText(file,point(7,600,rb));
+        Check(total(a)==200 && total(b)==200 && total(null)==600,"A catch-up with conflicting account evidence is retained only in machine totals");
+        anchor(AccountFingerprint("other"),8,rb);
+        Check(total(a)==200 && total(b)==0 && total(null)==600,"A shared reset deadline cannot identify a unique account");
+    }
+
     private static void AccountScope(string root)
     {
         var sessions = Dir(root, "sessions");
@@ -1008,6 +1055,7 @@ public static class LocalUsageRegressions
             "Completed verification survives idle reload without another index write");
         BillingChecks(Dir(root,"billing-fixture"));
         LegacyOwnership(Dir(root,"legacy-ownership"));
+        SwitchedAccount(Dir(root,"switch-fixture"));
         AccountScope(Dir(root,"account-fixture"));
         PaginatedUsage(Dir(root,"page-fixture"));
         var archive=Dir(root,"archived_sessions");

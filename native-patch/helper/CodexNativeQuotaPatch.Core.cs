@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.5.1";
+    internal const string ProductVersion = "3.6.0";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -202,6 +202,7 @@ internal static partial class CodexNativeQuotaPatch
         var folder = AppDomain.CurrentDomain.BaseDirectory;
         IDisposable scheduler = null;
         TaskCompletionSource<bool> wake = null;
+        long attemptedSample=0;
         System.Net.NetworkInformation.NetworkAddressChangedEventHandler networkChanged =
             (sender, args) => { var pending = Volatile.Read(ref wake); if (pending != null) pending.TrySetResult(true); };
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += networkChanged;
@@ -215,7 +216,8 @@ internal static partial class CodexNativeQuotaPatch
                 try
                 {
                     DateTimeOffset last;
-                    bool readyForCalibration = UsageWorker.Scan(root,login.AccountKey,out last);
+                    long pending;
+                    bool readyForCalibration = UsageWorker.Scan(root,login.AccountKey,out last,out pending);
                     var now = DateTimeOffset.UtcNow;
                     if (last <= now.AddMinutes(-10))
                     {
@@ -248,10 +250,41 @@ internal static partial class CodexNativeQuotaPatch
                             watcher.EnableRaisingEvents = true;
                         }
                         var probe = LocalUsage.ActivityProbe(root, login.AccountKey);
-                        var scanComplete = UsageWorker.Scan(root,login.AccountKey,out last);
+                        var scanComplete = UsageWorker.Scan(root,login.AccountKey,out last,out pending);
                         var checkedAt = DateTimeOffset.UtcNow;
                         if (last > checkedAt.AddMinutes(-10)) continue;
                         var connected = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+                        // A new unassigned subscription call may be waiting for
+                        // the next authenticated sample. Respect the normal cache
+                        // and retry window and do not reuse this as presence.
+                        bool needsSample=scanComplete && login.AccountKey!=null && pending>attemptedSample;
+                        var retrySample=TimeSpan.Zero;
+                        if (needsSample && connected && CurrentLogin==login)
+                        {
+                            lock (PayloadGate)
+                            {
+                                if (CachedPayload!=null && CachedPayloadScope==login.Scope &&
+                                    (CachedPayloadGeneration==login.Generation || CachedServerCooldown))
+                                {
+                                    var due=CachedPayloadExpiresAt;
+                                    if (StringValue(CachedPayload,"errorCode")=="") due=due.AddSeconds(295);
+                                    retrySample=due-DateTimeOffset.UtcNow;
+                                }
+                            }
+                            if (retrySample<=TimeSpan.Zero)
+                            {
+                                var observation=SharedPayload(login.Scope,login.Generation,true);
+                                if (StringValue(observation,"errorCode")=="")
+                                {
+                                    attemptedSample=pending;
+                                    continue;
+                                }
+                                var reason=StringValue(observation,"retryReason");
+                                if (reason=="network" || reason=="server")
+                                    retrySample=TimeSpan.FromSeconds(Convert.ToInt32(observation["retryAfterSeconds"]));
+                                else attemptedSample=pending;
+                            }
+                        }
                         bool pendingUpload, verifyIdle = false;
                         try { pendingUpload = UsageSync.FlushBeforeIdle(folder, root, login.AccountKey, last, () => CurrentLogin == login, connected, () => verifyIdle = true, scanComplete); }
                         catch (Exception error)
@@ -259,13 +292,16 @@ internal static partial class CodexNativeQuotaPatch
                             LogStartup("usage-sync-idle-failed", 0, error);
                             pendingUpload = true;
                         }
-                        if (!pendingUpload) Volatile.Write(ref wake, null);
+                        var offlineSample=needsSample && !connected;
+                        if (!pendingUpload && !offlineSample) Volatile.Write(ref wake, null);
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
                         // Closing an exclusive log handle need not raise a watcher event, even offline.
                         var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) :
                             verifyIdle ? Task.Delay(TimeSpan.FromHours(1)) : changed;
-                        var reconnect = pendingUpload ? signal.Task : changed;
+                        if (retrySample>TimeSpan.Zero && retrySample<TimeSpan.FromMinutes(10))
+                            retry=Task.WhenAny(retry,Task.Delay(retrySample));
+                        var reconnect = pendingUpload || offlineSample ? signal.Task : changed;
                         using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted,
                             idle: true, onEnabled: verifyIdle ? null : (Action)(() => enqueue(null))))
                         while (!changed.IsCompleted && CurrentLogin == login)

@@ -96,6 +96,7 @@ internal static partial class CodexNativeQuotaPatch
         private sealed class IndexCodec
         {
             private readonly BinaryReader reader;
+            public bool LedgerFrame;
             private readonly BinaryWriter writer;
             private readonly Dictionary<string, int> ids;
             private readonly List<string> strings;
@@ -153,15 +154,20 @@ internal static partial class CodexNativeQuotaPatch
                 if (has) { Field(ref value); v = value; }
             }
             private delegate void Item<T>(ref T value);
-            private void Items<T>(ICollection<T> list, Item<T> scan)
+            private void Items<T>(ICollection<T> list, Item<T> scan, int start=0)
             {
-                var count = list.Count; Field(ref count);
+                var count = list.Count-start; Field(ref count);
                 if (reader != null)
                 {
                     if (count < 0 || count > reader.BaseStream.Length - reader.BaseStream.Position) throw new InvalidDataException();
                     for (int i = 0; i < count; i++) { T row = default(T); scan(ref row); list.Add(row); }
                 }
-                else foreach (var item in list) { var row = item; scan(ref row); }
+                else if (start==0) foreach (var item in list) { var row = item; scan(ref row); }
+                else
+                {
+                    var rows=(List<T>)list;
+                    for (int i=start;i<rows.Count;i++) { var row=rows[i]; scan(ref row); }
+                }
             }
             private void Field(ref Counts v)
             {
@@ -170,20 +176,21 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new Counts();
                 Field(ref v.Input); Field(ref v.Cached); Field(ref v.Written); Field(ref v.Output); Field(ref v.WriteKnown);
             }
-            private void Field(ref Issue v)
+            public void Field(ref Issue v)
             {
                 if (reader != null) v = new Issue();
                 Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
                 Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
                 Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
-                if (v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);
+                if (LedgerFrame || v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);
             }
-            private void Field(ref Entry v)
+            public void Field(ref Entry v)
             {
                 if (reader != null) v = new Entry();
                 Field(ref v.At); Field(ref v.Model); Field(ref v.Key); Field(ref v.RootTurn); Field(ref v.Thread);
                 Field(ref v.LastKey); Field(ref v.Usage); Field(ref v.HasBaseline);
                 Field(ref v.ServiceTier); Field(ref v.TierAtTicks); Field(ref v.Response);
+                if (LedgerFrame) { Field(ref v.Origin); Field(ref v.Reset); Field(ref v.ObservedAt); }
             }
             private void Field(ref Snapshot v)
             {
@@ -198,7 +205,7 @@ internal static partial class CodexNativeQuotaPatch
             }
             private void Field(ref WeeklyLogSample v) { Field(ref v.UtcTicks); Field(ref v.Used); Field(ref v.Reset); Field(ref v.ShortReset); Field(ref v.Balance); Field(ref v.NoCredits); }
             private void Field(ref TierChange v) { Field(ref v.UtcTicks); Field(ref v.Tier); }
-            public void FileSummary(Log log)
+            public void FileSummary(Log log,bool suffix=false)
             {
                 Field(ref log.FileId); Field(ref log.Offset); Field(ref log.Length); Field(ref log.Created); Field(ref log.Written);
                 // The tail can contain chat or a secret. Persist only its digest.
@@ -213,10 +220,12 @@ internal static partial class CodexNativeQuotaPatch
                 var pending = log.PendingRecord != null; Field(ref pending);
                 if (pending) { Field(ref log.PendingRecord); Field(ref log.RecordLine); Field(ref log.Compacted); }
                 var tail = log.Tail != null; Field(ref tail); if (tail) Field(ref log.Tail);
-                Items(log.Entries, Field); Items(log.Issues, Field); Items(log.Snapshots, Field); Items(log.TurnRecords, Field);
+                Items(log.Entries, Field,suffix ? log.BaseEntries : 0); Items(log.Issues, Field);
+                Items(log.Snapshots, Field,suffix ? log.BaseSnapshots : 0);
+                Items(log.TurnRecords, Field,suffix ? log.BaseRecords : 0);
                 Items(log.TurnIssues, Field); Items(log.StartedTurns, Field); Items(log.CompletedTurns, Field); Items(log.AbortedTurns, Field);
                 var weekly = log.WeeklySamples != null; Field(ref weekly);
-                if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field); }
+                if (weekly) { if (reader != null) log.WeeklySamples = new List<WeeklyLogSample>(); Items(log.WeeklySamples, Field,suffix ? log.BaseSamples : 0); }
                 var tiers = log.TierChanges != null; Field(ref tiers);
                 if (tiers) { if (reader != null) log.TierChanges = new List<TierChange>(); Items(log.TierChanges, Field); }
                 var n = log.TurnActivities.Count; Field(ref n);
@@ -343,7 +352,7 @@ internal static partial class CodexNativeQuotaPatch
             BuildingIndex=!RebuildIndex;
         }
 
-        private static void ReadIndexFrames(string path, Dictionary<string, Log> indexed)
+        private static void ReadIndexFrames(string path, Dictionary<string, Log> indexed, HashSet<string> skip=null)
         {
             try
             {
@@ -376,6 +385,7 @@ internal static partial class CodexNativeQuotaPatch
                     var cutoff=DateTimeOffset.UtcNow.AddDays(-94);
                     foreach (var pair in latest.OrderBy(p=>p.Value))
                     {
+                        if (skip!=null && skip.Contains(pair.Key)) continue;
                         if (stream.Position!=pair.Value) stream.Position=pair.Value;
                         int length=r.ReadInt32();
                         var checksum=r.ReadBytes(32);
