@@ -115,6 +115,10 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
       const method = request.method;
       if (method === 'GET' && path === '/v1/health') return json(200, { ok: true, version: 1 });
 
+      if (method === 'GET' && path === '/v1/update') {
+        return json(200, { requiredVersion: (await updateHint?.()) ?? null });
+      }
+
       const match = /^\/v1\/groups\/([A-Za-z0-9_-]+)\/(members|snapshot|snapshots)(?:\/([A-Za-z0-9_-]+))?$/.exec(path);
       const [, groupId, resource, targetId] = match ?? [];
       const createGroup = path === '/v1/groups' && method === 'POST';

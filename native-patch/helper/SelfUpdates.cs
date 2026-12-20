@@ -37,7 +37,7 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null, bool retry = false)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0)
             {
@@ -46,11 +46,11 @@ internal static partial class CodexNativeQuotaPatch
             }
 
             requiredStatus = null;
-            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback);
+            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback, retry);
         }
 
         private static void RunClaimed(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback, bool retry = false)
         {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
@@ -70,13 +70,13 @@ internal static partial class CodexNativeQuotaPatch
                 if (InstallerRunning()) throw new Rejected("SELF_UPDATE_IN_PROGRESS");
 
                 publish(Progress(target, "checking"));
-                if (!ReleaseUpdates.IsConfirmed(runtime, target))
+                try
                 {
-                    Map release;
-                    try { release = ReleaseUpdates.Parse(fetch()); }
-                    catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
-                    if (StringValue(release, "latestVersion") != target) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
+                    bool confirmed = retry ? ReleaseUpdates.ConfirmRetry(target, fetch) :
+                        ReleaseUpdates.IsConfirmed(runtime, target) || StringValue(ReleaseUpdates.Parse(fetch()), "latestVersion") == target;
+                    if (!confirmed) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
                 }
+                catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
 
                 var proxy = readProxy();
                 staging = Path.Combine(Path.GetTempPath(), StagingPrefix + Guid.NewGuid().ToString("N"));

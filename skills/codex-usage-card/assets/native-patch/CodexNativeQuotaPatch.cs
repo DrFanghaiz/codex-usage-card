@@ -1459,7 +1459,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.5.0";
+    internal const string ProductVersion = "3.5.1";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -1536,7 +1536,35 @@ internal static class CodexNativeQuotaPatch
     }
 
     // One loop per Helper process, independent of desktop windows, usage sleep and account changes.
-    private static async Task RunUpdateChecksAsync(string root)
+    private static Task RunUpdateChecksAsync(string root)
+    {
+        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync());
+    }
+
+    private static async Task RunPublicHintsAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            try
+            {
+                if (System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+                    NotifyUpdateHint(ReleaseUpdates.PublicHint());
+            }
+            catch (WebException error)
+            {
+                if (error.Response != null) error.Response.Dispose();
+                // The hourly GitHub check is independent of relay availability.
+            }
+            catch (Exception error)
+            {
+                LogStartup("public-update-hint-failed", 0, error);
+            }
+            await Task.Delay(ReleaseUpdates.HintInterval);
+        }
+    }
+
+    private static async Task RunGithubChecksAsync(string root)
     {
         var delay = TimeSpan.FromSeconds(15);
         while (true)
@@ -1551,7 +1579,7 @@ internal static class CodexNativeQuotaPatch
                 if (hinted && state.ContainsKey("lastHintAt"))
                 {
                     var last = DateTimeOffset.ParseExact((string)state["lastHintAt"], "o", CultureInfo.InvariantCulture);
-                    Interlocked.Exchange(ref nextHintTicks, last.AddMinutes(15).UtcTicks);
+                    Interlocked.Exchange(ref nextHintTicks, last.Add(ReleaseUpdates.HintInterval).UtcTicks);
                 }
                 var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
                 var remaining = due - DateTimeOffset.UtcNow;
@@ -8237,7 +8265,7 @@ internal static class CodexNativeQuotaPatch
                     PublishRelease(socket, request.Id, request.Argument == "force"); break;
                 case "__codexQuotaSelfUpdateRequest__":
                     if (IsRequestFromMainPage(socket, request.ContextId))
-                        PublishSelfUpdate(socket, request.Id, request.Argument);
+                        PublishSelfUpdate(socket, request.Id, request.Argument, request.Retry);
                     break;
                 case "__codexQuotaNetworkRequest__":
                     QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
@@ -8267,6 +8295,7 @@ internal static class CodexNativeQuotaPatch
     private sealed class ConsoleRequest
     {
         public string Name, Id, Argument;
+        public bool Retry;
         public int ContextId;
         public Dictionary<string, object> Query;
     }
@@ -8281,7 +8310,7 @@ internal static class CodexNativeQuotaPatch
         if (root == null || StringValue(root, "method") != "Runtime.consoleAPICalled") return null;
         var parameters = root.ContainsKey("params") ? root["params"] as Dictionary<string, object> : null;
         var args = parameters != null && parameters.ContainsKey("args") ? parameters["args"] as object[] : null;
-        var argument = args != null && args.Length >= 1 && args.Length <= 3 ? args[0] as Dictionary<string, object> : null;
+        var argument = args != null && args.Length >= 1 && args.Length <= 4 ? args[0] as Dictionary<string, object> : null;
         if (argument == null || StringValue(argument, "type") != "string") return null;
         var name = StringValue(argument, "value");
         var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
@@ -8290,12 +8319,19 @@ internal static class CodexNativeQuotaPatch
         var release = name == "__codexQuotaReleaseRequest__";
         var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
         if (!usageQuery && !legacy && !release && !selfUpdate && name != "__codexQuotaSyncRequest__") return null;
+        if (args.Length == 4 && !selfUpdate) return null;
         if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
         if (args.Length == 2 ? usageQuery || selfUpdate : !(usageQuery || selfUpdate || release)) return null;
         var id = args[1] as Dictionary<string, object>;
         var requestId = id == null ? null : StringValue(id, "value");
         if (id == null || StringValue(id, "type") != "string" || !ValidRequestId(requestId)) return null;
         var request = new ConsoleRequest { Name = name, Id = requestId };
+        if (args.Length == 4)
+        {
+            var flag = args[3] as Dictionary<string, object>;
+            if (flag == null || StringValue(flag, "type") != "string" || StringValue(flag, "value") != "retry") return null;
+            request.Retry = true;
+        }
         if (selfUpdate || release && args.Length == 3)
         {
             var option = args[2] as Dictionary<string, object>;
@@ -8669,7 +8705,7 @@ internal static class CodexNativeQuotaPatch
         });
     }
 
-    private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version)
+    private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version, bool retry)
     {
         if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version)) return;
         void Send(Map payload)
@@ -8692,7 +8728,7 @@ internal static class CodexNativeQuotaPatch
         Task sent = Task.CompletedTask;
         Task.Run(() => SelfUpdates.Run(AppDomain.CurrentDomain.BaseDirectory, version,
             payload => sent = sent.ContinueWith(_ => Send(payload), TaskScheduler.Default),
-            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch));
+            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch, retry: retry));
     }
 
     #region Diagnosis payload
@@ -9670,6 +9706,7 @@ internal static class CodexNativeQuotaPatch
         private const string ReleaseRoot = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v";
         private const string Endpoint = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/latest";
         private const string Tags = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/tags/";
+        public static readonly TimeSpan HintInterval = TimeSpan.FromMinutes(5);
         private static string confirmedMinimum;
         private const int MaximumResponse = 262144;
         private const string RequiredUpdateAsset = "codex-usage-card.required-update.txt";
@@ -9696,7 +9733,7 @@ internal static class CodexNativeQuotaPatch
                 { "lastSuccessAt", null }, { "lastAttemptAt", null }, { "errorCode", null } };
         }
 
-        private static Dictionary<string, object> Load(string path, DateTimeOffset now)
+        private static Dictionary<string, object> Load(string path, DateTimeOffset now, bool refreshInstalled = false)
         {
             var state = Empty();
             if (!File.Exists(path)) return state;
@@ -9720,6 +9757,8 @@ internal static class CodexNativeQuotaPatch
             else state["lastSuccessAt"] = null;
             var errorCode = StringValue(saved, "errorCode");
             if (errorCode == "UPDATE_CHECK_FAILED" || errorCode == "UPDATE_OFFLINE") state["errorCode"] = errorCode;
+            if (refreshInstalled && StringValue(saved, "currentVersion") != ProductVersion && state["lastAttemptAt"] != null)
+                Save(path, state);
             return state;
         }
 
@@ -9773,17 +9812,28 @@ internal static class CodexNativeQuotaPatch
             return ReadRelease(Endpoint);
         }
 
+        public static string PublicHint()
+        {
+            var data = ReadJson("https://codex-bar-sync-relay.xiangzilu888.workers.dev/v1/update", true);
+            return data == null ? null : StringValue(data, "requiredVersion");
+        }
+
         private static Dictionary<string, object> ReadRelease(string url)
+        {
+            return ReadJson(url, false);
+        }
+
+        private static Dictionary<string, object> ReadJson(string url, bool hint)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET"; request.AllowAutoRedirect = false;
             request.Proxy = SettingsProxy(ReadNetworkSettings(), null);
             request.Timeout = 10000; request.ReadWriteTimeout = 10000;
-            request.UserAgent = "CodexUsageCard/" + ProductVersion;
-            request.Accept = "application/vnd.github+json";
-            request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
+            request.UserAgent = hint ? "CodexUsageCard" : "CodexUsageCard/" + ProductVersion;
+            request.Accept = hint ? "application/json" : "application/vnd.github+json";
+            if (!hint) request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
+            using (var deadline = new CancellationTokenSource(hint ? 5000 : IoDeadlineMilliseconds))
             using (deadline.Token.Register(request.Abort))
             {
                 var text = new StringBuilder();
@@ -9796,7 +9846,7 @@ internal static class CodexNativeQuotaPatch
                         var buffer = new char[4096]; int count;
                         while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
                         {
-                            if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
+                            if (text.Length + count > (hint ? 256 : MaximumResponse)) throw new InvalidDataException("Release response too large");
                             text.Append(buffer, 0, count);
                         }
                     }
@@ -9822,6 +9872,16 @@ internal static class CodexNativeQuotaPatch
             lock (Gate)
                 return (confirmedMinimum != null && confirmedMinimum == version) ||
                     StringValue(Load(Path.Combine(root, "release-state.json"), DateTimeOffset.UtcNow), "latestVersion") == version;
+        }
+
+        public static bool ConfirmRetry(string target, Func<Dictionary<string, object>> fetch,
+            Func<string, Dictionary<string, object>> readTag = null)
+        {
+            var release = Parse(fetch());
+            var latest = (string)release["latestVersion"];
+            if (target == latest) return true;
+            return new Version(target) < new Version(latest) && !(bool)release["requiredUpdate"] &&
+                Minimum(latest, readTag ?? ReadRelease) == target;
         }
 
         // The policy only points to a release. The stable tag itself must still
@@ -9873,13 +9933,13 @@ internal static class CodexNativeQuotaPatch
                 var state = Empty();
                 try
                 {
-                    state = Load(path, now);
+                    state = Load(path, now, true);
                     var attempt = Stamp(state["lastAttemptAt"], now);
                     // Rate-limit all relay hints together across groups, restarts and
-                    // changing version strings. Respect offline backoff and manual checks.
+                    // changing version strings. A newer hint may retry a failed check
+                    // once per polling interval. Ordinary checks retain their backoff.
                     var lastHint = Stamp(StringValue(state, "lastHintAt"), now);
-                    var expedite = hinted && state["errorCode"] == null &&
-                        (!lastHint.HasValue || now - lastHint.Value >= TimeSpan.FromMinutes(15));
+                    var expedite = hinted && (!lastHint.HasValue || now - lastHint.Value >= HintInterval);
                     if (!attempt.HasValue || now >= attempt.Value + (force || expedite ? TimeSpan.FromSeconds(10) : RetryDelay(state)))
                     {
                         state["lastAttemptAt"] = now.ToString("o", CultureInfo.InvariantCulture);
@@ -9926,6 +9986,7 @@ internal static class CodexNativeQuotaPatch
                         requiredTarget = target;
                         if (target != version) confirmedMinimum = target;
                     }
+                    else if (force) state["cachedCheck"] = true;
                 }
                 catch (Exception error)
                 {
@@ -10864,7 +10925,7 @@ internal static class CodexNativeQuotaPatch
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null, bool retry = false)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0)
             {
@@ -10873,11 +10934,11 @@ internal static class CodexNativeQuotaPatch
             }
 
             requiredStatus = null;
-            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback);
+            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback, retry);
         }
 
         private static void RunClaimed(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback, bool retry = false)
         {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
@@ -10897,13 +10958,13 @@ internal static class CodexNativeQuotaPatch
                 if (InstallerRunning()) throw new Rejected("SELF_UPDATE_IN_PROGRESS");
 
                 publish(Progress(target, "checking"));
-                if (!ReleaseUpdates.IsConfirmed(runtime, target))
+                try
                 {
-                    Map release;
-                    try { release = ReleaseUpdates.Parse(fetch()); }
-                    catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
-                    if (StringValue(release, "latestVersion") != target) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
+                    bool confirmed = retry ? ReleaseUpdates.ConfirmRetry(target, fetch) :
+                        ReleaseUpdates.IsConfirmed(runtime, target) || StringValue(ReleaseUpdates.Parse(fetch()), "latestVersion") == target;
+                    if (!confirmed) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
                 }
+                catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
 
                 var proxy = readProxy();
                 staging = Path.Combine(Path.GetTempPath(), StagingPrefix + Guid.NewGuid().ToString("N"));

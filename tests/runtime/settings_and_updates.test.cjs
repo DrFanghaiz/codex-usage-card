@@ -596,3 +596,38 @@ test('settings body keeps a thin scroll indicator and a fixed header',async()=>{
   assert.equal(await page.locator('#cq-settings .cq-settings-body').evaluate(el=>el.scrollTop),0);
  }finally{await close(page);}
 });
+
+test('manual check distinguishes latest, offline and invalid responses',async()=>{
+  const page=await pageFor();
+  try {
+    const id=await releaseProbe(page), data=releasePayload();
+    await replyRelease(page,data,id);
+    await openMaintenance(page);
+    for(const [errorCode,message,cachedCheck] of [['UPDATE_OFFLINE','网络连接失败'],['UPDATE_CHECK_FAILED','检查失败，请重试'],[null,'刚刚已检查',true],[null,'已是最新版']]){
+      await page.locator('.cq-check-release').click();
+      const request=await page.evaluate(()=>__releaseRequests.at(-1));
+      await replyRelease(page,{...data,errorCode,cachedCheck,latestVersion:data.currentVersion,releaseUrl:data.releaseUrl.replace('2.8.0','2.7.0')},request);
+      assert.match(await page.locator('.cq-release-link').innerText(),new RegExp(message));
+    }
+  } finally { await close(page); }
+});
+
+test('retry keeps the failed minimum and waits for a fresh check after revocation',async()=>{
+  const page=await pageFor();
+  try {
+    const id=await releaseProbe(page),data=releasePayload();
+    const targetVersion='2.7.1';
+    const previous={status:'failed',targetVersion,errorCode:'SELF_UPDATE_DOWNLOAD_FAILED',completedAt:new Date().toISOString()};
+    await replyRelease(page,{...data,selfUpdate:previous},id);
+    await openMaintenance(page);
+    const button=page.locator('.cq-self-update');
+    await button.click();
+    const [request,target,flag]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
+    assert.deepEqual([target,flag],[targetVersion,'retry']);
+    await page.evaluate(({request,targetVersion})=>__codexQuotaUpdateSelfUpdate({status:'failed',targetVersion,errorCode:'SELF_UPDATE_UNCONFIRMED_RELEASE'},request),{request,targetVersion});
+    assert.equal(await button.isVisible(),false);
+    await page.locator('.cq-check-release').click();
+    await replyRelease(page,{...data,selfUpdate:previous},await page.evaluate(()=>__releaseRequests.at(-1)));
+    assert.equal(await button.innerText(),'立即更新');
+  } finally {await close(page);}
+});

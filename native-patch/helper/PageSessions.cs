@@ -175,7 +175,7 @@ internal static partial class CodexNativeQuotaPatch
                     PublishRelease(socket, request.Id, request.Argument == "force"); break;
                 case "__codexQuotaSelfUpdateRequest__":
                     if (IsRequestFromMainPage(socket, request.ContextId))
-                        PublishSelfUpdate(socket, request.Id, request.Argument);
+                        PublishSelfUpdate(socket, request.Id, request.Argument, request.Retry);
                     break;
                 case "__codexQuotaNetworkRequest__":
                     QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
@@ -205,6 +205,7 @@ internal static partial class CodexNativeQuotaPatch
     private sealed class ConsoleRequest
     {
         public string Name, Id, Argument;
+        public bool Retry;
         public int ContextId;
         public Dictionary<string, object> Query;
     }
@@ -219,7 +220,7 @@ internal static partial class CodexNativeQuotaPatch
         if (root == null || StringValue(root, "method") != "Runtime.consoleAPICalled") return null;
         var parameters = root.ContainsKey("params") ? root["params"] as Dictionary<string, object> : null;
         var args = parameters != null && parameters.ContainsKey("args") ? parameters["args"] as object[] : null;
-        var argument = args != null && args.Length >= 1 && args.Length <= 3 ? args[0] as Dictionary<string, object> : null;
+        var argument = args != null && args.Length >= 1 && args.Length <= 4 ? args[0] as Dictionary<string, object> : null;
         if (argument == null || StringValue(argument, "type") != "string") return null;
         var name = StringValue(argument, "value");
         var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
@@ -228,12 +229,19 @@ internal static partial class CodexNativeQuotaPatch
         var release = name == "__codexQuotaReleaseRequest__";
         var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
         if (!usageQuery && !legacy && !release && !selfUpdate && name != "__codexQuotaSyncRequest__") return null;
+        if (args.Length == 4 && !selfUpdate) return null;
         if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
         if (args.Length == 2 ? usageQuery || selfUpdate : !(usageQuery || selfUpdate || release)) return null;
         var id = args[1] as Dictionary<string, object>;
         var requestId = id == null ? null : StringValue(id, "value");
         if (id == null || StringValue(id, "type") != "string" || !ValidRequestId(requestId)) return null;
         var request = new ConsoleRequest { Name = name, Id = requestId };
+        if (args.Length == 4)
+        {
+            var flag = args[3] as Dictionary<string, object>;
+            if (flag == null || StringValue(flag, "type") != "string" || StringValue(flag, "value") != "retry") return null;
+            request.Retry = true;
+        }
         if (selfUpdate || release && args.Length == 3)
         {
             var option = args[2] as Dictionary<string, object>;
@@ -607,7 +615,7 @@ internal static partial class CodexNativeQuotaPatch
         });
     }
 
-    private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version)
+    private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version, bool retry)
     {
         if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version)) return;
         void Send(Map payload)
@@ -630,7 +638,7 @@ internal static partial class CodexNativeQuotaPatch
         Task sent = Task.CompletedTask;
         Task.Run(() => SelfUpdates.Run(AppDomain.CurrentDomain.BaseDirectory, version,
             payload => sent = sent.ContinueWith(_ => Send(payload), TaskScheduler.Default),
-            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch));
+            ReleaseUpdates.Fetch, () => SettingsProxy(ReadNetworkSettings(), null), SelfUpdates.Launch, retry: retry));
     }
 
     #region Diagnosis payload

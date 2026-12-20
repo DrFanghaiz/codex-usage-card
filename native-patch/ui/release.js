@@ -28,6 +28,7 @@ export function createRelease(ui) {
   let releaseSeen = globalThis.__codexQuotaReleaseSeen || null;
   try {releaseSeen=localStorage.getItem(releaseSeenKey) || releaseSeen;} catch {}
   const releaseCheckIntervalMs = 3600000;
+  let manualCheck=false, checkResult="";
   let releaseTimer=null, releaseDeadline=null, releaseRequest=null, releaseSequence=0;
   let releaseDue=Date.parse(releaseState?.nextCheckAt) || 0, releaseCheckFailed=Boolean(releaseState?.errorCode);
   const hasNewRelease = () => Boolean(releaseState && newerRelease(releaseState.latestVersion,releaseState.currentVersion));
@@ -52,6 +53,7 @@ export function createRelease(ui) {
     SELF_UPDATE_IN_PROGRESS: words("另一个窗口正在更新。", "An update is already running."),
     SELF_UPDATE_TIMEOUT: words("更新响应超时，请重试。", "Update timed out. Try again.")
   };
+  let dismissedFailureAt=0;
   let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
   const selfUpdateSeenKey="codex-usage-card.self-update-seen.v1";
   try { globalThis.__codexQuotaSelfUpdateSeen=localStorage.getItem(selfUpdateSeenKey) || globalThis.__codexQuotaSelfUpdateSeen; } catch {}
@@ -64,15 +66,16 @@ export function createRelease(ui) {
   const installedVersion = () => releaseState?.currentVersion || globalThis.__codexQuotaInstalledVersion;
   const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion :
     selfUpdate?.status==="succeeded" && (!hasNewRelease() || !newerRelease(releaseState.latestVersion,selfUpdate.targetVersion)) ? null :
-    hasNewRelease() ? releaseState.latestVersion :
-    selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion : null;
+    selfUpdate?.errorCode==="SELF_UPDATE_UNCONFIRMED_RELEASE" ? null :
+    selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion :
+    hasNewRelease() ? releaseState.latestVersion : null;
   const watchSelfUpdate = () => {
     clearTimeout(selfUpdateDeadline);
     selfUpdateDeadline=setTimeout(()=>{
       selfUpdateId=null;
       selfUpdate={targetVersion:selfUpdate.targetVersion,status:"failed",errorCode:"SELF_UPDATE_TIMEOUT",completedAt:new Date().toISOString()};
       syncReleaseUI();scheduleReleaseCheck();
-    }, {checking:45000,downloading:135000,verifying:45000,installing:300000}[selfUpdate.stage]);
+    }, {checking:55000,downloading:135000,verifying:45000,installing:300000}[selfUpdate.stage]);
   };
   const restoreSelfUpdate = data => {
     if(selfUpdateId || !releaseVersion(data?.targetVersion))return;
@@ -87,6 +90,7 @@ export function createRelease(ui) {
       return;
     }
     if(!releaseDate(data.completedAt) || !["succeeded","failed"].includes(data.status))return;
+    if(data.status==="failed" && Date.parse(data.completedAt)<=dismissedFailureAt)return;
     const age=Date.now()-Date.parse(data.completedAt);
     if(age < -60000 || age > (data.status==="succeeded" ? 600000 : 86400000) ||
       (selfUpdate?.completedAt && Date.parse(selfUpdate.completedAt)>=Date.parse(data.completedAt)))return;
@@ -124,7 +128,7 @@ export function createRelease(ui) {
     if(link) {
       link.href=available?releaseBase+"tag/v"+releaseState.latestVersion:releaseBase+"latest";
       link.firstElementChild.textContent=releaseVersion(installedVersion()) ? `v${installedVersion()}` : words("版本更新","Updates");
-      link.lastElementChild.textContent=available ? words(`发现新版本 v${releaseState.latestVersion}`, `New version v${releaseState.latestVersion}`) : words("版本说明","Release notes");
+      link.lastElementChild.textContent=checkResult && releaseCheckFailed ? checkResult : available ? words(`发现新版本 v${releaseState.latestVersion}`, `New version v${releaseState.latestVersion}`) : checkResult || words("版本说明","Release notes");
       link.title=releaseCheckFailed?words("更新检查未完成，显示最近确认的版本。","Check incomplete. Showing the last verified release.")
         :releaseState?.lastSuccessAt && Date.now()<Date.parse(releaseState.nextCheckAt)?available?words("查看更新说明与安装方式","View release notes and installation instructions")
         :newerRelease(releaseState.currentVersion,releaseState.latestVersion)?words("当前版本较新","Current version is newer")
@@ -155,7 +159,7 @@ export function createRelease(ui) {
       update.hidden=!selfUpdateTarget();
       check.toggleAttribute("data-cq-secondary",!update.hidden);
       update.disabled=Boolean(stage || releaseRequest);
-      update.textContent=mode==="failed" ? words("重试更新","Retry update") : words("立即更新","Update now");
+      update.textContent=mode==="failed" && selfUpdateTarget()===selfUpdate.targetVersion ? words("重试更新","Retry update") : words("立即更新","Update now");
       const message=stage ? `${selfUpdateStages[stage].label} v${selfUpdate.targetVersion}` :
         succeeded ? words(`已更新至 v${selfUpdate.targetVersion}`,`Updated to v${selfUpdate.targetVersion}`) :
         mode==="failed" ? selfUpdateErrors[selfUpdate.errorCode] || selfUpdateErrors.SELF_UPDATE_INSTALL_FAILED : "";
@@ -196,12 +200,15 @@ export function createRelease(ui) {
   };
   const requestReleaseCheck = (force=false) => {
     if(ui.disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId || force && selfUpdate?.stage)return;
+    manualCheck=force;
+    checkResult="";
     releaseRequest=`release-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
     syncReleaseUI();
     const id=releaseRequest;
     // Latest release, policy and minimum tag each have a 15s helper deadline.
     releaseDeadline=setTimeout(()=>{
       if(releaseRequest!==id)return;
+      if(manualCheck)checkResult=words("检查超时，请重试","Check timed out");
       releaseRequest=null;releaseCheckFailed=true;releaseDue=Date.now()+15*60*1000;
       if(releaseState) {releaseState={...releaseState,errorCode:"UPDATE_CHECK_FAILED",nextCheckAt:new Date(releaseDue).toISOString()};globalThis.__codexQuotaReleasePayload=releaseState;}
       syncReleaseUI();scheduleReleaseCheck();
@@ -216,6 +223,15 @@ export function createRelease(ui) {
       data={...data,latestVersion:releaseState.latestVersion,releaseUrl:releaseState.releaseUrl,lastSuccessAt:releaseState.lastSuccessAt};
     releaseState={...data};globalThis.__codexQuotaReleasePayload=releaseState;
     releaseCheckFailed=Boolean(data.errorCode);releaseDue=Math.max(Date.now()+60000,Date.parse(data.nextCheckAt));
+    if(manualCheck)checkResult=data.errorCode==="UPDATE_OFFLINE" ? words("网络连接失败","Connection failed")
+      : data.errorCode || !data.lastSuccessAt ? words("检查失败，请重试","Check failed")
+      : data.cachedCheck===true ? words("刚刚已检查","Just checked")
+      : newerRelease(data.currentVersion,data.latestVersion) ? words("当前版本较新","Current version is newer")
+      : words("已是最新版","Up to date");
+    if(manualCheck && !data.errorCode && !data.cachedCheck && selfUpdate?.errorCode==="SELF_UPDATE_UNCONFIRMED_RELEASE"){
+      dismissedFailureAt=Date.parse(selfUpdate.completedAt) || Date.now();
+      selfUpdate=null;
+    }
     restoreSelfUpdate(data.selfUpdate);
     syncReleaseUI();scheduleReleaseCheck();
   };
@@ -224,9 +240,10 @@ export function createRelease(ui) {
     if(!event.isTrusted || ui.disposed || !targetVersion || selfUpdate?.stage || releaseRequest)return;
     clearTimeout(releaseTimer);clearTimeout(selfUpdateNotice);selfUpdateNotice=null;
     selfUpdateId=`update-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
+    const retry=selfUpdate?.status==="failed" && selfUpdate.targetVersion===targetVersion;
     selfUpdate={stage:"checking",targetVersion};
     watchSelfUpdate();syncReleaseUI();
-    console.info("__codexQuotaSelfUpdateRequest__",selfUpdateId,targetVersion);
+    console.info("__codexQuotaSelfUpdateRequest__",selfUpdateId,targetVersion,...(retry ? ["retry"] : []));
   };
   globalThis.__codexQuotaUpdateSelfUpdate = (data,id) => {
     if(ui.disposed || !selfUpdateId || id!==selfUpdateId || data?.targetVersion!==selfUpdate?.targetVersion)return;

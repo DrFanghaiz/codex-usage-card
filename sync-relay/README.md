@@ -2,6 +2,10 @@
 
 客户端在本地加密用量快照，中继只保存每位成员最近一次上传的 `blob`。两种部署方式提供相同的 v1 API，服务本身没有第三方 npm 运行时依赖。
 
+## 公共更新检查
+
+`GET /v1/update` 无需登录，不读写成员数据。返回 `{"requiredVersion":"3.5.0"}` 或 `{"requiredVersion":null}`，与同步心跳共享一分钟的版本缓存。后台助手每五分钟查询一次，收到较新版本号后仍须向 GitHub 核实强制更新标记和安装包。中继不可用时保留每小时一次的 GitHub 检查。
+
 ## 防止旧快照覆盖新用量
 
 `GET /v1/groups/{groupId}/snapshots` 的 200 响应包含 `conditionalWrites: true`。客户端向 `PUT /v1/groups/{groupId}/snapshot` 提交 `expectedHash` 时，中继只在该成员当前的 `contentHash` 与之相符时写入。首次上传传 `null`，只允许新建。若其他客户端已抢先更新，中继返回 HTTP 412，保留当前快照、在线状态和扫描回执。客户端应重新拉取并核对用量后再上传。旧客户端省略该字段时仍按原方式写入。

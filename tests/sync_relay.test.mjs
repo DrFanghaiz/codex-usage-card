@@ -648,3 +648,12 @@ test('Node server serves actual HTTP, including chunked upload limits and condit
   assert.equal(snapshots[0].blob, payload.blob);
   status(await call('GET', base + '/snapshots', owner.memberToken, undefined, { 'If-None-Match': etag }), 304);
 });
+
+test('public version check needs no group, credentials or database', async () => {
+  for (const requiredVersion of ['3.5.1', null]) {
+    const handle = createRelayHandler({updateHint: async () => requiredVersion});
+    const response = await handle(new Request('https://relay.test/v1/update'));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {requiredVersion});
+  }
+});

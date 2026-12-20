@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.5.0";
+    internal const string ProductVersion = "3.5.1";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -92,7 +92,35 @@ internal static partial class CodexNativeQuotaPatch
     }
 
     // One loop per Helper process, independent of desktop windows, usage sleep and account changes.
-    private static async Task RunUpdateChecksAsync(string root)
+    private static Task RunUpdateChecksAsync(string root)
+    {
+        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync());
+    }
+
+    private static async Task RunPublicHintsAsync()
+    {
+        await Task.Delay(TimeSpan.FromSeconds(30));
+        while (true)
+        {
+            try
+            {
+                if (System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+                    NotifyUpdateHint(ReleaseUpdates.PublicHint());
+            }
+            catch (WebException error)
+            {
+                if (error.Response != null) error.Response.Dispose();
+                // The hourly GitHub check is independent of relay availability.
+            }
+            catch (Exception error)
+            {
+                LogStartup("public-update-hint-failed", 0, error);
+            }
+            await Task.Delay(ReleaseUpdates.HintInterval);
+        }
+    }
+
+    private static async Task RunGithubChecksAsync(string root)
     {
         var delay = TimeSpan.FromSeconds(15);
         while (true)
@@ -107,7 +135,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (hinted && state.ContainsKey("lastHintAt"))
                 {
                     var last = DateTimeOffset.ParseExact((string)state["lastHintAt"], "o", CultureInfo.InvariantCulture);
-                    Interlocked.Exchange(ref nextHintTicks, last.AddMinutes(15).UtcTicks);
+                    Interlocked.Exchange(ref nextHintTicks, last.Add(ReleaseUpdates.HintInterval).UtcTicks);
                 }
                 var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
                 var remaining = due - DateTimeOffset.UtcNow;

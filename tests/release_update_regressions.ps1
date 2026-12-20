@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
 $methods = Get-HelperModuleBody ReleaseUpdates
 $loop = Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Update checks'
-$methods += $loop.Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('UpdateDeadlineChanged.WaitAsync(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
+$methods += $loop.Replace('Task.Delay(', 'HintDelay(').Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('UpdateDeadlineChanged.WaitAsync(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
 $installer = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '..\install.ps1')
 $installVersion = [regex]::Match($installer, '\$releaseTag = ''v([^'']+)''').Groups[1].Value
@@ -56,6 +56,13 @@ public static class ReleaseUpdateRegressions
         UpdateDeadlineChanged.Release();
         Check(SpinWait.SpinUntil(()=>waits>seen,3000),"Background timer did not rearm");
     }
+    private static SemaphoreSlim poll = new SemaphoreSlim(0);
+    private static volatile int hintWaits;
+    private static Task HintDelay(TimeSpan delay) {
+        Check(delay==(hintWaits==0 ? TimeSpan.FromSeconds(30) : TimeSpan.FromMinutes(5)), "Unexpected public hint interval");
+        hintWaits++;
+        return poll.WaitAsync();
+    }
     private static int errors, queued;
     private static void LogStartup(string stage, int pid, Exception e) { errors++; }
     private static class SelfUpdates {
@@ -96,6 +103,9 @@ public static class ReleaseUpdateRegressions
             return backgroundCalls==2 ? marked : Release("99.1.0");
         };
         var loop=RunUpdateChecksAsync(unattended);
+        Check(hintWaits==1,"Public check starts without a login");
+        poll.Release();
+        Check(SpinWait.SpinUntil(()=>hintWaits==2,3000),"Offline public check rearms");
         Tick(TimeSpan.FromSeconds(15));
         Check(backgroundCalls==0 && !File.Exists(Path.Combine(unattended,"release-state.json")),"Disconnected startup skips HTTP and writes");
         Online=true;
@@ -138,8 +148,27 @@ public static class ReleaseUpdateRegressions
         BackgroundFetch=()=>{backgroundCalls++;return marked;};
         ReleaseUpdates.Check(unattended,Clock,BackgroundFetch,false,out requiredTarget,true);
         Check(requiredTarget==null && backgroundCalls==7,"Rate limit survives scheduler restart");
-        Clock=Clock.AddMinutes(13);
-        NotifyUpdateHint("100.0.0");
+        Clock=Clock.AddMinutes(3);
+        var relay=new TcpListener(IPAddress.Loopback,0);relay.Start();
+        HintEndpoint="http://127.0.0.1:"+((IPEndPoint)relay.LocalEndpoint).Port+"/v1/update";
+        try {
+            poll.Release();
+            Check(SpinWait.SpinUntil(()=>relay.Pending(),3000),"No-sync public request missing");
+            using(var client=relay.AcceptTcpClient())using(var stream=client.GetStream()){
+                stream.ReadTimeout=2000;
+                var reader=new StreamReader(stream);
+                Check(reader.ReadLine()=="GET /v1/update HTTP/1.1","Anonymous version-only path");
+                string line;while(!String.IsNullOrEmpty(line=reader.ReadLine()))
+                    Check(!Regex.IsMatch(line,"^(Authorization|Cookie|X-Codex-.*):",RegexOptions.IgnoreCase),"No identity or sync headers");
+                var reply=Json.Serialize(new {requiredVersion="100.0.0"});
+                var bytes=Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: "+reply.Length+"\r\nConnection: close\r\n\r\n"+reply);
+                stream.Write(bytes,0,bytes.Length);
+            }
+        } finally {relay.Stop();}
+        Check(SpinWait.SpinUntil(()=>hintWaits==3,3000),"Public check rescheduled");
+        poll.Release();
+        Check(SpinWait.SpinUntil(()=>hintWaits==4,8000) && errors==0,"Relay outage does not stop checks");
+        Console.WriteLine("PASS no-sync anonymous public hint, five-minute rearm and relay outage");
         Check(SpinWait.SpinUntil(()=>waits>seen,3000) && queued==2 && backgroundCalls==8 && delaySeen==TimeSpan.FromHours(1),
             "A fresh marker on the same release installs only the GitHub-confirmed target, not a relay-supplied version");
         Console.WriteLine("PASS heartbeat immediate recheck, optional release, persistent rate limit and GitHub-only confirmation");
@@ -151,10 +180,24 @@ public static class ReleaseUpdateRegressions
         Check(requiredTarget == null, "An offline check cannot revive a cached marker");
         ReleaseUpdates.Check(requiredRoot, now.AddHours(1).AddMinutes(15), () => Release("99.0.0"), false, out requiredTarget);
         Check(requiredTarget == null, "A release with the marker removed does not auto-install");
+        foreach (var scenario in new[]{"offline","invalid","stale"}) {
+            var fixture=Directory.CreateDirectory(Path.Combine(root,"hint-"+scenario)).FullName;
+            ReleaseUpdates.Check(fixture,now,()=>{
+                if(scenario=="offline")throw new WebException("offline",WebExceptionStatus.ConnectFailure);
+                return Release(scenario=="invalid" ? "broken" : ProductVersion);
+            },false,out requiredTarget,scenario=="stale");
+            ReleaseUpdates.Check(fixture,now.AddMinutes(5),()=>marked,false,out requiredTarget,true);
+            Check(requiredTarget=="99.0.0","Five-minute hint after "+scenario);
+            ReleaseUpdates.Check(fixture,now.AddMinutes(9),()=>{throw new Exception("Duplicate hint fetched");},false,out requiredTarget,true);
+            Check(requiredTarget==null,"Repeated hint cannot reinstall");
+        }
+        Console.WriteLine("PASS five-minute hint after offline, invalid and stale responses");
         var policyRoot = Directory.CreateDirectory(Path.Combine(root,"policy")).FullName;
         var pointer = new Dictionary<string,object> { {"name","codex-usage-card.required-update.txt"},{"state","uploaded"},{"label","v99.0.0"} };
         var policy = new Dictionary<string,object> { {"tag_name","required-policy"}, {"assets",new object[]{pointer}} };
         Func<string, Dictionary<string,object>> readTag = url => url.EndsWith("/required-policy") ? policy : marked;
+        Check(ReleaseUpdates.ConfirmRetry("99.0.0",()=>Release("99.1.0"),readTag),"Retry original required version under optional latest");
+        Check(!ReleaseUpdates.ConfirmRetry("99.0.0",()=>Release("99.1.0"),url=>url.EndsWith("/required-policy") ? policy : Release("99.0.0")),"Revoked marker blocks retry");
         var partialRoot = Directory.CreateDirectory(Path.Combine(root,"policy-timeout")).FullName;
         var partial = ReleaseUpdates.Check(partialRoot,now,()=>Release("99.1.0"),false,out requiredTarget,false,
             url=>{throw new WebException("policy", WebExceptionStatus.Timeout);});
@@ -184,7 +227,12 @@ public static class ReleaseUpdateRegressions
         Check(calls==1 && (string)state["latestVersion"]=="2.10.0" && state["errorCode"]==null,"First success: calls="+calls+" state="+Json.Serialize(state));
         Check((string)state["currentVersion"]==ProductVersion && (string)state["nextCheckAt"]==now.AddHours(1).ToString("o"),"Installed version and hourly deadline");
         var path=Path.Combine(root,"release-state.json");Check(File.Exists(path),"Attempt and success persisted");
-        ReleaseUpdates.Check(root,now.AddMinutes(59),fetch);Check(calls==1,"Repeated pages reuse durable cache");
+        var stale=(Dictionary<string,object>)Json.DeserializeObject(File.ReadAllText(path));
+        stale["currentVersion"]="1.0.0";
+        ReleaseUpdates.Save(path,stale);
+        ReleaseUpdates.Check(root,now.AddMinutes(59),fetch);
+        Check((string)((Dictionary<string,object>)Json.DeserializeObject(File.ReadAllText(path)))["currentVersion"]==ProductVersion,"Upgrade refreshes the cached version without a network check");
+        Check(calls==1,"Repeated pages reuse durable cache");
         ReleaseUpdates.Check(root,now.AddHours(1),fetch);Check(calls==2,"Hourly deadline permits one new check");
         Console.WriteLine("PASS durable hourly rate limit");
         var oldSuccess=(string)state["lastSuccessAt"];
@@ -253,11 +301,11 @@ public static class ReleaseUpdateRegressions
               clock.ElapsedMilliseconds<2000,"Whole response deadline aborts stalled bodies and retries in 15 minutes");
         Console.WriteLine("PASS whole-body HTTP deadline");
     }
-    private static string TestEndpoint;
+    private static string TestEndpoint, HintEndpoint;
 __METHODS__
 }
 '@
-$harness = $harness.Replace('__VERSION__', $version).Replace('__METHODS__', $methods.Replace('ReadRelease(Endpoint)', 'ReadRelease(TestEndpoint)').Replace('readTag ?? ReadRelease', 'readTag ?? (url => null)'))
+$harness = $harness.Replace('__VERSION__', $version).Replace('__METHODS__', $methods.Replace('"https://codex-bar-sync-relay.xiangzilu888.workers.dev/v1/update"', 'HintEndpoint').Replace('ReadRelease(Endpoint)', 'ReadRelease(TestEndpoint)').Replace('readTag ?? ReadRelease', 'readTag ?? (url => null)'))
 Add-Type -TypeDefinition $harness -ReferencedAssemblies System.dll,System.Core.dll,System.Web.Extensions.dll,System.Security.dll
 $root = Join-Path ([IO.Path]::GetTempPath()) ('quota-release-test-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root | Out-Null

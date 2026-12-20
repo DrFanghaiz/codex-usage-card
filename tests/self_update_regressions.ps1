@@ -69,10 +69,11 @@ public static class SelfUpdateRegressions
         var calls = 0;
         Func<Map> fetch = () => { calls++; return Release(NewVersion); };
         ReleaseUpdates.Check(runtime, now, fetch);
-        ReleaseUpdates.Check(runtime, now.AddSeconds(5), fetch, true);
+        var cached=ReleaseUpdates.Check(runtime, now.AddSeconds(5), fetch, true);
+        Check((bool)cached["cachedCheck"],"Manual check tells UI when it reused a result");
         ReleaseUpdates.Check(runtime, now.AddMinutes(30), fetch);
         Check(calls == 1, "Automatic hourly cache and forced ten-second guard");
-        ReleaseUpdates.Check(runtime, now.AddMinutes(30), fetch, true);
+        Check(!ReleaseUpdates.Check(runtime, now.AddMinutes(30), fetch, true).ContainsKey("cachedCheck"),"Fresh result has no cache marker");
         ReleaseUpdates.Check(runtime, now.AddMinutes(30).AddSeconds(1), fetch, true);
         Check(calls == 2, "Manual check bypasses hourly cache, then shares the guarded attempt");
         ReleaseUpdates.Check(runtime, now.AddMinutes(89), fetch);
@@ -84,6 +85,8 @@ public static class SelfUpdateRegressions
         var id = Arg("fixture-1");
         Check(Request(1, release, id).Argument == null && Request(1, release, id, Arg("force")).Argument == "force", "Legacy and forced console requests");
         Check(Request(1, release, id, Arg("unexpected")) == null && Request(1, update, Arg("bad id"), Arg(NewVersion)) == null, "Invalid console requests");
+        Check(Request(2,update,id,Arg(NewVersion),Arg("retry")).Retry && Request(2,update,id,Arg(NewVersion),Arg("other"))==null &&
+            Request(2,release,id,Arg("force"),Arg("retry"))==null,"Only the retry command accepts a retry flag");
         var request = Request(2, update, id, Arg(NewVersion));
         Check(request.Argument == NewVersion && request.ContextId == 2 && Request(0, update, id, Arg(NewVersion)) == null, "Self-update keeps the originating main-page context");
         Console.WriteLine("PASS manual cache bypass, anti-spam guard and console contract");
@@ -141,6 +144,12 @@ public static class SelfUpdateRegressions
             }
             finally { resume.Set(); first.GetAwaiter().GetResult(); }
         }
+        ReleaseUpdates.Check(runtime, DateTimeOffset.UtcNow, () => Release(NewVersion));
+        int retries=0;
+        SelfUpdates.Run(runtime, NewVersion, replies.Add, () => { retries++; return Release("99.9.9"); },
+            noProxy, noInstall, retry:true);
+        Error(replies, "SELF_UPDATE_UNCONFIRMED_RELEASE");
+        Check(retries==1,"Retry revalidates even when the original target is cached and does not substitute the optional release");
         Console.WriteLine("PASS version, stable-confirmation, development-checkout and single-flight guards");
     }
 
