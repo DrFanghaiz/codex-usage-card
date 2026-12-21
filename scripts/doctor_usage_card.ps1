@@ -565,10 +565,17 @@ function Get-SyncDiagnosis($Directory, $Live) {
       }
       $warnings = @()
       $quality = @{}
-      foreach ($key in 'accountEvents','accountTokens','sourceEvents','sourceTokens','partialDays','compressedFiles') {
+      foreach ($key in 'accountEvents','accountTokens','sourceEvents','sourceTokens','partialDays','compressedFiles','heldSlots','deferredEvents','deferredTokens') {
         $value = $cache.usageQuality.$key
         if (($value -is [int] -or $value -is [long]) -and $value -ge 0) { $quality[$key] = $value }
       }
+      $reasons = @{}
+      foreach ($reason in 'no-confirmation','no-history','no-reset','unseen-reset','ambiguous-reset','login-mismatch','blocked','aggregate','account','source') {
+        $value = $cache.usageQuality.pendingReasons.$reason
+        if (($value -is [int] -or $value -is [long]) -and $value -gt 0) { $reasons[$reason] = $value }
+      }
+      if ($reasons.Count) { $quality.pendingReasons = $reasons }
+      if ($quality.deferredEvents -gt 0) { $warnings += 'HISTORY_DEFERRED' }
       if ($quality.accountEvents -gt 0) { $warnings += 'ACCOUNT_UNCONFIRMED' }
       if ($quality.sourceEvents -gt 0) { $warnings += 'SOURCE_UNCONFIRMED' }
       $syncError = SafeCode $cache.lastError

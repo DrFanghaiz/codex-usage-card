@@ -1232,12 +1232,14 @@ internal static partial class CodexNativeQuotaPatch
         {
             public readonly Map Snapshot;
             public readonly Map Quality=new Map();
+            private readonly LocalUsage.Billing billing;
             public LocalUsage.SyncEvidence Evidence { get; private set; }
             public readonly string HistoryError;
             public string BucketHash, Checkpoint, Chains;
             public string HeldScan;
             public long HeldFrom;
-            public string ScanFingerprint() { return B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
+            // Recheck slots protected under the old all-or-nothing policy once, even when idle.
+            public string ScanFingerprint() { return "2."+B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
             public string[] HeldDays = new string[0];
             public object[] HeldSlots;
             public readonly DateTimeOffset ScannedAt;
@@ -1277,6 +1279,7 @@ internal static partial class CodexNativeQuotaPatch
                     readings = new object[0][];
                     timeline = null;
                 }
+                billing=timeline;
                 Snapshot = LocalUsage.ReadSyncBuckets(logs, now, accountKey, timeline, proof=>Evidence=proof, quality:Quality);
                 Checkpoint = Evidence.Checkpoint;
                 Chains = Evidence.Chains;
@@ -1294,9 +1297,57 @@ internal static partial class CodexNativeQuotaPatch
                 BucketHash = ContentHash(Snapshot);
             }
 
-            // The relay replaces the entire snapshot. When an archive disappears,
-            // keep each affected slot intact until all its original events return.
-            // Never add overlapping subtotals or alter the scanner's cached rows.
+            // Only extend a protected slot when every previous receipt still exists
+            // unchanged, either confirmed or awaiting attribution in this ledger.
+            // A correction, disappearance or linked move keeps the whole slot frozen.
+            private List<int> HeldAdditions(string previous,HashSet<long> gaps,Dictionary<long,List<long>> links,
+                ILookup<long,object[]> prior,DateTimeOffset cutoff,out bool exact)
+            {
+                var add=new List<int>();
+                exact=false;
+                if (Evidence.ConfirmedAt==null || Evidence.Pending==null) return add;
+                var old=new Dictionary<long,HashSet<string>>();
+                var unsafeSlots=new HashSet<long>(links.Keys);
+                for (int i=0;i<previous.Length;i+=32)
+                {
+                    string stamp=previous.Substring(i,32);
+                    long ticks=BitConverter.ToInt64(Convert.FromBase64String(stamp),16);
+                    long slot=(ticks-Epoch.UtcTicks)/TimeSpan.TicksPerSecond/300*300;
+                    if (!gaps.Contains(slot)) continue;
+                    HashSet<string> receipts;
+                    if (!old.TryGetValue(slot,out receipts)) old.Add(slot,receipts=new HashSet<string>());
+                    if (ticks<cutoff.UtcTicks || !receipts.Add(stamp)) unsafeSlots.Add(slot);
+                }
+                foreach (long slot in gaps)
+                    if (!old.ContainsKey(slot) || old[slot].Count!=prior[slot].Sum(r=>Count(r[7]))) unsafeSlots.Add(slot);
+
+                var extra=new List<int>();
+                for (int i=0;i<Checkpoint.Length/32;i++)
+                {
+                    var entry=Evidence.ConfirmedAt(i);
+                    long slot=entry.At.ToUnixTimeSeconds()/300*300;
+                    if (!gaps.Contains(slot)) continue;
+                    if (old.ContainsKey(slot) && old[slot].Remove(Checkpoint.Substring(i*32,32))) continue;
+                    extra.Add(i);
+                }
+                foreach (var pair in old)
+                    if (pair.Value.Count==0 || !pair.Value.IsSubsetOf(Evidence.Pending)) unsafeSlots.Add(pair.Key);
+                long deferred=0;
+                foreach (int i in extra)
+                {
+                    var entry=Evidence.ConfirmedAt(i);
+                    if (unsafeSlots.Contains(entry.At.ToUnixTimeSeconds()/300*300)) deferred+=entry.Usage.Total;
+                    else add.Add(i);
+                }
+                Quality["deferredEvents"]=extra.Count-add.Count;
+                Quality["deferredTokens"]=deferred;
+                Quality["heldSlots"]=gaps.Count;
+                exact=add.Count>0 && !gaps.Overlaps(unsafeSlots);
+                return add;
+            }
+
+            // The relay replaces the entire snapshot. Keep original rows and
+            // phases intact. Never add an overlapping subtotal from the new scan.
             public bool Reconcile(Map cache, string previous, Func<Map> open)
             {
                 var old=new Lazy<Map>(open);
@@ -1341,14 +1392,16 @@ internal static partial class CodexNativeQuotaPatch
                 var prior=ArrayField(old.Value,"buckets").Cast<object[]>().ToArray();
                 if (prior.Length==0) return false;
                 long priorEnd=prior.Max(r=>Count(r[0]));
+                bool exact;
+                var additions=HeldAdditions(previous,gaps,links,previousRows.Value,cutoff,out exact);
                 // A displaced endpoint can be the newest row. Keep its entire
                 // linked component frozen, but publish later independent work.
-                if (gaps.Max()>=fresh.Last()[0] &&
+                if (!exact && gaps.Max()>=fresh.Last()[0] &&
                     !fresh.Any(r=>r[0]>priorEnd && !gaps.Contains(r[0])) &&
                     !gaps.SetEquals(ArrayField(cache,"heldSlots").Select(Count))) return false;
                 // A replacement in the current scan is not proof of new work.
                 // Wait for a later slot before advancing past a fresh loss.
-                if (!cache.ContainsKey("heldDays") && fresh.Last()[0]<=priorEnd &&
+                if (!exact && !cache.ContainsKey("heldDays") && fresh.Last()[0]<=priorEnd &&
                     gaps.Max()>=ScannedAt.AddDays(-1).ToUnixTimeSeconds()) return false;
                 var models=new List<string>((List<string>)Snapshot["models"]);
                 var phases=Str(Snapshot,"phases");
@@ -1358,6 +1411,22 @@ internal static partial class CodexNativeQuotaPatch
                 int j=0;
                 var restored=new HashSet<long>();
                 var namesOld=ArrayField(old.Value,"models");
+                var extraRows=new Dictionary<long,List<Tuple<long[],char>>>();
+                if (additions.Count>0)
+                {
+                    var events=additions.Select(Evidence.ConfirmedAt).ToArray();
+                    var delta=LocalUsage.BuildBuckets(events,0,events.Length,billing);
+                    var names=(List<string>)delta["models"];
+                    var split=Str(delta,"phases");
+                    int index=0;
+                    foreach (var row in (List<long[]>)delta["buckets"])
+                    {
+                        row[1]=models.IndexOf(names[(int)row[1]]);
+                        List<Tuple<long[],char>> batch;
+                        if (!extraRows.TryGetValue(row[0],out batch)) extraRows[row[0]]=batch=new List<Tuple<long[],char>>();
+                        batch.Add(Tuple.Create(row,split==null?'2':split[index++]));
+                    }
+                }
                 for (int i=0;i<prior.Length;i++)
                 {
                     long slot=Count(prior[i][0]);
@@ -1375,6 +1444,24 @@ internal static partial class CodexNativeQuotaPatch
                     rows.Add(row);
                     labels.Append(saved!=null && saved.Length==prior.Length ? saved[i] : '2');
                     restored.Add(slot);
+                    List<Tuple<long[],char>> batch;
+                    if ((i+1==prior.Length || Count(prior[i+1][0])!=slot) && extraRows.TryGetValue(slot,out batch))
+                        foreach (var part in batch)
+                        {
+                            var delta=part.Item1;
+                            int k=rows.Count-1;
+                            while (k>=0 && rows[k][0]==slot &&
+                                (rows[k][1]!=delta[1] || rows[k][8]!=delta[8] || labels[k]!=part.Item2)) k--;
+                            if (k<0 || rows[k][0]!=slot) { rows.Add(delta); labels.Append(part.Item2); }
+                            else
+                            {
+                                var target=rows[k];
+                                checked {
+                                    target[2]+=delta[2]; target[3]+=delta[3]; target[4]+=delta[4];
+                                    target[5]&=delta[5]; target[6]+=delta[6]; target[7]+=delta[7];
+                                }
+                            }
+                        }
                 }
                 if (!restored.IsSupersetOf(missing)) return false;
                 HeldSlots=gaps.OrderBy(t=>t).Cast<object>().ToArray();
@@ -1412,6 +1499,11 @@ internal static partial class CodexNativeQuotaPatch
                         if (ids==null) chains.Append('-',width);
                         else chains.Append(ids,i/32*width,width);
                     }
+                }
+                foreach (int index in additions)
+                {
+                    stamps.Append(Checkpoint,index*32,32);
+                    chains.Append(Chains,index*width,width);
                 }
                 Checkpoint=stamps.ToString();
                 Chains=chains.ToString();

@@ -321,6 +321,87 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Verify(252,232,0);
     }
 
+    private static partial class LocalUsage
+    {
+        public static void CheckImportedTail(string file)
+        {
+            var page=new Log{FileId=PathId(file),FileKey=file,Neutral=true};
+            Update(new FileInfo(file),page);
+            var created=page.Created;
+            page.Created=DateTime.MinValue;
+            var prefix=LedgerBytes(page);
+            page=LedgerPage(page.FileId,prefix,null);
+            page.Created=created;
+            var repaired=LedgerPage(page.FileId,prefix,LedgerBytes(page,suffix:true));
+            Expect(repaired.Entries.Count,page.Entries.Count,"Metadata-only import preserves every event");
+            Expect(repaired.BaseEntries,0,"Repair rewrites a full page on the next append");
+            page.Offset--;
+            try { LedgerPage(page.FileId,prefix,LedgerBytes(page,suffix:true)); }
+            catch (InvalidDataException) { checks++; return; }
+            throw new Exception("A truncated import must not be joined");
+        }
+        public static void SimulatePriorRules(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+                db.Exec("UPDATE meta SET rules=10; UPDATE events SET owner=NULL,reason='no-confirmation'");
+        }
+    }
+    private static void GuardianEvidence()
+    {
+        Anchor(KeyA,0,A,"start");
+        Anchor(KeyA,60,A,"restart");
+        Anchor(KeyA,120,A,"restart-again");
+        Anchor(KeyA,150,A+1,"restart-again");
+        var task=Line("event_msg",2,new {type="task_started",root_turn_id="parent-turn",turn_id="parent-turn"});
+        var parent=Meta("old",null)+Point(1,Tokens(0),Tokens(0),0,null)+task+
+            Point(10,Tokens(10),Tokens(10),A)+Point(40,Tokens(30),Tokens(20),A+1)+
+            Point(50,Tokens(70),Tokens(40),A+2)+Point(80,Tokens(150),Tokens(80),A);
+        var legacy=Path.Combine(sessions,"old.jsonl");
+        File.WriteAllText(legacy,parent);
+        LocalUsage.CheckImportedTail(legacy);
+        Scan();
+        Verify(150,0,0);
+
+        var child=Path.Combine(sessions,"guardian.jsonl");
+        var meta=Line("session_meta",20,new {id="review-child",parent_thread_id="old",creator_account_id="fixture-a",
+            model_provider="openai",source=new {subagent=new {other="guardian"}}});
+        var own=Line("event_msg",21,new {type="task_started",root_turn_id="parent-turn",turn_id="review"});
+        var limit=Line("event_msg",22,new {type="token_count",info=(object)null,rate_limits=new {
+            limit_id="codex",plan_type="pro",secondary=new {used_percent=6,window_minutes=10080,resets_at=A+1}}});
+        var proof=meta+own+limit;
+        foreach (var wrong in new[]{proof.Replace("parent-turn","other"),proof.Replace("old","other"),
+            proof.Replace("fixture-a","fixture-b"),proof.Replace("percent\":6","percent\":7"),
+            proof.Replace((A+1).ToString(),(A+2).ToString()),proof+own.Replace("parent-turn","other"),
+            meta+limit+own.Replace(Start.AddSeconds(21).ToString("o"),Start.AddSeconds(23).ToString("o")),
+            proof+Point(27,Tokens(0),Tokens(0),0,"api")})
+        {
+            File.WriteAllText(child,wrong);
+            Scan();
+            Verify(150,0,0);
+        }
+        File.WriteAllText(child,proof);
+        Scan();
+        Verify(150,30,0); // Unknown reset and the same root in another break stay pending.
+        var stamps=Proof(KeyA).Checkpoint;
+        LocalUsage.SimulatePriorRules(home);
+        File.Delete(legacy);
+        Scan();
+        Verify(150,30,0);
+        Expect(Proof(KeyA).Checkpoint==stamps?1:0,1,"Reprojection retains original event receipts");
+
+        var sibling=Path.Combine(sessions,"second.jsonl");
+        File.WriteAllText(sibling,proof.Replace("review-child","sibling").Replace("fixture-a","fixture-b"));
+        Scan();
+        Verify(150,0,0);
+        File.WriteAllText(sibling,proof.Replace("review-child","sibling").Replace("parent-turn","other"));
+        Scan();
+        Verify(150,30,0);
+        File.AppendAllText(child,own.Replace("parent-turn","unrelated"));
+        Scan();
+        Verify(150,0,0);
+    }
+
     private static void Boundaries()
     {
         var path=Path.Combine(sessions,"split.jsonl");
@@ -375,6 +456,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             else if (args[1]=="recovery") Recovery();
             else if (args[1]=="boundary") Boundaries();
             else if (args[1]=="segments") GapEvidence();
+            else if (args[1]=="guardian") GuardianEvidence();
             else Switch(args[2]);
         }
         catch (Exception error)
@@ -397,7 +479,7 @@ try {
     & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
     foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
-            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence') {
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence') {
         $argv = $phase.Split(' ')
         & $exe $stage @argv
         if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }

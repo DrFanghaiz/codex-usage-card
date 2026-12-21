@@ -981,6 +981,7 @@ internal static partial class CodexNativeQuotaPatch
             public string Checkpoint, Echoes;
             public long LedgerRevision;
             public HashSet<string> Reassigned, Pending;
+            public Func<int,Entry> ConfirmedAt;
             public IEnumerable<Tuple<long,string,long,long>> TierlessReadings;
             // Local-only companion to each 32-character stamp. Keep the counter
             // stream identifiable even when its endpoint disappears on rescan.
@@ -1400,7 +1401,7 @@ internal static partial class CodexNativeQuotaPatch
                 LocalZone = zone;
                 var readErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
                 HashSet<string> present;
-                if (UseLedger) present=LoadLedger(root,accountKey,left,right,requestedIds,syncBuckets);
+                if (UseLedger) present=LoadLedger(root,accountKey,left,right,requestedIds,syncBuckets,quality,now);
                 else
                 {
                     present = RefreshLogs(root, localOnly, readErrors);
@@ -2744,6 +2745,7 @@ internal static partial class CodexNativeQuotaPatch
                     int first=BucketStart, end=BucketEnd;
                     var stamps=new System.Text.StringBuilder((end-first)*32);
                     var proof=new SyncEvidence { Reassigned=reassigned, Pending=pendingStamps, LedgerRevision=UseLedger ? ScanVersion : 0 };
+                    if (UseLedger) proof.ConfirmedAt=index=>events[first+index];
                     // v3.3.3 grouped these single responses by model. Keep that
                     // evidence local so older readers never price an unknown tier.
                     proof.TierlessReadings=events.Skip(first).Take(end-first)
@@ -2948,11 +2950,18 @@ internal static partial class CodexNativeQuotaPatch
             var boundaries = billing == null ? null : billing.BucketBoundaries();
             if (BucketRows != null && first == BucketStart && end == BucketEnd &&
                 (boundaries == null ? BucketBoundaries == null : BucketBoundaries != null && boundaries.SequenceEqual(BucketBoundaries))) return;
+            BucketRows = BuildBuckets(Timeline, first, end, billing);
+            BucketBoundaries = boundaries;
+            BucketStart = first; BucketEnd = end;
+        }
+
+        public static Dictionary<string,object> BuildBuckets(Entry[] events, int first, int end, Billing billing)
+        {
             var grouped = new SortedDictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
             var byModel = new Dictionary<string, Dictionary<long, long[]>>(StringComparer.Ordinal);
             for (int i = first; i < end; i++)
             {
-                var entry = Timeline[i];
+                var entry = events[i];
                 var at = entry.At.ToUnixTimeSeconds() / 300 * 300;
                 var supported = entry.ServiceTier <= TierUltrafast;
                 var tier = supported ? (long)entry.ServiceTier : TierDefault;
@@ -2980,7 +2989,7 @@ internal static partial class CodexNativeQuotaPatch
                 models.Add(model.Key);
             }
             rows.Sort((left, right) => left[0] != right[0] ? left[0].CompareTo(right[0]) : left[1] != right[1] ? left[1].CompareTo(right[1]) : left[8].CompareTo(right[8]));
-            BucketRows = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
+            var result = new Dictionary<string, object> { { "models", models }, { "buckets", rows } };
             // Keep the v3 tier column intact on the wire. Only clients reading the
             // authenticated attachment can distinguish different phases in one bucket.
             var phases = new char[rows.Count];
@@ -2989,9 +2998,8 @@ internal static partial class CodexNativeQuotaPatch
                 phases[i] = (char)('0' + rows[i][8] % 3);
                 rows[i][8] /= 3;
             }
-            if (billing != null && rows.Count > 0) BucketRows["phases"] = new string(phases);
-            BucketBoundaries = boundaries;
-            BucketStart = first; BucketEnd = end;
+            if (billing != null && rows.Count > 0) result["phases"] = new string(phases);
+            return result;
         }
 
         private static bool ValidTurnId(string id)

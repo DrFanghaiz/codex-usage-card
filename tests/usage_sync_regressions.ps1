@@ -3596,6 +3596,92 @@ $code += @'
             "All slots released after reconfirmation");
         Console.WriteLine("PASS legacy-to-ledger migration, same conversation, held timestamps, retries and recovery");
     }
+    static void MixedLedgerSlotChecks() {
+        LocalUsage.ReleaseIdle();
+        LocalUsage.UseLedger=true;
+        const string owner="mixedOwner", reader="mixedReader";
+        var at=new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-45).AddHours(8),TimeSpan.Zero);
+        long a=at.AddDays(2).ToUnixTimeSeconds(), b=a+3600;
+        var logs=Path.Combine(baseRoot,owner,"logs");
+        var sessions=Directory.CreateDirectory(Path.Combine(logs,"sessions")).FullName;
+        var history=Directory.CreateDirectory(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"account-usage-history",account));
+        var day=Path.Combine(history.FullName,at.ToString("yyyy-MM-dd")+".jsonl");
+        Action<long,long> anchor=(first,last)=>{
+            File.WriteAllLines(day,new[]{-1,301}.Select(s=>Json.Serialize(new {
+                at=at.AddSeconds(s).ToString("o"),used=10,reset=s<0?first:last,segment="mixed-slot"})));
+            Check(LocalUsage.Prewarm(logs,false),"Mixed-slot scan");
+        };
+        Action<string,int,int,long> add=(id,sec,input,reset)=>{
+            var row=(Map)Json.DeserializeObject(Event(at.AddSeconds(sec),input,1));
+            ((Map)row["payload"])["rate_limits"]=new {plan_type="pro",limit_id="codex",
+                secondary=new {used_percent=10,window_minutes=10080,resets_at=reset}};
+            File.WriteAllLines(Path.Combine(sessions,id+".jsonl"),new[]{
+                Json.Serialize(new {type="session_meta",payload=new {id=id,creator_account_id="fixture-account-a",
+                    model_provider="openai",service_tier="default"}}),
+                Json.Serialize(new {type="turn_context",payload=new {model="gpt-6.1-terra"}}),Json.Serialize(row)});
+        };
+        var second=Directory.CreateDirectory(Path.Combine(baseRoot,reader,"logs")).FullName;
+        add("old",240,123,a);
+        anchor(a,a);
+        Check(LocalUsage.Prewarm(second,false),"Empty reader ledger");
+        Act(owner,"create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","owner"}});
+        var invite=Act(owner,"create_invite",new Map{{"label","reader"}});
+        Act(reader,"join_invite",new Map{{"inviteCode",invite["inviteCode"]}});
+        Act(owner,"sync_now");
+        string old=(string)Cache(owner)["eventCheckpoint"];
+        Action<int,int,bool> verify=(n,tokens,held)=>{
+            Act(reader,"sync_now");
+            var peer=new UsageSync.PeerView(Path.Combine(baseRoot,reader),keyA).Members.Single();
+            var rows=((object[])peer["buckets"]).Cast<object[]>().ToArray();
+            var saved=Cache(owner);
+            string cp=(string)saved["eventCheckpoint"];
+            Check(cp.Length==32*n && cp.Contains(old) && Enumerable.Range(0,n).Select(i=>cp.Substring(32*i,32)).Distinct().Count()==n,
+                "One receipt per event across pending/confirmed transitions");
+            Check(rows.Sum(r=>Convert.ToInt64(r[7]))==n && rows.Sum(r=>Convert.ToInt64(r[2])+Convert.ToInt64(r[6]))==tokens &&
+                rows.Sum(r=>Convert.ToInt64(r[3]))==2*n && rows.Sum(r=>Convert.ToInt64(r[4]))==n,
+                "One encrypted mixed-slot contribution per event, including cache counters");
+            Check(saved.ContainsKey("heldSlots")==held,"Keep a partial marker until all accounts reconfirm");
+            if (held) {
+                var q=(Map)saved["usageQuality"];
+                Check(Convert.ToInt64(q["deferredEvents"])==0 && Convert.ToInt64(q["deferredTokens"])==0 &&
+                    Convert.ToInt64(((Map)q["pendingReasons"])["unseen-reset"])==1,"Pending is distinct from deferred");
+            }
+        };
+        verify(1,126,false);
+        add("earlier",30,302,b);
+        anchor(b,b);
+        failNextUpload=true;
+        Act(owner,"sync_now",error:"SYNC_NETWORK_ERROR");
+        Check((string)Cache(owner)["eventCheckpoint"]==old,"Failed mixed-slot PUT cannot advance the checkpoint");
+        Act(owner,"sync_now");
+        verify(2,431,true);
+        int sent=uploads;
+        Act(owner,"sync_now");
+        Check(uploads==sent,"Identical mixed slot is idempotent");
+        add("middle",100,51,b);
+        anchor(b,b);
+        Act(owner,"sync_now");
+        verify(3,485,true);
+        anchor(a,b);
+        Act(owner,"sync_now");
+        verify(3,485,false);
+        // A replacement has no exact pending receipt. Preserve the old interval
+        // and publish only independent later work.
+        add("old",240,125,a);
+        add("later",600,100,b);
+        File.AppendAllText(day,Json.Serialize(new {at=at.AddSeconds(901).ToString("o"),
+            used=10,reset=b,segment="mixed-slot"})+Environment.NewLine);
+        Check(LocalUsage.Prewarm(logs,false),"Rescan changed source");
+        Act(owner,"sync_now");
+        var quality=(Map)Cache(owner)["usageQuality"];
+        Check(Convert.ToInt64(quality["deferredEvents"])==1 && Convert.ToInt64(quality["deferredTokens"])==128,
+            "Doctor counts a deferred replacement without double counting the original");
+        Act(reader,"sync_now");
+        var member=new UsageSync.PeerView(Path.Combine(baseRoot,reader),keyA).Members.Single();
+        var result=((object[])member["buckets"]).Cast<object[]>().ToArray();
+        Check(result.Sum(r=>Convert.ToInt64(r[7]))==4 && result.Sum(r=>Convert.ToInt64(r[2])+Convert.ToInt64(r[6]))==588,
+            "A missing prior receipt keeps its slot frozen while independent work advances");
+    }
     static void LedgerGroupChecks() {
         LocalUsage.ReleaseIdle();
         LocalUsage.UseLedger=true;
@@ -4157,6 +4243,7 @@ $code += @'
         PendingUploadChecks();
         LedgerMigrationChecks();
         LedgerGroupChecks();
+        MixedLedgerSlotChecks();
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
     }
 }

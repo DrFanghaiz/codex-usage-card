@@ -108,8 +108,17 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
             log.BaseSamples=prefix.WeeklySamples==null ? 0 : prefix.WeeklySamples.Count;
             if (tail!=null)
             {
-                if (log.Offset<prefix.Offset || log.Created!=prefix.Created || log.BaseSamples>0 && log.WeeklySamples==null)
+                // v3.6.0 could fill in an imported page's missing creation time
+                // with a metadata-only tail. Never splice a different file or
+                // any new events onto an unidentified prefix.
+                bool restored=prefix.Created==default(DateTime) && log.Created!=default(DateTime) &&
+                    log.Offset==prefix.Offset && log.Length==prefix.Length && log.Written==prefix.Written &&
+                    log.Thread==prefix.Thread && log.AccountKey==prefix.AccountKey && log.Anchor.SequenceEqual(prefix.Anchor) &&
+                    log.Entries.Count==0 && log.Snapshots.Count==0 && log.TurnRecords.Count==0 &&
+                    (log.WeeklySamples==null || log.WeeklySamples.Count==0);
+                if (log.Offset<prefix.Offset || (log.Created!=prefix.Created && !restored) || log.BaseSamples>0 && log.WeeklySamples==null)
                     throw new InvalidDataException("Inconsistent usage ledger tail");
+                if (restored) log.BaseEntries=0; // Fold the repaired pair on its next write.
                 log.Entries.InsertRange(0,prefix.Entries);
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
@@ -274,7 +283,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                                 if (cursors.TryGetValue(id,out c) && c[0]==file.Length && c[1]==file.CreationTimeUtc.Ticks &&
                                     c[2]==file.LastWriteTimeUtc.Ticks && (c[3]==0 || c[3]>DateTime.UtcNow.Ticks) &&
                                     (DateTime.UtcNow-file.LastWriteTimeUtc).Duration()>=TimeSpan.FromSeconds(2)) continue;
-                                var log=!get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
+                                var log=c==null || c[1]==0 || !get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
                                     get.Int(2)==1 ? ReadFrame(id,get.Blob(0)) : LedgerPage(id,get.Blob(0),get.Blob(1));
                                 log.FileKey=file.FullName;
                                 log.PreviousEntries=log.Tail==null ? log.Entries.Count : 0;
@@ -318,7 +327,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=10;
+            const int RulesVersion=11;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -548,7 +557,7 @@ DELETE FROM scan_errors; DELETE FROM meta;");
 
         // Reset is corroborating evidence, not a login id. A switch requires a
         // matching authenticated observation preceding this specific reading.
-        private static string AuthenticatedOwner(Log log,long at,double reset)
+        private static string AuthenticatedOwner(Log log,long at,double reset,string witnessedOwner=null)
         {
             string owner;
             if (log.Provider!="openai" || log.AccountKey==null && !log.LegacyOwner ||
@@ -556,10 +565,9 @@ DELETE FROM scan_errors; DELETE FROM meta;");
             var second=new DateTimeOffset(at,TimeSpan.Zero).ToUnixTimeSeconds();
             if (reset<=second || reset>second+604800) return null;
             if (ActiveLedgerOwner(at,true)==owner) return owner;
-            // Never carry a login over a sampling break. An independent call
-            // can still qualify if its own deadline, creator, and observed
-            // percentage agree with both authenticated sides of that break.
-            if (log.AccountKey!=owner || log.WeeklySamples==null) return null;
+            // A verified child can supply a missing legacy creator only. The
+            // call's own deadline and percentage must still match both sides.
+            if (log.WeeklySamples==null || log.AccountKey!=owner && !(log.LegacyOwner && witnessedOwner==owner)) return null;
             int next=NextObservation(at);
             Tuple<long,double,double> range;
             string left,right;
@@ -626,6 +634,9 @@ DELETE FROM scan_errors; DELETE FROM meta;");
             var bounds=new Dictionary<Tuple<string,int>,Tuple<long,long>>();
             var signals=new Dictionary<string,Entry>();
             var links=new Dictionary<string,string>();
+            var childOwners=new Dictionary<string,string>();
+            var childBreaks=new HashSet<Tuple<string,int>>();
+            bool needsWitness=cycleBreaks.Count>0 && Logs.Values.Any(l=>l.LegacyOwner && !l.Subagent);
             var facts=new Dictionary<string,Log>();
             var conflict=new HashSet<string>();
             Action<Dictionary<string,string>,string,string> observe=(map,key,owner)=>{
@@ -642,11 +653,35 @@ DELETE FROM scan_errors; DELETE FROM meta;");
 AND ifnull(used,-1)=ifnull(?,-1) AND reset=? AND shortReset=? AND ifnull(balance,1e20)=ifnull(?,1e20) AND noCredits=?"))
             foreach (var log in Logs.Values)
             {
+                // A guardian can report a weekly limit with no token event. Its
+                // samples have no turn field, so only a single own root qualifies.
+                // Conflicting children veto this path, including limit-only ones.
+                string childRoot=null;
+                if (needsWitness && log.Subagent && log.Parent!=null && log.Thread!=null && log.Parent!=log.Thread)
+                foreach (var root in log.OwnRoots)
+                {
+                    observe(childOwners,log.Parent+"/"+root,log.ExcludedRoots.Contains(root) ? null : log.AccountKey);
+                    if (log.OwnRoots.Count==1 && log.NewRequestSeen && log.MetadataAt.HasValue && log.AccountKey!=null)
+                        childRoot=root;
+                }
                 if (log.WeeklySamples!=null)
                 for (int i=previousSamples;i<log.WeeklySamples.Count;i++)
                 {
                     var p=log.WeeklySamples[i];
                     var owner=AuthenticatedOwner(log,p.UtcTicks,p.Reset);
+                    if (childRoot!=null && p.Reset>0 && p.UtcTicks>=log.MetadataAt.Value.UtcTicks)
+                    {
+                        int next=NextObservation(p.UtcTicks);
+                        if (next>0 && observations.Keys[next-1]<p.UtcTicks && cycleBreaks.ContainsKey(observations.Keys[next-1]))
+                        {
+                            var id=log.Parent+"/"+childRoot;
+                            observe(childOwners,id,owner);
+                            // The frame stores the latest start or end for each task.
+                            if (owner==log.AccountKey && log.TurnActivities.Values.Any(a=>a.Root==childRoot && a.At.HasValue &&
+                                (a.Active ? a.At.Value.UtcTicks<=p.UtcTicks : a.At.Value.UtcTicks>=p.UtcTicks)))
+                                childBreaks.Add(Tuple.Create(id,next));
+                        }
+                    }
                     if (owner==null) continue;
                     var fields=new object[]{family,p.UtcTicks,owner,p.Used,p.Reset,p.ShortReset,p.Balance,p.NoCredits};
                     sample.Run(fields);
@@ -719,6 +754,18 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         {
                             owner=AuthenticatedOwner(log,e.ObservedAt,e.Reset);
                             reason="cycle";
+                            if (owner==null && childBreaks.Count>0 && turn!=null && log.LegacyOwner &&
+                                !log.Subagent && log.Thread==e.Thread && e.HasBaseline)
+                            {
+                                var id=log.Thread+"/"+e.RootTurn;
+                                string creator;
+                                if (childOwners.TryGetValue(id,out creator) && creator==turn &&
+                                    childBreaks.Contains(Tuple.Create(id,NextObservation(e.ObservedAt))))
+                                {
+                                    owner=AuthenticatedOwner(log,e.ObservedAt,e.Reset,creator);
+                                    reason="linked";
+                                }
+                            }
                             if (span!=null && owner==null)
                             {
                                 // A deadline not seen in authenticated history is never
@@ -823,7 +870,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             reusableLedgerView=false;
         }
 
-        private static HashSet<string> LoadLedger(string root,string key,long left,long right,string[] turns=null,bool sync=false)
+        private static HashSet<string> LoadLedger(string root,string key,long left,long right,string[] turns=null,bool sync=false,
+            Dictionary<string,object> quality=null,DateTimeOffset through=default(DateTimeOffset))
         {
             // One SQLite read transaction binds totals, proof and quality to one revision.
             var present=new HashSet<string>();
@@ -920,8 +968,19 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     if (sync)
                     {
                         pendingStamps=new HashSet<string>(StringComparer.Ordinal);
-                        using (var r=db.Prepare("SELECT stamp FROM events WHERE owner IS NULL AND origin<>2 AND at>=? AND at<?").Bind(left,right))
-                            while (r.Step()) pendingStamps.Add(r.Text(0));
+                        var reasons=new Dictionary<string,int>();
+                        long start=through.UtcTicks-TimeSpan.FromDays(90).Ticks-TimeSpan.FromMinutes(5).Ticks;
+                        using (var r=db.Prepare("SELECT stamp,reason,at FROM events WHERE owner IS NULL AND origin<>2 AND at>=? AND at<?").Bind(left,right))
+                            while (r.Step())
+                            {
+                                pendingStamps.Add(r.Text(0));
+                                if (quality==null || r.Int(2)<start || r.Int(2)>through.UtcTicks) continue;
+                                string reason=r.Text(1);
+                                int count;
+                                reasons.TryGetValue(reason,out count);
+                                reasons[reason]=count+1;
+                            }
+                        if (quality!=null) quality["pendingReasons"]=reasons;
                         using (var r=db.Prepare("SELECT kind,prior,current FROM corrections WHERE owner=? AND at>=? AND at<?").Bind(key,left,right))
                             while (r.Step()) (r.Int(0)==0 ? Reclassified : RepeatedReadings).Add(new KeyValuePair<Entry,Entry>(LedgerEntry(r.Blob(1)),LedgerEntry(r.Blob(2))));
                     }

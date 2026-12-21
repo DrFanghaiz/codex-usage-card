@@ -123,7 +123,9 @@ ConvertTo-Json -Compress -InputObject $results
             now = int(time.time())
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now))
             cache = dict(config, lastError='LOCAL_USAGE_UNAVAILABLE', syncDetail='HISTORY', presenceReceivedAt=stamp,
-                         usageQuality=dict(accountEvents=3,sourceEvents=2,accountTokens=7239742,extra='private-x'),
+                         usageQuality=dict(accountEvents=3,sourceEvents=2,accountTokens=7239742,extra='private-x',
+                                           heldSlots=2,deferredEvents=9,deferredTokens=726127,
+                                           pendingReasons={'no-confirmation':2,'unseen-reset':1,'private-x':1,'source':'private-x'}),
                          ownBlob='private-data', peers=[dict(memberId='private-peer', relayUpdatedAt=stamp, updatedAt=now-3600)],
                          presence={'private-peer': dict(lastSeenAt=stamp, activity='idle', clientVersion='3.4.1',
                                                         syncError='private-error', scannedAt=now)})
@@ -139,6 +141,10 @@ ConvertTo-Json -Compress -InputObject $results
                     report = json.loads(output)
                     self.assertEqual(report['Detail'], 'HISTORY')
                     self.assertEqual(report['UsageQuality']['accountTokens'],7239742)
+                    self.assertEqual(report['UsageQuality']['pendingReasons'],{'no-confirmation':2,'unseen-reset':1})
+                    self.assertEqual(report['UsageQuality']['heldSlots'],2)
+                    self.assertEqual(report['UsageQuality']['deferredTokens'],726127)
+                    self.assertIn('HISTORY_DEFERRED',report['Warnings'])
                     self.assertIn('ACCOUNT_UNCONFIRMED',report['Warnings'])
                     self.assertIn('SOURCE_UNCONFIRMED',report['Warnings'])
                     self.assertIsNone(report['LastScanMinutes'])

@@ -126,12 +126,41 @@ internal static partial class CodexNativeQuotaPatch
                 prior.RemoveWhere(s=>Ticks(s)<now.AddDays(-90).UtcTicks);
                 var retained=prior.Where(s=>held.Contains(Slot(s))).ToArray();
                 var expected=new HashSet<string>(retained.Concat(fresh.Where(s=>!held.Contains(Slot(s)))));
-                var expectedRows=Rows(before,held.Contains).Concat(Rows(freshSnapshot,t=>!held.Contains(t))).OrderBy(x=>x);
+                // Held intervals can now grow by individually verified events.
+                // Derive their expected token delta from the original scan,
+                // independently of the reconciler's bucket grouping.
+                var mixed=new Dictionary<long,long[]>();
+                var additions=new HashSet<string>(final.Except(expected));
+                var proof=upload.Evidence;
+                for (int i=0;additions.Count>0 && i<proof.Checkpoint.Length/32;i++)
+                {
+                    var stamp=proof.Checkpoint.Substring(i*32,32);
+                    if (!additions.Remove(stamp)) continue;
+                    long slot=Slot(stamp);
+                    if (!held.Contains(slot)) throw new InvalidDataException("Unexpected receipt outside held slot");
+                    long[] delta;
+                    if (!mixed.TryGetValue(slot,out delta)) mixed[slot]=delta=new long[5];
+                    var usage=proof.ConfirmedAt(i).Usage;
+                    delta[0]+=usage.Input; delta[1]+=usage.Cached; delta[2]+=usage.Written; delta[3]+=usage.Output; delta[4]++;
+                    expected.Add(stamp);
+                }
+                foreach (var stamp in retained)
+                    if (mixed.ContainsKey(Slot(stamp)) && !fresh.Contains(stamp) && !proof.Pending.Contains(stamp))
+                        throw new InvalidDataException("Added usage beside a missing receipt");
+                foreach (var pair in mixed)
+                {
+                    var previous=ArrayField(before,"buckets").Cast<object[]>().Where(r=>Count(r[0])==pair.Key).ToArray();
+                    var current=((List<long[]>)upload.Snapshot["buckets"]).Where(r=>r[0]==pair.Key).ToArray();
+                    var changes=new[]{2,3,4,6,7}.Select(k=>current.Sum(r=>r[k])-previous.Sum(r=>Count(r[k])));
+                    if (!changes.SequenceEqual(pair.Value)) throw new InvalidDataException("Incorrect held-slot delta");
+                }
+                var expectedRows=Rows(before,t=>held.Contains(t) && !mixed.ContainsKey(t)).Concat(Rows(freshSnapshot,t=>!held.Contains(t))).OrderBy(x=>x);
                 var actualRows=Rows(upload.Snapshot,_=>true).OrderBy(x=>x).ToArray();
+                bool rowsMatch=expectedRows.SequenceEqual(Rows(upload.Snapshot,t=>!mixed.ContainsKey(t)).OrderBy(x=>x));
                 Console.WriteLine("held={0} days={1} retained={2} projected={3} lost={4} added={5} deferredNew={6} rows={7} rowsMatch={8} proofsMatch={9}",
                     held.Count,upload.HeldDays.Length,retained.Length,final.Count,prior.Except(final).Count(),final.Except(prior).Count(),
-                    fresh.Except(prior).Except(final).Count(),actualRows.Length,expectedRows.SequenceEqual(actualRows),expected.SetEquals(final));
-                if (prior.Except(final).Any() || !expected.SetEquals(final) || !expectedRows.SequenceEqual(actualRows)) throw new InvalidDataException("Reconciled contents mismatch");
+                    fresh.Except(prior).Except(final).Count(),actualRows.Length,rowsMatch,expected.SetEquals(final));
+                if (prior.Except(final).Any() || !expected.SetEquals(final) || !rowsMatch) throw new InvalidDataException("Reconciled contents mismatch");
                 // Use a disposable key for the in-memory wire round trip. No HTTP or relay writes.
                 var tempKey=new byte[32];
                 using(var rng=System.Security.Cryptography.RandomNumberGenerator.Create()) rng.GetBytes(tempKey);
