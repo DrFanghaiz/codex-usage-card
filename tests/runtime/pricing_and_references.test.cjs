@@ -5,7 +5,7 @@ const {createRuntimeFixture} = require('./_fixture.cjs');
 const {
   source, shell, officialPayload, settle, open, close, geometry, finishAnimations,
   assertMotionClean, localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage,
-  openReferences, sparkbarModel, pageFor, applyCustom,
+  openReferences, sparkbarModel, pageFor, applyCustom, update,
 } = createRuntimeFixture();
 
 test('weekly estimates honor the account cycle, quarantine suspect models and preserve token totals without per-device charges', async()=>{
@@ -631,5 +631,87 @@ test('speed tiers apply quota and API multipliers and validate tier breakdowns s
   const tampered={...solMixed,tiers:{ultrafast:{inputTokens:1000,cachedInputTokens:1000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000}}};
   await updateLocalUsage(page,localUsagePayload(range,{models:[tampered],eventCount:1,reference}),id);
   assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+ }finally{await close(page);}
+});
+
+test('single-KPI tokenHeadline planView spans full grid width with KPI cell markup',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:800});try{
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const model={model:'gpt-6.2-sol',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:100000,totalTokens:1100000};
+  const payload=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'plus',selectedPlan:'plus',basis:'unverified',status:'unavailable',models:null,apiModels:null}});
+  payload.interval.billing={state:'included',stateAt:Math.floor(Date.parse(range.intervalEnd)/1000),included:[model],credits:[],unknown:[]};
+  await updateLocalUsage(page,payload,id);
+  const metrics=page.locator('.cq-local-highlight-metrics');
+  assert.equal(await metrics.locator('.cq-kpi-cell').count(),1);
+  assert.equal(await metrics.locator('.cq-kpi-label').textContent(),'API 等值');
+  assert.match(await metrics.locator('.cq-local-cost').textContent(),/≈ \$3\.00/);
+  const boxes=await metrics.evaluate(el=>{
+    const cell=el.querySelector('.cq-kpi-cell');
+    const style=getComputedStyle(el);
+    return {
+      innerWidth:el.clientWidth,
+      cellWidth:cell.getBoundingClientRect().width,
+      padLeft:parseFloat(getComputedStyle(cell).paddingLeft),
+      gridCol:getComputedStyle(cell).gridColumnEnd,
+    };
+  });
+  assert.ok(Math.abs(boxes.cellWidth-boxes.innerWidth)<=1,`single KPI cell spans full width (${boxes.cellWidth} vs ${boxes.innerWidth})`);
+  assert.ok(boxes.padLeft>=8,'single KPI cell retains KPI padding');
+ }finally{await close(page);}
+});
+
+test('late official plan arrival, plan switch with non-empty baselines, reopen and custom interval refresh via sparkbarPlanKey',async()=>{
+ const page=await pageFor(null,{width:460,height:800});try{
+  await page.evaluate(()=>{
+    globalThis.__localUsageCount=0;
+    const info=console.info;
+    console.info=(...args)=>{if(args[0]==='__codexQuotaLocalUsageRequest__')globalThis.__localUsageCount++;info.apply(console,args);};
+  });
+  // 1. Late official plan arrives while initial local usage request is in flight: old reply triggers one automatic refresh.
+  await showLocalUsage(page);
+  const first=await localUsageRequest(page);
+  await update(page,officialPayload());
+  assert.equal(await page.evaluate(()=>globalThis.__localUsageCount),1,'does not cancel in-flight request');
+  await updateLocalUsage(page,localUsagePayload(first.range,{reference:{planName:'',selectedPlan:null,status:'unavailable',models:null,apiModels:null}}),first.id);
+  const second=await localUsageRequest(page);
+  assert.notEqual(second.id,first.id,'stale-plan reply triggers one automatic refresh');
+  const plusRef={planName:'plus',selectedPlan:'plus',basis:'cycle',status:'ok',models:{'gpt-6-astra':438000000},apiModels:{'gpt-6-astra':669}};
+  await updateLocalUsage(page,localUsagePayload(second.range,{reference:plusRef}),second.id);
+  assert.equal(await page.evaluate(()=>globalThis.__localUsageCount),2,'fresh reply does not loop');
+  assert.equal(await page.locator('.cq-local-baselines dt').count(),1,'Plus baselines loaded and non-empty');
+
+  // 2. Plan switch while panel is open refreshes even when baselines table is non-empty.
+  await update(page,{...officialPayload(),planName:'pro'});
+  const third=await localUsageRequest(page);
+  assert.notEqual(third.id,second.id,'plan switch refreshes even with non-empty baselines');
+  const proRef={planName:'pro',selectedPlan:'pro200',basis:'cycle',status:'ok',models:{'gpt-6-astra':876000000},apiModels:{'gpt-6-astra':1338}};
+  await updateLocalUsage(page,localUsagePayload(third.range,{reference:proRef}),third.id);
+
+  // 3. Custom interval closed when plan switches: no background request while closed, refreshes on reopen preserving custom bounds.
+  const customReq=await applyCustom(page,'2026-10-30 01:00:00','2026-10-30 02:00:00');
+  await updateLocalUsage(page,localUsagePayload(customReq.range,{reference:proRef}),customReq.id);
+  const countBeforeClose=await page.evaluate(()=>globalThis.__localUsageCount);
+  await page.evaluate(()=>document.getElementById('codex-quota-popover').hidePopover());
+  await update(page,{...officialPayload(),planName:'plus'});
+  assert.equal(await page.evaluate(()=>globalThis.__localUsageCount),countBeforeClose,'no hidden panel request while closed');
+  await open(page);
+  const reopened=await localUsageRequest(page);
+  assert.notEqual(reopened.id,customReq.id,'reopening after plan switch refreshes custom interval');
+  assert.equal(reopened.range.intervalStart,customReq.range.intervalStart,'custom interval start preserved');
+  assert.equal(reopened.range.intervalEnd,customReq.range.intervalEnd,'custom interval end preserved');
+  await updateLocalUsage(page,localUsagePayload(reopened.range,{reference:plusRef}),reopened.id);
+
+  // 4. Background reference update notification refreshes open panel and marks closed panel dirty.
+  await page.evaluate(()=>globalThis.__codexQuotaReferenceUpdated?.());
+  const notified=await localUsageRequest(page);
+  assert.notEqual(notified.id,reopened.id,'reference update refreshes open panel');
+  await updateLocalUsage(page,localUsagePayload(notified.range,{reference:plusRef}),notified.id);
+  const countBeforeClosedNotify=await page.evaluate(()=>globalThis.__localUsageCount);
+  await page.evaluate(()=>{document.getElementById('codex-quota-popover').hidePopover();globalThis.__codexQuotaReferenceUpdated?.();});
+  assert.equal(await page.evaluate(()=>globalThis.__localUsageCount),countBeforeClosedNotify,'closed panel defers refresh until reopen');
+  await open(page);
+  const afterClosedNotify=await localUsageRequest(page);
+  assert.notEqual(afterClosedNotify.id,notified.id,'reopening after background reference update refreshes');
  }finally{await close(page);}
 });

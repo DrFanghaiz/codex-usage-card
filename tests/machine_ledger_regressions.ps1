@@ -346,6 +346,53 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             using (var db=new LedgerDb(LedgerPath(root)))
                 db.Exec("UPDATE meta SET rules=10; UPDATE events SET owner=NULL,reason='no-confirmation'");
         }
+        public static long LedgerRulesVersion(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT rules FROM meta"))
+                return r.Step() ? r.Int(0) : 0;
+        }
+        public static void SimulateRules12SparsePage(string root)
+        {
+            // Rule 12 had neither an Entry nor origin evidence on this gap.
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                Log page;
+                using (var row=db.Prepare("SELECT id,frame FROM observations"))
+                {
+                    if (!row.Step()) throw new Exception("Missing sparse ledger page");
+                    page=ReadFrame(row.Text(0),row.Blob(1));
+                }
+                Expect(page.Entries.Count,0,"Cumulative-only page has no individual charge");
+                page.Issues.Single().Excluded=false;
+                using (var update=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
+                    update.Run(LedgerBytes(page),page.FileId);
+                db.Exec("UPDATE meta SET rules=12; UPDATE gaps SET scope=NULL");
+            }
+        }
+        public static void SimulateRules11UnboundedGap(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                db.Exec("UPDATE meta SET rules=11");
+                var rows=new List<Tuple<long,byte[]>>();
+                using (var r=db.Prepare("SELECT rowid,payload FROM gaps"))
+                    while (r.Step()) rows.Add(Tuple.Create(r.Int(0),r.Blob(1)));
+                using (var update=db.Prepare("UPDATE gaps SET at=0,payload=? WHERE rowid=?"))
+                foreach (var row in rows)
+                {
+                    Issue issue=null;
+                    using (var reader=new BinaryReader(new MemoryStream(row.Item2,false)))
+                        new IndexCodec(reader){LedgerFrame=true}.Field(ref issue);
+                    if (issue==null || issue.Code!="BASELINE_MISSING") continue;
+                    issue.Since=null;
+                    update.Run(LedgerBytes(issue:issue),row.Item1);
+                }
+            }
+        }
     }
     private static void GuardianEvidence()
     {
@@ -443,6 +490,161 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Expect(Sum(turn),9,"Verified turn includes tail");
         Expect((string)turn["status"]=="complete"?1:0,1,"Complete status persisted in tail");
     }
+    private static void CrossPageBaseline()
+    {
+        Anchor(KeyA,0,A,"base");
+        Anchor(KeyA,1200,A,"base");
+        foreach (var source in new[]{"api","apikey","unknown","missing-file"})
+        {
+            var sparse=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"sparse-"+source,"sessions"));
+            var path=Path.Combine(sparse.FullName,"page.jsonl");
+            var folder=sparse.Parent.FullName;
+            File.WriteAllText(path,Meta("sparse")+Point(600,Tokens(150),null,0,
+                source=="unknown" ? null : source=="missing-file" ? "api" : source));
+            File.SetLastWriteTimeUtc(path,DateTime.UtcNow.AddMinutes(-2));
+            if (!LocalUsage.Prewarm(folder,false)) throw new Exception("Sparse scan failed");
+            LocalUsage.SimulateRules12SparsePage(folder);
+            if (source=="missing-file") File.Delete(path);
+            for (int pass=0;pass<2;pass++)
+            {
+                if (!LocalUsage.Prewarm(folder,false)) throw new Exception("Sparse upgrade failed");
+                var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
+                Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
+                    "Require positive evidence to exclude a rule 12 gap on " + source);
+                Expect(LocalUsage.LedgerRulesVersion(folder),13,"Sparse page upgrade");
+            }
+        }
+        var tailPath=Path.Combine(sessions,"tail.jsonl");
+        var earlierPath=Path.Combine(sessions,"earlier.jsonl");
+        var middlePath=Path.Combine(sessions,"middle.jsonl");
+        var conflictPath=Path.Combine(sessions,"conflict.jsonl");
+        // 1. Unbounded BASELINE_MISSING alone (even with session_meta timestamp and task_started) stays 91-day conservative.
+        var task=Line("event_msg",100,new {type="task_started",root_turn_id="rt-base",turn_id="rt-base"});
+        File.WriteAllText(tailPath,Meta("chain-1")+task+Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+        Scan();
+        Verify(110,110,0);
+        var s1=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])s1["partialDays"]).Length,91,"Unbounded ledger BASELINE_MISSING stays conservative across 91 days");
+        Expect(s1.ContainsKey("gapSlots")?1:0,0,"Unbounded ledger BASELINE_MISSING emits no gapSlots");
+
+        // 2. Late non-overlapping predecessor bounds BASELINE_MISSING without fabricating missing tokens.
+        File.WriteAllText(earlierPath,Meta("chain-1")+Point(600,Tokens(500,100,20),Tokens(500,100,20),A));
+        Scan();
+        Verify(630,630,0);
+        var s2=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        var expectedSlots=new[]{
+            Start.AddSeconds(600).ToUnixTimeSeconds()/300*300,
+            Start.AddSeconds(900).ToUnixTimeSeconds()/300*300,
+            Start.AddSeconds(960).ToUnixTimeSeconds()/300*300
+        }.Distinct().OrderBy(x=>x).ToArray();
+        Expect(((string[])s2["partialDays"]).Length,1,"Late predecessor narrows partialDays to affected UTC date");
+        Expect(s2.ContainsKey("gapSlots") && ((long[])s2["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
+            "Late predecessor emits exact intersecting UTC 5-minute gapSlots");
+
+        // 3. Upgrade stored observations without rescanning files from disk.
+        File.Delete(earlierPath);
+        File.Delete(tailPath);
+        LocalUsage.SimulateRules11UnboundedGap(home);
+        var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
+        Scan();
+        Expect(LocalUsage.LedgerRulesVersion(home),13,"Ledger upgrades RulesVersion from 11 to 13");
+        var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
+        Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
+            "Reprojection restores exact gapSlots without source files on disk");
+
+        // 4. Late exact predecessor resolves BASELINE_MISSING completely.
+        File.WriteAllText(middlePath,Meta("chain-1")+Point(780,Tokens(900,180,40),Tokens(400,80,20),A));
+        Scan();
+        Verify(1050,1050,0);
+        var s4=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])s4["partialDays"]).Length,0,"Late exact predecessor clears partialDays");
+        Expect(s4.ContainsKey("gapSlots")?1:0,0,"Late exact predecessor clears gapSlots");
+
+        // 5. Conflicting page withdraws recovered baseline and Since bound.
+        File.WriteAllText(conflictPath,Meta("chain-1")+Point(780,Tokens(905,180,40),Tokens(5,0,0),A));
+        Scan();
+        var s5=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])s5["partialDays"]).Length,91,"Equal-time conflicting page withdraws baseline recovery and Since");
+        Expect(s5.ContainsKey("gapSlots")?1:0,0,"Conflicting page emits no gapSlots");
+
+        // Overwrite conflict with a reset before tail -> still stays conservative.
+        File.WriteAllText(conflictPath,Meta("chain-1")+Point(660,Tokens(950,180,40),Tokens(950,180,40),A)+
+            Point(720,Tokens(200,40,10),Tokens(200,40,10),A));
+        Scan();
+        var sReset=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(((string[])sReset["partialDays"]).Length,91,"Counter reset on same thread prevents bounding BASELINE_MISSING");
+        Expect(sReset.ContainsKey("gapSlots")?1:0,0,"Reset thread emits no gapSlots");
+
+        // 6. Unverified account_scoped:false pages in MachineLedger must not match null==null.
+        var unscopedHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"unscoped-home")).FullName;
+        var unscopedSessions=Directory.CreateDirectory(Path.Combine(unscopedHome,"sessions")).FullName;
+        File.WriteAllText(Path.Combine(unscopedSessions,"u1.jsonl"),Meta("u-thread",null,false)+Point(600,Tokens(500,100,20),Tokens(500,100,20),A));
+        File.WriteAllText(Path.Combine(unscopedSessions,"u2.jsonl"),Meta("u-thread",null,false)+Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+        if (!LocalUsage.Prewarm(unscopedHome,false)) throw new Exception("Unscoped ledger scan failed");
+        var sUnscoped=LocalUsage.ReadSyncBuckets(unscopedHome,Now,KeyA);
+        Expect(((string[])sUnscoped["partialDays"]).Length,91,"Unverified account_scoped:false pages cannot bound BASELINE_MISSING in MachineLedger");
+        Expect(sUnscoped.ContainsKey("gapSlots")?1:0,0,"Unverified pages emit no gapSlots");
+
+        // The implied previous counter has 120 cached tokens but only 90 inputs.
+        // Keep the old overlap protection without using that counter as proof.
+        var invalid=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"invalid-baseline","sessions"));
+        File.WriteAllText(Path.Combine(invalid.FullName,"a.jsonl"),Meta("invalid")+Point(600,Tokens(130,120),Tokens(130,120),A));
+        File.WriteAllText(Path.Combine(invalid.FullName,"b.jsonl"),Meta("invalid")+Point(960,Tokens(150,130),Tokens(60,10),A));
+        if (!LocalUsage.Prewarm(invalid.Parent.FullName,false)) throw new Exception("Invalid baseline scan failed");
+        var invalidSync=LocalUsage.ReadSyncBuckets(invalid.Parent.FullName,Now,KeyA);
+        Expect(((List<long[]>)invalidSync["buckets"]).Sum(row=>row[2]+row[6]),130,
+            "An inconsistent cached count cannot reintroduce overlapping usage");
+        Expect(((string[])invalidSync["partialDays"]).Length,91,"An impossible prior counter cannot narrow the gap");
+
+        // Both endpoints authenticate to A. A short switch entirely between the
+        // two pages can still invalidate the link, even on a history-only refresh.
+        var between=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"between-pages","sessions"));
+        File.WriteAllText(Path.Combine(between.FullName,"a.jsonl"),Meta("between")+Point(600,Tokens(100),Tokens(100),A));
+        File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(20),A));
+        Anchor(KeyA,630,A,"base");
+        Anchor(KeyA,660,A,"restart");
+        Anchor(KeyA,900,A,"restart");
+        Anchor(KeyA,930,A,"base");
+        var priorHistory=Anchor(KeyB,20,B,"other");
+        Action<int> checkDates=expected=>{
+            if (!LocalUsage.Prewarm(between.Parent.FullName,false)) throw new Exception("Inter-page login change scan failed");
+            var reply=LocalUsage.ReadSyncBuckets(between.Parent.FullName,Now,KeyA);
+            Expect(((string[])reply["partialDays"]).Length,expected,"Recheck account changes between two pages");
+        };
+        Anchor(KeyA,40,A,"base");
+        checkDates(1);
+        var savedHistory=File.ReadAllText(priorHistory);
+        Anchor(KeyB,720,B,"other");
+        Anchor(KeyB,780,B,"other");
+        checkDates(91);
+        File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(60),A));
+        checkDates(91);
+        var untrusted=LocalUsage.ReadSyncBuckets(between.Parent.FullName,Now,KeyA);
+        Expect(((List<long[]>)untrusted["buckets"]).Sum(row=>row[2]+row[6]),100,
+            "An intervening login must not allow an overlapping last response");
+        File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(20),A));
+        File.WriteAllText(priorHistory,savedHistory);
+        checkDates(1);
+
+        // 7. Cross-account switch on same creator_account_id must not bound BASELINE_MISSING.
+        var switchHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"switch-baseline-home")).FullName;
+        var switchSessions=Directory.CreateDirectory(Path.Combine(switchHome,"sessions")).FullName;
+        // Re-anchor: KeyB active during [500, 700], KeyA active during [800, 1200]
+        foreach (var dir in Directory.GetDirectories(Path.Combine(TestIndexDirectory,"account-usage-history")))
+            foreach (var f in Directory.GetFiles(dir)) File.Delete(f);
+        Anchor(KeyB,500,B,"b-run");
+        Anchor(KeyB,700,B,"b-run");
+        Anchor(KeyA,800,A,"a-run");
+        Anchor(KeyA,1200,A,"a-run");
+        File.WriteAllText(Path.Combine(switchSessions,"sw1.jsonl"),Meta("sw-thread","fixture-a")+Point(600,Tokens(500,100,20),Tokens(500,100,20),B));
+        File.WriteAllText(Path.Combine(switchSessions,"sw2.jsonl"),Meta("sw-thread","fixture-a")+Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+        if (!LocalUsage.Prewarm(switchHome,false)) throw new Exception("Switch ledger scan failed");
+        var sSwitch=LocalUsage.ReadSyncBuckets(switchHome,Now,KeyA);
+        Expect(((string[])sSwitch["partialDays"]).Length,91,"Predecessor authenticated to another account cannot bound BASELINE_MISSING");
+        Expect(sSwitch.ContainsKey("gapSlots")?1:0,0,"Cross-account predecessor emits no gapSlots");
+    }
     public static int Main(string[] args)
     {
         LocalUsage.UseLedger=true;
@@ -457,6 +659,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             else if (args[1]=="boundary") Boundaries();
             else if (args[1]=="segments") GapEvidence();
             else if (args[1]=="guardian") GuardianEvidence();
+            else if (args[1]=="baseline") CrossPageBaseline();
             else Switch(args[2]);
         }
         catch (Exception error)
@@ -479,7 +682,7 @@ try {
     & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
     foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
-            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence') {
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger') {
         $argv = $phase.Split(' ')
         & $exe $stage @argv
         if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }

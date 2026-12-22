@@ -45,32 +45,37 @@ foreach ($file in $deploymentFiles) {
 
 $stopExactProcesses = {
   param([string]$Path)
-  $matchingProcesses = @(Get-CimInstance Win32_Process | Where-Object {
-    $_.ExecutablePath -and
-    [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $Path, [StringComparison]::OrdinalIgnoreCase)
-  })
-  foreach ($process in $matchingProcesses) {
-    try { $nativeProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop }
-    catch {
-      if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { continue }
-      throw
-    }
-    try {
-      if ($nativeProcess.HasExited) { continue }
-      # Keep the opened handle and allow 1 ms of variation between the two clocks.
-      if ($nativeProcess.Handle -eq [IntPtr]::Zero -or -not $process.CreationDate -or
-          [Math]::Abs($nativeProcess.StartTime.ToUniversalTime().Ticks - ([DateTime]$process.CreationDate).ToUniversalTime().Ticks) -ge 10000 -or
-          -not [String]::Equals([IO.Path]::GetFullPath($nativeProcess.MainModule.FileName), $Path, [StringComparison]::OrdinalIgnoreCase)) {
-        throw ('Helper process identity changed before stopping: {0}' -f $process.ProcessId)
+  for ($pass = 0; $pass -lt 4; $pass++) {
+    $matchingProcesses = @(Get-CimInstance Win32_Process | Where-Object {
+      $_.ExecutablePath -and
+      [String]::Equals([IO.Path]::GetFullPath($_.ExecutablePath), $Path, [StringComparison]::OrdinalIgnoreCase)
+    } | Sort-Object {
+      if ($_.CommandLine -cmatch '(?:^|\s)(?:--usage-worker|"--usage-worker"|--launch|"--launch")\s*\z') { 1 } else { 0 }
+    })
+    if ($matchingProcesses.Count -eq 0) { return }
+    foreach ($process in $matchingProcesses) {
+      try { $nativeProcess = Get-Process -Id $process.ProcessId -ErrorAction Stop }
+      catch {
+        if ($_.FullyQualifiedErrorId -like 'NoProcessFoundForGivenId,*') { continue }
+        throw
       }
-      $nativeProcess.Kill()
-      if (-not $nativeProcess.WaitForExit(5000)) {
-        throw ('Helper process did not exit: {0}' -f $nativeProcess.Id)
+      try {
+        if ($nativeProcess.HasExited) { continue }
+        # Keep the opened handle and allow 1 ms of variation between the two clocks.
+        if ($nativeProcess.Handle -eq [IntPtr]::Zero -or -not $process.CreationDate -or
+            [Math]::Abs($nativeProcess.StartTime.ToUniversalTime().Ticks - ([DateTime]$process.CreationDate).ToUniversalTime().Ticks) -ge 10000 -or
+            -not [String]::Equals([IO.Path]::GetFullPath($nativeProcess.MainModule.FileName), $Path, [StringComparison]::OrdinalIgnoreCase)) {
+          throw ('Helper process identity changed before stopping: {0}' -f $process.ProcessId)
+        }
+        $nativeProcess.Kill()
+        if (-not $nativeProcess.WaitForExit(5000)) {
+          throw ('Helper process did not exit: {0}' -f $nativeProcess.Id)
+        }
+      } catch {
+        if (-not $nativeProcess.HasExited) { throw }
+      } finally {
+        $nativeProcess.Dispose()
       }
-    } catch {
-      if (-not $nativeProcess.HasExited) { throw }
-    } finally {
-      $nativeProcess.Dispose()
     }
   }
   $remaining = @(Get-CimInstance Win32_Process | Where-Object {
@@ -148,10 +153,238 @@ $legacyTaskXml = if ($legacyTask) { Export-ScheduledTask -TaskPath '\' -TaskName
 if ($legacyTaskXml) {
   Set-Content -LiteralPath (Join-Path $backupDirectory 'legacy-task.xml') -Value $legacyTaskXml -Encoding UTF8
 }
+$ledgerFilePattern = '^machine-usage\.[A-Za-z0-9_-]{43}\.v[1-9][0-9]*\.sqlite(?:-wal|-shm|-journal)?$'
+$ledgerShmPattern = '-shm$'
+$ledgerSidecarPattern = '-(?:wal|shm|journal)$'
+
+$testReparsePath = {
+  param([string]$Path)
+  for ($current = [IO.Path]::GetFullPath($Path); $current; $current = [IO.Path]::GetDirectoryName($current)) {
+    if (([IO.File]::Exists($current) -or [IO.Directory]::Exists($current)) -and
+        ([IO.File]::GetAttributes($current) -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+  }
+  return $false
+}
+
+$computeFileHash = {
+  param([string]$Path)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $stream = $null
+  try {
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+  } finally {
+    if ($stream) { $stream.Dispose() }
+    $sha.Dispose()
+  }
+}
+
+$copyStreamWithHash = {
+  param([IO.Stream]$SourceStream, [string]$DestinationPath)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  $dest = $null
+  try {
+    $dest = [IO.FileStream]::new($DestinationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $buffer = [byte[]]::new(65536)
+    [long]$totalBytes = 0
+    while (($read = $SourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+      [void]$sha.TransformBlock($buffer, 0, $read, $null, 0)
+      $dest.Write($buffer, 0, $read)
+      $totalBytes += $read
+    }
+    [void]$sha.TransformFinalBlock($buffer, 0, 0)
+    $dest.Flush($true)
+    return @{
+      Sha256 = [BitConverter]::ToString($sha.Hash).Replace('-', '')
+      Length = $totalBytes
+    }
+  } finally {
+    if ($dest) { $dest.Dispose() }
+    $sha.Dispose()
+  }
+}
+
+$formatLedgerError = {
+  param($ErrorRecord, [string]$Phase)
+  $base = $ErrorRecord.Exception.GetBaseException()
+  if ($base -is [IO.IOException]) {
+    $hr = $base.HResult
+    if ($hr -eq -2147024864 -or $hr -eq -2147024863) { return ("A usage ledger file is still in use during $Phase.") }
+    if ($hr -eq -2147024784 -or $hr -eq -2147024857) { return ("Insufficient disk space during usage ledger $Phase.") }
+    return ("Usage ledger I/O error during $Phase (HRESULT=0x{0:X8})." -f $hr)
+  }
+  if ($base -is [UnauthorizedAccessException]) {
+    return ("Access denied to a usage ledger file during $Phase.")
+  }
+  return $base.Message
+}
+
+$getOwnedLedgerEntries = {
+  param([string]$Directory)
+  if (-not [IO.Directory]::Exists($Directory)) { return @() }
+  if (& $testReparsePath $Directory) { throw 'The runtime data directory is linked.' }
+  $entries = [Collections.Generic.List[object]]::new()
+  foreach ($item in [IO.DirectoryInfo]::new($Directory).EnumerateFileSystemInfos()) {
+    if ($item.Name -cnotmatch $ledgerFilePattern) { continue }
+    if ($item -is [IO.DirectoryInfo]) { throw 'Unexpected directory matching a usage ledger file.' }
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'A usage ledger file is linked.' }
+    $entries.Add($item)
+  }
+  return @($entries.ToArray() | Sort-Object Name)
+}
+
+$backupLedgers = {
+  param([string]$RuntimeDirectory, [string]$BackupRoot)
+  $openLocks = [Collections.Generic.List[object]]::new()
+  $savedEntries = [Collections.Generic.List[object]]::new()
+  try {
+    $files = @(& $getOwnedLedgerEntries $RuntimeDirectory)
+    if ($files.Count -eq 0) { return @() }
+    $ledgerBackupDir = Join-Path $BackupRoot 'ledger'
+    # Hold exclusive handles on every ledger database and sidecar simultaneously before copying.
+    foreach ($file in $files) {
+      $stream = [IO.FileStream]::new($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+      $openLocks.Add([pscustomobject]@{ File = $file; Stream = $stream })
+    }
+    $afterFiles = @(& $getOwnedLedgerEntries $RuntimeDirectory)
+    $beforeNames = @($files | ForEach-Object { $_.Name }) -join "`n"
+    $afterNames = @($afterFiles | ForEach-Object { $_.Name }) -join "`n"
+    if ($beforeNames -cne $afterNames) {
+      throw 'Usage ledger files changed while preparing backup.'
+    }
+    New-Item -ItemType Directory -Path $ledgerBackupDir -Force | Out-Null
+    foreach ($locked in $openLocks) {
+      # Locking -shm proves no SQLite connection is active; never back up or restore a stale -shm.
+      if ($locked.File.Name -cmatch $ledgerShmPattern) { continue }
+      $savedPath = Join-Path $ledgerBackupDir $locked.File.Name
+      $copied = & $copyStreamWithHash $locked.Stream $savedPath
+      if ([IO.FileInfo]::new($savedPath).Length -ne $copied.Length -or (& $computeFileHash $savedPath) -cne $copied.Sha256) {
+        throw 'Usage ledger backup verification failed.'
+      }
+      $savedEntries.Add([pscustomobject]@{
+        Name = $locked.File.Name
+        BackupPath = $savedPath
+        Sha256 = $copied.Sha256
+        Length = $copied.Length
+      })
+    }
+    return @($savedEntries.ToArray())
+  } catch {
+    throw ('Usage ledger backup failed; installation aborted without modifying installed files. ' + (& $formatLedgerError $_ 'backup'))
+  } finally {
+    foreach ($locked in $openLocks) {
+      try { $locked.Stream.Dispose() } catch {}
+    }
+  }
+}
+
+$restoreLedgers = {
+  param([string]$RuntimeDirectory, [object[]]$BackedUpEntries)
+  $stagedRestores = [Collections.Generic.List[object]]::new()
+  try {
+    $backedUp = @($BackedUpEntries)
+    $backedUpByName = @{}
+    foreach ($entry in $backedUp) {
+      if (-not [IO.File]::Exists($entry.BackupPath) -or (& $testReparsePath $entry.BackupPath)) {
+        throw 'Usage ledger backup file is missing or linked.'
+      }
+      if ([IO.FileInfo]::new($entry.BackupPath).Length -ne $entry.Length -or
+          (& $computeFileHash $entry.BackupPath) -cne $entry.Sha256) {
+        throw 'Usage ledger backup integrity check failed.'
+      }
+      $backedUpByName[$entry.Name] = $entry
+    }
+
+    $currentFiles = @(& $getOwnedLedgerEntries $RuntimeDirectory)
+    if ($currentFiles.Count -eq 0 -and $backedUp.Count -eq 0) { return }
+
+    # Confirm no writer or reader still holds any current ledger file or sidecar open.
+    $probeLocks = [Collections.Generic.List[object]]::new()
+    try {
+      foreach ($file in $currentFiles) {
+        $probeLocks.Add([IO.FileStream]::new($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None))
+      }
+    } finally {
+      foreach ($stream in $probeLocks) {
+        try { $stream.Dispose() } catch {}
+      }
+    }
+
+    # Stage and verify all replacement files on the destination volume before mutating live files.
+    if ($backedUp.Count -gt 0 -and -not [IO.Directory]::Exists($RuntimeDirectory)) {
+      New-Item -ItemType Directory -Path $RuntimeDirectory -Force | Out-Null
+    }
+    $orderedRestore = @($backedUp | Sort-Object { if ($_.Name -cmatch $ledgerSidecarPattern) { 1 } else { 0 } }, Name)
+    foreach ($entry in $orderedRestore) {
+      $tempPath = Join-Path $RuntimeDirectory ('.ledger-restore-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+      $stagedRestores.Add([pscustomobject]@{ Entry = $entry; TempPath = $tempPath; TargetPath = (Join-Path $RuntimeDirectory $entry.Name) })
+      $src = [IO.FileStream]::new($entry.BackupPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+      try {
+        $copied = & $copyStreamWithHash $src $tempPath
+      } finally {
+        $src.Dispose()
+      }
+      if ($copied.Length -ne $entry.Length -or $copied.Sha256 -cne $entry.Sha256 -or
+          (& $computeFileHash $tempPath) -cne $entry.Sha256) {
+        throw 'Usage ledger restore staging verification failed.'
+      }
+    }
+
+    # Remove all current sidecars (-shm, -wal, -journal) first so no stale sidecar can survive.
+    foreach ($file in $currentFiles) {
+      if ($file.Name -cmatch $ledgerSidecarPattern) {
+        [IO.File]::Delete($file.FullName)
+      }
+    }
+
+    # Remove any newly created owned ledger databases that did not exist before installation.
+    foreach ($file in $currentFiles) {
+      if ($file.Name -cnotmatch $ledgerSidecarPattern -and -not $backedUpByName.ContainsKey($file.Name)) {
+        [IO.File]::Delete($file.FullName)
+      }
+    }
+
+    # Atomically move/replace every staged ledger file into place.
+    foreach ($staged in $stagedRestores) {
+      if ([IO.File]::Exists($staged.TargetPath)) {
+        [IO.File]::Replace($staged.TempPath, $staged.TargetPath, [NullString]::Value)
+      } else {
+        [IO.File]::Move($staged.TempPath, $staged.TargetPath)
+      }
+    }
+
+    # Verify the final set of ledger files matches the pre-install backup exactly with zero stale sidecars.
+    $finalFiles = @(& $getOwnedLedgerEntries $RuntimeDirectory)
+    if ($finalFiles.Count -ne $backedUp.Count) {
+      throw 'Usage ledger rollback left an unexpected set of database files.'
+    }
+    foreach ($file in $finalFiles) {
+      if (-not $backedUpByName.ContainsKey($file.Name)) {
+        throw 'Usage ledger rollback left an unexpected ledger file.'
+      }
+      $expected = $backedUpByName[$file.Name]
+      if ([IO.FileInfo]::new($file.FullName).Length -ne $expected.Length -or
+          (& $computeFileHash $file.FullName) -cne $expected.Sha256) {
+        throw 'Usage ledger rollback verification failed.'
+      }
+    }
+  } catch {
+    throw ('Usage ledger rollback failed. ' + (& $formatLedgerError $_ 'rollback'))
+  } finally {
+    foreach ($staged in $stagedRestores) {
+      if ([IO.File]::Exists($staged.TempPath)) {
+        try { [IO.File]::Delete($staged.TempPath) } catch {}
+      }
+    }
+  }
+}
+
 $taskChanged = $false
 $legacyChanged = $false
 $processesStopped = $false
 $filesChanged = $false
+$ledgerBackedUp = $false
+$ledgerBackupEntries = @()
 $launcherBackup = $null
 $officialShortcutTransaction = $null
 $networkPath = Join-Path $installDirectory 'network-settings.json'
@@ -170,7 +403,11 @@ try {
     try { $maintenanceLocked = $maintenanceMutex.WaitOne(30000) }
     catch [Threading.AbandonedMutexException] { $maintenanceLocked = $true }
     if (-not $maintenanceLocked) { throw 'Timed out waiting for official shortcut maintenance.' }
+  } else {
+    & $stopExactProcesses $executable
   }
+  $ledgerBackupEntries = @(& $backupLedgers $installDirectory $backupDirectory)
+  $ledgerBackedUp = $true
   New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
   $filesChanged = $true
   foreach ($file in $deploymentFiles) {
@@ -306,6 +543,8 @@ try {
         }
         Stop-ScheduledTask -TaskPath '\' -TaskName $TaskName
       }
+    }
+    if ($taskChanged -or $filesChanged) {
       & $stopExactProcesses $executable
     }
     # Prevent the new monitor from reapplying arguments while rollback restores them.
@@ -333,6 +572,9 @@ try {
           Remove-Item -LiteralPath $installedPath -Force
         }
       }
+    }
+    if ($ledgerBackedUp -and ($filesChanged -or $taskChanged)) {
+      & $restoreLedgers $installDirectory $ledgerBackupEntries
     }
     if ($taskChanged) {
       if ($previousTaskXml) {

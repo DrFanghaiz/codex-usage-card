@@ -316,7 +316,8 @@ public static class NativeHelperRegressions
             File.WriteAllText(authPath, "{\"OPENAI_API_KEY\":\"synthetic-only\"}");
             var requestsBefore = FetchCount;
             Check(!TryLoadLoginConfigurationReal(), "API-only login must wait instead of creating a quota session");
-            Check(TryLoadLoginConfigurationReal(true) && CurrentLogin.AccountKey == null, "API-only login can open local statistics");
+            Check(!TryLoadLoginConfigurationReal(true) && CurrentLogin.Dormant && CurrentLogin.AccountKey == null,
+                "API-only login must not open local statistics");
             using (var local = new CdpSocket("synthetic")) {
                 PublishOfficialPayload(local,"api-only");
                 Check(local.LastExpression == null, "Local-only sessions must have no official request or callback");

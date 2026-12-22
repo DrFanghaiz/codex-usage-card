@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.1";
+    internal const string ProductVersion = "3.7.2";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -152,6 +152,16 @@ internal static partial class CodexNativeQuotaPatch
 
     private static async Task MainAsync()
     {
+        var baseDir = AppDomain.CurrentDomain.BaseDirectory;
+        ModelDialReferences.Warm(baseDir);
+        ModelDialReferences.OnFirstSuccess = () => OnModelDialFirstSuccess(baseDir);
+        OnPlanConfirmed = SchedulePreviewPreload;
+        OnLoginChanged = () => {
+            LastPlan = null;
+            UsageSync.InvalidateActivePreview();
+            lock (PreloadGate) { lastPreloadPlanKey = null; lastPreloadReset = null; }
+            lock (FollowUpGate) { followUpKey = null; followUpTask = null; }
+        };
         #region Existing clients
         // Preserve clients already open when the helper starts, as in v1.9.
         foreach (var process in FindCodexRootProcesses())
@@ -164,16 +174,14 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (!TryLoadLoginConfiguration(true))
                 {
-                    if (IsDebuggableCodexRunning())
+                    if (CurrentLogin.Dormant)
                     {
-                        foreach (var target in await FindTargetsAsync())
-                        using (var socket = new CdpSocket(target.WebSocketDebuggerUrl))
-                        {
-                            socket.Connect();
-                            ResetPageSession(socket);
-                        }
+                        ModelDialReferences.Paused = true;
+                        LocalUsage.ReleaseIdle();
                     }
-                    await WaitForLoginConfigurationChangeAsync();
+                    await CleanupOpenPagesAsync();
+                    retrySeconds = 1;
+                    await WaitForLoginConfigurationChangeAsync(true);
                     continue;
                 }
                 var login = CurrentLogin;
@@ -208,7 +216,7 @@ internal static partial class CodexNativeQuotaPatch
         System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += networkChanged;
         try
         {
-            while (!changed.IsCompleted && CurrentLogin == login)
+            while (!changed.IsCompleted && CurrentLogin == login && !login.Dormant)
             {
                 var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref wake, signal);
@@ -304,7 +312,7 @@ internal static partial class CodexNativeQuotaPatch
                         var reconnect = pendingUpload || offlineSample ? signal.Task : changed;
                         using (UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login && !changed.IsCompleted,
                             idle: true, onEnabled: verifyIdle ? null : (Action)(() => enqueue(null))))
-                        while (!changed.IsCompleted && CurrentLogin == login)
+                        while (!changed.IsCompleted && CurrentLogin == login && !login.Dormant)
                         {
                             var ready = await Task.WhenAny(changed, files.Task, reconnect, retry);
                             if (ready == changed || ready == reconnect || ready == retry) break;
@@ -358,13 +366,166 @@ internal static partial class CodexNativeQuotaPatch
     }
     #endregion
 
+    private static readonly object PreloadGate = new object();
+    private static string lastPreloadPlanKey;
+    private static double? lastPreloadReset;
+    private static readonly object FollowUpGate = new object();
+    private static string followUpKey;
+    private static Task<bool> followUpTask;
+    private static volatile PageSessions ActivePageSessions;
+
+    private static string ReferenceRevision()
+    {
+        return ModelDialReferences.Revision.ToString(CultureInfo.InvariantCulture) + "/" +
+            UsageSync.CalibrationRevision.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static void NotifyReferenceUpdated(string scope, CdpSocket exclude = null)
+    {
+        var sessions = ActivePageSessions;
+        if (sessions != null && !String.IsNullOrEmpty(scope)) sessions.ReferenceUpdated(scope, exclude);
+    }
+
+    private static void NotifyReferenceUpdatedSocket(CdpSocket socket)
+    {
+        var sessions = ActivePageSessions;
+        if (sessions != null && socket != null) sessions.ReferenceUpdatedSocket(socket);
+    }
+
+    private static bool IsActivePlanSelection(string folder, LoginSession login, string plan, string tier)
+    {
+        if (login == null || login.Dormant || login.AccountKey == null || CurrentLogin != login) return false;
+        var official = LastPlan;
+        if (official == null || official["scope"] != login.Scope || official["plan"] != plan) return false;
+        if (plan == "pro" && ReferencePlans.Tier(ReferencePlans.Read(folder, login.AccountKey)) != tier) return false;
+        return true;
+    }
+
+    private static void SchedulePreviewPreload(LoginSession login, string plan, double? weeklyResetAt)
+    {
+        if (login == null || login.Dormant || login.AccountKey == null || CurrentLogin != login || String.IsNullOrEmpty(plan)) return;
+        var root = AppDomain.CurrentDomain.BaseDirectory;
+        var normalized = plan.ToLowerInvariant();
+        var tier = normalized == "pro" ? ReferencePlans.Tier(ReferencePlans.Read(root, login.AccountKey)) : "";
+        var selectedPlan = normalized == "plus" ? "plus" :
+            normalized == "pro" && (tier == "100" || tier == "200" || tier == "500") ? "pro" + tier : null;
+        if (selectedPlan == null) return;
+        var planKey = login.Scope + "|" + selectedPlan;
+        lock (PreloadGate)
+        {
+            if (lastPreloadPlanKey == planKey && (!weeklyResetAt.HasValue ||
+                (lastPreloadReset.HasValue && Math.Abs(lastPreloadReset.Value - weeklyResetAt.Value) <= 1)))
+                return;
+            lastPreloadPlanKey = planKey;
+            lastPreloadReset = weeklyResetAt;
+        }
+        Task.Run(async () => {
+            Func<bool> active = () => IsActivePlanSelection(root, login, normalized, tier);
+            if (!active()) return;
+            var loaded = UsageSync.PreloadActivePreview(root, login.AccountKey, selectedPlan, DateTimeOffset.UtcNow, active, weeklyResetAt);
+            // The catalog may have arrived before the first official plan confirmation.
+            if (active() && ModelDialReferences.HasPlans &&
+                UsageSync.NeedsPreviewQuote(root, login.AccountKey, ModelDialReferences.Snapshot(normalized, tier)) &&
+                await RunFollowUpCalibrationAsync(root, login, normalized, tier)) return;
+            if (loaded && active()) NotifyReferenceUpdated(login.Scope);
+        });
+    }
+
+    private static void InvalidatePreviewForTierChange(LoginSession login, double? weeklyResetAt, bool alreadyInvalidated = false)
+    {
+        if (!alreadyInvalidated) UsageSync.InvalidateActivePreview();
+        lock (PreloadGate) { lastPreloadPlanKey = null; lastPreloadReset = null; }
+        if (login == null || login.Dormant || login.AccountKey == null || CurrentLogin != login) return;
+        var official = LastPlan;
+        if (official != null && official["scope"] == login.Scope && official["plan"] == "pro")
+            SchedulePreviewPreload(login, "pro", weeklyResetAt);
+    }
+
+    private static Task<bool> RunFollowUpCalibrationAsync(string folder, LoginSession login, string expectedPlan = null, string expectedTier = null, CdpSocket excludeNotify = null)
+    {
+        if (login == null || login.Dormant || login.AccountKey == null || CurrentLogin != login) return Task.FromResult(false);
+        var official = LastPlan;
+        var plan = official != null && official["scope"] == login.Scope ? official["plan"] : "";
+        if (String.IsNullOrEmpty(plan) || (expectedPlan != null && plan != expectedPlan)) return Task.FromResult(false);
+        var tier = plan == "pro" ? ReferencePlans.Tier(ReferencePlans.Read(folder, login.AccountKey)) : "";
+        if (expectedTier != null && plan == "pro" && tier != expectedTier) return Task.FromResult(false);
+        var source = ModelDialReferences.Snapshot(plan, tier);
+        var selectedPlan = StringValue(source, "selectedPlan");
+        if (String.IsNullOrEmpty(selectedPlan)) return Task.FromResult(false);
+        var key = login.Scope + "|" + selectedPlan + "|" + ModelDialReferences.Revision.ToString(CultureInfo.InvariantCulture);
+        lock (FollowUpGate)
+        {
+            if (followUpTask != null && !followUpTask.IsCompleted && followUpKey == key)
+                return followUpTask;
+            followUpKey = key;
+            followUpTask = Task.Run(() => {
+                try
+                {
+                    Func<bool> active = () => IsActivePlanSelection(folder, login, plan, tier);
+                    if (!active()) return false;
+                    var updated = UsageSync.RunWorkerCalibration(folder, login.AccountKey, source, DateTimeOffset.UtcNow, active);
+                    if (updated && active())
+                        NotifyReferenceUpdated(login.Scope, excludeNotify);
+                    return updated;
+                }
+                catch (Exception error)
+                {
+                    LogStartup("reference-calibration-followup-failed", 0, error);
+                    return false;
+                }
+            });
+            return followUpTask;
+        }
+    }
+
+    private static void OnModelDialFirstSuccess(string folder)
+    {
+        var login = CurrentLogin;
+        if (login == null || login.Dormant || login.AccountKey == null) return;
+        Task.Run(async () => {
+            var calibrated = await RunFollowUpCalibrationAsync(folder, login);
+            if (!calibrated && CurrentLogin == login)
+                NotifyReferenceUpdated(login.Scope);
+        });
+    }
+
     private static void CalibrateActiveAccount(string folder, string logs, string key, string plan)
     {
-        var tier = ReferencePlans.Tier(ReferencePlans.Read(folder,key));
-        var source = ModelDialReferences.Snapshot(plan.ToLowerInvariant(),tier);
+        var login = CurrentLogin;
+        if (login == null || login.Dormant || login.AccountKey != key) return;
+        var normalized = (plan ?? "").ToLowerInvariant();
+        var tier = ReferencePlans.Tier(ReferencePlans.Read(folder, key));
+        var source = ModelDialReferences.Snapshot(normalized, tier);
         if (source["selectedPlan"] == null) return;
         var now = DateTimeOffset.UtcNow;
-        UsageSync.WorkerCalibration(folder,key,source,now);
+        UsageSync.RunWorkerCalibration(folder, key, source, now, () => IsActivePlanSelection(folder, login, normalized, tier));
+    }
+
+    private static async Task CleanupOpenPagesAsync()
+    {
+        if (!IsDebuggableCodexRunning()) return;
+        List<CdpTarget> targets;
+        try { targets = await FindTargetsAsync(); }
+        catch (Exception error)
+        {
+            LogStartup("page-cleanup-discovery-failed", 0, error);
+            return;
+        }
+        foreach (var target in targets)
+        {
+            try
+            {
+                using (var socket = new CdpSocket(target.WebSocketDebuggerUrl))
+                {
+                    socket.Connect();
+                    ResetPageSession(socket);
+                }
+            }
+            catch (Exception error)
+            {
+                LogStartup("page-cleanup-failed", 0, error);
+            }
+        }
     }
 
     // A pending native window hook survives login changes. Only one desktop loop runs at a time.
@@ -391,11 +552,19 @@ internal static partial class CodexNativeQuotaPatch
                 using (var sessions = new PageSessions())
                 using (var networkWatcher = WatchNetworkConfiguration(sessions.NetworkChanged))
                 {
-                    foreach (var target in targets) sessions.Start(target);
-                    if (await Task.WhenAny(sessions.Ready.Task, changed) == changed) return;
-                    if (await sessions.Ready.Task) retrySeconds = 1;
-                    if (await Task.WhenAny(sessions.Completion.Task, changed) == changed) return;
-                    await sessions.Completion.Task;
+                    ActivePageSessions = sessions;
+                    try
+                    {
+                        foreach (var target in targets) sessions.Start(target);
+                        if (await Task.WhenAny(sessions.Ready.Task, changed) == changed) return;
+                        if (await sessions.Ready.Task) retrySeconds = 1;
+                        if (await Task.WhenAny(sessions.Completion.Task, changed) == changed) return;
+                        await sessions.Completion.Task;
+                    }
+                    finally
+                    {
+                        if (ReferenceEquals(ActivePageSessions, sessions)) ActivePageSessions = null;
+                    }
                 }
             }
             catch

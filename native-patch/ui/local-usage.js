@@ -21,6 +21,7 @@ export function createLocalUsage(ui) {
   let sparkbar, sparkbarRequestId, sparkbarRange, sparkbarResetScope, turnReferenceKey;
   const sparkbarOfficialPlan = () => globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() || "";
   const sparkbarPlanKey = () => localOnly ? "" : `${sparkbarOfficialPlan()}:${turnPlan()}`;
+  const localUsagePlanStale = () => !localOnly && localUsageRequestPlan !== undefined && localUsageRequestPlan !== sparkbarPlanKey();
   const sparkbarDays = () => {
     const scope = globalThis.__codexQuotaSessionScope, timeZone = usageZoneId();
     if (!sparkbar || sparkbar.scope !== scope || sparkbar.timeZone !== timeZone || sparkbar.preference !== ui.config.preferences.timeZone) {
@@ -156,6 +157,7 @@ export function createLocalUsage(ui) {
     if (panel) {stopLocalMotions(panel);panel.remove();}
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaUpdateLocalUsage;
+    delete globalThis.__codexQuotaReferenceUpdated;
   };
   let memberTimer, memberRequestId, invalidatedGroupRequest;
   const visibleMembers = () => document.visibilityState === "visible" && !ui.disposed &&
@@ -201,6 +203,7 @@ export function createLocalUsage(ui) {
   const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false, refreshReference = false) => {
     memberRequestId = null;
     panel.cqBillingDirty = false;
+    panel.cqReferenceDirty = false;
     if(panel.cqPeriod!=="custom") {
       const end=new Date(), today=localDayIndex(localDate(end));
       const weekday=new Date(today*86400000).getUTCDay();
@@ -242,6 +245,26 @@ export function createLocalUsage(ui) {
     });
     sendInterval(globalThis.__codexQuotaLocalUsageRange);
   };
+  globalThis.__codexQuotaReferenceUpdated = () => {
+    if (ui.disposed) return;
+    if (!localOnly) ui.turns.resetTurnUsage();
+    if (sparkbar) {
+      sparkbar.requestedAt = null;
+      warmSparkbar();
+    }
+    const panel = document.getElementById("cq-local-usage");
+    if (!panel) return;
+    const result = panel.querySelector(".cq-local-result");
+    const panelVisible = Boolean(result && !result.hidden && !panel.hidden && panel.closest(":popover-open"));
+    const settings = document.getElementById("cq-settings");
+    const settingsVisible = Boolean(settings && !settings.hidden && settings.closest(":popover-open"));
+    if (panelVisible || settingsVisible) {
+      if (!localUsageTimer) requestLocalUsage(panel);
+      else panel.cqReferenceDirty = true;
+    } else {
+      panel.cqReferenceDirty = true;
+    }
+  };
   globalThis.__codexQuotaUpdateLocalUsage = (reply, requestId) => {
     if (memberRequestId && requestId === memberRequestId) {
       memberRequestId = null;
@@ -277,7 +300,11 @@ export function createLocalUsage(ui) {
       const note=document.querySelector('.cq-local-reference-status');
       if(note) {note.textContent=reply?.referencePlanSaveError ? words('套餐保存失败，请重新选择。','Could not save tier; choose it again.') : words('套餐保存状态未知，请重新选择。','Tier save status unknown; choose it again.');note.setAttribute('data-cq-warning','');}
     }
-    if (panel.cqBillingDirty && panel.cqPeriod !== "custom" && !result.hidden && !panel.hidden && panel.closest(":popover-open")) {
+    const panelVisible = !result.hidden && !panel.hidden && panel.closest(":popover-open");
+    const settingsPane = document.getElementById("cq-settings");
+    const settingsVisible = Boolean(settingsPane && !settingsPane.hidden && settingsPane.closest(":popover-open"));
+    if ((panel.cqBillingDirty && panel.cqPeriod !== "custom" && panelVisible) ||
+        ((localUsagePlanStale() || panel.cqReferenceDirty) && (panelVisible || settingsVisible))) {
       requestLocalUsage(panel);
       return;
     }
@@ -706,18 +733,17 @@ export function createLocalUsage(ui) {
         }
         costRow=addText("span","cq-local-cost","",support);
         addText("span","","API ",costRow);
-      } else if (!tokenHeadline) {
-        const tokenCell=addText("span","cq-kpi-cell","",support);
-        addText("span","cq-kpi-label",words("总 Tokens","Total tokens"),tokenCell);
-        const tokenRow=addText("span","cq-local-total","",tokenCell);
-        const totalValue=addText("strong","",compactLocalTokens(totals.tokens).text,tokenRow);
-        totalValue.title=`${numberText(totals.tokens)} token`;
+      } else {
+        if (!tokenHeadline) {
+          const tokenCell=addText("span","cq-kpi-cell","",support);
+          addText("span","cq-kpi-label",words("总 Tokens","Total tokens"),tokenCell);
+          const tokenRow=addText("span","cq-local-total","",tokenCell);
+          const totalValue=addText("strong","",compactLocalTokens(totals.tokens).text,tokenRow);
+          totalValue.title=`${numberText(totals.tokens)} token`;
+        }
         const costCell=addText("span","cq-kpi-cell","",support);
         addText("span","cq-kpi-label",words("API 等值","API equiv."),costCell);
         costRow=addText("span","cq-local-cost","",costCell);
-      } else {
-        costRow=addText("span","cq-local-cost","",support);
-        addText("span","","API ",costRow);
       }
       const costValue=addText("span","",cost
         ? `≈ ${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
@@ -1104,7 +1130,7 @@ export function createLocalUsage(ui) {
           else if(!panel.contains(document.activeElement) || document.activeElement.closest(".cq-local-result"))
             form.focus({preventScroll:true});
         }
-        else if(panel.cqBillingDirty && !localUsageTimer) requestLocalUsage(panel);
+        else if(((panel.cqBillingDirty && panel.cqPeriod !== "custom") || localUsagePlanStale() || panel.cqReferenceDirty) && !localUsageTimer) requestLocalUsage(panel);
         return;
       }
       panel.cqPeriod=period;
@@ -1129,6 +1155,7 @@ export function createLocalUsage(ui) {
 
   const resetLocalUsage = () => {
     clearTimeout(localUsageTimer); localUsageTimer = localUsageRequestId = null;
+    localUsageRequestPlan = undefined;
     sparkbarResetScope = globalThis.__codexQuotaSessionScope;
     sparkbar = null;
     sparkbarRequestId = null;
@@ -1139,6 +1166,7 @@ export function createLocalUsage(ui) {
 
   return {
     get readingUsage() { return !!localUsageTimer; },
+    get localUsagePlanStale() { return localUsagePlanStale(); },
     syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, sparkbarPlanKey,
     sparkbarDays, renderSparkbar, openLocalUsage,
     get sparkbar() { return sparkbar; },

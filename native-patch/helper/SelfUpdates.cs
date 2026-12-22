@@ -314,6 +314,8 @@ $created = $false
 $mutex = [Threading.Mutex]::new($true, 'Local\CodexUsageCard.SelfUpdateInstaller', [ref]$created)
 $status = 'failed'
 $owner = $null
+$ownerStoppedByRunner = $false
+$rollbackFailed = $false
 try {
   if (-not $created) { throw 'Another installer is running.' }
   $task = Get-ScheduledTask -TaskPath '\' -TaskName 'Codex Usage Card' -ErrorAction SilentlyContinue
@@ -327,12 +329,16 @@ try {
     if (-not $registered) {
       $owner.Kill()
       if (-not $owner.WaitForExit(5000)) { throw 'Helper did not exit.' }
+      $ownerStoppedByRunner = $true
     }
   }
   $install = @{ ArchivePath = (Join-Path $staging 'codex-usage-card.skill.zip'); InstallRoot = $installRoot; SkipTaskRegistration = (-not $registered) }
   & (Join-Path $staging 'install.ps1') @install | Out-Null
   if (-not $registered) { Start-Process -FilePath $helper -WorkingDirectory $runtime -WindowStyle Hidden }
   $status = 'succeeded'
+} catch {
+  $rollbackFailed = $_.Exception.Message -like '*Rollback also failed*'
+  throw
 } finally {
   try {
     if ($created) {
@@ -351,7 +357,7 @@ try {
     }
   } finally {
     try {
-      if ($owner -and $owner.HasExited -and $status -eq 'failed' -and [IO.File]::Exists($helper)) {
+      if ($ownerStoppedByRunner -and -not $rollbackFailed -and $status -eq 'failed' -and [IO.File]::Exists($helper)) {
         Start-Process -FilePath $helper -WorkingDirectory $runtime -WindowStyle Hidden
       }
     } finally {

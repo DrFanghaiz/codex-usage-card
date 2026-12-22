@@ -418,14 +418,14 @@ internal static partial class CodexNativeQuotaPatch
             return DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out time)
                 ? (DateTime?)time.UtcDateTime.Date : null;
         }
-        private static Issue ParseIssue(string line, Log log, string code)
+        private static Issue ParseIssue(string line, Log log, string code, bool excluded = false)
         {
             var match = Regex.Match(line ?? "", @"""timestamp""\s*:\s*""([^""]+)""");
             var day = match.Success ? EventDay(match.Groups[1].Value) : null;
             DateTimeOffset at;
             DateTimeOffset.TryParse(match.Success ? match.Groups[1].Value : null, CultureInfo.InvariantCulture, DateTimeStyles.None, out at);
             return new Issue { Code = code, Key = (log.Thread ?? "file:" + log.FileId) + "/" + log.Line.ToString(CultureInfo.InvariantCulture) + "/" + (match.Success ? Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(match.Groups[1].Value))) : "unknown"),
-                Day = day, At = at, Line = log.Line, RootTurn = log.RootTurn };
+                Day = day, At = at, Line = log.Line, RootTurn = log.RootTurn, Excluded = excluded };
         }
         private static bool OfficialWindow(object raw)
         {
@@ -736,7 +736,7 @@ internal static partial class CodexNativeQuotaPatch
                 var total = Counts.Parse(info.TryGetValue("total_token_usage", out raw) ? raw : null);
                 var current = Counts.Parse(info.TryGetValue("last_token_usage", out raw) ? raw : null);
                 var previous = log.Previous;
-                if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
+                if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded)); return; }
                 var totalKey = total.Key;
                 var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + totalKey;
                 var eventKey = log.Thread == null ? eventSuffix : log.Thread + "/" + eventSuffix;
@@ -782,18 +782,18 @@ internal static partial class CodexNativeQuotaPatch
                         Written = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written ? total.Written - previous.Written : 0,
                         WriteKnown = total.WriteKnown && previous.WriteKnown && total.Written >= previous.Written };
                 else if (current != null || total.Total > 0) delta = current ?? new Counts();
-                else { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
+                else { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded)); return; }
                 if (!delta.WriteKnown && current != null && current.WriteKnown && current.SameTokens(delta))
                 { delta.Written = current.Written; delta.WriteKnown = true; }
-                if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT")); return; }
+                if (delta.Cached > delta.Input || delta.Written > delta.Input - delta.Cached) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded)); return; }
                 if (delta.Total == 0 && (hasBaseline || total.Total == 0)) return;
                 var key = eventKey;
                 if (excluded && !log.Neutral) return;
                 // An unknown source and a missing predecessor are independent. A later
                 // matching snapshot may resolve one without resolving the other.
-                if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP")); return; }
+                if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP", excluded)); return; }
                 if (!hasBaseline && (current == null || !total.SameTokens(current)))
-                    log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line,
+                    log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line, Excluded = excluded,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
                         BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
                             new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });

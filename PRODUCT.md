@@ -14,6 +14,7 @@ Codex Usage Card 是面向 Windows 的第三方 Codex 桌面增强工具。用�
 
 ## 产品事实
 
+- 使用 API 登录、自定义提供方或由 CC Switch 接管时，隐藏卡片并暂停扫描、额度查询、校准和同步。切回官方账号后自动恢复。未登录时仍可查看本机统计。
 - 本机周额度估算按模型优先采用加权 API 等值，缺少相应基准时使用可用的 Token 参考。估算范围不保证覆盖真实扣量。
 - 成员图标旁的百分比是所选时段内含本机的成员周额度估算合计。按成员和适用的计费时段计算，排除 Credits 和未确认的用量，汇总后再舍入。悬停可查看覆盖说明。
 - 账号采样变化来自官方周额度读数，单位为百分点。覆盖不完整时在主读数旁标为“部分”。
@@ -31,4 +32,4 @@ Codex Usage Card 是面向 Windows 的第三方 Codex 桌面增强工具。用�
 
 视觉和交互规范见 [DESIGN.md](DESIGN.md)，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)，早期历史设计/审计归档位于 [docs/archive/](docs/archive/)。
 
-当前发布版本为 v3.7.1。安装方式见 [发布记录](docs/releases/v3.7.1.md)。
+当前发布版本为 v3.7.2。安装方式见 [发布记录](docs/releases/v3.7.2.md)。

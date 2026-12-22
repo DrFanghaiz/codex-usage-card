@@ -5,12 +5,13 @@
 param(
     [ValidateRange(1,86400)][int]$IdleSeconds=15,
     [ValidateRange(1,20000)][int]$EventsPerAccount=512,
-    [switch]$DelayedConfirmation
+    [switch]$DelayedConfirmation,
+    [switch]$LoginTransitions
 )
 $ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $stage=Join-Path ([IO.Path]::GetTempPath()) ('card-host-'+[guid]::NewGuid().ToString('N'))
-$logs=Join-Path $stage 'home'
+$logs=Join-Path $stage '.codex'
 $exe=Join-Path $stage 'host.exe'
 $utf8=[Text.UTF8Encoding]::new($false)
 $process=$null
@@ -19,10 +20,12 @@ function Replace-HostHook([string]$body,[string]$needle,[string]$replacement) {
     if (!$body.Contains($needle)) { throw "Review isolated host hook: $needle" }
     $body.Replace($needle,$replacement)
 }
+function Set-HostFixtureFile([string]$path,[string]$text) {
+    [IO.File]::WriteAllText("$path.new",$text,$utf8)
+    [IO.File]::Move("$path.new",$path,$true)
+}
 function Set-FixtureLogin([string]$name) {
-    $file=Join-Path $logs 'auth.json'
-    [IO.File]::WriteAllText("$file.new",'{"tokens":{"account_id":"'+$name+'","access_token":"synthetic"}}',$utf8)
-    [IO.File]::Move("$file.new",$file,$true)
+    Set-HostFixtureFile "$logs\auth.json" ('{"tokens":{"account_id":"'+$name+'","access_token":"synthetic"}}')
 }
 function Write-Anchor([string]$name,[DateTimeOffset]$at) {
     $sha=[Security.Cryptography.SHA256]::HashData($utf8.GetBytes('["account","'+$name+'"]'))
@@ -143,7 +146,7 @@ try {
         if ($file.Name -eq 'CodexNativeQuotaPatch.Core.cs') {
             $body=Replace-HostHook $body (Get-HelperModuleSection 'CodexNativeQuotaPatch.Core' 'Entry point') ($entry+[Environment]::NewLine)
             $body=Replace-HostHook $body (Get-HelperModuleSection 'CodexNativeQuotaPatch.Core' 'Existing clients') ''
-            $body=Replace-HostHook $body 'if (IsDebuggableCodexRunning())' 'if (false)'
+            $body=Replace-HostHook $body 'await CleanupOpenPagesAsync();' 'Console.WriteLine("suspended");'
             $body=Replace-HostHook $body 'RunDesktopAsync(changed.Task)' 'changed.Task'
             if ($DelayedConfirmation) {
                 # Keep the network disabled. Release the pending sample only
@@ -207,7 +210,10 @@ public static class HostBenchmarkCounters {
         Write-Anchor $name $first.AddMinutes(4)
         Add-FixtureCalls $name $first 1 $EventsPerAccount
     }
-    Set-FixtureLogin 'bench-a'
+    if ($LoginTransitions) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $stage '.cc-switch'))
+        Set-HostFixtureFile "$logs\auth.json" '{"auth_mode":"apikey"}'
+    } else { Set-FixtureLogin 'bench-a' }
     $psi=[Diagnostics.ProcessStartInfo]::new($exe)
     $psi.WorkingDirectory=$stage
     $psi.UseShellExecute=$false
@@ -216,6 +222,11 @@ public static class HostBenchmarkCounters {
     $psi.RedirectStandardInput=$true
     $psi.Environment['CODEX_HOME']=$logs
     $process=[Diagnostics.Process]::Start($psi)
+    if ($LoginTransitions) {
+        $null=Read-HostMarker suspended
+        if (Get-LedgerSnapshot) { throw 'API startup opened the ledger' }
+        Set-FixtureLogin 'bench-a'
+    }
     Assert-HostScan build 'bench-a' $EventsPerAccount
     Assert-HostScan recheck 'bench-a' $EventsPerAccount
     $null=Read-HostMarker idle
@@ -259,6 +270,26 @@ public static class HostBenchmarkCounters {
     Assert-HostScan recheck 'bench-b' $EventsPerAccount
     $null=Read-HostMarker idle
     Write-Host "switchToIdleMs=$($timer.ElapsedMilliseconds)"
+    if ($LoginTransitions) {
+        # Use atomic replacements and real filesystem watchers. A stray scan would
+        # produce a child marker before the expected suspension or account.
+        $switch=Join-Path $stage '.cc-switch\live-state.json'
+        foreach ($transition in @(
+            @("$logs\auth.json",'{"auth_mode":"api_key","tokens":{"account_id":"bench-a","access_token":"synthetic"}}','{"tokens":{"account_id":"bench-b","access_token":"synthetic"}}'),
+            @("$logs\config.toml",'model_provider="custom"','model_provider="openai"'),
+            @($switch,'{"apps":{"codex":{"mode":"proxy"}}}','{"apps":{"codex":{"mode":"direct"}}}')
+        )) {
+            $files=Get-LedgerSnapshot
+            Set-HostFixtureFile $transition[0] $transition[1]
+            $null=Read-HostMarker suspended
+            if ($files -cne (Get-LedgerSnapshot)) { throw 'Suspension changed the ledger' }
+            Set-HostFixtureFile $transition[0] $transition[2]
+            Assert-HostScan resume 'bench-b' $EventsPerAccount
+            Assert-HostScan recheck 'bench-b' $EventsPerAccount
+            $null=Read-HostMarker idle
+        }
+        Write-Host 'PASS API startup, official resume, API, provider and CC Switch transitions'
+    }
     if (Get-ChildItem -LiteralPath $stage -File -Filter 'local-usage-index*') { throw 'Legacy index was written' }
     Write-Host 'PASS isolated helper, idle ledger, wake, account switch and worker range queries'
 } finally {

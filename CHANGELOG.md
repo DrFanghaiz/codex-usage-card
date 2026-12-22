@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.2 订阅用量校准与升级保护（必更）
+
+API 登录时隐藏用量卡并暂停统计和同步，切回官方账号后自动恢复。修复 Plus 和 Pro 的额度估算及历史用量归属问题。升级失败时配套恢复程序和账本。详见 [v3.7.2 发布记录](docs/releases/v3.7.2.md)。
+
 ## v3.7.1 成员周额度合计（必更）
 
 「周实测」下方的双人图标显示成员估算合计，包含本机，不含 Credits 和未确认用量。悬停可查看覆盖说明。详见 [v3.7.1 发布记录](docs/releases/v3.7.1.md)。

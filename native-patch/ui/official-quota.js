@@ -230,9 +230,12 @@ export function createOfficialQuota(ui) {
             (limits && local.cqLastReadAt && now - local.cqLastReadAt >= 60000))
           local.cqBillingDirty = true;
       }
+      const panelVisible = Boolean(result && !local.hidden && !result.hidden && local.closest(":popover-open"));
+      const settings = document.getElementById("cq-settings");
+      const settingsVisible = Boolean(settings && !settings.hidden && settings.closest(":popover-open"));
       if (result && !ui.usage.readingUsage &&
-          ((local.cqBillingDirty && !local.hidden && !result.hidden && local.closest(":popover-open")) ||
-           (result.dataset.loaded === "true" && changedPlan && data.planName && !ui.pricing.localUsageBaselines.size && !ui.pricing.localApiBaselines.size)))
+          ((local.cqBillingDirty && local.cqPeriod !== "custom" && panelVisible) ||
+           (ui.usage.localUsagePlanStale && (panelVisible || settingsVisible))))
         requestLocalUsage(local);
       globalThis.__codexQuotaOfficialErrorCode = null;
       globalThis.__codexQuotaOfficialError = null;

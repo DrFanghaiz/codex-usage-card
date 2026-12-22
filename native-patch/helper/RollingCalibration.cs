@@ -831,7 +831,7 @@ internal static partial class CodexNativeQuotaPatch
                 revised.Suspect=suspect.ToArray();
                 revised.QuoteDay=quotes.Count==0 ? 0 : quoteDay;
                 revised.QuoteOverrides=quotes;
-                Write(path,revised);
+                WriteCalibration(path,revised);
                 book=revised;
             }
             var previousQuote=Field(original,"previousQuote") as Map;

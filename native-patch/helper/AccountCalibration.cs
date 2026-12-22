@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using Map = System.Collections.Generic.Dictionary<string, object>;
 
 internal static partial class CodexNativeQuotaPatch
@@ -39,7 +40,8 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var issue in Issues)
                     if (issue.AffectsTotals && (issue.Before || issue.At.UtcDateTime.Date<=new DateTime(until).Date) &&
                         !ResolvedIssue(issue,OriginalEventKey(History,issue.Key)))
-                    { add(issue.At.UtcTicks); add(issue.Before?1:0); if (issue.Since.HasValue) add(issue.Since.Value.UtcTicks); add(issue.Code=="SOURCE_UNCONFIRMED" || issue.Code=="ACCOUNT_UNCONFIRMED"?1:0); }
+                    { add(issue.At.UtcTicks); add(issue.Before?1:0); add(issue.Since.HasValue ? issue.Since.Value.UtcTicks : -1L);
+                      add(issue.Code=="BASELINE_MISSING" ? 2 : issue.Code=="SOURCE_UNCONFIRMED" || issue.Code=="ACCOUNT_UNCONFIRMED" ? 1 : 0); }
                 return h;
             }
         }
@@ -72,12 +74,18 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var issue in Issues)
                 {
                     if (!issue.AffectsTotals || ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
-                    // Only a decoded event has a reliable timestamp. Malformed lines,
-                    // missing baselines and unknown dates retain the full-day veto.
+                    // Only a decoded event or a proven baseline interval can narrow
+                    // the veto. Malformed lines and open prefixes still block days.
                     var precise = partialDays as UsageSync.GapDays;
                     if (precise != null && !issue.Before && (issue.Code=="SOURCE_UNCONFIRMED" || issue.Code=="ACCOUNT_UNCONFIRMED") && issue.At!=default(DateTimeOffset))
                     {
                         precise.Slots.Add(issue.At.UtcTicks / TimeSpan.TicksPerMinute / 5);
+                        continue;
+                    }
+                    long firstSlot, lastSlot;
+                    if (precise != null && TryBoundedBaselineSlots(issue, start, end, out firstSlot, out lastSlot))
+                    {
+                        for (long slot = firstSlot; slot <= lastSlot; slot++) precise.Slots.Add(slot);
                         continue;
                     }
                     var day = issue.At == default(DateTimeOffset) ? (DateTime?)null : issue.At.UtcDateTime.Date;
@@ -371,9 +379,79 @@ internal static partial class CodexNativeQuotaPatch
             return true;
         }
 
+        private static List<Map> deferredCalibrationWrites = null;
+        private static string deferredCalibrationRoot = null;
+
+        private static void WriteCalibration(string path, object value)
+        {
+            if (deferredCalibrationWrites == null) { Write(path, value); return; }
+            var full = Path.GetFullPath(path);
+            if (deferredCalibrationRoot == null || !full.StartsWith(deferredCalibrationRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Calibration write outside account scope");
+            var relative = full.Substring(deferredCalibrationRoot.Length);
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
+            var json = serializer.Serialize(value);
+            for (int i = 0; i < deferredCalibrationWrites.Count; i++)
+            {
+                if (String.Equals((string)deferredCalibrationWrites[i]["path"], relative, StringComparison.OrdinalIgnoreCase))
+                {
+                    deferredCalibrationWrites[i]["json"] = json;
+                    return;
+                }
+            }
+            deferredCalibrationWrites.Add(new Map { { "path", relative }, { "json", json } });
+        }
+
+        private static bool HasNewerPlanHistory(string path, string incomingJson)
+        {
+            if (!File.Exists(path)) return false;
+            var incoming = Json.Deserialize<List<PlanChange>>(incomingJson);
+            if (incoming == null || incoming.Count == 0)
+                throw new InvalidDataException("Invalid deferred plan history");
+            var existing = Json.Deserialize<List<PlanChange>>(File.ReadAllText(path, Utf8));
+            if (existing == null || existing.Count == 0) return false;
+            var current = existing[existing.Count - 1];
+            var next = incoming[incoming.Count - 1];
+            if (current.At > next.At) return true;
+            if (current.At == next.At && (current.Plan != next.Plan || existing.Count >= incoming.Count)) return true;
+            return false;
+        }
+
+        private static void CommitCalibrationWrites(string root, string key, object[] writes)
+        {
+            if (writes == null || writes.Length == 0) return;
+            var baseDir = Path.GetFullPath(Path.Combine(root, "account-calibration", AccountHash(key)));
+            var prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            foreach (var raw in writes)
+            {
+                var entry = raw as Map;
+                var relative = Str(entry, "path");
+                var json = Str(entry, "json");
+                if (String.IsNullOrEmpty(relative) || json == null || Path.IsPathRooted(relative) || relative.Contains(".."))
+                    throw new InvalidDataException("Invalid deferred calibration write");
+                var full = Path.GetFullPath(Path.Combine(baseDir, relative));
+                if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Deferred calibration write outside account scope");
+                if (String.Equals(relative, "plan-changes.json", StringComparison.OrdinalIgnoreCase) &&
+                    HasNewerPlanHistory(full, json))
+                    continue;
+                WriteText(full, json);
+            }
+        }
+
         private static bool HasQuote(Map reference)
         {
             return (Field(reference,"apiModels") as Map)?.Count>0 || (Field(reference,"models") as Map)?.Count>0;
+        }
+
+        private static bool ShouldPromoteQuote(Map original, Map source)
+        {
+            return Str(original, "referenceKind") == "legacy20x" && Str(source, "referenceKind") == "current";
+        }
+
+        private static bool CanUpgradeQuote(Map original, Map source)
+        {
+            return (!HasQuote(original) || ShouldPromoteQuote(original, source)) && HasQuote(source);
         }
 
         // A recovered quote is usable for the current day, never for earlier days.
@@ -433,7 +511,11 @@ internal static partial class CodexNativeQuotaPatch
                 var path=Path.Combine(account,"plan-changes.json");
                 if (planFile!=path)
                 {
-                    if (File.Exists(path)) planChanges=Json.Deserialize<List<PlanChange>>(File.ReadAllText(path,Utf8));
+                    if (File.Exists(path))
+                    {
+                        planChanges=Json.Deserialize<List<PlanChange>>(File.ReadAllText(path,Utf8));
+                        if (planChanges==null || planChanges.Count==0) throw new InvalidDataException("Invalid plan history");
+                    }
                     else
                     {
                         var previous=Directory.Exists(account) ? Directory.GetDirectories(account)
@@ -449,7 +531,7 @@ internal static partial class CodexNativeQuotaPatch
                     var cutoff=now.AddDays(-31).UtcTicks;
                     var revised=planChanges.Skip(Math.Max(0,planChanges.FindLastIndex(c=>c.At<=cutoff))).ToList();
                     revised.Add(new PlanChange { Plan=plan, At=now.UtcTicks });
-                    if (!PanelReader) Write(path,revised);
+                    if (!PanelReader) WriteCalibration(path,revised);
                     planChanges=revised;
                 }
                 return planChanges;
@@ -548,8 +630,8 @@ internal static partial class CodexNativeQuotaPatch
                 if (original == null || Str(original,"selectedPlan") != plan) return fallback;
                 // The built-in 20x snapshot is a temporary display quote for Pro 200.
                 // Once the current catalog arrives, pin it for the rest of the cycle.
-                bool promote=Str(original,"referenceKind")=="legacy20x" && Str(source,"referenceKind")=="current";
-                bool recovered=!PanelReader && active && saved!=null && (!HasQuote(original) || promote) && HasQuote(source);
+                bool promote=ShouldPromoteQuote(original,source);
+                bool recovered=!PanelReader && active && saved!=null && CanUpgradeQuote(original,source);
                 if (recovered)
                 {
                     var prior=original;
@@ -622,7 +704,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     saved = new Map { { "evidenceVersion", 2 }, { "reference", original }, { "evidence", evidence }, { "suspect", suspect.ToArray() }, { "suspended", suspended.ToArray() },
                         { "start", from.ToUnixTimeSeconds() }, { "reset", reset }, { "trialHistory", history.ToArray() } };
-                    Write(path, saved);
+                    WriteCalibration(path, saved);
                 }
                 foreach (var pair in evidence) api[pair.Key] = ((Map)pair.Value)["weekly"];
                 result["apiModels"] = api;
@@ -644,6 +726,8 @@ internal static partial class CodexNativeQuotaPatch
                     activeSuspect = suspect;
                     activeReference = trial == null ? new Map(result) : original;
                     activeDirectory = dir; activeStart = from; activeReset = reset;
+                    activePreviewFingerprint = PreviewFingerprint(dir, from, reset, suspect, activeBook, activeReference);
+                    Interlocked.Increment(ref calibrationEpoch);
                 }
                 if (selection!=null && book!=null && (trial!=null || !active))
                 {
@@ -790,12 +874,311 @@ internal static partial class CodexNativeQuotaPatch
             return local;
         }
 
+        private static readonly object CalibrationGate = new object();
+        private static long invalidationEpoch;
+        private static long calibrationEpoch;
+        private static long workerRevision;
         private static string activeDirectory;
         private static DateTimeOffset activeStart;
         private static long activeReset;
         private static Map activeReference;
         private static RollingBook activeBook;
         private static HashSet<string> activeSuspect;
+        private static string activePreviewFingerprint;
+        public static long CalibrationRevision { get { return Interlocked.Read(ref workerRevision); } }
+
+        private static void ClearActivePreviewLocked()
+        {
+            activeDirectory = null;
+            activeReference = null;
+            activeBook = null;
+            activeSuspect = null;
+            activePreviewFingerprint = null;
+            Interlocked.Increment(ref invalidationEpoch);
+            Interlocked.Increment(ref calibrationEpoch);
+            Interlocked.Increment(ref workerRevision);
+        }
+
+        internal static void InvalidateActivePreview()
+        {
+            lock (ReferenceGate) ClearActivePreviewLocked();
+        }
+
+        private static bool RecordPlanSelectionLocked(string root, string key, string previousSelected, string normalized,
+            DateTimeOffset now, out string historyPath, out bool existed, out string priorJson)
+        {
+            historyPath = null;
+            existed = false;
+            priorJson = null;
+            if (String.IsNullOrEmpty(normalized)) return false;
+            var account = Path.Combine(root, "account-calibration", AccountHash(key));
+            var path = Path.Combine(account, "plan-changes.json");
+            List<PlanChange> changes;
+            bool dirty = false;
+            if (File.Exists(path))
+            {
+                existed = true;
+                priorJson = File.ReadAllText(path, Utf8);
+                changes = Json.Deserialize<List<PlanChange>>(priorJson);
+                if (changes == null || changes.Count == 0) throw new InvalidDataException("Invalid plan history");
+            }
+            else
+            {
+                var previous = Directory.Exists(account) ? Directory.GetDirectories(account)
+                    .Select(d => Path.GetFileName(d)).Where(p => p == "pro100" || p == "pro200" || p == "pro500" || p == "plus").ToArray() : new string[0];
+                var initial = previous.Length == 1 ? previous[0] :
+                    previous.Length == 0 ? (!String.IsNullOrEmpty(previousSelected) ? previousSelected : normalized) : null;
+                changes = new List<PlanChange> { new PlanChange { Plan = initial } };
+                dirty = true;
+            }
+            var latest = changes[changes.Count - 1];
+            if (latest.Plan != normalized)
+            {
+                var at = Math.Max(now.UtcTicks, latest.At);
+                var cutoff = new DateTimeOffset(at, TimeSpan.Zero).AddDays(-31).UtcTicks;
+                var revised = changes.Skip(Math.Max(0, changes.FindLastIndex(c => c.At <= cutoff))).ToList();
+                if (revised.Count > 1 && revised[revised.Count - 1].At == at)
+                    revised[revised.Count - 1] = new PlanChange { Plan = normalized, At = at };
+                else
+                    revised.Add(new PlanChange { Plan = normalized, At = at });
+                changes = revised;
+                dirty = true;
+            }
+            if (!dirty) return false;
+            Write(path, changes);
+            historyPath = path;
+            return true;
+        }
+
+        internal static void SaveReferencePlan(string root, string key, string plan, Func<bool> active)
+        {
+            lock (ReferenceGate)
+            {
+                if (active != null && !active()) throw new IOException("Login session changed");
+                if (key == null) throw new ArgumentException("Invalid account key");
+                var normalized = plan == "pro200-current" ? "pro200" : plan;
+                if (normalized != "" && normalized != "pro100" && normalized != "pro200" && normalized != "pro500")
+                    throw new ArgumentException("Invalid reference plan");
+                var previousSelected = ReferencePlans.Read(root, key);
+                string historyPath;
+                bool existed;
+                string priorJson;
+                bool wroteHistory = RecordPlanSelectionLocked(root, key, previousSelected, normalized,
+                    DateTimeOffset.UtcNow, out historyPath, out existed, out priorJson);
+                try
+                {
+                    ReferencePlans.Write(root, key, plan);
+                }
+                catch
+                {
+                    planFile = null;
+                    planChanges = null;
+                    if (wroteHistory)
+                    {
+                        if (existed) WriteText(historyPath, priorJson);
+                        else File.Delete(historyPath);
+                    }
+                    throw;
+                }
+                planFile = null;
+                planChanges = null;
+                ClearActivePreviewLocked();
+            }
+        }
+
+        internal static bool NeedsPreviewQuote(string root, string key, Map source)
+        {
+            var plan = Str(source, "selectedPlan");
+            if (String.IsNullOrEmpty(plan)) return false;
+            lock (ReferenceGate)
+                return activeReference != null &&
+                    activeDirectory == Path.Combine(root, "account-calibration", AccountHash(key), plan) &&
+                    CanUpgradeQuote(activeReference, source);
+        }
+
+        private static readonly HashSet<string> VolatileFeedFields = new HashSet<string>(
+            new[] { "lastAttemptAt", "lastSuccessAt", "nextCheckAt", "referenceErrorCode", "referenceCheckFailed" },
+            StringComparer.Ordinal);
+
+        private static object CanonicalValue(object value, bool stripFeedStatus = false)
+        {
+            if (value == null) return null;
+            if (value is decimal) return Convert.ToDouble((decimal)value, CultureInfo.InvariantCulture);
+            if (value is float) return Convert.ToDouble((float)value, CultureInfo.InvariantCulture);
+            var map = value as Map;
+            if (map != null)
+            {
+                var ordered = new List<object>();
+                foreach (var key in map.Keys.OrderBy(k => k, StringComparer.Ordinal))
+                {
+                    if (stripFeedStatus && VolatileFeedFields.Contains(key)) continue;
+                    var child = map[key];
+                    if (key == "suspect")
+                    {
+                        var names = ArrayField(map, "suspect").OfType<string>().OrderBy(s => s, StringComparer.Ordinal).ToArray();
+                        ordered.Add(new object[] { key, names });
+                        continue;
+                    }
+                    ordered.Add(new object[] { key, CanonicalValue(child, stripFeedStatus: key == "previousQuote") });
+                }
+                return ordered.ToArray();
+            }
+            var array = value as object[];
+            if (array != null) return array.Select(item => CanonicalValue(item)).ToArray();
+            var list = value as System.Collections.IEnumerable;
+            if (list != null && !(value is string))
+                return list.Cast<object>().Select(item => CanonicalValue(item)).ToArray();
+            return value;
+        }
+
+        private static Map CanonicalPreviewBook(RollingBook previewBook, long cycleStart, long reset, bool isPrior = false)
+        {
+            if (previewBook == null) return null;
+            var forecasts = (previewBook.Forecasts ?? new List<Forecast>())
+                .Where(f => f != null && SameCycle(f, cycleStart, reset))
+                .OrderBy(f => f.Model ?? "", StringComparer.Ordinal)
+                .ThenBy(f => f.Day)
+                .ThenBy(f => f.Start)
+                .ThenBy(f => f.Reset)
+                .ThenBy(f => f.At)
+                .Select(f => new Map {
+                    { "day", f.Day }, { "days", f.Days }, { "start", f.Start }, { "reset", f.Reset },
+                    { "at", f.Start == 0 ? f.At : 0L },
+                    { "model", f.Model }, { "points", f.Points }, { "weekly", f.Weekly },
+                    { "recent", f.Recent }, { "history", f.History }, { "dial", f.Dial },
+                    { "rw", f.RecentWeight }, { "hw", f.HistoryWeight }, { "dw", f.DialWeight }
+                }).ToArray();
+            var overrides = new SortedDictionary<string, bool>(StringComparer.Ordinal);
+            if (previewBook.QuoteOverrides != null)
+                foreach (var kv in previewBook.QuoteOverrides) overrides[kv.Key] = kv.Value;
+            var map = new Map {
+                { "zone", isPrior && forecasts.Length == 0 && overrides.Count == 0 ? null : previewBook.Zone },
+                { "quoteDay", overrides.Count == 0 ? 0 : previewBook.QuoteDay },
+                { "quoteOverrides", overrides.Select(kv => new object[] { kv.Key, kv.Value }).ToArray() },
+                { "forecasts", forecasts }
+            };
+            if (!isPrior && previewBook.Prior != null)
+                map["prior"] = CanonicalPreviewBook(previewBook.Prior, cycleStart, reset, isPrior: true);
+            return map;
+        }
+
+        private static string PreviewFingerprint(string dir, DateTimeOffset start, long reset,
+            HashSet<string> suspect, RollingBook previewBook, Map reference)
+        {
+            if (reference == null) return null;
+            var cycleStart = start.ToUnixTimeSeconds();
+            return Json.Serialize(new Map {
+                { "dir", dir },
+                { "start", start.UtcTicks },
+                { "reset", reset },
+                { "suspect", suspect == null ? new string[0] : suspect.OrderBy(s => s, StringComparer.Ordinal).ToArray() },
+                { "reference", CanonicalValue(reference, stripFeedStatus: true) },
+                { "book", CanonicalPreviewBook(previewBook, cycleStart, reset) }
+            });
+        }
+
+        private static RollingBook CompactPreviewBook(RollingBook stored, string zone, long cycleStart, long reset)
+        {
+            if (stored == null || stored.Zone != zone) return new RollingBook { Zone = zone };
+            bool sameCycle = Math.Abs(stored.CycleStart - cycleStart) <= 1 && Math.Abs(stored.CycleReset - reset) <= 1;
+            return new RollingBook {
+                Zone = zone,
+                Forecasts = stored.Forecasts != null ? new List<Forecast>(stored.Forecasts) : new List<Forecast>(),
+                QuoteDay = sameCycle ? stored.QuoteDay : 0,
+                QuoteOverrides = sameCycle && stored.QuoteOverrides != null
+                    ? new Dictionary<string, bool>(stored.QuoteOverrides) : new Dictionary<string, bool>()
+            };
+        }
+
+        // Read-only preload of an existing active-cycle baseline after account/plan confirmation.
+        // Never writes to disk, never creates a new cycle pin, and never overwrites a newer Worker update.
+        public static bool PreloadActivePreview(string root, string key, string selectedPlan, DateTimeOffset now,
+            Func<bool> active = null, double? officialResetAt = null)
+        {
+            if (String.IsNullOrEmpty(root) || String.IsNullOrEmpty(key) ||
+                !Regex.IsMatch(selectedPlan ?? "", @"\A(?:plus|pro100|pro200|pro500)\z")) return false;
+            if (active != null && !active()) return false;
+            try
+            {
+                var dir = Path.Combine(root, "account-calibration", AccountHash(key), selectedPlan);
+                long epoch;
+                lock (ReferenceGate)
+                {
+                    if (active != null && !active()) return false;
+                    if (activeReference != null && activeDirectory == dir && officialResetAt.HasValue &&
+                        Math.Abs(officialResetAt.Value - activeReset) > 1)
+                        InvalidateActivePreview();
+                    if (activeReference != null && activeDirectory == dir &&
+                        (activeBook == null || activeBook.Zone == null || activeBook.Zone == TimeZoneInfo.Local.Id) &&
+                        now.UtcTicks >= activeStart.UtcTicks && now.ToUnixTimeSeconds() < activeReset)
+                        return false;
+                    epoch = Interlocked.Read(ref calibrationEpoch);
+                }
+                var view = new PeerView(root, key);
+                if (view.Error != null) return false;
+                if (active != null && !active()) return false;
+                var current = RecentUsage.CurrentCycle(root, key, now, officialResetAt, view.Samples);
+                if (current == null) return false;
+                var from = DateTimeOffset.Parse(Str(current, "startAt"), CultureInfo.InvariantCulture);
+                long reset = Convert.ToInt64(current["resetAt"]);
+                if (now.ToUnixTimeSeconds() >= reset || from.ToUnixTimeSeconds() >= reset) return false;
+                var history = RecentUsage.Read(root, key, from, now);
+                if ((bool)history["clockChanged"] || (bool)history["crossReset"]) return false;
+                var kind = Str(current, "kind");
+                var identity = kind == "weekly" ? reset : from.ToUnixTimeSeconds();
+                var path = Path.Combine(dir, kind + "-" + identity + ".json");
+                if (!File.Exists(path))
+                    foreach (int offset in new[] { -1, 1 })
+                    {
+                        var adjacent = Path.Combine(dir, kind + "-" + (identity + offset) + ".json");
+                        if (File.Exists(adjacent)) { path = adjacent; break; }
+                    }
+                if (!File.Exists(path)) return false;
+                var saved = Json.DeserializeObject(File.ReadAllText(path, Utf8)) as Map;
+                if (saved == null || !saved.ContainsKey("reset") || Math.Abs(Count(saved["reset"]) - reset) > 1) return false;
+                var original = Field(saved, "reference") as Map;
+                if (original == null || Str(original, "selectedPlan") != selectedPlan) return false;
+                var previousQuote = Field(original, "previousQuote") as Map;
+                if (previousQuote != null && !original.ContainsKey("quoteDay")) return false;
+                var zone = TimeZoneInfo.Local.Id;
+                var cycleStart = from.ToUnixTimeSeconds();
+                var legacyPath = Path.Combine(dir, "rolling-legacy-v1.json");
+                var rollingPath = Str(original, "referenceKind") == "legacy20x" && Field(original, "provisional") == null
+                    ? legacyPath : Path.Combine(dir, "rolling-v1.json");
+                var stored = File.Exists(rollingPath) ? Json.Deserialize<RollingBook>(File.ReadAllText(rollingPath, Utf8)) : null;
+                var loaded = CompactPreviewBook(stored, zone, cycleStart, reset);
+                if (previousQuote != null && Field(previousQuote, "provisional") == null)
+                {
+                    var archived = File.Exists(legacyPath) ? Json.Deserialize<RollingBook>(File.ReadAllText(legacyPath, Utf8)) : null;
+                    loaded.Prior = CompactPreviewBook(archived, zone, cycleStart, reset);
+                }
+                bool recheck = !Object.Equals(Field(saved, "evidenceVersion"), 2);
+                var suspect = recheck ? new HashSet<string>() : new HashSet<string>(ArrayField(saved, "suspect").Cast<string>());
+                lock (ReferenceGate)
+                {
+                    if (active != null && !active()) return false;
+                    if (Interlocked.Read(ref calibrationEpoch) != epoch) return false;
+                    activeDirectory = dir;
+                    activeStart = from;
+                    activeReset = reset;
+                    activeSuspect = suspect;
+                    activeBook = loaded;
+                    activeReference = original;
+                    activePreviewFingerprint = PreviewFingerprint(dir, from, reset, suspect, loaded, original);
+                    Interlocked.Increment(ref calibrationEpoch);
+                    Interlocked.Increment(ref workerRevision);
+                    return true;
+                }
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
+                e is InvalidDataException || e is InvalidOperationException || e is FormatException || e is InvalidCastException ||
+                e is KeyNotFoundException || e is OverflowException)
+            {
+                LogStartup("preview-preload-unavailable", 0, e);
+                return false;
+            }
+        }
+
         // Hover and turn previews do not open history or create a new reference.
         public static Map PreviewReference(string root, string key, Map source, long from, long through)
         {
@@ -805,6 +1188,7 @@ internal static partial class CodexNativeQuotaPatch
             lock (ReferenceGate)
             {
                 if (activeReference != null && activeDirectory == Path.Combine(root,"account-calibration",AccountHash(key),Str(source,"selectedPlan") ?? "") &&
+                    (activeBook == null || activeBook.Zone == null || activeBook.Zone == TimeZoneInfo.Local.Id) &&
                     from >= activeStart.UtcTicks && through < Epoch.UtcTicks + activeReset*TimeSpan.TicksPerSecond)
                     return TeamReference(shared,WithFeedStatus(activeBook == null ? activeReference :
                         RollingSelection(activeBook,activeReference,activeSuspect,new DateTimeOffset(from,TimeSpan.Zero),activeStart.ToUnixTimeSeconds(),activeReset),source,from),new DateTimeOffset(from,TimeSpan.Zero),activeReset);

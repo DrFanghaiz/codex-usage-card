@@ -34,7 +34,11 @@ internal static partial class CodexNativeQuotaPatch
         private static readonly string[] Gpt62Models = { "gpt-6.2-astra", "gpt-6.2-sol" };
         private static readonly object Gate = new object();
         private static volatile Dictionary<string, object> Current = Empty();
+        private static long revision;
         private static CancellationTokenSource wakeSignal;
+        public static Action OnFirstSuccess { get; set; }
+        public static long Revision { get { return Interlocked.Read(ref revision); } }
+        public static bool HasPlans { get { return Current["plans"] != null; } }
 
         private static Dictionary<string, object> Empty()
         {
@@ -447,7 +451,12 @@ internal static partial class CodexNativeQuotaPatch
             }
         }
 
-        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null, Func<string> fetchSnapshot = null, bool force = false)
+        public static Dictionary<string, object> Warm(string root)
+        {
+            return Warm(root, DateTimeOffset.UtcNow);
+        }
+
+        public static Dictionary<string, object> Warm(string root, DateTimeOffset now)
         {
             lock (Gate)
             {
@@ -457,11 +466,39 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     bool hadFailureCount;
                     state = Load(path, now, out hadFailureCount);
+                }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                    error is System.Security.SecurityException || error is ArgumentException ||
+                    error is FormatException || error is InvalidOperationException)
+                {
+                    state = Empty();
+                }
+                var attempt = Stamp(state["lastAttemptAt"], now);
+                if (attempt.HasValue)
+                    state["nextCheckAt"] = attempt.Value.AddHours(CheckIntervalsHours[(int)state["failureCount"]]).ToString("o", CultureInfo.InvariantCulture);
+                Current = state;
+                Interlocked.Increment(ref revision);
+                return new Dictionary<string, object>(state);
+            }
+        }
+
+        public static Dictionary<string, object> Check(string root, DateTimeOffset now, Func<string> fetch, Func<string, string> fetchAsset = null, Func<string> fetchSnapshot = null, bool force = false)
+        {
+            lock (Gate)
+            {
+                var previous = Current;
+                var path = Path.Combine(root, "modeldial-state.json");
+                var state = Empty();
+                bool due = false;
+                try
+                {
+                    bool hadFailureCount;
+                    state = Load(path, now, out hadFailureCount);
                     var attempt = Stamp(state["lastAttemptAt"], now);
                     var savedParser = StringValue(state, "parserVersion");
                     var upgradedFailure = (state["errorCode"] != null || state["legacyErrorCode"] != null) &&
                         (!String.IsNullOrEmpty(savedParser) ? savedParser != ProductVersion : hadFailureCount);
-                    var due = !attempt.HasValue || upgradedFailure ||
+                    due = !attempt.HasValue || upgradedFailure ||
                         (force ? now >= attempt.Value.AddSeconds(10) : now >= attempt.Value.AddHours(CheckIntervalsHours[(int)state["failureCount"]]));
                     if (due)
                     {
@@ -509,13 +546,23 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 state["nextCheckAt"] = (Stamp(state["lastAttemptAt"], now) ?? now).AddHours(CheckIntervalsHours[(int)state["failureCount"]]).ToString("o", CultureInfo.InvariantCulture);
                 Current = state;
+                if (due || !Object.Equals(previous["lastAttemptAt"], state["lastAttemptAt"]) ||
+                    (previous["plans"] == null) != (state["plans"] == null) ||
+                    !Object.Equals(previous["errorCode"], state["errorCode"]) ||
+                    !Object.Equals(previous["legacyErrorCode"], state["legacyErrorCode"]))
+                    Interlocked.Increment(ref revision);
                 return new Dictionary<string, object>(state);
             }
         }
 
-        public static void RefreshNow(string root)
+        public static Dictionary<string, object> RefreshIfDue(string root)
         {
-            Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: true);
+            return Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: false);
+        }
+
+        public static Dictionary<string, object> RefreshNow(string root)
+        {
+            return Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: true);
         }
 
         public static void Wake()
@@ -691,6 +738,7 @@ internal static partial class CodexNativeQuotaPatch
         public static volatile bool Paused = true;
         public static async Task RunAsync(string root)
         {
+            if (Revision == 0) Warm(root);
             var forceNext = false;
             while (true)
             {
@@ -707,8 +755,18 @@ internal static partial class CodexNativeQuotaPatch
                         }
                         continue;
                     }
+                    var hadPlans = HasPlans;
                     var state = Check(root, DateTimeOffset.UtcNow, Fetch, FetchPublic, force: forceNext);
                     forceNext = false;
+                    if (!hadPlans && state["plans"] != null)
+                    {
+                        var notify = OnFirstSuccess;
+                        if (notify != null)
+                        {
+                            try { notify(); }
+                            catch (Exception error) { LogStartup("reference-followup-failed", 0, error); }
+                        }
+                    }
                     var next = DateTimeOffset.Parse((string)state["nextCheckAt"], CultureInfo.InvariantCulture);
                     var delay = next - DateTimeOffset.UtcNow;
                     using (var signal = new CancellationTokenSource())

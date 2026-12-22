@@ -179,7 +179,15 @@ internal static partial class CodexNativeQuotaPatch
             public void Field(ref Issue v)
             {
                 if (reader != null) v = new Issue();
-                Field(ref v.Day); Field(ref v.At); Field(ref v.Code); Field(ref v.Key); Field(ref v.Session);
+                // A malformed or cumulative-only API record has no Entry to carry
+                // its origin. Tag its code so older frames keep their layout.
+                var code = LedgerFrame && v.Excluded ? "other:" + v.Code : v.Code;
+                Field(ref v.Day); Field(ref v.At); Field(ref code); Field(ref v.Key); Field(ref v.Session);
+                if (reader != null)
+                {
+                    v.Excluded = LedgerFrame && code != null && code.StartsWith("other:", StringComparison.Ordinal);
+                    v.Code = v.Excluded ? code.Substring(6) : code;
+                }
                 Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
                 Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
                 if (LedgerFrame || v.Before && v.Code=="SOURCE_UNCONFIRMED") Field(ref v.Since);

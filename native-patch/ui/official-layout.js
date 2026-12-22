@@ -405,7 +405,8 @@ export function createOfficialLayout(ui) {
           const result = existing.querySelector(".cq-local-result");
           const stale = existing.cqBillingDirty || Date.now()-(existing.cqLastReadAt || 0) >= 30000 ||
             localDate(new Date(existing.cqAppliedInterval.intervalEnd)) !== localDate(new Date());
-          if (!existing.hidden && existing.cqPeriod !== "custom" && stale && result.getAttribute("aria-busy") !== "true") requestLocalUsage(existing);
+          const needsRefresh = ui.usage.localUsagePlanStale || existing.cqReferenceDirty || (existing.cqPeriod !== "custom" && stale);
+          if (!existing.hidden && needsRefresh && !ui.usage.readingUsage && result.getAttribute("aria-busy") !== "true") requestLocalUsage(existing);
           existing.querySelector(".cq-local-body").scrollTop = 0;
         }
         positionPopover();

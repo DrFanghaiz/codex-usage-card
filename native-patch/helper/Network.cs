@@ -19,6 +19,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string CachedNetworkStamp;
     private static int NetworkGeneration;
     private static volatile Dictionary<string, string> LastPlan;
+    private static Action<LoginSession, string, double?> OnPlanConfirmed { get; set; }
     private static DateTimeOffset CachedPayloadExpiresAt;
 
     private static FileSystemWatcher WatchNetworkConfiguration(Action<int> changed)
@@ -45,11 +46,15 @@ internal static partial class CodexNativeQuotaPatch
 
     private static Dictionary<string, object> SharedPayload(string scope, int generation, bool background = false)
     {
+        Dictionary<string, object> reply;
+        LoginSession confirmedLogin = null;
+        string confirmedPlan = null;
+        double? confirmedReset = null;
         // ponytail: one fetch lock per helper; split by account only if concurrent accounts are supported.
         lock (PayloadGate)
         {
             var login = CurrentLogin;
-            if (scope != login.Scope || generation != login.Generation) throw new IOException("Login session changed");
+            if (login.Dormant || scope != login.Scope || generation != login.Generation) throw new IOException("Login session changed");
             var now = DateTimeOffset.UtcNow;
             var networkStamp = NetworkStamp();
             ResetNetworkCooldown(networkStamp, now);
@@ -80,7 +85,14 @@ internal static partial class CodexNativeQuotaPatch
                 CurrentNetworkDiagnosis["LastRequestError"] = errorCode;
                 if (errorCode != "") RecentUsage.Break(scope);
                 payload["network"] = SanitizeNetworkDiagnosis(CurrentNetworkDiagnosis);
-                if (payload.ContainsKey("planName")) LastPlan = new Dictionary<string, string> { { "scope", scope }, { "plan", StringValue(payload, "planName").ToLowerInvariant() } };
+                if (payload.ContainsKey("planName"))
+                {
+                    lock (LoginGate)
+                    {
+                        if (CurrentLogin != login) throw new IOException("Login session changed");
+                        LastPlan = new Dictionary<string, string> { { "scope", scope }, { "plan", StringValue(payload, "planName").ToLowerInvariant() } };
+                    }
+                }
                 var transient = errorCode == "NETWORK_ERROR" || errorCode == "REQUEST_TIMEOUT" || errorCode == "CONNECTION_FAILED" ||
                     errorCode == "PROXY_CONNECTION_FAILED" || errorCode == "DNS_FAILED" || errorCode == "TLS_FAILED";
                 ConsecutivePayloadFailures = transient ? Math.Min(ConsecutivePayloadFailures + 1, 5) : 0;
@@ -97,15 +109,34 @@ internal static partial class CodexNativeQuotaPatch
             // Keep same-account Retry-After across a token rewrite, but never reply to the stale page session.
             if (CurrentLogin != login)
                 throw new IOException("Login session changed");
-            var reply = new Dictionary<string, object>(CachedPayload);
+            reply = new Dictionary<string, object>(CachedPayload);
             reply["networkGeneration"] = NetworkGeneration;
             if (StringValue(reply, "errorCode") != "")
             {
                 reply["retryAt"] = CachedPayloadExpiresAt.UtcDateTime.ToString("o", CultureInfo.InvariantCulture);
                 reply["retryAfterSeconds"] = Math.Max(1, (int)Math.Min(Int32.MaxValue, Math.Ceiling((CachedPayloadExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)));
             }
-            return reply;
+            else if (reply.ContainsKey("planName"))
+            {
+                confirmedLogin = login;
+                confirmedPlan = StringValue(reply, "planName").ToLowerInvariant();
+                var windows = reply.ContainsKey("windows") ? reply["windows"] as List<object> : null;
+                if (windows != null)
+                {
+                    foreach (var raw in windows)
+                    {
+                        var window = raw as Dictionary<string, object>;
+                        double resetAt;
+                        if (window != null && StringValue(window, "label") == "Weekly" &&
+                            NumberValue(window, "resetAt", out resetAt) && resetAt > 0)
+                        { confirmedReset = resetAt; break; }
+                    }
+                }
+            }
         }
+        if (confirmedPlan != null && OnPlanConfirmed != null)
+            OnPlanConfirmed(confirmedLogin, confirmedPlan, confirmedReset);
+        return reply;
     }
 
     // The caller holds PayloadGate, including when processing a configuration watcher event.

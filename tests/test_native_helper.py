@@ -64,20 +64,18 @@ class NativeHelperTests(unittest.TestCase):
         self.assertNotIn("Console.WriteLine", NATIVE_SOURCE)
 
     def test_official_requests_require_an_account_and_have_no_api_key_path(self):
-        self.assertIn(
-            """            var account = LoadOfficialConfiguration();
-            if (account == null && !allowLocal) return false;""",
-            NATIVE_SOURCE,
-        )
-        self.assertIn("if (socket.Login.AccountKey == null) return;", NATIVE_SOURCE)
-        for removed in ("LoadApiConfiguration", "FetchApiPayload", "ApiConfiguration", "OPENAI_API_KEY", "__codexQuotaUpdateApi", "__codexQuotaApiRequest__"):
+        self.assertIn("ResolveLoginConfiguration(out account)", NATIVE_SOURCE)
+        self.assertIn("if (socket.Login.AccountKey == null || socket.Login.Dormant", NATIVE_SOURCE)
+        for removed in ("LoadApiConfiguration", "FetchApiPayload", "ApiConfiguration", "__codexQuotaUpdateApi", "__codexQuotaApiRequest__"):
             self.assertNotIn(removed, NATIVE_SOURCE)
         self.assertIn('String.Equals(mode, "apikey", StringComparison.OrdinalIgnoreCase)', NATIVE_SOURCE)
-        self.assertIn('reader.LocalName != "auth_mode"', NATIVE_SOURCE)
+        # The field type distinguishes legacy API login. Its value must be skipped.
+        self.assertEqual(NATIVE_SOURCE.count('OPENAI_API_KEY'), 1)
+        self.assertRegex(NATIVE_SOURCE, r'if \(reader.LocalName == "OPENAI_API_KEY"\)\s*\{\s*(?://[^\n]+\s*)?if \(reader.GetAttribute\("type"\) == "string"\) hasApiKey = true;\s*reader.Skip\(\);')
         self.assertIn('if (reader.LocalName != "tokens") { reader.Skip(); continue; }', NATIVE_SOURCE)
-        self.assertIn('if (type == "null") return null;', NATIVE_SOURCE)
+        self.assertIn('if (type == "null") return hasApiKey ? LoginMode.ApiDormant : LoginMode.LoggedOut;', NATIVE_SOURCE)
         self.assertIn('if (name != "account_id" && name != "access_token") { reader.Skip(); continue; }', NATIVE_SOURCE)
-        self.assertIn('if (!hasTokenFields) return null;', NATIVE_SOURCE)
+        self.assertIn('if (!hasTokenFields) return hasApiKey ? LoginMode.ApiDormant : LoginMode.LoggedOut;', NATIVE_SOURCE)
         self.assertIn(
             """        if (String.IsNullOrWhiteSpace(accessToken) || String.IsNullOrWhiteSpace(accountId))
             throw new InvalidOperationException();""",

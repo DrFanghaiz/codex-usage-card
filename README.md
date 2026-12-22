@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.1，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.2，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.1/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -31,6 +31,10 @@ $installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebReque
 Click the **bar chart** next to the usage ring at the bottom of the sidebar. Hover for a five-day summary.
 
 <br clear="right">
+
+使用 API 登录、自定义提供方或由 CC Switch 接管时，卡片会隐藏，统计和同步暂停。切回官方账号后自动恢复。
+
+The card hides and pauses tracking and sync during API login, custom provider use, or CC Switch takeover. It resumes when you switch back to a ChatGPT account.
 
 ## 读懂卡片
 
@@ -106,13 +110,15 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - T3 Code、Codex CLI 等写入受支持目录的 OpenAI 会话，即使首行缺少 `account_scoped`，也可按 `creator_account_id` 归属。明确标记为 `false`、标记异常或创建者冲突时不计入账号。每笔用量仍须有官方订阅来源证据。旧索引会自动重建一次。
 - 上下文压缩有独立请求记录、紧随其后的压缩标记，且恢复上下文后的首条用量快照累计值不变、输入输出都为零时，补计该请求并按响应标识去重。实测周额度仍只用官方采样。
 - 有新用量时，后台每 5 分钟更新本地索引并检查官方额度。最近 5 分钟内已有成功的桌面端采样时，后台复用该结果。只有包含周额度的官方成功响应才会写入实测历史，缺失时段不补造。
-- 活跃时，索引通常每 10 分钟合并保存一次，只追加有变化的会话。首次建库、删除会话或过期记录超过有效记录时会重建。官方和本地模式的索引分开保存，未保存的增量可从原始日志重读。
+- 同一 Codex 配置目录使用一份本机 SQLite 账本，登录后按账号查询。独立且来源明确的 API 或第三方日志不影响订阅校准。混合来源、账号归属不明或缺少原始证据的时段仍受保护。
+- 跨页累计用量与末笔用量重叠时，暂不计入有冲突的末笔。已上传的历史值需要充分证据才能更正，旧回执不会因升级被清空。Pro 档位按成功保存的时间分段，后台校准延迟不改变归属。
+- 安装器在替换程序前备份账本及相关事务日志。安装失败时配套恢复程序和账本。手动降级也需要恢复对应版本的账本备份，只换回旧程序可能导致扫描和上传失败。
 - 连续 10 分钟没有可归属的新增用量，暂停后台额度采样和定时用量上传，释放历史缓存。休眠期间只检查变化的日志。手动查询重新加载的历史缓存会在最后一次查询约 2 分钟后释放。
 - 启用定时同步后，活跃期间按设置的 2、5、15 或 30 分钟间隔同步，约每 2 分钟检查活动状态。休眠前比较最近 90 天用量内容，补传升级后恢复或延迟写入的数据。休眠时每 5 分钟只交换在线状态，不重新扫描历史或上传用量。“仅打开时”不启动定时同步、休眠心跳或补传。
 - 展开成员列表后，每分钟刷新一次，按需向中继拉取变化，保持所选时间区间，不为刷新成员而扫描日志或上传用量。最近 3 分钟有新增用量时上报运行中。其他设备收到的运行中记录保留 7 分钟。中继数据有效时，最后心跳超过 12 分钟显示离线；本机断网或状态过期时显示状态未知。停用同步、退组或认证失效后清除旧成员显示。
 - 日志被其他程序锁定或读取出错时，保留中继上的上一次用量，休眠期间约 15 分钟后重试。官方额度历史文件损坏或读取失败时，仍可上传完整的 Token 统计，本次不共享实测采样，并单独提示历史异常。
 - 无可用网络接口时保留本地统计。有待补传用量时监听网络恢复，接口可用但服务不可达时每 15 分钟重试。网络检测不依赖特定 VPN 进程。
-- 切换登录时重新检查 `auth.json` 和 `config.toml`。使用默认 Codex 目录时也监听 CC Switch 的 `live-state.json`。检测到代理接管或自定义提供方时，仅保留本地模式，停用官方额度请求与账号同步。代理内部未反映到本机的上游切号无法识别。
+- 切换登录时重新检查 `auth.json` 和 `config.toml`。使用默认 Codex 目录时也监听 CC Switch 的 `live-state.json`。检测到 API 登录、自定义提供方或 CC Switch 代理接管后，用量卡会从窗口移除，暂停日志扫描、额度查询、校准和多人同步。Helper 保留配置监听，切回官方登录后自动恢复。未登录时仍可查看本地统计。订阅账号的 API 等值估算保留。代理内部未反映到本机的上游切号无法识别。
 
 </details>
 
@@ -124,7 +130,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.1'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.2'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。

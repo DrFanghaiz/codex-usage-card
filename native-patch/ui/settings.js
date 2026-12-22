@@ -432,7 +432,7 @@ export function createSettings(ui) {
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
       diagnosisRequest = null;
       animatePane(host, panel, false);
-      if (refreshAfterSync || (host.cqBillingDirty && !ui.usage.readingUsage && host.cqPeriod !== "custom")) ui.usage.requestLocalUsage(host);
+      if (refreshAfterSync || (((host.cqBillingDirty && host.cqPeriod !== "custom") || ui.usage.localUsagePlanStale || host.cqReferenceDirty) && !ui.usage.readingUsage)) ui.usage.requestLocalUsage(host);
       (opener.isConnected ? opener : host.querySelector(".cq-settings-button"))?.focus({preventScroll: true});
     };
     panel.querySelector("form").onsubmit = event => {

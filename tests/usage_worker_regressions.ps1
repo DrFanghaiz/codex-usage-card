@@ -20,11 +20,112 @@ function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
         $reader=$p.StandardOutput.ReadToEndAsync()
         if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'worker timeout' }
         $lines=$reader.Result -split '\r?\n'
-        if ($p.ExitCode -ne 0 -or $lines[1] -ne '-' -or $lines[2] -ne '-' -or
-            ($lines[0] | ConvertFrom-Json).complete -ne $expected) { throw "$kind reply invalid: $lines" }
-        if ($kind -ne 'ledger-scan' -and ($lines[0] | ConvertFrom-Json).ledger -ne [bool]$request.ledger) { throw 'Worker used wrong backend' }
+        $result=$lines[0] | ConvertFrom-Json
+        $upload=$kind -eq 'upload'
+        $success=if ($upload) { $result.ok } else { $result.complete }
+        $proof=if ($upload) { '^\+.+$' } else { '^-$' }
+        if ($p.ExitCode -ne 0 -or $lines[1] -notmatch $proof -or $lines[2] -notmatch $proof -or
+            $success -ne $expected) { throw "$kind reply invalid: $lines" }
+        if ($kind -ne 'ledger-scan' -and $result.ledger -ne [bool]$request.ledger) { throw 'Worker used wrong backend' }
         if ($request.key) { return $codec.DeserializeObject($lines[0]) }
     } finally { $p.Dispose() }
+}
+function Test-WorkerGapRecovery([string]$tmp) {
+    # A sparse first page has no lower bound. Replay late pages through the packaged
+    # worker, the v3 envelope and the receiver without a relay or user credentials.
+    $null=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
+    $exe=(Copy-Item -LiteralPath $exe -Destination $tmp -PassThru).FullName
+    $origin=[DateTimeOffset]::Parse('2026-12-22T11:00:00Z')
+    $cut=$origin.AddMinutes(30)
+    $deadline=$origin.AddDays(3).ToUnixTimeSeconds()
+    $identity='gap-fixture'
+    $gapKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identity))
+    $hash=$gapKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    [IO.File]::WriteAllText("$tmp\home\auth.json",'{"tokens":{"account_id":"gap-fixture","access_token":"fixture"}}')
+    $history=New-Item -ItemType Directory -Path "$tmp\account-usage-history\$hash"
+    $observations=foreach ($t in @($origin,$cut)) {
+        @{at=$t.ToString('o');used=6;reset=$deadline;segment='fixture'} | ConvertTo-Json -Compress
+    }
+    [IO.File]::WriteAllLines("$history\2026-12-22.jsonl",[string[]]$observations)
+    function Write-UsagePage([string]$Page,[int]$Minute,[int]$Total,[int]$Last,[string]$Source='pro') {
+        $meta=@{timestamp=$origin.ToString('o');type='session_meta';payload=@{
+            id='same-thread';session_id='same-session';creator_account_id=$identity;account_scoped=$true;model_provider='openai'}}
+        $usage=foreach ($n in @($Total,$Last)) {
+            @{input_tokens=$n;cached_input_tokens=0;output_tokens=0;total_tokens=$n}
+        }
+        $event=@{timestamp=$origin.AddMinutes($Minute).ToString('o');type='event_msg';payload=@{
+            type='token_count';info=@{total_token_usage=$usage[0];last_token_usage=$usage[1]}
+            rate_limits=@{limit_id='codex';plan_type='pro';secondary=@{used_percent=6;window_minutes=10080;resets_at=$deadline}}}}
+        if ($Source -ne 'pro') {
+            $meta.payload=@{id=$Source;session_id=$Source;model_provider='openai'}
+            if ($Source -eq 'api') { $event.payload.rate_limits.plan_type='api' }
+            else { $meta.payload.model_provider='third'; $event.payload.rate_limits=$null }
+        }
+        if ($Last -lt 0) { $event.payload.info.Remove('last_token_usage') }
+        if ($Total -lt 0) { $event.payload.info=@{} }
+        [IO.File]::WriteAllLines("$tmp\home\sessions\$Page.jsonl",[string[]]@(
+            ($meta | ConvertTo-Json -Compress -Depth 5),($event | ConvertTo-Json -Compress -Depth 5)))
+    }
+    $request=@{kind='upload';key=$gapKey;at=$cut.UtcTicks;ledger=$true}
+    Write-UsagePage tail 16 150 20
+    $open=Invoke-WorkerScan upload $true $request
+    if ($open.snapshot.partialDays.Count -ne 91 -or $open.snapshot.gapSlots) {
+        throw 'Session creation alone cannot bound the 91-date unknown prefix'
+    }
+    Write-UsagePage earlier 8 100 100
+    # An independent API-only prefix must neither hide a real subscription gap
+    # nor veto unrelated samples on the receiving member.
+    Write-UsagePage api 21 230 30 api
+    Write-UsagePage sparseApi 22 250 -1 api
+    Write-UsagePage malformedApi 23 -1 -1 api
+    Write-UsagePage third 25 300 40 third
+    $bounded=Invoke-WorkerScan upload $true $request
+    $snap=$bounded.snapshot
+    if ($snap.partialDays.Count -ne 1 -or $snap.partialDays[0] -ne '2026-12-22' -or
+        ($snap.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 120) {
+        throw "Expected one affected date and 120 known tokens. Got $($snap.partialDays.Count) dates, $($snap.buckets.Count) buckets."
+    }
+    $snap['format']='codex-bar-sync'; $snap['v']=3; $snap['accountHash']=$hash
+    $snap['memberId']='M'; $snap['nickname']='Fixture'; $snap['bucketSeconds']=300; $snap['retentionDays']=90
+    $wireKey=[byte[]](0..31)
+    $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($snap,$cut.ToUnixTimeSeconds(),$wireKey,'G','M',$null,$false))
+    $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'G','M',$hash))
+    $sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'G','M'))
+    $expectedSlots=5,10,15 | ForEach-Object { $origin.AddMinutes($_).ToUnixTimeSeconds() }
+    if (($peer.gapSlots -join ',') -ne ($expectedSlots -join ',')) { throw 'Peer lost the bounded five-minute gap' }
+    $coverage=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+    $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($peer,$coverage))
+    $missing=$sync.GetMethod('MissingUsage',$flags)
+    if ($missing.Invoke($null,@($coverage,$origin.AddDays(-20).UtcTicks,$origin.AddDays(-20).AddMinutes(4).UtcTicks)) -or
+        $missing.Invoke($null,@($coverage,$origin.UtcTicks,$origin.AddMinutes(4).UtcTicks)) -or
+        !$missing.Invoke($null,@($coverage,$origin.AddMinutes(10).UtcTicks,$origin.AddMinutes(11).UtcTicks)) -or
+        $missing.Invoke($null,@($coverage,$origin.AddMinutes(20).UtcTicks,$cut.UtcTicks))) {
+        throw 'Peer must only veto samples intersecting the three transmitted slots'
+    }
+    Write-UsagePage middle 12 130 30
+    $fixed=Invoke-WorkerScan upload $true $request
+    if ($fixed.snapshot.partialDays.Count -or $fixed.snapshot.gapSlots -or
+        ($fixed.snapshot.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
+        throw 'Exact predecessor must close the gap without double counting'
+    }
+    # An older malformed record must not allow re-counting a response spanning
+    # an already observed counter. Keep the gap while withholding the overlap.
+    Write-UsagePage fault 1 -1 -1
+    Write-UsagePage tail 16 150 60
+    foreach ($pass in 1..2) {
+        $overlap=(Invoke-WorkerScan upload $true $request).snapshot
+        if ($overlap.partialDays.Count -ne 1 -or
+            ($overlap.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 130) {
+            throw "Overlapping usage was counted or an unrelated API gap leaked on pass $pass"
+        }
+    }
+    Write-UsagePage tail 16 150 20
+    $restored=(Invoke-WorkerScan upload $true $request).snapshot
+    if ($restored.partialDays.Count -ne 1 -or
+        ($restored.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
+        throw 'An old fault must not prevent exact recovery after a new anchor'
+    }
+    Write-Host 'Worker open prefix, bounded v3 upload, receiver coverage, API isolation and overlap recovery passed'
 }
 try {
     foreach ($i in 1..129) {
@@ -64,6 +165,32 @@ try {
     $sync=$parent.GetNestedType('UsageSync','NonPublic')
     $flags=[Reflection.BindingFlags]'Static,NonPublic'
     $panel=$sync.GetMethod('PlanHistory',$flags)
+    # A rejected selection must not leave the picker and the worker using
+    # different tiers. Allow history reads but prevent its atomic replacement.
+    $savePlan=$sync.GetMethod('SaveReferencePlan',$flags)
+    $planKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@('locked-plan'))
+    $planHash=$planKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $planRoot=Join-Path $tmp 'locked-plan'
+    $historyDir=New-Item -ItemType Directory -Path "$planRoot\account-calibration\$planHash" -Force
+    $historyPath=Join-Path $historyDir 'plan-changes.json'
+    [IO.File]::WriteAllText($historyPath,'[{"Plan":"pro100","At":0}]')
+    $savePlan.Invoke($null,@([string]$planRoot,$planKey,'pro100',$null))
+    $pickerPath="$planRoot\account-reference-plans\$planHash.txt"
+    $originalHistory=[IO.File]::ReadAllText($historyPath)
+    foreach ($locked in @($historyPath,$pickerPath)) {
+        $historyLock=[IO.File]::Open($locked,'Open','Read','Read')
+        try {
+            $rejected=$false
+            try { $savePlan.Invoke($null,@([string]$planRoot,$planKey,'pro200',$null)) }
+            catch [System.Management.Automation.MethodInvocationException] {
+                if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw }
+                $rejected=$true
+            }
+            if (!$rejected -or [IO.File]::ReadAllText($pickerPath) -ne 'pro100' -or [IO.File]::ReadAllText($historyPath) -cne $originalHistory) {
+                throw "A failed selection changed the saved tier or its history while $locked was locked"
+            }
+        } finally { $historyLock.Dispose() }
+    }
     $writer=[Reflection.Assembly]::Load($assembly).GetType('CodexNativeQuotaPatch').GetNestedType('UsageSync','NonPublic').GetMethod('PlanHistory',$flags)
     $now=[DateTimeOffset]::UtcNow
     $null=$panel.Invoke($null,@([string]$tmp,'plus',$now))
@@ -113,7 +240,219 @@ try {
     if ($changes[1].At -ne $now.AddMinutes(1).UtcTicks) { throw 'Stale plan cache after calibration' }
     $preview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$source,$now.UtcTicks,$now.UtcTicks))
     if ($preview['apiModels']['test'] -ne 52.5) { throw 'Worker forecast unavailable before opening panel' }
-    Write-Host 'Plan persistence, refresh and preview passed'
+    # Verify RunWorkerCalibration race guard rejects stale writes after Compute finishes.
+    $staleSource=$codec.DeserializeObject('{"selectedPlan":"pro200","apiModels":{"test":99}}')
+    $staleReply=$codec.DeserializeObject(($reply | ConvertTo-Json -Depth 8))
+    $staleReply['reference']['apiModels']['test']=99
+    $staleReply['preview']['Forecasts'][0]['Weekly']=99.9
+    $compute.SetValue($null,([scriptblock]{return $staleReply} -as $compute.FieldType))
+    $calls=0
+    $runGuarded=$sync.GetMethod('RunWorkerCalibration',$flags)
+    $guard=[Func[bool]]{ $script:calls++; return ($script:calls -le 2) }
+    $offerBefore=[IO.File]::ReadAllText($offerFile)
+    $accepted=$runGuarded.Invoke($null,@([string]$tmp,$key,$staleSource,$now,$guard))
+    if ($accepted -or [IO.File]::ReadAllText($offerFile) -ne $offerBefore) { throw 'Stale worker calibration must not commit after account/plan switch' }
+    $afterStale=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$source,$now.UtcTicks,$now.UtcTicks))
+    if ($afterStale['basis'] -ne 'unverified') { throw 'Rejected worker calibration left stale preview active' }
+
+    # Verify read-only PreloadActivePreview: account/plan/cycle/zone, old Pro legacy/Prior, invalidation and worker concurrency safety.
+    $preload=$sync.GetMethod('PreloadActivePreview')
+    $invalidate=$sync.GetMethod('InvalidateActivePreview',$flags)
+    $zone=[TimeZoneInfo]::Local.Id
+    $cycleStart=$reset-604800
+    $planDir="$tmp\account-calibration\$account\pro200"
+    New-Item -ItemType Directory -Path $planDir -Force | Out-Null
+    $cycleFile="$planDir\weekly-$reset.json"
+    $rollingFile="$planDir\rolling-v1.json"
+    $legacyFile="$planDir\rolling-legacy-v1.json"
+    $promotedCycle=@{
+        evidenceVersion=2; start=$cycleStart; reset=$reset; suspect=@(); suspended=@(); evidence=@{}; trialHistory=@();
+        reference=@{
+            planName='pro'; selectedPlan='pro200'; referenceKind='current'; status='ok'; quoteDay=$day;
+            apiModels=@{'gpt-6-astra'=1000};
+            previousQuote=@{ planName='pro'; selectedPlan='pro200'; referenceKind='legacy20x'; status='snapshot'; apiModels=@{'gpt-6-astra'=700}; suspect=@() }
+        }
+    }
+    [IO.File]::WriteAllText($cycleFile,($promotedCycle | ConvertTo-Json -Depth 8))
+    $rollingBook=@{
+        Zone=$zone; CycleStart=$cycleStart; CycleReset=$reset; QuoteDay=$day; QuoteOverrides=@{};
+        Forecasts=@(@{ Day=$day; Days=3; Start=$cycleStart; Reset=$reset; Model='gpt-6-astra'; Weekly=1111 })
+    }
+    [IO.File]::WriteAllText($rollingFile,($rollingBook | ConvertTo-Json -Depth 8))
+    $legacyBook=@{
+        Zone=$zone; CycleStart=$cycleStart; CycleReset=$reset; QuoteDay=($day-1); QuoteOverrides=@{};
+        Forecasts=@(@{ Day=($day-1); Days=3; Start=$cycleStart; Reset=$reset; Model='gpt-6-astra'; Weekly=777 })
+    }
+    [IO.File]::WriteAllText($legacyFile,($legacyBook | ConvertTo-Json -Depth 8))
+    $diskBefore=(Get-ChildItem -LiteralPath $planDir | Sort-Object Name | ForEach-Object { "$($_.Name):$([IO.File]::ReadAllText($_.FullName))" }) -join '|'
+    $ok=$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))
+    $diskAfter=(Get-ChildItem -LiteralPath $planDir | Sort-Object Name | ForEach-Object { "$($_.Name):$([IO.File]::ReadAllText($_.FullName))" }) -join '|'
+    if (!$ok -or $diskAfter -ne $diskBefore) { throw 'PreloadActivePreview failed or wrote to disk' }
+    $liveSource=$codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro200","referenceKind":"current","status":"ok","apiModels":{"gpt-6-astra":1000}}')
+    $todayPreview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$now.UtcTicks,$now.UtcTicks))
+    $priorAt=$now.AddDays(-1)
+    $priorPreview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$priorAt.UtcTicks,$priorAt.UtcTicks))
+    if ($todayPreview['apiModels']['gpt-6-astra'] -ne 1111 -or $priorPreview['apiModels']['gpt-6-astra'] -ne 777) {
+        throw "Promoted Pro 200 preload mismatch: today=$($todayPreview['apiModels']['gpt-6-astra']) prior=$($priorPreview['apiModels']['gpt-6-astra'])"
+    }
+    $null=$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]($reset-3600)))
+    $afterReset=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$now.UtcTicks,$now.UtcTicks))
+    if ($afterReset['basis'] -ne 'unverified') { throw 'Changed weekly deadline retained stale preview' }
+    # Timezone mismatch ignores rolling forecasts and falls back to cycle quote; invalidation clears preview.
+    $invalidate.Invoke($null,$null)
+    $cleared=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$now.UtcTicks,$now.UtcTicks))
+    if ($cleared['basis'] -ne 'unverified') { throw 'InvalidateActivePreview did not clear preview' }
+    $wrongZoneBook=@{
+        Zone='Invalid/Zone'; CycleStart=$cycleStart; CycleReset=$reset; QuoteDay=$day; QuoteOverrides=@{};
+        Forecasts=@(@{ Day=$day; Days=3; Start=$cycleStart; Reset=$reset; Model='gpt-6-astra'; Weekly=9999 })
+    }
+    [IO.File]::WriteAllText($rollingFile,($wrongZoneBook | ConvertTo-Json -Depth 8))
+    [IO.File]::WriteAllText($legacyFile,($wrongZoneBook | ConvertTo-Json -Depth 8))
+    if (!$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))) { throw 'Preload should still load cycle quote on zone mismatch' }
+    $zoneFallback=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$now.UtcTicks,$now.UtcTicks))
+    $priorZoneFallback=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$liveSource,$priorAt.UtcTicks,$priorAt.UtcTicks))
+    if ($zoneFallback['apiModels']['gpt-6-astra'] -ne 1000 -or $priorZoneFallback['apiModels']['gpt-6-astra'] -ne 700) {
+        throw 'Timezone mismatch leaked stale rolling or legacy Prior forecasts'
+    }
+    # Pure old Pro 20x (non-provisional) loads rolling-legacy-v1.json; wrong plan in file is rejected.
+    $invalidate.Invoke($null,$null)
+    [IO.File]::WriteAllText($legacyFile,($legacyBook | ConvertTo-Json -Depth 8))
+    $pureLegacy=@{
+        evidenceVersion=2; start=$cycleStart; reset=$reset; suspect=@(); suspended=@(); evidence=@{}; trialHistory=@();
+        reference=@{ planName='pro'; selectedPlan='pro200'; referenceKind='legacy20x'; status='snapshot'; apiModels=@{'gpt-6-astra'=700} }
+    }
+    [IO.File]::WriteAllText($cycleFile,($pureLegacy | ConvertTo-Json -Depth 8))
+    if (!$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))) { throw 'Pure legacy Pro 200 preload failed' }
+    $legacySource=$codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro200","referenceKind":"legacy20x","status":"snapshot","apiModels":{"gpt-6-astra":700}}')
+    $legacyPreview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$legacySource,$now.UtcTicks,$now.UtcTicks))
+    if ($legacyPreview['apiModels']['gpt-6-astra'] -ne 777) { throw 'Pure legacy Pro 200 did not load rolling-legacy-v1.json' }
+    # Concurrent Worker update wins over an in-flight preload.
+    $invalidate.Invoke($null,$null)
+    $compute.SetValue($null,([scriptblock]{return $reply} -as $compute.FieldType))
+    $raceStep=0
+    $raceGuard=[Func[bool]]{
+        $script:raceStep++
+        if ($script:raceStep -eq 2) { $sync.GetMethod('WorkerCalibration').Invoke($null,@([string]$tmp,$key,$source,$now)) }
+        return $true
+    }
+    $preloadWon=$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$raceGuard,[Nullable[double]]$reset))
+    if ($preloadWon) { throw 'In-flight preload must not overwrite concurrent Worker update' }
+    $winner=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$source,$now.UtcTicks,$now.UtcTicks))
+    if ($winner['apiModels']['test'] -ne 52.5) { throw 'Concurrent Worker preview was overwritten by preload' }
+    # Wrong selectedPlan inside saved cycle file is rejected.
+    $invalidate.Invoke($null,$null)
+    $mismatchedPlan=@{ evidenceVersion=2; start=$cycleStart; reset=$reset; reference=@{ selectedPlan='pro100'; apiModels=@{'gpt-6-astra'=500} } }
+    [IO.File]::WriteAllText($cycleFile,($mismatchedPlan | ConvertTo-Json -Depth 8))
+    if ($preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))) { throw 'Preload accepted mismatched plan inside cycle file' }
+
+    # Verify workerRevision advances only on real visible calibration changes, not identical repeats.
+    $invalidate.Invoke($null,$null)
+    $compute.SetValue($null,([scriptblock]{return $reply} -as $compute.FieldType))
+    $revProp=$sync.GetProperty('CalibrationRevision')
+    $null=$sync.GetMethod('WorkerCalibration').Invoke($null,@([string]$tmp,$key,$source,$now))
+    $rev1=$revProp.GetValue($null,$null)
+    $sameReply=$codec.DeserializeObject(($reply | ConvertTo-Json -Depth 8))
+    $sameReply['reference']['lastAttemptAt']=$now.AddMinutes(5).ToString('o')
+    $compute.SetValue($null,([scriptblock]{return $sameReply} -as $compute.FieldType))
+    $null=$sync.GetMethod('WorkerCalibration').Invoke($null,@([string]$tmp,$key,$source,$now.AddMinutes(5)))
+    $rev2=$revProp.GetValue($null,$null)
+    if ($rev2 -ne $rev1) { throw "Identical worker calibration must not advance CalibrationRevision ($rev1 -> $rev2)" }
+    $nextDayReply=$codec.DeserializeObject(($reply | ConvertTo-Json -Depth 8))
+    $nextDayReply['preview']['Forecasts']=$codec.DeserializeObject((@{rows=@(@{Day=$day;Days=3;Start=($reset-604800);Reset=$reset;Model='test';Weekly=52.5},@{Day=($day+1);Days=3;Start=($reset-604800);Reset=$reset;Model='test';Weekly=52.5})}|ConvertTo-Json -Depth 5)).rows
+    $compute.SetValue($null,([scriptblock]{return $nextDayReply} -as $compute.FieldType))
+    $null=$sync.GetMethod('WorkerCalibration').Invoke($null,@([string]$tmp,$key,$source,$now.AddDays(1)))
+    $rev3=$revProp.GetValue($null,$null)
+    if ($rev3 -le $rev2) { throw 'New same-cycle day forecast must advance CalibrationRevision' }
+
+    # Verify NeedsPreviewQuote detects Pro 200 legacy20x needing promotion to current while preserving locked current quotes.
+    $needsQuote=$sync.GetMethod('NeedsPreviewQuote',$flags)
+    $invalidate.Invoke($null,$null)
+    [IO.File]::WriteAllText($cycleFile,($pureLegacy | ConvertTo-Json -Depth 8))
+    [IO.File]::WriteAllText($legacyFile,($legacyBook | ConvertTo-Json -Depth 8))
+    if (!$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))) { throw 'Legacy Pro 200 preload failed before NeedsPreviewQuote check' }
+    if ($needsQuote.Invoke($null,@([string]$tmp,$key,$legacySource))) { throw 'Legacy source must not request promotion from legacy20x' }
+    if (!$needsQuote.Invoke($null,@([string]$tmp,$key,$liveSource))) { throw 'NeedsPreviewQuote must detect Pro 200 legacy20x upgrade to current' }
+    $invalidate.Invoke($null,$null)
+    [IO.File]::WriteAllText($cycleFile,($promotedCycle | ConvertTo-Json -Depth 8))
+    [IO.File]::WriteAllText($rollingFile,($rollingBook | ConvertTo-Json -Depth 8))
+    if (!$preload.Invoke($null,@([string]$tmp,$key,'pro200',$now,$null,[Nullable[double]]$reset))) { throw 'Promoted Pro 200 preload failed before NeedsPreviewQuote lock check' }
+    if ($needsQuote.Invoke($null,@([string]$tmp,$key,$liveSource))) { throw 'Already-promoted current Pro 200 must preserve first valid locked quote' }
+
+    # Verify real --usage-worker subprocess defers disk writes until parent validates active account/Pro tier.
+    $realTmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-real-'+[guid]::NewGuid())
+    try {
+        $null=New-Item -ItemType Directory -Path "$realTmp\home\sessions" -Force
+        $realExe=(Copy-Item "$PSScriptRoot\..\skills\codex-usage-card\assets\native-patch\CodexNativeQuotaPatch.next.exe" $realTmp -PassThru).FullName
+        $realAcct=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@('real-worker-acct'))
+        $realHash=$realAcct.Replace('+','-').Replace('/','_').TrimEnd('=')
+        [IO.File]::WriteAllText("$realTmp\home\auth.json",'{"tokens":{"account_id":"real-worker-acct","access_token":"fixture"}}')
+        $null=New-Item -ItemType Directory -Path "$realTmp\account-calibration\$realHash\plus" -Force
+        $null=$record.Invoke($null,@([string]$realTmp,$realAcct,'real-worker-acct',$quota,$from,$false,$null))
+        $realSource=$codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro200","referenceKind":"current","status":"ok","apiModels":{"gpt-6-astra":1000}}')
+        $saveRefPlan=$sync.GetMethod('SaveReferencePlan',$flags)
+        $refPlansType=$parent.GetNestedType('ReferencePlans','NonPublic')
+        $readRefPlan=$refPlansType.GetMethod('Read')
+        $saveRefPlan.Invoke($null,@([string]$realTmp,$realAcct,'pro200',[Func[bool]]{return $true}))
+        $realHistoryPath="$realTmp\account-calibration\$realHash\plan-changes.json"
+        $script:switchedHistory=$null
+        $realChildCompute=[scriptblock]{
+            param($r,$l,$req,$prev)
+            $beforeHistory=[IO.File]::ReadAllText($realHistoryPath)
+            $psi=[Diagnostics.ProcessStartInfo]::new($realExe,'--usage-worker')
+            $psi.UseShellExecute=$false
+            $psi.CreateNoWindow=$true
+            $psi.RedirectStandardInput=$true
+            $psi.RedirectStandardOutput=$true
+            $psi.EnvironmentVariables['CODEX_HOME']="$realTmp\home"
+            $proc=[Diagnostics.Process]::Start($psi)
+            try {
+                $req['ledger']=$true
+                $proc.StandardInput.WriteLine(($req | ConvertTo-Json -Depth 10 -Compress))
+                $proc.StandardInput.WriteLine('-')
+                $proc.StandardInput.WriteLine('-')
+                $proc.StandardInput.Close()
+                $out=$proc.StandardOutput.ReadToEndAsync()
+                if (!$proc.WaitForExit(15000)) { $proc.Kill(); throw 'real worker timeout' }
+                $lines=$out.Result -split '\r?\n'
+                if ($proc.ExitCode -ne 0) { throw "real worker exited with $($proc.ExitCode)" }
+                $parsed=$codec.DeserializeObject($lines[0])
+                if ([IO.File]::ReadAllText($realHistoryPath) -cne $beforeHistory -or
+                    (Test-Path "$realTmp\account-calibration\$realHash\pro200") -or
+                    (Test-Path "$realTmp\account-calibration\$realHash\pro100")) {
+                    throw 'Real worker child wrote calibration files to disk before parent validation'
+                }
+                if (-not $script:switchedHistory) {
+                    $null=$saveRefPlan.Invoke($null,@([string]$realTmp,$realAcct,'pro100',[Func[bool]]{return $true}))
+                    $script:switchedHistory=[IO.File]::ReadAllText($realHistoryPath)
+                }
+                return $parsed
+            } finally { $proc.Dispose() }
+        }
+        $compute.SetValue($null,($realChildCompute -as $compute.FieldType))
+        $tierGuard=[Func[bool]]{ return ($readRefPlan.Invoke($null,@([string]$realTmp,$realAcct)) -eq 'pro200') }
+        $staleOk=$runGuarded.Invoke($null,@([string]$realTmp,$realAcct,$realSource,[DateTimeOffset]::UtcNow,$tierGuard))
+        if ($staleOk) { throw 'Real worker calibration must be rejected after mid-flight Pro tier switch' }
+        if ([IO.File]::ReadAllText($realHistoryPath) -cne $script:switchedHistory -or
+            (($script:switchedHistory | ConvertFrom-Json).Plan -join ',') -ne 'plus,pro200,pro100' -or
+            (Test-Path "$realTmp\account-calibration\$realHash\pro200")) {
+            throw 'Stale real worker committed plan-changes.json or pro200 weekly files after Pro tier switch'
+        }
+        # Now allow active commit for pro100 and verify real disk writes succeed.
+        $pro100Source=$codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro100","referenceKind":"current","status":"ok","apiModels":{"gpt-6-astra":500}}')
+        $pro100Guard=[Func[bool]]{ return ($readRefPlan.Invoke($null,@([string]$realTmp,$realAcct)) -eq 'pro100') }
+        $freshOk=$runGuarded.Invoke($null,@([string]$realTmp,$realAcct,$pro100Source,[DateTimeOffset]::UtcNow,$pro100Guard))
+        if (-not $freshOk) { throw 'Active real worker calibration for pro100 should commit' }
+        if (!(Test-Path "$realTmp\account-calibration\$realHash\plan-changes.json") -or
+            !(Test-Path "$realTmp\account-calibration\$realHash\pro100\weekly-$reset.json")) {
+            throw 'Active real worker did not commit plan-changes.json and weekly file to disk'
+        }
+    } finally {
+        if ((Test-Path -LiteralPath $realTmp) -and (Split-Path $realTmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
+            (Split-Path $realTmp -Leaf) -like 'card-worker-real-*') { Remove-Item -LiteralPath $realTmp -Recurse -Force }
+    }
+    Write-Host 'Plan persistence, refresh, preload validation, real deferred writes, revision and preview passed'
+
+    Test-WorkerGapRecovery (Join-Path $tmp 'gap')
 } finally {
     if ((Resolve-Path -LiteralPath $tmp).Path -eq $tmp -and (Split-Path $tmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         (Split-Path $tmp -Leaf) -like 'card-worker-*') { Remove-Item -LiteralPath $tmp -Recurse -Force }

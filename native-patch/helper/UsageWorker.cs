@@ -204,7 +204,11 @@ internal static partial class CodexNativeQuotaPatch
                         reply["pendingAt"]=LocalUsage.PendingObservation(logs,DateTimeOffset.UtcNow);
                     if (kind=="calibrate")
                     {
-                        if (complete) UsageSync.ComputeCalibration(root,logs,key,request,reply);
+                        if (complete)
+                        {
+                            if (!TryLoadLoginConfiguration(true) || CurrentLogin.AccountKey!=key) throw new IOException("Login changed");
+                            UsageSync.ComputeCalibration(root,logs,key,request,reply);
+                        }
                     }
                     else if (kind!="scan") throw new InvalidDataException();
                 }
@@ -221,40 +225,91 @@ internal static partial class CodexNativeQuotaPatch
     {
         public static void WorkerCalibration(string root,string key,Map source,DateTimeOffset now)
         {
-            var view=new PeerView(root,key);
-            if (view.Error!=null) return;
-            var request=new Map { {"kind","calibrate"},{"key",key},{"source",source},{"at",now.UtcTicks} };
-            if (view.CacheData!=null)
+            RunWorkerCalibration(root,key,source,now,null);
+        }
+
+        internal static bool RunWorkerCalibration(string root,string key,Map source,DateTimeOffset now,Func<bool> active)
+        {
+            if (active!=null && !active()) return false;
+            var selectedPlan=Str(source,"selectedPlan");
+            if (String.IsNullOrEmpty(selectedPlan)) return false;
+            var targetDir=Path.Combine(root,"account-calibration",AccountHash(key),selectedPlan);
+            lock (CalibrationGate)
             {
-                var cache=new Map(view.CacheData);
-                foreach (var k in new[]{"eventCheckpoint","eventChains","eventEchoes","ownBlob","ownPhases"}) cache.Remove(k);
-                request["cache"]=cache;
-            }
-            lock (ReferenceGate)
-            {
-                Map result;
-                try { result=Compute(root,ConfigurationRoot(),request,null); }
-                finally
+                long invalidation;
+                lock (ReferenceGate)
                 {
-                    // A worker can commit files even if its final pipe write fails.
+                    if (active!=null && !active()) return false;
+                    invalidation=Interlocked.Read(ref invalidationEpoch);
+                }
+                var view=new PeerView(root,key);
+                if (view.Error!=null) return false;
+                var request=new Map { {"kind","calibrate"},{"key",key},{"source",source},{"at",now.UtcTicks},{"deferWrites",true} };
+                if (view.CacheData!=null)
+                {
+                    var cache=new Map(view.CacheData);
+                    foreach (var k in new[]{"eventCheckpoint","eventChains","eventEchoes","ownBlob","ownPhases"}) cache.Remove(k);
+                    request["cache"]=cache;
+                }
+                // Run the child outside ReferenceGate so hover/turn previews and invalidations never block on worker I/O.
+                Map result=Compute(root,ConfigurationRoot(),request,null);
+                // Keep the login stable from the final ownership check through the file replacements.
+                // Login changes release LoginGate before invalidating the preview.
+                lock (ReferenceGate)
+                lock (LoginGate)
+                {
+                    bool invalidated=Interlocked.Read(ref invalidationEpoch)!=invalidation;
+                    bool stillActive=active==null || active();
+                    if (invalidated || !stillActive)
+                    {
+                        if (!invalidated && activeDirectory==targetDir && activeReference!=null)
+                        {
+                            activeDirectory=null;
+                            activeReference=null;
+                            activeBook=null;
+                            activeSuspect=null;
+                            activePreviewFingerprint=null;
+                            Interlocked.Increment(ref calibrationEpoch);
+                            Interlocked.Increment(ref workerRevision);
+                        }
+                        return false;
+                    }
+                    if (Field(result,"reference")==null) return false;
+                    var writes=ArrayField(result,"writes");
+                    if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
+                    // Refresh host-side disk caches after worker writes are committed.
                     book=null; lastHistoryScan=null;
                     planFile=null; planChanges=null;
                     lastReferencePath=null; lastReference=null;
-                    activeBook=null; activeReference=null;
-                }
-                if (Field(result,"reference")==null) return;
-                var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
-                if (Field(result,"prior")!=null)
-                    snapshot.Prior=Json.ConvertToType<RollingBook>(result["prior"]);
-                activeDirectory=Path.Combine(root,"account-calibration",AccountHash(key),Str(source,"selectedPlan"));
-                activeStart=new DateTimeOffset(Convert.ToInt64(result["start"]),TimeSpan.Zero);
-                activeReset=Count(result["reset"]);
-                activeSuspect=new HashSet<string>(ArrayField(result,"suspect").Cast<string>());
-                activeBook=snapshot;
-                activeReference=(Map)result["reference"];
+                    var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
+                    if (Field(result,"prior")!=null)
+                    {
+                        snapshot.Prior=Json.ConvertToType<RollingBook>(result["prior"]);
+                        if (snapshot.Prior!=null && snapshot.Prior.Zone==null)
+                            snapshot.Prior.Zone=snapshot.Zone ?? TimeZoneInfo.Local.Id;
+                    }
+                    else if (Field((Map)result["reference"],"previousQuote") is Map prev && Field(prev,"provisional")==null)
+                        snapshot.Prior=new RollingBook { Zone=snapshot.Zone ?? TimeZoneInfo.Local.Id };
+                    var nextStart=new DateTimeOffset(Convert.ToInt64(result["start"]),TimeSpan.Zero);
+                    var nextReset=Count(result["reset"]);
+                    var nextSuspect=new HashSet<string>(ArrayField(result,"suspect").Cast<string>());
+                    var nextReference=(Map)result["reference"];
+                    var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
+                    bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
+                    activeDirectory=targetDir;
+                    activeStart=nextStart;
+                    activeReset=nextReset;
+                    activeSuspect=nextSuspect;
+                    activeBook=snapshot;
+                    activeReference=nextReference;
+                    activePreviewFingerprint=nextFingerprint;
+                    Interlocked.Increment(ref calibrationEpoch);
+                    if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
-                if (Str(view.ConfigData,"role")=="admin")
-                    SaveOffer(root,key,view.ConfigData,BuildTeamRates(key,Str(view.ConfigData,"groupId"),source,now));
+                    if (Str(view.ConfigData,"role")=="admin")
+                        SaveOffer(root,key,view.ConfigData,BuildTeamRates(key,Str(view.ConfigData,"groupId"),source,now));
+                    return true;
+                }
             }
         }
 
@@ -262,16 +317,34 @@ internal static partial class CodexNativeQuotaPatch
         {
             var now=new DateTimeOffset(Convert.ToInt64(request["at"]),TimeSpan.Zero);
             if (Field(request,"cache")!=null) Caches[CachePath(root,AccountHash(key))]=(Map)request["cache"];
-            IntervalReference(root,logs,key,(Map)request["source"],new PeerView(root,key),now,now,now);
-            if (activeReference==null || activeBook==null) return;
-            // Hover needs the dated forecasts, never the full training history.
-            reply["reference"]=activeReference;
-            reply["start"]=activeStart.UtcTicks;
-            reply["reset"]=activeReset;
-            reply["suspect"]=activeSuspect.ToArray();
-            reply["preview"]=new Map { {"Forecasts",activeBook.Forecasts},
-                {"QuoteDay",activeBook.QuoteDay},{"QuoteOverrides",activeBook.QuoteOverrides} };
-            if (activeBook.Prior!=null) reply["prior"]=new Map { {"Forecasts",activeBook.Prior.Forecasts} };
+            bool defer=Object.Equals(Field(request,"deferWrites"),true);
+            if (defer)
+            {
+                deferredCalibrationWrites=new List<Map>();
+                deferredCalibrationRoot=Path.GetFullPath(Path.Combine(root,"account-calibration",AccountHash(key)))
+                    .TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar)+Path.DirectorySeparatorChar;
+            }
+            try
+            {
+                IntervalReference(root,logs,key,(Map)request["source"],new PeerView(root,key),now,now,now);
+                if (activeReference==null || activeBook==null) return;
+                // Hover needs the dated forecasts, never the full training history.
+                reply["reference"]=activeReference;
+                reply["start"]=activeStart.UtcTicks;
+                reply["reset"]=activeReset;
+                reply["suspect"]=activeSuspect.ToArray();
+                reply["preview"]=new Map { {"Zone",activeBook.Zone},{"Forecasts",activeBook.Forecasts},
+                    {"QuoteDay",activeBook.QuoteDay},{"QuoteOverrides",activeBook.QuoteOverrides} };
+                if (activeBook.Prior!=null) reply["prior"]=new Map { {"Zone",activeBook.Prior.Zone},{"Forecasts",activeBook.Prior.Forecasts},
+                    {"QuoteDay",activeBook.Prior.QuoteDay},{"QuoteOverrides",activeBook.Prior.QuoteOverrides} };
+                if (defer && deferredCalibrationWrites.Count>0)
+                    reply["writes"]=deferredCalibrationWrites.ToArray();
+            }
+            finally
+            {
+                deferredCalibrationWrites=null;
+                deferredCalibrationRoot=null;
+            }
         }
     }
 }

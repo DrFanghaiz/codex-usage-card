@@ -32,6 +32,7 @@ function Resolve-PlaywrightNodePath {
 }
 
 $results = New-Object System.Collections.Generic.List[object]
+$matchedPatterns = @{}
 
 function Invoke-Suite {
   param(
@@ -41,7 +42,10 @@ function Invoke-Suite {
   if ($Only -and $Only.Count -gt 0) {
     $matched = $false
     foreach ($pattern in $Only) {
-      if ($Name -like "*$pattern*") { $matched = $true; break }
+      if ($Name -like "*$pattern*") {
+        $matched = $true
+        $matchedPatterns[$pattern] = $true
+      }
     }
     if (-not $matched) { return }
   }
@@ -72,10 +76,12 @@ function Invoke-Suite {
 }
 
 $windowsRegressions = @(
+  'api_mode_regressions.ps1',
   'cdp_port_discovery_regressions.ps1',
   'developer_task_regressions.ps1',
   'installer_regressions.ps1',
   'launcher_regressions.ps1',
+  'ledger_rollback_regressions.ps1',
   'ledger_sqlite_regressions.ps1',
   'local_usage_regressions.ps1',
   'machine_ledger_regressions.ps1',
@@ -91,7 +97,8 @@ $windowsRegressions = @(
   'shortcut_monitor_regressions.ps1',
   'startup_window_regressions.ps1',
   'calibration_gap_regressions.ps1',
-  'usage_sync_regressions.ps1'
+  'calibration_concurrency_regressions.ps1',
+  'usage_sync_regressions.ps1',
   'usage_worker_regressions.ps1'
 )
 
@@ -149,6 +156,18 @@ try {
   }
 
   if ($isWindowsHost -and -not $Quick -and -not $SkipWindowsRegressions) {
+    Invoke-Suite 'ps7:ledger_host_login_transitions' {
+      $global:LASTEXITCODE = 0
+      $hostTest = Join-Path $projectRoot 'tests\ledger_host_benchmark.ps1'
+      if ($PSVersionTable.PSVersion.Major -ge 7) {
+        & $hostTest -EventsPerAccount 12 -IdleSeconds 1 -LoginTransitions
+      } else {
+        & pwsh.exe -NoProfile -File $hostTest -EventsPerAccount 12 -IdleSeconds 1 -LoginTransitions
+      }
+    }
+    $unregistered = Get-ChildItem -LiteralPath (Join-Path $projectRoot 'tests') -File -Filter '*_regressions.ps1' |
+      Where-Object { $_.Name -notin $windowsRegressions }
+    if ($unregistered) { throw "Register Windows regression suites in test_all.ps1: $($unregistered.Name -join ', ')" }
     $ps51 = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     if (-not (Test-Path -LiteralPath $ps51 -PathType Leaf)) {
       throw 'Windows PowerShell 5.1 was not found.'
@@ -182,6 +201,10 @@ try {
 Write-Host ""
 Write-Host "================ TEST SUMMARY ================" -ForegroundColor White
 $results | Format-Table -AutoSize
+if ($Only) {
+  $missing = $Only | Where-Object { -not $matchedPatterns.ContainsKey($_) }
+  if ($missing) { throw "No executed suite matched: $($missing -join ', ')" }
+}
 $passed = @($results | Where-Object { $_.Status -eq 'PASS' }).Count
 $skipped = @($results | Where-Object { $_.Status -eq 'SKIP' }).Count
 $failed = @($results | Where-Object { $_.Status -eq 'FAIL' }).Count

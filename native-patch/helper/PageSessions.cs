@@ -40,12 +40,12 @@ internal static partial class CodexNativeQuotaPatch
                         using (socket)
                         {
                             socket.Connect();
-                            lock (gate) { if (closed) return; }
+                            lock (gate) { if (closed || CurrentLogin != socket.Login || socket.Login.Dormant) return; }
                             ResetPageSession(socket);
                             SendCommand(socket, "Target.setDiscoverTargets", new Dictionary<string, object> { { "discover", true } });
                             InstallForCurrentAndFuturePages(socket);
                             string requestId;
-                            if (PageDataRequested(socket, out requestId))
+                            if (CurrentLogin == socket.Login && !socket.Login.Dormant && PageDataRequested(socket, out requestId))
                                 QueuePageReply(socket, reply => PublishOfficialPayload(reply, requestId));
                             Ready.TrySetResult(true);
                             KeepSessionOpen(socket);
@@ -63,7 +63,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (!retryOnFailure) return;
                     await Task.Delay(1000);
-                    lock (gate) { if (closed) return; }
+                    lock (gate) { if (closed || CurrentLogin != socket.Login || socket.Login.Dormant) return; }
                     try
                     {
                         foreach (var candidate in await FindTargetsAsync())
@@ -81,7 +81,37 @@ internal static partial class CodexNativeQuotaPatch
                 if (closed || generation <= notifiedNetworkGeneration) return;
                 notifiedNetworkGeneration = generation;
                 foreach (var socket in sockets.Values)
-                    QueuePageReply(socket, reply => Evaluate(reply, "globalThis.__codexQuotaNetworkChanged?.(" + generation.ToString(CultureInfo.InvariantCulture) + ")"));
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        ")globalThis.__codexQuotaNetworkChanged?.(" + generation.ToString(CultureInfo.InvariantCulture) + ")"));
+            }
+        }
+
+        public void ReferenceUpdated(string scope, CdpSocket exclude = null)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                foreach (var socket in sockets.Values)
+                {
+                    if (socket == exclude || socket.Scope != scope) continue;
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                        ")globalThis.__codexQuotaReferenceUpdated?.()"));
+                }
+            }
+        }
+
+        public void ReferenceUpdatedSocket(CdpSocket target)
+        {
+            if (target == null) return;
+            lock (gate)
+            {
+                if (closed || !sockets.ContainsValue(target)) return;
+                var scope = target.Scope;
+                QueuePageReply(target, reply => Evaluate(reply,
+                    "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                    ")globalThis.__codexQuotaReferenceUpdated?.()"));
             }
         }
 
@@ -104,6 +134,7 @@ internal static partial class CodexNativeQuotaPatch
 
     private static void InstallForCurrentAndFuturePages(CdpSocket socket)
     {
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         // Renderer caches survive Helper upgrades; only the installed version changes here.
         var initialization = "globalThis.__codexQuotaSessionScope=" + Json.Serialize(socket.Scope) +
             ";globalThis.__codexQuotaReferencePlan=" + Json.Serialize(ReferencePlans.Read(AppDomain.CurrentDomain.BaseDirectory, socket.Login.AccountKey)) +
@@ -115,6 +146,7 @@ internal static partial class CodexNativeQuotaPatch
             "globalThis.__codexQuotaReleasePayload.currentVersion=" + Json.Serialize(ProductVersion) + ";";
         SendCommand(socket, "Page.enable", new Dictionary<string, object>());
         SendCommand(socket, "Runtime.enable", new Dictionary<string, object>());
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         // Chromium removes these registrations when the owning CDP session detaches.
         SendCommand(socket, "Page.addScriptToEvaluateOnNewDocument", new Dictionary<string, object>
         {
@@ -124,24 +156,62 @@ internal static partial class CodexNativeQuotaPatch
         {
             { "source", NativeScript }
         });
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         Evaluate(socket, initialization);
         Evaluate(socket, NativeScript);
     }
 
     private static void ResetPageSession(CdpSocket socket)
     {
-        Evaluate(socket, @"if (typeof globalThis.__codexQuotaResetSession === 'function') {
-            globalThis.__codexQuotaResetSession();
-        } else {
-            for (const mode of ['Api', 'Official']) {
-                for (const suffix of ['Payload', 'Error', 'ErrorCode', 'LastSuccessAt', 'NextAutoAttemptAt',
-                    'CooldownUntil', 'UsageFingerprint', 'NeedsData', 'Loaded']) {
-                    delete globalThis['__codexQuota' + mode + suffix];
+        Evaluate(socket, @"(() => {
+            if (typeof globalThis.__codexQuotaDomReadyHandler === 'function') {
+                document.removeEventListener('DOMContentLoaded', globalThis.__codexQuotaDomReadyHandler);
+            }
+            if (typeof globalThis.__codexQuotaResetSession === 'function') {
+                globalThis.__codexQuotaResetSession();
+            }
+            globalThis.__codexQuotaOfficialCardObserver?.disconnect?.();
+            globalThis.__codexQuotaReleaseCleanup?.();
+            globalThis.__codexQuotaMotionCleanup?.();
+            globalThis.__codexQuotaNoticeCleanup?.();
+            globalThis.__codexQuotaLocalUsageCleanup?.();
+            globalThis.__codexQuotaTurnUsageCleanup?.();
+            globalThis.__codexQuotaGeometryCleanup?.();
+            globalThis.__codexQuotaThemeCleanup?.();
+            globalThis.__codexQuotaSettingsCleanup?.();
+            if (typeof globalThis.__codexQuotaAutoRefreshHandler === 'function') {
+                window.removeEventListener('focus', globalThis.__codexQuotaAutoRefreshHandler);
+                document.removeEventListener('visibilitychange', globalThis.__codexQuotaAutoRefreshHandler);
+            }
+            clearTimeout(globalThis.__codexQuotaAutoRefreshTimer);
+            clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
+            for (const id of [
+                'codex-quota-trigger', 'codex-quota-footer', 'codex-quota-popover',
+                'codex-official-usage-host', 'codex-api-usage-host',
+                'cq-inline-announcement', 'cq-refresh-message',
+                'cq-local-usage', 'cq-settings',
+                'cq-conversation-trigger', 'cq-conversation-total',
+                'codex-native-compact-usage-style'
+            ]) {
+                const node = document.getElementById(id);
+                if (node) {
+                    try { if (node.matches?.(':popover-open')) node.hidePopover?.(); } catch {}
+                    node.remove();
                 }
             }
-            document.getElementById('codex-api-usage-host')?.remove();
-            document.getElementById('codex-official-usage-host')?.remove();
-        }");
+            for (const node of document.querySelectorAll('.cq-turn-usage')) node.remove();
+            for (const node of document.querySelectorAll('[data-codex-quota-source]')) node.removeAttribute('data-codex-quota-source');
+            const preserve = new Set([
+                '__codexQuotaUiRevision',
+                '__codexQuotaReleaseSeen',
+                '__codexQuotaSelfUpdateSeen'
+            ]);
+            for (const key of Object.keys(globalThis)) {
+                if (key.startsWith('__codexQuota') && !preserve.has(key)) {
+                    try { delete globalThis[key]; } catch {}
+                }
+            }
+        })();");
     }
 
     private static void KeepSessionOpen(CdpSocket socket)
@@ -190,10 +260,11 @@ internal static partial class CodexNativeQuotaPatch
     #region Reply queue
     private static void QueuePageReply(CdpSocket socket, Action<CdpSocket> send)
     {
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         Task.Run(() => {
             using (var reply = new CdpSocket(socket.Endpoint))
             {
-                if (reply.Login != socket.Login) return;
+                if (reply.Login != socket.Login || CurrentLogin != socket.Login || socket.Login.Dormant) return;
                 try { reply.Connect(); send(reply); }
                 catch (Exception error) { LogStartup("page-reply-failed", 0, error); }
             }
@@ -289,8 +360,12 @@ internal static partial class CodexNativeQuotaPatch
 
     private static void PublishOfficialPayload(CdpSocket socket, string requestId = null)
     {
-        if (socket.Login.AccountKey == null) return;
-        Evaluate(socket, "globalThis.__codexQuotaUpdateOfficial(" + Json.Serialize(SharedPayload(socket.Scope, socket.Generation)) + "," + Json.Serialize(requestId) + ")");
+        if (socket.Login.AccountKey == null || socket.Login.Dormant || CurrentLogin != socket.Login) return;
+        var payload = SharedPayload(socket.Scope, socket.Generation);
+        if (CurrentLogin != socket.Login) return;
+        Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+            "&&typeof globalThis.__codexQuotaUpdateOfficial==='function')globalThis.__codexQuotaUpdateOfficial(" +
+            Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
     }
 
     private static void PublishNetworkSettings(CdpSocket socket, string requestId, Dictionary<string, object> query)
@@ -298,7 +373,7 @@ internal static partial class CodexNativeQuotaPatch
         Dictionary<string, object> result;
         lock (PayloadGate)
         {
-            if (CurrentLogin != socket.Login) return;
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             try { result = ChangeNetworkSettings(query); }
             catch (Exception error)
             {
@@ -308,13 +383,15 @@ internal static partial class CodexNativeQuotaPatch
                 result = new Dictionary<string, object> { { "errorCode", "NETWORK_CONFIG_UNAVAILABLE" } };
             }
         }
-        if (CurrentLogin == socket.Login)
-            Evaluate(socket, "globalThis.__codexQuotaUpdateNetwork?.(" + Json.Serialize(result) + "," + Json.Serialize(requestId) + ")");
+        if (CurrentLogin == socket.Login && !socket.Login.Dormant)
+            Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                ")globalThis.__codexQuotaUpdateNetwork?.(" + Json.Serialize(result) + "," + Json.Serialize(requestId) + ")");
     }
     #endregion
 
     private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range, bool sparkbar = false)
     {
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         var start = range == null ? null : StringValue(range, "start");
         var end = range == null ? null : StringValue(range, "end");
         if (sparkbar)
@@ -350,6 +427,7 @@ internal static partial class CodexNativeQuotaPatch
                 var timeline = (LocalUsage.Billing)view["timeline"];
                 view.Remove("timeline");
                 view.Remove("revision");
+                view.Remove("refRevision");
                 UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
                     DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
                     DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
@@ -357,7 +435,8 @@ internal static partial class CodexNativeQuotaPatch
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 view.Remove("local");
                 var current = new UsageSync.PeerView(AppDomain.CurrentDomain.BaseDirectory,accountKey);
-                var response = current.Revision == (string)saved["revision"] ? new Map { { "interval", view } } :
+                var response = current.Revision == (string)saved["revision"] &&
+                    ReferenceRevision() == (string)saved["refRevision"] ? new Map { { "interval", view } } :
                     new Map { { "refreshInterval", true } };
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
                     ") globalThis.__codexQuotaUpdateLocalUsage?.(" + Json.Serialize(response) + "," + Json.Serialize(requestId) + ")");
@@ -373,135 +452,247 @@ internal static partial class CodexNativeQuotaPatch
             try
             {
                 if (CurrentLogin != socket.Login || accountKey == null) throw new IOException("Login session changed");
-                ReferencePlans.Write(AppDomain.CurrentDomain.BaseDirectory, accountKey, referencePlan);
+                UsageSync.SaveReferencePlan(AppDomain.CurrentDomain.BaseDirectory, accountKey, referencePlan, () => CurrentLogin == socket.Login);
+                InvalidatePreviewForTierChange(socket.Login, cycleResetAt, alreadyInvalidated: true);
             }
             catch { saveFailed = true; }
         }
         Task.Run(async () => {
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             var root = AppDomain.CurrentDomain.BaseDirectory;
             UsageSync.PeerView previous = null;
+            string previousRefRevision = null;
+            string initialPlanName = "";
             Map payload = null;
-            // Publish a cached result promptly and at most one refreshed result.
-            for (int pass = 0; pass < 2; pass++)
+            Task syncPending = null;
+            bool initialReady = false;
+
+            bool SendPayload(Map data, bool requireLatest)
             {
-                Task pending = null;
-                try
-                {
-                    var now = DateTimeOffset.UtcNow;
-                    var peers = accountKey == null ? null : new UsageSync.PeerView(root,accountKey);
-                    if (pass != 0 && previous.Revision == peers.Revision)
-                    {
-                        // The background pull only changed presence, leave the original accounting intact.
-                        var saved = socket.MemberInterval;
-                        if (saved == null || socket.LatestUsageRequest != requestId) return;
-                        var prior = (Map)payload["interval"];
-                        pending = UsageSync.AttachInterval(root,ConfigurationRoot(),accountKey,prior,
-                            DateTimeOffset.Parse((string)saved["start"],CultureInfo.InvariantCulture),
-                            DateTimeOffset.Parse((string)saved["end"],CultureInfo.InvariantCulture),
-                            () => CurrentLogin == socket.Login, refresh:false,billing:(LocalUsage.Billing)saved["timeline"],view:peers);
-                    }
-                    else
-                    {
-                        if (pass == 0 && refreshRef && accountKey != null) ModelDialReferences.RefreshNow(root);
-                        Dictionary<string, object> cycle = null;
-                        var resolvedStart = start;
-                        var resolvedIntervalStart = intervalStart;
-                        if (period == "cycle" && accountKey != null && !String.IsNullOrEmpty(intervalEnd))
-                        {
-                            DateTimeOffset endInstant;
-                            var endAt = DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out endInstant) ? endInstant : now;
-                            if (endAt > now) endAt = now;
-                            cycle = RecentUsage.CurrentCycle(root, accountKey, endAt, cycleResetAt, peers.Samples);
-                            if (cycle != null)
-                            {
-                                var cycleStart = DateTimeOffset.Parse((string)cycle["startAt"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
-                                if (cycleStart < endAt)
-                                {
-                                    resolvedIntervalStart = (string)cycle["startAt"];
-                                    resolvedStart = LocalUsage.LocalDateString(cycleStart, timeZone);
-                                }
-                                else cycle = null;
-                            }
-                        }
-                        Map account = null;
-                        var billing = sparkbar || peers == null ? null : new LocalUsage.Billing();
-                        if (billing != null) billing.LoadHistory = (from,to) =>
-                            account = UsageSync.LoadBilling(root,accountKey,peers,billing,from,to,now);
-                        payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
-                            localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey, billing: billing,
-                            retained: peers==null ? null : new Func<long,long,LocalUsage.RetainedUsage>(peers.Retained));
-                        if (period == "cycle")
-                            payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
-                        var official = LastPlan;
-                        var planName = official != null && official["scope"] == scope ? official["plan"] : "";
-                        Map reference = null;
-                        if (accountKey != null)
-                        {
-                            reference = ModelDialReferences.Snapshot(planName, proTier);
-                            payload["reference"] = reference;
-                        }
-                        if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
-                        {
-                            var interval = (Dictionary<string, object>)payload["interval"];
-                            var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
-                            var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
-                            interval["account"] = account;
-                            if (!billing.ClockChanged)
-                                payload["reference"] = UsageSync.IntervalReference(root,ConfigurationRoot(),accountKey,
-                                    (Map)payload["reference"],peers,from,to,now,cycle,billing,(bool)account["crossReset"]);
-                            else ((Map)payload["reference"])["basis"] = "unverified";
-                            billing.ApplyPlanWindows();
-                            Func<bool> active = () => CurrentLogin == socket.Login;
-                            if (active()) pending = UsageSync.AttachInterval(root,ConfigurationRoot(),accountKey,interval,from,to,active,
-                                refresh: pass == 0 && !skipSync, billing: billing, view: peers);
-                            previous = peers;
-                            if (socket.LatestUsageRequest == requestId)
-                            {
-                                var local = (Map)interval["local"];
-                                socket.MemberInterval = new Map {
-                                    { "start", resolvedIntervalStart }, { "end", intervalEnd }, { "timeline", billing }, { "revision", peers.Revision },
-                                    { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
-                                };
-                            }
-                        }
-                        if (accountKey != null)
-                        {
-                            // The five-day chart prices today only, even after a historical panel query.
-                            var todayStart = payload.ContainsKey("todayStartTicks") ? (long)payload["todayStartTicks"] : 0;
-                            payload.Remove("todayStartTicks");
-                            if (sparkbar || todayStart>0)
-                                payload[sparkbar ? "reference" : "todayReference"] =
-                                    UsageSync.PreviewReference(root,accountKey,reference,todayStart,now.UtcTicks);
-                        }
-                    }
-                }
-                catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; }
-                catch { payload = new Dictionary<string, object> { { "errorCode", "LOCAL_USAGE_UNAVAILABLE" } }; }
-                if (savePlan) payload["referencePlanSaved"] = !saveFailed;
-                if (saveFailed) payload["referencePlanSaveError"] = true;
-                if (CurrentLogin != socket.Login) return;
+                if (savePlan) data["referencePlanSaved"] = !saveFailed;
+                if (saveFailed) data["referencePlanSaveError"] = true;
+                if (CurrentLogin != socket.Login || (requireLatest && socket.LatestUsageRequest != requestId)) return false;
                 try
                 {
                     // Send cached data immediately. The page rejects replies for superseded requests.
                     using (var reply = new CdpSocket(target))
                     {
                         reply.Connect();
-                        if (CurrentLogin != socket.Login) return;
+                        if (CurrentLogin != socket.Login || (requireLatest && socket.LatestUsageRequest != requestId)) return false;
                         Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
                             " && typeof globalThis.__codexQuotaUpdateLocalUsage==='function') globalThis.__codexQuotaUpdateLocalUsage(" +
-                            Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+                            Json.Serialize(data) + "," + Json.Serialize(requestId) + ")");
                     }
-                    if (pending == null) return;
-                    await pending;
-                    if (CurrentLogin != socket.Login || socket.LatestUsageRequest != requestId) return;
+                    return true;
                 }
-                catch { return; } // The requesting page may have closed.
+                catch { return false; } // The requesting page may have closed.
             }
+
+            bool BuildPayload(bool allowSyncRefresh, UsageSync.PeerView existingPeers, out Task pendingSync, out string planOut)
+            {
+                pendingSync = null;
+                planOut = "";
+                try
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    var peers = existingPeers ?? (accountKey == null ? null : new UsageSync.PeerView(root, accountKey));
+                    Dictionary<string, object> cycle = null;
+                    var resolvedStart = start;
+                    var resolvedIntervalStart = intervalStart;
+                    if (period == "cycle" && accountKey != null && !String.IsNullOrEmpty(intervalEnd))
+                    {
+                        DateTimeOffset endInstant;
+                        var endAt = DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out endInstant) ? endInstant : now;
+                        if (endAt > now) endAt = now;
+                        cycle = RecentUsage.CurrentCycle(root, accountKey, endAt, cycleResetAt, peers.Samples);
+                        if (cycle != null)
+                        {
+                            var cycleStart = DateTimeOffset.Parse((string)cycle["startAt"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
+                            if (cycleStart < endAt)
+                            {
+                                resolvedIntervalStart = (string)cycle["startAt"];
+                                resolvedStart = LocalUsage.LocalDateString(cycleStart, timeZone);
+                            }
+                            else cycle = null;
+                        }
+                    }
+                    Map account = null;
+                    var billing = sparkbar || peers == null ? null : new LocalUsage.Billing();
+                    if (billing != null) billing.LoadHistory = (from, to) =>
+                        account = UsageSync.LoadBilling(root, accountKey, peers, billing, from, to, now);
+                    payload = LocalUsage.Read(ConfigurationRoot(), resolvedStart, end, now, resolvedIntervalStart, intervalEnd,
+                        localOnly: accountKey == null, timeZone: timeZone, accountKey: accountKey, billing: billing,
+                        retained: peers == null ? null : new Func<long, long, LocalUsage.RetainedUsage>(peers.Retained));
+                    if (period == "cycle")
+                        payload["cycle"] = cycle ?? new Dictionary<string, object> { { "fallback", "week" } };
+                    var official = LastPlan;
+                    var planName = official != null && official["scope"] == scope ? official["plan"] : "";
+                    planOut = planName;
+                    previousRefRevision = ReferenceRevision();
+                    Map reference = null;
+                    if (accountKey != null)
+                    {
+                        reference = ModelDialReferences.Snapshot(planName, proTier);
+                        payload["reference"] = reference;
+                    }
+                    if (!sparkbar && accountKey != null && payload.ContainsKey("interval"))
+                    {
+                        var interval = (Dictionary<string, object>)payload["interval"];
+                        var from = DateTimeOffset.Parse(resolvedIntervalStart, CultureInfo.InvariantCulture);
+                        var to = DateTimeOffset.Parse(intervalEnd, CultureInfo.InvariantCulture);
+                        interval["account"] = account;
+                        if (!billing.ClockChanged)
+                            payload["reference"] = UsageSync.IntervalReference(root, ConfigurationRoot(), accountKey,
+                                (Map)payload["reference"], peers, from, to, now, cycle, billing, (bool)account["crossReset"]);
+                        else ((Map)payload["reference"])["basis"] = "unverified";
+                        billing.ApplyPlanWindows();
+                        Func<bool> active = () => CurrentLogin == socket.Login;
+                        if (active()) pendingSync = UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, interval, from, to, active,
+                            refresh: allowSyncRefresh && !skipSync, billing: billing, view: peers);
+                        previous = peers;
+                        if (socket.LatestUsageRequest == requestId)
+                        {
+                            var local = (Map)interval["local"];
+                            socket.MemberInterval = new Map {
+                                { "start", resolvedIntervalStart }, { "end", intervalEnd }, { "timeline", billing },
+                                { "revision", peers.Revision }, { "refRevision", previousRefRevision },
+                                { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
+                            };
+                        }
+                    }
+                    if (accountKey != null)
+                    {
+                        // The five-day chart prices today only, even after a historical panel query.
+                        var todayStart = payload.ContainsKey("todayStartTicks") ? (long)payload["todayStartTicks"] : 0;
+                        payload.Remove("todayStartTicks");
+                        if (sparkbar || todayStart > 0)
+                            payload[sparkbar ? "reference" : "todayReference"] =
+                                UsageSync.PreviewReference(root, accountKey, reference, todayStart, now.UtcTicks);
+                    }
+                    return true;
+                }
+                catch (ArgumentException) { payload = new Dictionary<string, object> { { "errorCode", "INVALID_RANGE" } }; return false; }
+                catch { payload = new Dictionary<string, object> { { "errorCode", "LOCAL_USAGE_UNAVAILABLE" } }; return false; }
+            }
+
+            if (refreshRef && accountKey != null)
+            {
+                try
+                {
+                    var checkedState = ModelDialReferences.RefreshNow(root);
+                    if (checkedState["plans"] != null && CurrentLogin == socket.Login)
+                    {
+                        var retryOfficial = LastPlan;
+                        var retryPlan = retryOfficial != null && retryOfficial["scope"] == scope ? retryOfficial["plan"] : "";
+                        if (!String.IsNullOrEmpty(retryPlan))
+                            await RunFollowUpCalibrationAsync(root, socket.Login, retryPlan, retryPlan == "pro" ? proTier : "", excludeNotify: socket);
+                    }
+                }
+                catch (Exception error) { LogStartup("reference-retry-failed", 0, error); }
+            }
+
+            initialReady = BuildPayload(allowSyncRefresh: true, existingPeers: null, out syncPending, out initialPlanName);
+
+            bool shouldRefreshRef = initialReady && !sparkbar && !refreshRef && accountKey != null && !ModelDialReferences.HasPlans &&
+                (initialPlanName == "" || initialPlanName == "plus" || initialPlanName == "pro") &&
+                System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+
+            await RunLocalUsageFollowUpsAsync(
+                syncPending,
+                shouldRefreshRef ? (Func<Task>)(() => StartOnDemandReferenceRefresh(root, socket, requestId)) : null,
+                () => CurrentLogin == socket.Login && (!sparkbar && socket.LatestUsageRequest == requestId),
+                () => SendPayload(payload, requireLatest: false) && initialReady && !sparkbar && accountKey != null,
+                (syncDone, refDone) => {
+                    var peers = new UsageSync.PeerView(root, accountKey);
+                    var peersChanged = previous == null || previous.Revision != peers.Revision;
+                    var refChanged = ReferenceRevision() != previousRefRevision;
+                    if (!peersChanged && !refChanged)
+                    {
+                        if (!syncDone) return true;
+                        // The background pull only changed presence, leave the original accounting intact.
+                        var saved = socket.MemberInterval;
+                        if (saved == null || CurrentLogin != socket.Login || socket.LatestUsageRequest != requestId) return false;
+                        var prior = (Map)payload["interval"];
+                        UsageSync.AttachInterval(root, ConfigurationRoot(), accountKey, prior,
+                            DateTimeOffset.Parse((string)saved["start"], CultureInfo.InvariantCulture),
+                            DateTimeOffset.Parse((string)saved["end"], CultureInfo.InvariantCulture),
+                            () => CurrentLogin == socket.Login, refresh: false, billing: (LocalUsage.Billing)saved["timeline"], view: peers);
+                        return SendPayload(payload, requireLatest: true);
+                    }
+                    Task ignoredSync;
+                    string ignoredPlan;
+                    var ok = BuildPayload(allowSyncRefresh: false, existingPeers: peers, out ignoredSync, out ignoredPlan);
+                    return SendPayload(payload, requireLatest: true) && ok;
+                });
         });
+    }
+
+    private static Task StartOnDemandReferenceRefresh(string root, CdpSocket socket, string requestId)
+    {
+        return Task.Run(async () => {
+            try
+            {
+                if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
+                var revBefore = ReferenceRevision();
+                var checkedState = ModelDialReferences.RefreshIfDue(root);
+                if (CurrentLogin != socket.Login) return;
+                bool calibrated = false;
+                if (checkedState["plans"] != null)
+                {
+                    bool stillOwns = socket.LatestUsageRequest == requestId;
+                    calibrated = await RunFollowUpCalibrationAsync(root, socket.Login, excludeNotify: stillOwns ? socket : null);
+                    if (CurrentLogin != socket.Login) return;
+                    if (stillOwns && socket.LatestUsageRequest != requestId)
+                        NotifyReferenceUpdatedSocket(socket);
+                }
+                if (CurrentLogin == socket.Login && socket.LatestUsageRequest != requestId && !calibrated &&
+                    ReferenceRevision() != revBefore)
+                    NotifyReferenceUpdated(socket.Scope);
+            }
+            catch (Exception error) { LogStartup("reference-ondemand-failed", 0, error); }
+        });
+    }
+
+    internal static async Task RunLocalUsageFollowUpsAsync(
+        Task syncPending,
+        Func<Task> startRefPending,
+        Func<bool> isActive,
+        Func<bool> sendInitial,
+        Func<bool, bool, bool> sendFollowUp)
+    {
+        // Send the cached first screen before launching on-demand ModelDial/calibration work.
+        if (!sendInitial()) return;
+        if (!isActive()) return;
+        Task refPending = startRefPending == null ? null : startRefPending();
+        while (syncPending != null || refPending != null)
+        {
+            Task completed = syncPending != null && refPending != null
+                ? await Task.WhenAny(syncPending, refPending)
+                : (syncPending ?? refPending);
+            bool syncDone = false;
+            bool refDone = false;
+            if (syncPending != null && (completed == syncPending || syncPending.IsCompleted))
+            {
+                syncDone = true;
+                try { await syncPending; }
+                catch (Exception error) { LogStartup("usage-sync-followup-failed", 0, error); }
+                syncPending = null;
+            }
+            if (refPending != null && (completed == refPending || refPending.IsCompleted))
+            {
+                refDone = true;
+                try { await refPending; }
+                catch (Exception error) { LogStartup("reference-followup-failed", 0, error); }
+                refPending = null;
+            }
+            if (!isActive()) return;
+            if (!sendFollowUp(syncDone, refDone)) return;
+        }
     }
 
     private static void PublishTurnUsage(CdpSocket socket, string requestId, Dictionary<string, object> query)
     {
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         object raw;
         var values = query != null && query.TryGetValue("turnIds", out raw) ? raw as object[] : null;
         var ids = values == null ? null : values.Select(value => value as string).ToArray();
@@ -512,6 +703,7 @@ internal static partial class CodexNativeQuotaPatch
         var target = socket.Endpoint; var scope = socket.Scope;
         var localOnly = socket.Login.AccountKey == null;
         Task.Run(() => {
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             Dictionary<string, object> payload;
             try
             {
@@ -583,9 +775,9 @@ internal static partial class CodexNativeQuotaPatch
     private static void PublishSyncSettings(CdpSocket socket, ConsoleRequest request)
     {
         var login = socket.Login;
-        if (CurrentLogin != login) return;
+        if (CurrentLogin != login || login.Dormant) return;
         var result = UsageSync.Handle(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, request.Query, () => CurrentLogin == login);
-        if (CurrentLogin == login)
+        if (CurrentLogin == login && !login.Dormant)
             Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(login.Scope) +
                 ")globalThis.__codexQuotaUpdateSync?.(" + Json.Serialize(result) + "," + Json.Serialize(request.Id) + ")");
     }
@@ -593,14 +785,15 @@ internal static partial class CodexNativeQuotaPatch
 
     private static void PublishRelease(CdpSocket socket, string requestId, bool force)
     {
-        if (!ValidRequestId(requestId)) return;
+        if (!ValidRequestId(requestId) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
         var target = socket.Endpoint;
         var scope = socket.Scope;
         Task.Run(() => {
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             var root = AppDomain.CurrentDomain.BaseDirectory;
             var payload = CheckForUpdates(root, force);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
-            if (CurrentLogin != socket.Login) return;
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             try
             {
                 using (var reply = new CdpSocket(target))
@@ -617,10 +810,10 @@ internal static partial class CodexNativeQuotaPatch
 
     private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version, bool retry)
     {
-        if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version)) return;
+        if (!ValidRequestId(requestId) || !ReleaseUpdates.ValidVersion(version) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
         void Send(Map payload)
         {
-            if (CurrentLogin != socket.Login) return;
+            if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             try
             {
                 using (var reply = new CdpSocket(socket.Endpoint))
@@ -770,6 +963,7 @@ internal static partial class CodexNativeQuotaPatch
 
     private static void PublishDiagnosis(CdpSocket socket, string requestId)
     {
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         Dictionary<string, object> payload;
         try
         {
@@ -826,10 +1020,14 @@ internal static partial class CodexNativeQuotaPatch
             // Never publish process output, exception messages, file paths, or account data.
             payload = new Dictionary<string, object> { { "errorCode", "DIAGNOSIS_UNAVAILABLE" } };
         }
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
         var response = Evaluate(socket, "globalThis.__codexQuotaUiBuild ?? null");
         var remote = response.ContainsKey("result") ? response["result"] as Dictionary<string, object> : null;
         var active = remote != null && remote.ContainsKey("value") ? remote["value"] as Dictionary<string, object> : null;
         DescribeUiBuild(payload, NativeScript, active, ProductVersion);
-        Evaluate(socket, "globalThis.__codexQuotaUpdateDiagnosis(" + Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
+        if (CurrentLogin == socket.Login && !socket.Login.Dormant)
+            Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                "&&typeof globalThis.__codexQuotaUpdateDiagnosis==='function')globalThis.__codexQuotaUpdateDiagnosis(" +
+                Json.Serialize(payload) + "," + Json.Serialize(requestId) + ")");
     }
 }

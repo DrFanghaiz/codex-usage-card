@@ -481,17 +481,21 @@ internal static partial class CodexNativeQuotaPatch
         {
             return Utf8.GetString(ProtectedData.Unprotect(Convert.FromBase64String((string)cfg[key + "Protected"]), null, DataProtectionScope.CurrentUser));
         }
-        private static void Write(string path, object map)
+        private static void WriteText(string path, string content)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var serializer = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
-                File.WriteAllText(temp, serializer.Serialize(map), Utf8);
+                File.WriteAllText(temp, content, Utf8);
                 if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+        private static void Write(string path, object map)
+        {
+            var serializer = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
+            WriteText(path, serializer.Serialize(map));
         }
         private static Map Accounts(string root)
         {

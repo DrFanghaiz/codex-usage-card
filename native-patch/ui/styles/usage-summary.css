@@ -76,6 +76,7 @@
 #cq-local-usage .cq-kpi-cell {
   display:flex; flex-direction:column; gap:2px; min-width:0; padding:7px 10px;
 }
+#cq-local-usage .cq-kpi-cell:only-child { grid-column:1 / -1; }
 #cq-local-usage .cq-kpi-cell + .cq-kpi-cell { border-left:1px solid var(--p-line); }
 #cq-local-usage .cq-kpi-label { font-size:10px; font-weight:500; line-height:13px; color:var(--p-ink-3); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #cq-local-usage .cq-local-total, #cq-local-usage .cq-local-cost {

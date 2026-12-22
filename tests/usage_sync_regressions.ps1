@@ -166,6 +166,24 @@ $code += @'
             refresh();
             Check(book.Days.Count==3 && book.SuspendedDays.Count==0 && book.Days.Sum(d=>d.EffectivePoints)==.75,
                 "Repair restores all three original steps exactly once");
+            // A corrected member snapshot narrows a formerly open prefix. A second
+            // member can independently veto the same UTC date, in either order.
+            var whole=new Map { {"partialDays",new object[] {at.UtcDateTime.ToString("yyyy-MM-dd")}} };
+            var bounded=new Map(whole) { {"gapSlots",new object[] {at.AddMinutes(20).ToUnixTimeSeconds()}} };
+            foreach (var peers in new[]{new[]{whole},new[]{whole,bounded},new[]{bounded,whole}}) {
+                gaps=new GapDays();
+                foreach (var p in peers) AddPeerGaps(p,gaps);
+                refresh();
+                Check(book.Days.Count==0 && book.SuspendedDays.Count==3,
+                    "A narrow member cannot clear another member's whole-day gap");
+            }
+            gaps=new GapDays();
+            AddPeerGaps(bounded,gaps);
+            book=null;
+            refresh();
+            refresh();
+            Check(book.Days.Count==3 && book.SuspendedDays.Count==0 && book.Days.Sum(d=>d.EffectivePoints)==.75,
+                "Replacing a broad peer gap restores eligible frozen samples only once after reload");
             var fragments=book.Days.Select(d=>d.Copy()).ToList();
             fragments[2].Start+=3600;
             Check(IncompleteSteps(fragments).Count==3,"Separate cycles cannot complete a single-step group");
@@ -1266,6 +1284,13 @@ $code += @'
         long ts=40*86400, early=ts-21*86400, late=ts-86400;
         var priorCore=new Map(classified);
         priorCore["buckets"]=new[]{new long[]{ts-300,0,23,4,1,1,10,1,0}};
+        var localized=new Map(priorCore) { ["partialDays"]=new[]{DateTimeOffset.FromUnixTimeSeconds(late).UtcDateTime.ToString("yyyy-MM-dd")} };
+        var broadWire=UsageSync.UploadBody(localized,ts,key,"G","M",null,out omitted);
+        localized["gapSlots"]=new[]{late};
+        var repairWire=UsageSync.UploadBody(localized,ts,key,"G","M",(string)broadWire["contentHash"],out omitted);
+        Check(repairWire!=null && !omitted && repairWire.ContainsKey("paidBlob") &&
+            UsageSync.UploadBody(localized,ts+1,key,"G","M",(string)repairWire["contentHash"],out omitted)==null,
+            "A gap-only correction uploads once even with identical bucket and date counts");
         Func<Map,Map> pull=snapshot=>{
             bool missing;
             var wire=UsageSync.UploadBody(snapshot,ts,key,"G","M",null,out missing);
@@ -1373,6 +1398,12 @@ $code += @'
         Check(omitted && !fallback.ContainsKey("paidBlob") && (string)fallback["contentHash"]==(string)baseBody["contentHash"] &&
             UsageSync.UploadBody(oversized,901,key,"G","M",(string)fallback["contentHash"],out omitted)==null && omitted,
             "An oversized attachment cannot be recorded as sent or trigger repeat uploads of the unchanged core");
+        var coarse=UsageSync.UploadBody(new Map(oversized) { ["partialDays"]=new[]{"1970-01-01"},
+            ["gapSlots"]=new long[]{300,600} },900,key,"G","M",null,out omitted);
+        var coarsePeer=UsageSync.Decrypt((string)coarse["blob"],key,"G","M",account);
+        Check(!coarse.ContainsKey("paidBlob") && !coarsePeer.ContainsKey("gapSlots") &&
+            ((object[])coarsePeer["partialDays"]).SequenceEqual(new object[]{"1970-01-01"}),
+            "Losing the precise attachment never clears the day-level protection");
         Check((string)UsageSync.Decrypt(Envelope(Encoding.UTF8.GetBytes(json),key,"G","M"),key,"G","M",account)["nickname"]=="A","Independent envelope interoperability");
         foreach(var index in new[]{1,2,3}) {
             var parts=blob.Split('.'); var bytes=Bytes(parts[index]); bytes[0]^=1; parts[index]=B64(bytes);
@@ -1404,7 +1435,7 @@ $code += @'
         Reject(()=>UsageSync.Decrypt(UsageSync.Encrypt(Json.Serialize(bad),key,"G","M"),key,"G","M",account),"Unexpected plaintext field accepted");
     }
     static string keyA, keyOther, account, url, admin, baseRoot;
-    sealed class LoginSession { public string Scope,AccountKey; }
+    sealed class LoginSession { public string Scope,AccountKey; public bool Dormant; }
     sealed class CdpSocket { public LoginSession Login; }
     static LoginSession CurrentLogin;
     static string observedUrl, replyExpression;
@@ -1439,6 +1470,10 @@ $code += @'
         throwContextError=false;
         observedUrl="app://-/index.html";
         Check(ReadSyncQuery(socket,message) && (string)message.Query["action"]=="status","Read matching sync request on owning session");
+        CurrentLogin.Dormant=true;
+        PublishSyncSettings(socket,message);
+        Check(replyExpression==null,"API mode suppresses a queued sync callback even with a matching socket");
+        CurrentLogin.Dormant=false;
         PublishSyncSettings(socket,message);
         Check(replyExpression.Contains("__codexQuotaUpdateSync") && replyExpression.Contains("sync-test-1") &&
             replyExpression.Contains("test-scope") && replyExpression.Contains("\"configured\":false"),"Scoped and ID-correlated sync callback");
@@ -3736,6 +3771,41 @@ $code += @'
         Check((string)Cache("ledgerOwner")["eventCheckpoint"]==prior &&
             Convert.ToInt64(LocalUsage.LedgerSummary(logs)["ChangedSlots"])==0,
             "The exact recovered snapshot is acknowledged without counting twice");
+
+        // Late pages bound a previously open prefix across UTC midnight. Neither
+        // the exact peer timestamps nor local calibration may lose the first slot.
+        var midnight=new DateTimeOffset(now.UtcDateTime.Date.AddDays(-3),TimeSpan.Zero);
+        long pageReset=midnight.AddDays(4).ToUnixTimeSeconds();
+        foreach (var t in new[]{midnight.AddMinutes(-15),midnight.AddMinutes(15)})
+            File.AppendAllText(Path.Combine(history,t.ToString("yyyy-MM-dd")+".jsonl"),
+                Json.Serialize(new {at=t.ToString("o"),used=8,reset=pageReset,segment="pages"})+"\n");
+        Action<string,int,int> writePage=(name,minute,count)=>{
+            var meta=Json.Serialize(new {type="session_meta",timestamp=midnight.AddHours(-1).ToString("o"),
+                payload=new {id="pages",model_provider="openai",creator_account_id="fixture-account-a",account_scoped=true}});
+            var row=(Map)Json.DeserializeObject(Event(midnight.AddMinutes(minute),120,count));
+            ((Map)row["payload"])["rate_limits"]=new {plan_type="pro",limit_id="codex",
+                secondary=new {used_percent=8,window_minutes=10080,resets_at=pageReset}};
+            File.WriteAllLines(Path.Combine(logs,"sessions",name+".jsonl"),new[]{meta,Json.Serialize(row)});
+            Check(LocalUsage.Prewarm(logs,false),"Committed cumulative page "+name);
+        };
+        writePage("tail",1,3);
+        writePage("earlier",-2,1);
+        var coverage=new UsageSync.GapDays();
+        var localRows=LocalUsage.CalibrationRows(logs,keyA,midnight.AddHours(-1),midnight.AddHours(1),new LocalUsage.Billing(),coverage);
+        var expected=new[]{midnight.AddMinutes(-5).ToUnixTimeSeconds(),midnight.ToUnixTimeSeconds()};
+        Check(localRows!=null && localRows.Sum(c=>c.Tokens)==246 && coverage.Count==0 &&
+            coverage.Slots.SetEquals(expected.Select(t=>(t*TimeSpan.TicksPerSecond+Epoch.UtcTicks)/(5*TimeSpan.TicksPerMinute))),
+            "Local calibration vetoes only the two UTC slots and never bills the missing response");
+        Act("ledgerOwner","sync_now"); Act("ledgerReader","sync_now");
+        peer=new UsageSync.PeerView(Path.Combine(baseRoot,"ledgerReader"),keyA).Members.Single();
+        Check(((object[])peer["partialDays"]).Length==2 && ((object[])peer["gapSlots"]).Select(Convert.ToInt64).SequenceEqual(expected),
+            "A real relay round trip preserves both UTC dates and exactly the same slots");
+        writePage("middle",-1,2);
+        Act("ledgerOwner","sync_now"); Act("ledgerReader","sync_now");
+        peer=new UsageSync.PeerView(Path.Combine(baseRoot,"ledgerReader"),keyA).Members.Single();
+        Check(((object[])peer["partialDays"]).Length==0 && !peer.ContainsKey("gapSlots") &&
+            ((object[])peer["buckets"]).Cast<object[]>().Sum(r=>Convert.ToInt64(r[7]))==4,
+            "The late exact predecessor retracts the gap without duplicating any peer charge");
     }
     static void Run(string[] args) {
         baseRoot=args[0];url=args[1];admin=args[2];

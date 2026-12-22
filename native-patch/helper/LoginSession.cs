@@ -12,21 +12,30 @@ internal static partial class CodexNativeQuotaPatch
     {
         public readonly string Scope, AccountKey;
         public readonly int Generation;
-        public LoginSession(string scope, string accountKey, int generation)
+        public readonly bool Dormant;
+        public LoginSession(string scope, string accountKey, int generation, bool dormant = false)
         {
             Scope = scope;
             AccountKey = accountKey;
             Generation = generation;
+            Dormant = dormant;
         }
+    }
+    private enum LoginMode
+    {
+        Official,
+        LoggedOut,
+        ApiDormant
     }
     private static readonly object LoginGate = new object();
     private static volatile LoginSession CurrentLogin = new LoginSession(Guid.NewGuid().ToString("N"), null, 0);
+    private static Action OnLoginChanged { get; set; }
     private static void InvalidateLogin()
     {
         lock (LoginGate)
         {
             var login = CurrentLogin;
-            CurrentLogin = new LoginSession(login.Scope, login.AccountKey, login.Generation + 1);
+            CurrentLogin = new LoginSession(login.Scope, login.AccountKey, login.Generation + 1, login.Dormant);
         }
     }
 
@@ -83,23 +92,61 @@ internal static partial class CodexNativeQuotaPatch
         return codex == null || StringValue(codex, "mode") != "direct";
     }
 
-    private static FileSystemWatcher WatchSwitchConfiguration(Action close)
+    private static bool IsSwitchStateChange(FileSystemEventArgs change, string targetName)
     {
+        var renamed = change as RenamedEventArgs;
+        foreach (var path in new[] { change.FullPath, renamed == null ? null : renamed.OldFullPath })
+        {
+            if (String.Equals(Path.GetFileName(path), targetName, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static FileSystemWatcher CreateSwitchWatcher(Action onChanged, out string folder, out bool existed)
+    {
+        folder = null;
+        existed = false;
         var path = SwitchStatePath();
         if (path == null) return null;
-        var folder = Path.GetDirectoryName(path);
-        var exists = Directory.Exists(folder);
-        var watcher = new FileSystemWatcher(exists ? folder : Path.GetDirectoryName(folder),
-            Path.GetFileName(exists ? path : folder));
-        Action restart = () => { InvalidateLogin(); close(); };
-        watcher.Changed += (sender, args) => restart();
-        watcher.Created += (sender, args) => restart();
-        watcher.Deleted += (sender, args) => restart();
-        watcher.Renamed += (sender, args) => restart();
-        watcher.Error += (sender, args) => restart();
+        folder = Path.GetDirectoryName(path);
+        existed = Directory.Exists(folder);
+        var watchDirectory = existed ? folder : Path.GetDirectoryName(folder);
+        if (String.IsNullOrEmpty(watchDirectory) || !Directory.Exists(watchDirectory)) return null;
+        var targetName = Path.GetFileName(existed ? path : folder);
+        var watcher = new FileSystemWatcher(watchDirectory)
+        {
+            NotifyFilter = existed
+                ? NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+                : NotifyFilters.DirectoryName,
+        };
+        FileSystemEventHandler changed = (sender, args) =>
+        {
+            if (IsSwitchStateChange(args, targetName)) onChanged();
+        };
+        RenamedEventHandler renamed = (sender, args) => changed(sender, args);
+        watcher.Changed += changed;
+        watcher.Created += changed;
+        watcher.Deleted += changed;
+        watcher.Renamed += renamed;
+        watcher.Error += (sender, args) => onChanged();
         try
         {
             watcher.EnableRaisingEvents = true;
+            return watcher;
+        }
+        catch { watcher.Dispose(); throw; }
+    }
+
+    private static FileSystemWatcher WatchSwitchConfiguration(Action close)
+    {
+        Action restart = () => { InvalidateLogin(); close(); };
+        string folder;
+        bool exists;
+        var watcher = CreateSwitchWatcher(restart, out folder, out exists);
+        if (watcher == null) return null;
+        try
+        {
             var login = CurrentLogin;
             if (exists != Directory.Exists(folder) || !TryLoadLoginConfiguration(true) || CurrentLogin != login)
                 restart();
@@ -135,12 +182,13 @@ internal static partial class CodexNativeQuotaPatch
         return provider != "openai";
     }
 
-    private static OfficialConfiguration LoadOfficialConfiguration()
+    private static LoginMode ResolveLoginConfiguration(out OfficialConfiguration account)
     {
+        account = null;
         if (SwitchTakesOver(SwitchStatePath()) || UsesCustomProvider(Path.Combine(ConfigurationRoot(), "config.toml")))
-            return null;
+            return LoginMode.ApiDormant;
         var path = Path.Combine(ConfigurationRoot(), "auth.json");
-        if (!File.Exists(path)) return null;
+        if (!File.Exists(path)) return LoginMode.LoggedOut;
         byte[] bytes;
         using (var file = File.OpenRead(path))
         {
@@ -156,22 +204,35 @@ internal static partial class CodexNativeQuotaPatch
         }
         string accessToken = null, accountId = null;
         bool hasTokenFields = false;
+        bool hasApiKey = false;
         var quotas = new XmlDictionaryReaderQuotas { MaxDepth = 32, MaxStringContentLength = 1024 * 1024 };
         try
         {
             // Inspect the mode before extracting any OAuth fields, even when tokens precede the mode in the file.
             using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, quotas))
             {
-                if (reader.MoveToContent() != XmlNodeType.Element || reader.GetAttribute("type") != "object") return null;
+                if (reader.MoveToContent() != XmlNodeType.Element || reader.GetAttribute("type") != "object") return LoginMode.LoggedOut;
                 reader.ReadStartElement();
                 while (reader.MoveToContent() == XmlNodeType.Element)
                 {
-                    if (reader.LocalName != "auth_mode" || reader.GetAttribute("type") != "string") { reader.Skip(); continue; }
-                    var mode = reader.ReadElementContentAsString();
-                    if (String.Equals(mode, "api", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(mode, "apikey", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(mode, "api_key", StringComparison.OrdinalIgnoreCase) ||
-                        String.Equals(mode, "api-key", StringComparison.OrdinalIgnoreCase)) return null;
+                    if (reader.LocalName == "auth_mode")
+                    {
+                        if (reader.GetAttribute("type") != "string") { reader.Skip(); continue; }
+                        var mode = reader.ReadElementContentAsString();
+                        if (String.Equals(mode, "api", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(mode, "apikey", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(mode, "api_key", StringComparison.OrdinalIgnoreCase) ||
+                            String.Equals(mode, "api-key", StringComparison.OrdinalIgnoreCase)) return LoginMode.ApiDormant;
+                        continue;
+                    }
+                    if (reader.LocalName == "OPENAI_API_KEY")
+                    {
+                        // Check only the JSON field type; never read or copy the secret value.
+                        if (reader.GetAttribute("type") == "string") hasApiKey = true;
+                        reader.Skip();
+                        continue;
+                    }
+                    reader.Skip();
                 }
             }
             using (var reader = JsonReaderWriterFactory.CreateJsonReader(bytes, quotas))
@@ -182,7 +243,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     if (reader.LocalName != "tokens") { reader.Skip(); continue; }
                     var type = reader.GetAttribute("type");
-                    if (type == "null") return null;
+                    if (type == "null") return hasApiKey ? LoginMode.ApiDormant : LoginMode.LoggedOut;
                     if (type != "object") throw new InvalidOperationException("Invalid OAuth token structure");
                     reader.ReadStartElement();
                     while (reader.MoveToContent() == XmlNodeType.Element)
@@ -201,31 +262,59 @@ internal static partial class CodexNativeQuotaPatch
         }
         catch (XmlException) { throw new InvalidOperationException("Invalid authentication JSON"); }
         finally { Array.Clear(bytes, 0, bytes.Length); }
-        if (!hasTokenFields) return null;
+        if (!hasTokenFields) return hasApiKey ? LoginMode.ApiDormant : LoginMode.LoggedOut;
         if (String.IsNullOrWhiteSpace(accessToken) || String.IsNullOrWhiteSpace(accountId))
             throw new InvalidOperationException();
-        return new OfficialConfiguration
+        account = new OfficialConfiguration
         {
             Url = "https://chatgpt.com/backend-api/wham/usage",
             AccessToken = accessToken,
             AccountId = accountId,
         };
+        return LoginMode.Official;
+    }
+
+    private static OfficialConfiguration LoadOfficialConfiguration()
+    {
+        OfficialConfiguration account;
+        return ResolveLoginConfiguration(out account) == LoginMode.Official ? account : null;
     }
 
     private static bool TryLoadLoginConfiguration(bool allowLocal = false)
     {
         try
         {
-            var account = LoadOfficialConfiguration();
+            OfficialConfiguration account;
+            var mode = ResolveLoginConfiguration(out account);
+            if (mode == LoginMode.ApiDormant)
+            {
+                bool dormantSwitched = false;
+                lock (LoginGate)
+                {
+                    var login = CurrentLogin;
+                    if (!login.Dormant || login.AccountKey != null)
+                    {
+                        CurrentLogin = new LoginSession(Guid.NewGuid().ToString("N"), null, login.Generation + 1, dormant: true);
+                        dormantSwitched = true;
+                    }
+                }
+                if (dormantSwitched && OnLoginChanged != null) OnLoginChanged();
+                return false;
+            }
             if (account == null && !allowLocal) return false;
             // The credential fingerprint stays in the helper; pages receive only a random scope.
             var fingerprint = account == null ? null : AccountFingerprint(account.AccountId);
+            bool switched = false;
             lock (LoginGate)
             {
                 var login = CurrentLogin;
-                if (login.AccountKey != fingerprint)
-                    CurrentLogin = new LoginSession(Guid.NewGuid().ToString("N"), fingerprint, login.Generation + 1);
+                if (login.AccountKey != fingerprint || login.Dormant)
+                {
+                    CurrentLogin = new LoginSession(Guid.NewGuid().ToString("N"), fingerprint, login.Generation + 1, dormant: false);
+                    switched = true;
+                }
             }
+            if (switched && OnLoginChanged != null) OnLoginChanged();
             return true;
         }
         catch (ArgumentException)
@@ -238,49 +327,42 @@ internal static partial class CodexNativeQuotaPatch
         }
     }
 
-    private static async Task WaitForLoginConfigurationChangeAsync()
+    private static async Task WaitForLoginConfigurationChangeAsync(bool allowLocal = false)
     {
         var root = ConfigurationRoot();
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        string pending = null;
+        var watchDirectory = root;
         if (!Directory.Exists(root))
+            watchDirectory = ConfigurationWatchParent(root, out pending);
+        string switchFolder;
+        bool switchExists;
+        using (var watcher = new FileSystemWatcher(watchDirectory))
+        using (var switchWatcher = CreateSwitchWatcher(() => completion.TrySetResult(true), out switchFolder, out switchExists))
         {
-            string pending;
-            var parent = ConfigurationWatchParent(root, out pending);
-            using (var watcher = new FileSystemWatcher(parent))
-            {
-                watcher.NotifyFilter = NotifyFilters.DirectoryName;
-                FileSystemEventHandler created = (sender, change) =>
-                {
-                    if (String.Equals(Path.GetFileName(change.FullPath), Path.GetFileName(pending), StringComparison.OrdinalIgnoreCase))
-                        completion.TrySetResult(true);
-                };
-                RenamedEventHandler renamed = (sender, change) => created(sender, change);
-                watcher.Created += created;
-                watcher.Renamed += renamed;
-                watcher.Error += (sender, error) => completion.TrySetException(error.GetException() ?? new IOException("Configuration directory watcher failed"));
-                watcher.EnableRaisingEvents = true;
-                if (Directory.Exists(pending)) return;
-                await completion.Task;
-                return;
-            }
-        }
-        using (var watcher = new FileSystemWatcher(root))
-        {
-            watcher.NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size;
+            watcher.NotifyFilter = pending == null
+                ? NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size
+                : NotifyFilters.DirectoryName;
             FileSystemEventHandler changed = (sender, change) =>
             {
-                if (IsLoginConfigurationChange(change)) completion.TrySetResult(true);
+                if (pending == null
+                    ? IsLoginConfigurationChange(change)
+                    : String.Equals(Path.GetFileName(change.FullPath), Path.GetFileName(pending), StringComparison.OrdinalIgnoreCase))
+                    completion.TrySetResult(true);
             };
             RenamedEventHandler renamed = (sender, change) => changed(sender, change);
             watcher.Changed += changed;
             watcher.Created += changed;
             watcher.Deleted += changed;
             watcher.Renamed += renamed;
-            watcher.Error += (sender, error) => completion.TrySetException(error.GetException() ?? new IOException("Login watcher failed"));
+            watcher.Error += (sender, error) => completion.TrySetException(error.GetException() ?? new IOException(pending == null ? "Login watcher failed" : "Configuration directory watcher failed"));
             watcher.EnableRaisingEvents = true;
 
             // Close the gap between the caller's first check and watcher startup.
-            if (TryLoadLoginConfiguration()) return;
+            if ((pending != null && Directory.Exists(pending)) ||
+                (switchFolder != null && switchExists != Directory.Exists(switchFolder)) ||
+                TryLoadLoginConfiguration(allowLocal))
+                return;
             await completion.Task;
         }
     }

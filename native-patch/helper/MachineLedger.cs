@@ -256,6 +256,15 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                        // Before rule 13, gaps with no corresponding event did not
+                        // retain source evidence. Re-read just those families once.
+                        // Missing files keep their prior frames and protection.
+                        using (var version=db.Prepare("SELECT rules FROM meta"))
+                            if (version.Step() && version.Int(0)<13)
+                                using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
+    (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
+        (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
+                                    while (rows.Step()) cursors.Remove(rows.Text(0));
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
                         var batch=new List<Log>();
@@ -327,7 +336,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=11;
+            const int RulesVersion=13;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -357,7 +366,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                 cycles.Any(p=>!old.ContainsKey(p.Key) || old[p.Key]!=p.Value);
             var existing=new HashSet<string>();
             using (var r=db.Prepare("SELECT id FROM archives")) while (r.Step()) existing.Add(r.Text(0));
-            if (rev>0 && dirty.Count==0 && !evidenceChanged && existing.SetEquals(archives))
+            if (rev>0 && !reproject && dirty.Count==0 && !evidenceChanged && existing.SetEquals(archives))
             {
                 using (var error=db.Prepare("SELECT 1 FROM scan_errors"))
                     if (!error.Step()) return;
@@ -380,11 +389,15 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                 bool extend=priorEnd.Value>0 && nextEnd.Value==priorEnd.Value && nextEnd.Key>priorEnd.Key &&
                     before.Take(before.Count-1).SequenceEqual(observations.Take(observations.Count-1));
                 using (var r=db.Prepare("SELECT id FROM sources WHERE lastAt>=? AND firstAt<=?"))
+                using (var spans=db.Prepare(@"SELECT family FROM sources GROUP BY family
+HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                 {
                     foreach (var pair in changedBreaks)
                     {
                         r.Bind(pair.Key,pair.Value.Item1);
                         while (r.Step()) dirty.Add(r.Text(0));
+                        spans.Bind(pair.Value.Item1,pair.Key);
+                        while (spans.Step()) dirty.Add(spans.Text(0));
                     }
                     if (extend)
                     {
@@ -403,13 +416,21 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                             r.Bind(all.Where(t=>t<first).DefaultIfEmpty(0).Max(),
                                 all.Where(t=>t>last).DefaultIfEmpty(DateTime.MaxValue.Ticks).Min());
                             while (r.Step()) dirty.Add(r.Text(0));
+                            // A corrected login may lie entirely between two pages.
+                            // Recheck their shared counter chain even if neither file
+                            // has an event during that login. Ordinary appends skip this.
+                            spans.Bind(last,first);
+                            while (spans.Step()) dirty.Add(spans.Text(0));
                         }
                     }
                     foreach (double reset in resets)
                     {
                         var end=reset>0 ? DateTimeOffset.FromUnixTimeSeconds((long)reset).UtcTicks : DateTime.MaxValue.Ticks;
-                        r.Bind(reset>0 ? end-TimeSpan.TicksPerDay*7 : 0,end);
+                        var start=reset>0 ? end-TimeSpan.TicksPerDay*7 : 0;
+                        r.Bind(start,end);
                         while (r.Step()) dirty.Add(r.Text(0));
+                        spans.Bind(end,start);
+                        while (spans.Step()) dirty.Add(spans.Text(0));
                     }
                 }
                 using (var remove=db.Prepare("DELETE FROM breaks WHERE firstAt=?"))
@@ -464,8 +485,14 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                     if (log.Parent!=null) link.Run("t"+log.Parent,id);
                     foreach (var response in log.Entries.Where(e=>e.Response!=null).Select(e=>e.Response).Distinct()) link.Run("r"+response,id);
                     foreach (var root in log.StartedTurns) link.Run("u"+root,id);
-                    var ticks=log.Entries.Select(e=>e.At.UtcTicks).Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt)).Concat((log.WeeklySamples??new List<WeeklyLogSample>()).Select(s=>s.UtcTicks)).DefaultIfEmpty(0);
-                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,ticks.Min(),ticks.Max());
+                    var ticks=log.Entries.Select(e=>e.At.UtcTicks)
+                        .Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt))
+                        .Concat((log.WeeklySamples??new List<WeeklyLogSample>()).Select(s=>s.UtcTicks))
+                        .Concat(log.Snapshots.Select(s=>s.At.UtcTicks))
+                        .Concat(log.Issues.Where(i=>i.At!=default(DateTimeOffset)).Select(i=>i.At.UtcTicks))
+                        .DefaultIfEmpty(0);
+                    long firstAt=log.Issues.Any(i=>i.At==default(DateTimeOffset)) ? 0 : ticks.Min();
+                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,firstAt,ticks.Max());
                 }
             }
             db.Exec("DELETE FROM staging");
@@ -835,11 +862,28 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     write.Run(e.Key,family,e.At.UtcTicks,source,owner,reason,e.Usage.Input,e.Usage.Cached,e.Usage.Output,
                         e.Model,e.ServiceTier,e.RootTurn,stamp,payload);
                 }
+                var pureOtherLogs=new HashSet<Log>();
+                foreach (var log in Logs.Values)
+                    if (IsPureOtherThread(log,Logs.Values)) pureOtherLogs.Add(log);
                 foreach (var issue in Issues)
                 {
                     if (ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
                     string owner;
                     scoped.TryGetValue(issue.Key,out owner);
+                    if (owner==null && issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
+                    {
+                        bool matched=false, pure=true;
+                        foreach (var log in Logs.Values)
+                        {
+                            if (log.Tail!=null && log.Tail.Key==issue.Key && log.Tail.Code==issue.Code ||
+                                log.Issues.Any(i=>i.Key==issue.Key && i.Code==issue.Code))
+                            {
+                                matched=true;
+                                if (!pureOtherLogs.Contains(log)) { pure=false; break; }
+                            }
+                        }
+                        if (matched && pure) owner="!";
+                    }
                     gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : issue.At.UtcTicks,
                         issue.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : issue.At.UtcTicks,owner,LedgerBytes(issue:issue));
                 }

@@ -431,6 +431,36 @@ public static class ModelDialRegression
         var forced=ModelDialReferences.Check(forceRoot,now.AddSeconds(11),()=>{forceCalls++;return rebuiltHtml;},url=>datedAsset,null,true);
         Assert(forceCalls==2 && forced["errorCode"]==null && (int)forced["failureCount"]==0,"Manual reference refresh bypasses 1h failure backoff after 10 seconds");
         Console.WriteLine("PASS upgrade failure-backoff reset and manual forced refresh with 10-second guard");
+        // Startup read-only Warm loads existing cache, preserves backoff and never writes disk or unpauses idle polling.
+        Assert(ModelDialReferences.Paused,"Idle helper keeps ModelDialReferences paused");
+        var missingWarm=Path.Combine(root,"warm-missing");Directory.CreateDirectory(missingWarm);
+        var warmedEmpty=ModelDialReferences.Warm(missingWarm,now);
+        Assert(!ModelDialReferences.HasPlans && warmedEmpty["plans"]==null && !File.Exists(Path.Combine(missingWarm,"modeldial-state.json")),
+            "Warm on missing cache stays empty without writing disk");
+        var validStatePath=Path.Combine(forceRoot,"modeldial-state.json");
+        var validBytesBefore=File.ReadAllBytes(validStatePath);
+        var validWriteBefore=File.GetLastWriteTimeUtc(validStatePath);
+        ModelDialReferences.Warm(forceRoot,now.AddMinutes(5));
+        Assert(ModelDialReferences.HasPlans && (string)ModelDialReferences.Snapshot("plus",null)["status"]=="ok" &&
+            ModelDialReferences.Snapshot("plus",null)["nextCheckAt"]!=null &&
+            File.ReadAllBytes(validStatePath).SequenceEqual(validBytesBefore) &&
+            File.GetLastWriteTimeUtc(validStatePath)==validWriteBefore,
+            "Warm loads valid cache read-only without rewriting modeldial-state.json");
+        var backoffWarm=Path.Combine(root,"warm-backoff");Directory.CreateDirectory(backoffWarm);
+        int backoffCalls=0;
+        ModelDialReferences.Check(backoffWarm,now,()=>{backoffCalls++;throw new WebException("offline");});
+        var failedBytes=File.ReadAllBytes(Path.Combine(backoffWarm,"modeldial-state.json"));
+        var warmedFailed=ModelDialReferences.Warm(backoffWarm,now.AddMinutes(10));
+        Assert(!ModelDialReferences.HasPlans && (string)warmedFailed["errorCode"]=="REFERENCE_NETWORK" &&
+            (string)warmedFailed["nextCheckAt"]==now.AddHours(1).ToString("o") &&
+            File.ReadAllBytes(Path.Combine(backoffWarm,"modeldial-state.json")).SequenceEqual(failedBytes),
+            "Warm preserves failed backoff deadline read-only");
+        long revBefore=ModelDialReferences.Revision;
+        ModelDialReferences.Check(backoffWarm,now.AddMinutes(30),()=>{backoffCalls++;return rebuiltHtml;},url=>datedAsset);
+        Assert(backoffCalls==1 && ModelDialReferences.Revision==revBefore,"Non-due check after Warm respects backoff and does not bump revision");
+        ModelDialReferences.Check(backoffWarm,now.AddHours(1),()=>{backoffCalls++;return rebuiltHtml;},url=>datedAsset);
+        Assert(backoffCalls==2 && ModelDialReferences.HasPlans && ModelDialReferences.Revision>revBefore,"Due check after backoff succeeds and advances revision");
+        Console.WriteLine("PASS read-only Warm prewarm, backoff reuse and revision gating");
     }
 __METHODS__
 }
