@@ -2,6 +2,8 @@
 
 Codex Usage Card 是一款第三方 Windows 桌面增强工具。它在 Codex 侧栏显示用量卡片，支持查看近 10 分钟、今日、本周期和自选区间的用量。
 
+[MIT 许可证](LICENSE) · [隐私政策](PRIVACY.md) · [Code signing policy](#code-signing-policy)
+
 **想使用卡片，请选择一键安装。** Windows 后台助手负责统计和更新，Codex 桌面端显示卡片。随附的 `codex-usage-card` Skill 供 Codex 执行安装、诊断和维护。只安装 Skill 不会启动卡片，日常使用也无需调用 Skill。
 
 以下安装命令对应 v3.7.1。
@@ -10,7 +12,7 @@ Codex Usage Card 是一款第三方 Windows 桌面增强工具。它在 Codex �
 
 支持 Windows 11、Windows 自带的 PowerShell 5.1 和 PowerShell 7。安装和显示控件需要能够正常启动的 Codex 桌面端。
 
-安装后，Helper 随 Windows 用户登录启动，无需打开 Codex 桌面端。
+安装前请阅读[隐私政策](PRIVACY.md)。安装器会注册当前用户的登录任务，并为匹配的 Codex 快捷方式设置仅限本机的调试端口，以便在侧栏显示卡片。后台助手随登录启动，即使未打开 Codex 或未开启多人同步，也会联网检查更新并自动安装必更版本。[查看卸载方法](#命令行自检代理配置与卸载)
 
 - T3 Code、Codex CLI 等写入受支持目录的 OpenAI 会话，即使首行缺少 `account_scoped`，也可按 `creator_account_id` 归属。明确标记为 `false`、标记异常或创建者冲突时不计入账号。每笔用量仍须有官方订阅来源证据。旧索引会自动重建一次。
 - 上下文压缩有独立请求记录、紧随其后的压缩标记，且恢复上下文后的首条用量快照累计值不变、输入输出都为零时，补计该请求并按响应标识去重。实测周额度仍只用官方采样。
@@ -433,6 +435,21 @@ v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安
   ```powershell
   & "$env:USERPROFILE\.codex\skills\codex-usage-card\scripts\uninstall.ps1"
   ```
+
+## Code signing policy
+
+[下载最新正式版](https://github.com/DrFanghaiz/codex-usage-card/releases/latest) · [Privacy policy](PRIVACY.md)
+
+**当前版本尚未签名。** 项目正在申请 SignPath Foundation 的免费代码签名服务。已发布版本的 SHA-256 可用于核对文件内容，无法证明发布者身份。
+
+Codex Usage Card is applying for code signing. Current releases are unsigned. The following attribution will apply only to releases signed through the program.
+
+> Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- [DrFanghaiz](https://github.com/DrFanghaiz) is the maintainer, committer, reviewer and signing approver. External contributions require review. Signing requires multi-factor authentication on GitHub and SignPath and manual approval for each release.
+- Only the project's own Windows helper and PowerShell scripts from a traceable [GitHub Actions build](.github/workflows/deterministic-checks.yml) will be submitted for signing. Before approval, the maintainer must verify the source revision, build results, executable product name (`Codex Usage Card`) and release version.
+
+本项目采用 [MIT 许可证](LICENSE)。随附界面库保留各自的版权和许可声明，详见 [native_patch.js](native-patch/native_patch.js) 文件头。
 
 ## 开发构建与验证
 
