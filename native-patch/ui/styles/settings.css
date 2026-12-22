@@ -37,7 +37,7 @@
 #cq-settings .cq-reference-status-row { display:flex; align-items:center; justify-content:space-between; gap:8px; margin:6px 2px 0; }
 #cq-settings .cq-reference-status-row:has(.cq-local-reference-status:empty):has(.cq-reference-retry[hidden]) { display:none; }
 #cq-settings .cq-reference-status-row .cq-local-reference-status { margin:0; font-size:11px; line-height:16px; }
-#cq-settings .cq-reference-retry { flex:none; min-height:22px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font-size:10.5px; white-space:nowrap; }
+#cq-settings .cq-reference-retry { flex:none; min-height:22px; padding:0 7px; border:1px solid var(--cq-border); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font-size:11px; white-space:nowrap; }
 #cq-settings .cq-reference-retry:hover:not(:disabled) { background:var(--cq-hover); }
 #cq-settings .cq-reference-retry:disabled { opacity:.6; }
 #cq-settings .cq-reference-retry[hidden] { display:none; }
@@ -67,9 +67,9 @@
   background-image:linear-gradient(90deg,transparent,color-mix(in srgb,white 14%,transparent));
 }
 #cq-settings .cq-self-update-progress[data-stage=succeeded] .cq-self-update-fill { background:var(--p-green); }
-#cq-settings .cq-self-update-steps { white-space:nowrap; font-size:9.5px; color:var(--p-ink-3); }
+#cq-settings .cq-self-update-steps { white-space:nowrap; font-size:10px; color:var(--p-ink-3); }
 #cq-settings .cq-self-update-steps [data-state=done] { color:var(--p-accent-ink); }
-#cq-settings .cq-self-update-steps [data-state=active] { color:var(--p-ink); font-weight:650; }
+#cq-settings .cq-self-update-steps [data-state=active] { color:var(--p-ink); font-weight:600; }
 @media (prefers-reduced-motion:no-preference) {
   #cq-settings :is(.cq-sync-confirm,.cq-copy,.cq-network-actions,.cq-setting-row:has([name=proxy-endpoint])) { animation:cq-settings-reveal 180ms ease-out; }
   @keyframes cq-settings-reveal { from { opacity:.3; transform:translateY(-2px); } }

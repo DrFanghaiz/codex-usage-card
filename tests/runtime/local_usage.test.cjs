@@ -26,7 +26,7 @@ test('preview grid separates the primary estimate, account readout and visible u
       sharedLeft:Math.abs(primary.getBoundingClientRect().left-label.getBoundingClientRect().left)<=2,
       inset:primary.getBoundingClientRect().left-card.getBoundingClientRect().left-parseFloat(getComputedStyle(card).borderLeftWidth)};
   });
-  assert.deepEqual(layout,{font:'27px',weight:'600',alignment:'start',sharedLeft:true,inset:14});
+  assert.deepEqual(layout,{font:'26px',weight:'600',alignment:'start',sharedLeft:true,inset:14});
   assert.equal(await page.locator('.cq-local-mix,.cq-local-foot').count(),0);
   assert.deepEqual(await page.locator('#cq-local-usage header button').evaluateAll(buttons=>buttons.map(n=>n.className)),
     ['cq-local-refresh','cq-settings-button']);
@@ -302,7 +302,12 @@ test('composition and model folds preserve precise quantities and semantic share
     ['2,000,200 token','25,001,000 token','920,300 token']);
   assert.equal(await legend.evaluateAll(nodes=>new Set(nodes.map(node=>node.getBoundingClientRect().top)).size),1);
   assert.deepEqual(await page.locator('.cq-local-composition-track i').evaluateAll(nodes=>nodes.map(node=>getComputedStyle(node).backgroundColor)),
-    await cssColors(page,[22,86,48].map(percent=>'color-mix(in srgb, #202522 '+percent+'%, #f5f3eb)')));
+    await cssColors(page,[
+      'color-mix(in oklab, #64748b 88%, #202522)',
+      'color-mix(in oklab, #16a34a 88%, #f5f3eb)',
+      'color-mix(in oklab, #2563eb 88%, #f5f3eb)',
+    ]));
+  assert.deepEqual(await page.locator('.cq-local-usage-group .cq-comp-vol').allTextContents(),['2M','25M','920.3K']);
   assert.equal(await page.locator('.cq-local-composition-track:visible').count(),1);
   assert.match(await page.locator('.cq-local-composition-track').getAttribute('aria-description'),/缓存命中 .*25,001,000/);
   assert.equal(await page.locator('.cq-local-model').count(),3);assert.equal(await page.locator('.cq-local-model-share').count(),0);assert.equal(await page.locator('.cq-local-model-track[role=meter]').count(),3);
@@ -580,5 +585,42 @@ test('cycle period sends reset context and renders reset-anchored cycle days cle
     assert.ok(report.includes(cycleStart));
     assert.ok(!report.includes(req.range.intervalStart));
   }
+ }finally{await close(page);}
+});
+
+test('v2 layout keeps 252px width, cancel action, in-place copy feedback, and pinned status footer',async()=>{
+ const page=await pageFor(officialPayload(),{width:390,height:320},{timezoneId:'Asia/Shanghai'});try{
+  await page.clock.install({time:new Date('2026-11-04T12:30:00+08:00')});
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  const box=(await geometry(page)).popup;
+  assert.equal(Math.round(box.width),252);
+  const footer=page.locator('.cq-local-footer');
+  assert.equal(await footer.isVisible(),true);
+  assert.match(await footer.locator('.cq-local-version').textContent(),/^v\d+\.\d+\.\d+$/);
+  await page.locator('.cq-local-usage-details > summary').click();
+  await settle(page);
+  assert.equal(await footer.isVisible(),true,'pinned footer remains visible when details expand in a short viewport');
+  assert.equal(await footer.evaluate(el=>el.hasAttribute('data-cq-scrolled')),true);
+  const copyBtn=page.locator('.cq-local-reports').getByRole('button',{name:'复制摘要'});
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+    writeText(text){globalThis.copiedUsage=text;return Promise.resolve();}
+  }}));
+  const beforeReportsH=await page.locator('.cq-local-reports').evaluate(el=>el.getBoundingClientRect().height);
+  await copyBtn.click();
+  assert.equal(await copyBtn.getAttribute('data-copied'),'true');
+  assert.match(await copyBtn.innerText(),/已复制/);
+  const afterReportsH=await page.locator('.cq-local-reports').evaluate(el=>el.getBoundingClientRect().height);
+  assert.ok(Math.abs(afterReportsH-beforeReportsH)<=1,'in-place copy feedback does not shift report height');
+  await page.locator('[data-period=custom]').click();
+  assert.equal(await page.locator('.cq-interval-controls').isVisible(),true);
+  assert.notEqual(await page.evaluate(()=>document.activeElement?.name),'intervalStart','pointer click on Custom does not auto-focus date input');
+  assert.equal(await footer.isVisible(),false,'footer hides while custom interval editor is open');
+  await page.locator('.cq-interval-cancel').click();
+  await settle(page);
+  assert.equal(await page.locator('.cq-interval-controls').isVisible(),false);
+  assert.equal(await footer.isVisible(),true);
+  assert.equal((await localUsageRequest(page)).id,id,'cancel restores view without sending a query');
  }finally{await close(page);}
 });

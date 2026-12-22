@@ -69,7 +69,8 @@ export function createConfig() {
     ["Pacific/Auckland", ["新西兰", "New Zealand"]],
   ]);
   const defaults = {compact:false, alerts:false, thresholds:"20,10", recovery:false, system:false, hour12:false, timeZone:"", transparency:"blur",
-    turnBadges:true, turnUnit:"weekly", budgetPeriod:"off", budgetUnit:"tokens", budgetLimit:0};
+    turnBadges:true, turnUnit:"weekly", budgetPeriod:"off", budgetUnit:"tokens", budgetLimit:0,
+    accentMode:"codex", accentColor:"#2563eb", dataPalette:"semantic"};
   const readSettings = () => {
     try {
       const value = JSON.parse(localStorage.getItem(settingsKey) || "{}");
@@ -79,6 +80,9 @@ export function createConfig() {
       if (!usageTimeZones.has(saved.timeZone)) saved.timeZone = defaults.timeZone;
       if (!["off","today","week"].includes(saved.budgetPeriod)) saved.budgetPeriod = defaults.budgetPeriod;
       if (!["tokens","api"].includes(saved.budgetUnit)) saved.budgetUnit = defaults.budgetUnit;
+      if (!["codex","system","neutral","custom"].includes(saved.accentMode)) saved.accentMode = defaults.accentMode;
+      saved.accentColor = /^#[0-9a-f]{6}$/i.test(saved.accentColor) ? saved.accentColor.toLowerCase() : defaults.accentColor;
+      if (!["semantic","monochrome","colorblind"].includes(saved.dataPalette)) saved.dataPalette = defaults.dataPalette;
       return saved;
     } catch { return {...defaults}; }
   };

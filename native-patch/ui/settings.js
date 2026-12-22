@@ -170,7 +170,7 @@ export function createSettings(ui) {
     const panel = document.createElement("div");
     panel.id = "cq-settings";
     panel.innerHTML = `<form method="dialog"><header><h2 id="cq-settings-title"></h2><button value="close" formnovalidate></button></header>
-      <section class="cq-general-pane"><div class="cq-display-options" role="group"></div><div class="cq-time-options" role="group"></div></section>
+      <section class="cq-general-pane"><div class="cq-display-options" role="group"></div><div class="cq-appearance-options" role="group"></div><div class="cq-time-options" role="group"></div></section>
       <section class="cq-alert-pane"><div class="cq-alert-options" role="group"></div></section>
       <div class="cq-tools"><button type="button" class="cq-doctor"></button><button type="button" class="cq-copy"></button>
         <div class="cq-release"><div class="cq-release-row"><a class="cq-release-link" target="_blank" rel="noopener noreferrer" href="https://github.com/DrFanghaiz/codex-usage-card/releases/latest"><span></span><span></span></a>
@@ -201,9 +201,11 @@ export function createSettings(ui) {
       ui.layout.installLayout();
     };
     const displayOptions = panel.querySelector(".cq-display-options");
+    const appearanceOptions = panel.querySelector(".cq-appearance-options");
     const timeOptions = panel.querySelector(".cq-time-options");
     const alertOptions = panel.querySelector(".cq-alert-options");
     displayOptions.setAttribute("aria-label", words("用量显示", "Usage display"));
+    appearanceOptions.setAttribute("aria-label", words("外观配色", "Appearance"));
     timeOptions.setAttribute("aria-label", words("时间", "Time"));
     alertOptions.setAttribute("aria-label", words("提醒", "Alerts"));
     const rowClass = "cq-setting-row";
@@ -258,6 +260,69 @@ export function createSettings(ui) {
     const turnUnitRow=turnUnit.closest("label");
     turnUnitRow.classList.add("cq-setting-subrow");
     displayOptions.firstElementChild.after(turnUnitRow);
+    const accentMode = addChoice(appearanceOptions, "accentMode", words("强调色", "Accent"), [
+      ["codex", words("跟随 Codex", "Codex")],
+      ["system", words("跟随系统", "System")],
+      ["neutral", words("中性单色", "Neutral")],
+      ["custom", words("自定义", "Custom")],
+    ]);
+    const accentColorRow = document.createElement("div");
+    accentColorRow.className = rowClass + " cq-setting-subrow cq-accent-color-row";
+    const accentColorLabel = document.createElement("span");
+    accentColorLabel.textContent = words("主色", "Color");
+    const swatchGroup = document.createElement("div");
+    swatchGroup.className = "cq-accent-swatches";
+    swatchGroup.setAttribute("role", "group");
+    swatchGroup.setAttribute("aria-label", words("自定义强调色", "Custom accent color"));
+    const accentPresets = [
+      ["#2563eb", words("蓝色", "Blue")],
+      ["#0d9488", words("青色", "Teal")],
+      ["#16a34a", words("绿色", "Green")],
+      ["#d97706", words("琥珀", "Amber")],
+      ["#7c3aed", words("紫色", "Violet")],
+    ];
+    const swatchButtons = accentPresets.map(([hex, label]) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cq-accent-swatch";
+      btn.dataset.color = hex;
+      btn.style.setProperty("--cq-swatch", hex);
+      btn.title = label;
+      btn.setAttribute("aria-label", label);
+      btn.setAttribute("aria-pressed", "false");
+      btn.onclick = () => {
+        ui.config.preferences.accentColor = hex;
+        save();
+      };
+      swatchGroup.append(btn);
+      return btn;
+    });
+    const colorInput = document.createElement("input");
+    colorInput.type = "color";
+    colorInput.name = "accentColor";
+    colorInput.className = "cq-accent-picker";
+    colorInput.setAttribute("aria-label", words("自定义颜色", "Pick custom color"));
+    colorInput.value = ui.config.preferences.accentColor;
+    colorInput.oninput = () => {
+      if (!/^#[0-9a-f]{6}$/i.test(colorInput.value)) return;
+      ui.config.preferences.accentColor = colorInput.value.toLowerCase();
+      for (const btn of swatchButtons) btn.setAttribute("aria-pressed", String(btn.dataset.color === ui.config.preferences.accentColor));
+      try { localStorage.setItem(settingsKey, JSON.stringify(ui.config.preferences)); } catch { /* handled on commit */ }
+      ui.layout.installLayout();
+    };
+    colorInput.onchange = () => {
+      if (!/^#[0-9a-f]{6}$/i.test(colorInput.value)) return;
+      ui.config.preferences.accentColor = colorInput.value.toLowerCase();
+      save();
+    };
+    swatchGroup.append(colorInput);
+    accentColorRow.append(accentColorLabel, swatchGroup);
+    appearanceOptions.append(accentColorRow);
+    const dataPalette = addChoice(appearanceOptions, "dataPalette", words("图表配色", "Chart palette"), [
+      ["semantic", words("柔和语义", "Semantic")],
+      ["monochrome", words("中性单色", "Monochrome")],
+      ["colorblind", words("色觉友好", "Colorblind-safe")],
+    ]);
     const timeZone = addChoice(timeOptions, "timeZone", words("统计时区", "Time zone"),
       [...usageTimeZones].map(([id, label]) => [id, words(...label)]));
     timeZone.onchange = () => {
@@ -325,6 +390,11 @@ export function createSettings(ui) {
       alertOptions.hidden = localOnly && systemRow.hidden;
       testNotification.hidden = systemRow.hidden || !ui.config.preferences.system;
       turnUnit.value = ["weekly","tokens","api"].includes(ui.config.preferences.turnUnit) ? ui.config.preferences.turnUnit : "weekly";
+      accentMode.value = ["codex","system","neutral","custom"].includes(ui.config.preferences.accentMode) ? ui.config.preferences.accentMode : "codex";
+      accentColorRow.hidden = accentMode.value !== "custom";
+      colorInput.value = ui.config.preferences.accentColor;
+      for (const btn of swatchButtons) btn.setAttribute("aria-pressed", String(btn.dataset.color === ui.config.preferences.accentColor));
+      dataPalette.value = ["semantic","monochrome","colorblind"].includes(ui.config.preferences.dataPalette) ? ui.config.preferences.dataPalette : "semantic";
       timeZone.value = ui.config.preferences.timeZone;
       turnUnit.parentElement.hidden = !ui.config.preferences.turnBadges;
       budgetPeriod.value = ["today","week"].includes(ui.config.preferences.budgetPeriod) ? ui.config.preferences.budgetPeriod : "off";

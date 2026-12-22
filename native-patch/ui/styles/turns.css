@@ -10,5 +10,5 @@
 #cq-conversation-total dt, #cq-conversation-total p { color:var(--cq-muted); }
 #cq-conversation-total dd { text-align:right; }
 #cq-conversation-total .cq-conversation-estimate dd { font-size:14px; font-weight:700; }
-#cq-conversation-total p { margin:6px 0 0; font-size:10.5px; }
+#cq-conversation-total p { margin:6px 0 0; font-size:11px; }
 #cq-conversation-total dl + p { padding-top:6px; border-top:1px solid var(--cq-s6); }

@@ -55,15 +55,21 @@
 #codex-quota-popover[data-cq-dark] .cq-presence-dot[data-presence=online] { background:color-mix(in srgb,#4ade80 52%,var(--cq-solid)); }
 #cq-local-usage .cq-group-meta [data-presence=active] { color:#15803d; }
 #codex-quota-popover[data-cq-dark] #cq-local-usage .cq-group-meta [data-presence=active] { color:#4ade80; }
-@keyframes cq-presence-pulse { 0%,100% { box-shadow:0 0 0 0 var(--cq-presence-glow); } 50% { box-shadow:0 0 0 3px transparent; } }
-@media (prefers-reduced-motion:no-preference) { :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { animation:cq-presence-pulse 2.2s ease-in-out infinite; } }
+@keyframes cq-presence-pulse { 0% { transform:scale(1); opacity:.65; } 70%,100% { transform:scale(2.4); opacity:0; } }
+@media (prefers-reduced-motion:no-preference) {
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { position:relative; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active]::after {
+    content:""; position:absolute; inset:0; border-radius:50%; background:var(--cq-presence-glow);
+    pointer-events:none; animation:cq-presence-pulse 2.2s ease-out infinite; will-change:transform,opacity;
+  }
+}
 #cq-local-usage .cq-group-usage > summary, #cq-local-usage .cq-group-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,auto); gap:4px; align-items:baseline; }
 #cq-local-usage .cq-group-usage > summary { grid-template-columns:minmax(0,1fr) minmax(0,auto) 12px; align-items:center; min-height:28px; color:var(--cq-ink); font-size:11px; }
 #cq-local-usage .cq-group-total { color:var(--cq-muted); font-size:10.5px; text-align:right; }
 #cq-local-usage .cq-group-member { padding:7px 10px; color:var(--cq-muted); }
 #cq-local-usage .cq-group-member[data-self] { color:var(--cq-ink); }
 #cq-local-usage .cq-group-heading strong { text-align:right; font-size:11px; font-weight:600; }
-#cq-local-usage .cq-group-track > i { transition:width 240ms cubic-bezier(.22,1,.36,1); }
+#cq-local-usage .cq-group-track > i { transform-origin:left center; }
 #cq-local-usage .cq-group-meta { display:flex; justify-content:space-between; flex-wrap:wrap; gap:0 6px; font-size:10px; line-height:14px; color:var(--cq-muted); }
 #cq-local-usage .cq-group-drawer > :not([hidden]) ~ :not([hidden]) { border-top:1px solid var(--cq-s6); }
 #cq-local-usage .cq-group-more { display:flex; align-items:center; justify-content:center; width:100%; min-height:30px; padding:0 10px; border-radius:0; color:var(--cq-muted); font-size:10.5px; font-weight:500; }

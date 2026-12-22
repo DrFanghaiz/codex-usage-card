@@ -230,6 +230,8 @@ export function createLocalUsage(ui) {
       const replacingRange = Boolean(result.dataset.loaded) && panel.cqPeriod === "custom" &&
         panel.querySelector(".cq-local-result-stamp").dataset.appliedInterval !== `${interval.intervalStart} — ${interval.intervalEnd} · ${usageZoneId()}`;
       panel.toggleAttribute("data-cq-range-pending",replacingRange);
+      const footer=panel.querySelector(".cq-local-footer");
+      if (footer && (!result.dataset.loaded || replacingRange)) footer.hidden=true;
       result.setAttribute("aria-busy", "true");
       const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("读取中…", "Reading…");query.setAttribute("aria-busy","true");
       panel.querySelector(".cq-local-estimate-tag").textContent=words("读取中", "Reading");
@@ -309,6 +311,11 @@ export function createLocalUsage(ui) {
       result.setAttribute("aria-busy", "false");
       syncLocalRefresh(panel);
       if (!result.dataset.loaded) showLocalPlaceholder(panel,false,reply?.errorCode);
+      const footer=panel.querySelector(".cq-local-footer");
+      if (footer) {
+        footer.hidden=!result.dataset.loaded || !panel.querySelector(".cq-interval-controls").hidden;
+        if (result.dataset.loaded) footer.dataset.state="error";
+      }
       panel.querySelector(".cq-local-estimate-tag").textContent="";
       status.toggleAttribute("data-cq-quiet",!result.dataset.loaded);
       status.toggleAttribute("data-cq-warning",Boolean(result.dataset.loaded));
@@ -490,7 +497,8 @@ export function createLocalUsage(ui) {
     const intervalStamp=(start,end)=>localDate(new Date(start))===localDate(new Date(end))
       ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,timeOptions)}`
       : `${stamp(start)} — ${stamp(end)}`;
-    const intervalLabel=addText("div","cq-local-interval-range","",recent);
+    const topRow=addText("div","cq-local-top-row","",recent);
+    const intervalLabel=addText("div","cq-local-interval-range","",topRow);
     const startText=localShortStamp(row.start), endText=localShortStamp(row.end);
     const startTime=startText.slice(startText.indexOf(" ")+1),endTime=endText.slice(endText.indexOf(" ")+1);
     const dateText=data.start===data.end ? `${startText}–${endTime}` : `${startText} – ${endText}`;
@@ -512,7 +520,7 @@ export function createLocalUsage(ui) {
     }[panel.cqPeriod];
     addText("span","",rangeText,editRange);
     editRange.append(toolIcon("calendar",""));
-    editRange.onclick=()=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end});
+    editRange.onclick=event=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end},event.detail===0);
     addText("i","cq-range-spinner","",intervalLabel).setAttribute("aria-hidden","true");
     addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
     intervalLabel.title=cycleActive
@@ -521,6 +529,11 @@ export function createLocalUsage(ui) {
     const foot=panel.querySelector(".cq-local-result-stamp");
     foot.dataset.updatedAt = new Date().toISOString();
     foot.dataset.appliedInterval = intervalLabel.title;
+    const footer=panel.querySelector(".cq-local-footer");
+    if (footer) {
+      footer.dataset.state = data.partial ? "partial" : "ready";
+      footer.hidden = !panel.querySelector(".cq-interval-controls").hidden;
+    }
     syncLocalClock();
     const needsProTier = !localOnly && !ui.pricing.localReferencePlan && (data.reference?.status === "needs_plan" ||
       globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
@@ -594,14 +607,14 @@ export function createLocalUsage(ui) {
       if (!showWeekly && !label) return;
       const change = showWeekly ? (used > 0 ? "+" : "") + localPercent(used) : "";
       if (label) {
-        const badge=addText("span","cq-account-sampling cq-local-recent-account",label,recent);
+        const badge=addText("span","cq-account-sampling cq-local-recent-account",label,topRow);
         if (showWeekly && used > 0) {
           badge.title=words("账号周额度变化 ","Weekly change ")+change+" pp";
           badge.setAttribute("aria-description",badge.title);
         }
         return label;
       }
-      const coverage=addText("details","cq-account-sampling","",recent);
+      const coverage=addText("details","cq-account-sampling","",topRow);
       coverage.open=foldStates.get("cq-account-sampling") ?? false;
       const accountRow=addText("summary","cq-local-recent-account","",coverage);
       const sampling=addText("div","cq-account-coverage","",coverage);
@@ -685,15 +698,21 @@ export function createLocalUsage(ui) {
           addText("span", "", words("套餐内", "Plan"), line);
           addText("strong", "", split.plan, line);
         }
+        costRow=addText("span","cq-local-cost","",support);
+        addText("span","","API ",costRow);
       } else if (!tokenHeadline) {
-        const tokenRow=addText("span","cq-local-total","",support);
+        const tokenCell=addText("span","cq-kpi-cell","",support);
+        addText("span","cq-kpi-label",words("总 Tokens","Total tokens"),tokenCell);
+        const tokenRow=addText("span","cq-local-total","",tokenCell);
         const totalValue=addText("strong","",compactLocalTokens(totals.tokens).text,tokenRow);
         totalValue.title=`${numberText(totals.tokens)} token`;
-        addText("span",""," tokens",tokenRow);
+        const costCell=addText("span","cq-kpi-cell","",support);
+        addText("span","cq-kpi-label",words("API 等值","API equiv."),costCell);
+        costRow=addText("span","cq-local-cost","",costCell);
+      } else {
+        costRow=addText("span","cq-local-cost","",support);
+        addText("span","","API ",costRow);
       }
-      if (!tokenHeadline) addText("span","cq-local-separator","·",support);
-      costRow=addText("span","cq-local-cost","",support);
-      if (tokenHeadline) addText("span","","API ",costRow);
       const costValue=addText("span","",cost
         ? `≈ ${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
         : words("未计价","Not priced"),costRow);
@@ -784,8 +803,9 @@ export function createLocalUsage(ui) {
       reports.setAttribute("role","group");
       reports.setAttribute("aria-label",words("导出用量","Export usage"));
       const actions = addText("div","cq-local-report-actions","",reports);
-      const feedback = addText("span","","",reports);
+      const feedback = addText("span","cq-copy-feedback","",reports);
       feedback.setAttribute("role","status");
+      feedback.setAttribute("data-cq-quiet","");
       const modelRecord = row => {
         const pricing = apiPricing([row]);
         return {
@@ -805,13 +825,30 @@ export function createLocalUsage(ui) {
       const copy = addText("button","",words("复制","Copy"),actions);
       copy.setAttribute("aria-label",words("复制摘要","Copy summary"));
       copy.type = "button";
+      let copyTimer;
       copy.onclick = async () => {
         const api = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
         const text = ["# Codex Usage Card", `${row.start} – ${row.end} · ${usageZoneId()}`,
           `- Token: ${numberText(totals.tokens)}${data.partial ? words("（部分）"," (partial)") : ""}`,
           `- ${words("API 等值估算","Estimated API equivalent")}: ${api}${apiPartial && cost ? words("（部分）"," (partial)") : ""}`].join("\n");
-        try { await navigator.clipboard.writeText(text); feedback.textContent=words("已复制","Copied"); }
-        catch { feedback.textContent=words("无法写入剪贴板","Clipboard unavailable"); }
+        try {
+          await navigator.clipboard.writeText(text);
+          feedback.setAttribute("data-cq-quiet","");
+          feedback.removeAttribute("data-cq-warning");
+          feedback.textContent=words("已复制","Copied");
+          copy.dataset.copied="true";
+          copy.replaceChildren(toolIcon("done","cq-copy-done"),document.createTextNode(words("已复制","Copied")));
+          clearTimeout(copyTimer);
+          copyTimer=setTimeout(()=>{
+            if(!copy.isConnected)return;
+            delete copy.dataset.copied;
+            copy.textContent=words("复制","Copy");
+          },1500);
+        } catch {
+          feedback.removeAttribute("data-cq-quiet");
+          feedback.setAttribute("data-cq-warning","");
+          feedback.textContent=words("无法写入剪贴板","Clipboard unavailable");
+        }
       };
       for (const format of ["CSV","JSON"]) {
         const button = addText("button","",format,actions);
@@ -896,6 +933,7 @@ export function createLocalUsage(ui) {
     };
     if (!inset.childElementCount) rows.remove();
     localDetailBodies(result);
+    panel.cqSyncFooterScroll?.();
     reference.querySelector(".cq-local-weekly-reference").after(methods);
     if (memberFocus) {
       restoreMemberFocus(panel, memberFocus, result.querySelector(".cq-group-usage"));
@@ -926,11 +964,19 @@ export function createLocalUsage(ui) {
         </div>
       </form>
       <div class="cq-local-result" role="region" aria-busy="false"></div><p class="cq-local-status" role="status"></p>
-      <span class="cq-local-result-stamp" hidden></span>
+      <footer class="cq-local-footer" hidden><span class="cq-footer-status"><i class="cq-footer-dot" aria-hidden="true"></i><span class="cq-local-result-stamp"></span></span><span class="cq-local-version"></span></footer>
       <section class="cq-reference-pane" hidden><div class="cq-reference-links"></div><div class="cq-reference-status-row"><p class="cq-local-reference-status" role="status"></p><button type="button" class="cq-reference-retry" hidden></button></div><details class="cq-local-reference"><summary></summary><p></p></details></section>`;
     const body=document.createElement("div");body.className="cq-local-body";
     body.append(panel.querySelector("form"),panel.querySelector(".cq-local-result"),panel.querySelector(".cq-local-status"));
     panel.querySelector(".cq-local-periods").after(body);
+    const footer=panel.querySelector(".cq-local-footer");
+    footer.querySelector(".cq-local-version").textContent=`v${__codexQuotaBuild.version}`;
+    panel.cqSyncFooterScroll=()=>{
+      if(!footer.isConnected)return;
+      footer.toggleAttribute("data-cq-scrolled",body.scrollHeight-body.clientHeight-body.scrollTop>1);
+    };
+    body.addEventListener("scroll",panel.cqSyncFooterScroll,{passive:true});
+    panel.addEventListener("toggle",panel.cqSyncFooterScroll,true);
     panel.querySelector("h2").textContent = localOnly ? words("仅本机统计", "Local data only") : words("本机用量", "Local usage");
     const tag = document.createElement("span");tag.className = "cq-local-estimate-tag";tag.textContent = "";
     panel.querySelector("h2").after(tag);
@@ -1013,22 +1059,27 @@ export function createLocalUsage(ui) {
       ? words("本机日志可能含旧账号或导入记录。", "Local logs may include old accounts or imported records.")
       : words("仅统计可确认属于当前账号的本机记录。", "Only local records verified for this account are counted."),caveats);
     const form=panel.querySelector(".cq-interval-controls");
+    form.tabIndex=-1;
     const periods=[...panel.querySelectorAll("[data-period]")];
     const custom=panel.querySelector('[data-period="custom"]');
     panel.cqSetIntervalEditor=open=>{
       const restoreFocus=!open && form.contains(document.activeElement);
       form.hidden=!open;
-      panel.querySelector(".cq-local-result").hidden=open;
+      const resultNode=panel.querySelector(".cq-local-result");
+      resultNode.hidden=open;
       panel.querySelector(".cq-local-status").hidden=open;
       panel.querySelector(".cq-local-estimate-tag").hidden=open;
+      const footerNode=panel.querySelector(".cq-local-footer");
+      if(footerNode)footerNode.hidden=open || !resultNode.dataset.loaded || panel.hasAttribute("data-cq-range-pending");
       custom.setAttribute("aria-expanded",String(open));
       panel.querySelector(".cq-range-dates")?.setAttribute("aria-expanded",String(open));
       for (const button of periods) button.setAttribute("aria-pressed",String(button.dataset.period===(open ? "custom" : panel.cqPeriod)));
       syncLocalPeriod(panel);
       syncLocalRefresh(panel);
+      panel.cqSyncFooterScroll?.();
       if(restoreFocus)custom.focus({preventScroll:true});
     };
-    const choose = (period, range = panel.cqAppliedInterval) => {
+    const choose = (period, range = panel.cqAppliedInterval, focusEditor = false) => {
       panel.cqCloseCalendar?.(false);
       if(period==="custom") {
         const open=form.hidden;
@@ -1036,18 +1087,22 @@ export function createLocalUsage(ui) {
           panel.cqSetIntervalEditor(open);
           if(open)panel.cqSetInterval(range);
         });
-        if(open)form.elements.intervalStart.focus({preventScroll:true});
+        if(open) {
+          if(focusEditor) form.elements.intervalStart.focus({preventScroll:true});
+          else if(!panel.contains(document.activeElement) || document.activeElement.closest(".cq-local-result"))
+            form.focus({preventScroll:true});
+        }
         else if(panel.cqBillingDirty && !localUsageTimer) requestLocalUsage(panel);
         return;
       }
       panel.cqPeriod=period;
       requestLocalUsage(panel,()=>panel.cqSetIntervalEditor(false));
     };
-    panel.cqEditInterval=range=>choose("custom",range);
+    panel.cqEditInterval=(range,focusEditor=false)=>choose("custom",range,focusEditor);
     for(const button of periods) {
       button.textContent={hour:words("10 分钟","10 min"),today:words("今日","Today"),week:words("本周期","Cycle"),custom:words("自选","Custom")}[button.dataset.period];
       if(button.dataset.period==="week")button.title=words("从上次重置开始统计；无重置记录时从本地周一开始","Starts from the last reset; falls back to Monday in local time");
-      button.onclick=()=>choose(button.dataset.period);
+      button.onclick=event=>choose(button.dataset.period,undefined,event.detail===0);
     }
     installLocalDetails(panel);
     panel.addEventListener("toggle", scheduleMembers, true);

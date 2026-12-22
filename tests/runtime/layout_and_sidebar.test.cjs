@@ -555,3 +555,51 @@ test('footer update and low-quota badges fit the pill and alert tooltip stays ab
   await trigger.press('Escape');assert.equal(await hint.count(),0);
  } finally {await close(page);}
 });
+
+test('switching between cycle and today preserves rigid-body anchor physics without row teleporting',async()=>{
+ const page=await fixture.browser.newPage({reducedMotion:'no-preference',locale:'zh-CN',viewport:{width:900,height:760}});
+ const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;
+ try {
+  await page.setContent(unifiedSidebarShell());
+  await setup(page);
+  await showLocalUsage(page);
+  let req=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(req.range),req.id);
+  await finishAnimations(page);
+  await page.locator('[data-period=week]').click();
+  req=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(req.range),req.id);
+  await finishAnimations(page);
+  assert.equal(await page.locator('.cq-local-daily').count(),1);
+
+  await page.locator('[data-period=today]').click();
+  const todayReq=await localUsageRequest(page);
+  await finishAnimations(page);
+  const frames=await page.evaluate(({payload,id})=>{
+   const popup=document.getElementById('codex-quota-popover');
+   const snap=()=>({
+    recentTop:popup.querySelector('.cq-local-recent').getBoundingClientRect().top,
+    recentOpacity:Number(getComputedStyle(popup.querySelector('.cq-local-recent')).opacity),
+    rowsTop:popup.querySelector('.rows').getBoundingClientRect().top,
+    footerTop:popup.querySelector('.cq-local-footer').getBoundingClientRect().top,
+    ghostCount:popup.querySelectorAll('.cq-local-daily[aria-hidden="true"]').length,
+   });
+   const before=snap();
+   __codexQuotaUpdateLocalUsage(payload,id);
+   const hold=time=>{for(const a of popup.getAnimations({subtree:true})){a.pause();a.currentTime=time;}};
+   hold(0);const at0=snap();
+   hold(100);const atMid=snap();
+   return {before,at0,atMid};
+  },{payload:localUsagePayload(todayReq.range),id:todayReq.id});
+
+  assert.ok(Math.abs(frames.at0.rowsTop-frames.before.rowsTop)<1.5,JSON.stringify(frames));
+  assert.ok(Math.abs(frames.atMid.rowsTop-frames.before.rowsTop)<1.5,JSON.stringify(frames));
+  assert.ok(Math.abs(frames.at0.footerTop-frames.before.footerTop)<1.5,JSON.stringify(frames));
+  assert.ok(Math.abs(frames.at0.recentTop-frames.before.recentTop)<1.5,JSON.stringify(frames));
+  assert.equal(frames.at0.recentOpacity,1,'summary block transitions continuously without opacity blink');
+  assert.equal(frames.at0.ghostCount,1,'outgoing daily chart dissolves cleanly instead of popping out');
+  assert.ok(frames.atMid.recentTop>frames.at0.recentTop,'top summary glides downward as chart collapses');
+  await finishAnimations(page);
+  await assertMotionClean(page);
+ } finally {await close(page);}
+});

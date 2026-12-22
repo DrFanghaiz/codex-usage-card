@@ -97,30 +97,37 @@ export function createOfficialLayout(ui) {
     }
     return {placement: "rail", host: rail, avatar, stack, profile, official};
   };
+  const setStyleIfChanged = (node, prop, value) => { if (node.style[prop] !== value) node.style[prop] = value; };
   const positionPopover = () => {
     const popup = quotaShell?.popup, trigger = quotaShell?.trigger;
     if (ui.motion.paneMotion || ui.motion.localLayout || !popup?.matches(":popover-open") || !visible(trigger)) { syncInlineAlert(); return; }
     const rect = trigger.getBoundingClientRect();
     const footer = anchors?.placement === "footer";
-    popup.style.width = (footer ? localPopoverMinWidth : Math.max(localPopoverMinWidth, profileMenuWidth)) + "px";
-    popup.style.maxWidth = "none";
-    const cssWidth = parseFloat(getComputedStyle(popup).width);
-    // Client rectangles include CSS zoom; fixed-position styles use unscaled CSS units.
-    const scale = cssWidth && popup.getBoundingClientRect().width/cssWidth || 1;
-    const anchorScale = trigger.offsetWidth && rect.width/trigger.offsetWidth || scale;
-    popup.style.maxWidth = Math.max(0,(innerWidth - 24)/scale) + "px";
+    const targetWidth = (footer ? localPopoverMinWidth : Math.max(localPopoverMinWidth, profileMenuWidth)) + "px";
+    setStyleIfChanged(popup, "width", targetWidth);
+    let scale = popup.currentCSSZoom;
+    if (!scale) {
+      setStyleIfChanged(popup, "maxWidth", "none");
+      const cssWidth = parseFloat(getComputedStyle(popup).width);
+      scale = cssWidth && popup.getBoundingClientRect().width / cssWidth || 1;
+    }
+    const anchorScale = trigger.currentCSSZoom || (trigger.offsetWidth && rect.width / trigger.offsetWidth) || scale;
+    setStyleIfChanged(popup, "maxWidth", Math.max(0, (innerWidth - 24) / scale) + "px");
     popup.querySelector(".cq-group-usage[open]")?.cqFitLegend?.();
-    const width = popup.getBoundingClientRect().width;
-    const bottom = footer ? rect.top - 8 * Math.max(anchorScale, scale) : Math.min(innerHeight - 12,rect.bottom);
+    const bottom = footer ? rect.top - 8 * Math.max(anchorScale, scale) : Math.min(innerHeight - 12, rect.bottom);
     const availableHeight = Math.max(0, (footer ? bottom - 12 : innerHeight - 24) / scale);
-    popup.style.maxHeight = availableHeight + "px";
-    popup.style.setProperty("--cq-available-height", availableHeight + "px");
+    setStyleIfChanged(popup, "maxHeight", availableHeight + "px");
+    const availStr = availableHeight + "px";
+    if (popup.style.getPropertyValue("--cq-available-height") !== availStr) popup.style.setProperty("--cq-available-height", availStr);
+    const popupRect = popup.getBoundingClientRect();
+    const width = popupRect.width;
     const preferredLeft = footer
       ? Math.max(anchors.host.getBoundingClientRect().left + 10 * anchorScale, rect.right + 8 * anchorScale - width)
       : rect.right + 4 * anchorScale;
-    popup.style.left = Math.max(12, Math.min(innerWidth - width - 12, preferredLeft)) / scale + "px";
-    popup.style.top = Math.max(12, bottom - popup.getBoundingClientRect().height) / scale + "px";
-    popup.style.setProperty("--cq-control-right","8px");
+    setStyleIfChanged(popup, "left", Math.max(12, Math.min(innerWidth - width - 12, preferredLeft)) / scale + "px");
+    setStyleIfChanged(popup, "top", Math.max(12, bottom - popupRect.height) / scale + "px");
+    if (popup.style.getPropertyValue("--cq-control-right") !== "8px") popup.style.setProperty("--cq-control-right", "8px");
+    document.getElementById("cq-local-usage")?.cqSyncFooterScroll?.();
     syncReleaseUI(); syncInlineAlert();
   };
 
@@ -159,7 +166,33 @@ export function createOfficialLayout(ui) {
     if (!hostThemeCache || hostThemeCache.host !== host) hostThemeCache = {host, theme: readHostTheme(host)};
     return hostThemeCache.theme;
   };
+  const contrastInkFor = hex => {
+    const r = parseInt(hex.slice(1, 3), 16) / 255;
+    const g = parseInt(hex.slice(3, 5), 16) / 255;
+    const b = parseInt(hex.slice(5, 7), 16) / 255;
+    const lin = c => c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+    const lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    return lum > 0.28 ? "#111113" : "#ffffff";
+  };
+  const applyAppearance = node => {
+    const {accentMode, accentColor, dataPalette} = ui.config.preferences;
+    const key = `${accentMode}|${accentColor}|${dataPalette}`;
+    if (node.cqAppearanceKey === key) return;
+    node.cqAppearanceKey = key;
+    if (accentMode === "codex") node.removeAttribute("data-cq-accent-mode");
+    else node.setAttribute("data-cq-accent-mode", accentMode);
+    if (accentMode === "custom") {
+      node.style.setProperty("--cq-user-accent", accentColor);
+      node.style.setProperty("--cq-user-accent-contrast", contrastInkFor(accentColor));
+    } else {
+      node.style.removeProperty("--cq-user-accent");
+      node.style.removeProperty("--cq-user-accent-contrast");
+    }
+    if (dataPalette === "semantic") node.removeAttribute("data-cq-data-palette");
+    else node.setAttribute("data-cq-data-palette", dataPalette);
+  };
   const applyHostTheme = (node, theme) => {
+    applyAppearance(node);
     const previous = node.cqHostTheme;
     if (previous === theme) return;
     node.cqHostTheme = theme;

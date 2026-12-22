@@ -522,7 +522,7 @@ test('display and local budget settings use loaded usage without extra account r
     await updateLocalUsage(page,localUsagePayload(pending.range),pending.id);
     assert.match(await page.locator('.cq-local-budget-status').innerText(),/已达到今日预算.*1,000 token/);
     assert.match(await page.locator('.cq-local-result-stamp').textContent(),/下午|AM|PM/);
-    assert.equal(await page.locator('.cq-local-result-stamp').isVisible(),false);
+    assert.equal(await page.locator('.cq-local-result-stamp').isVisible(),true);
     assert.equal((await localUsageRequest(page)).id,pending.id);
     assert.equal(await page.evaluate(()=>Boolean(globalThis.__codexQuotaOfficialRequestId)),false);
   }finally{await close(page);}

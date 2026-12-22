@@ -50,15 +50,15 @@ export function renderSyncMembers(ui, {
     const shortName = model => model === "unknown" ? words("未知", "Unknown") :
       model === quotaExemptModel ? "auto-review" : model.replace(/^gpt-/, "");
     const palette = new Map([
-      ["gpt-6.3-astra", ["light-dark(#d97736, #f0a15e)", "#f0a15e"]],
-      ["gpt-6.2-sol", ["light-dark(#4a74d6, #82a8ff)", "#82a8ff"]],
-      ["gpt-6.2-astra", ["light-dark(#c9557a, #f28ba9)", "#f28ba9"]],
-      ["gpt-6.1-sol", ["light-dark(#248f87, #5cc7be)", "#5cc7be"]],
-      ["gpt-6.1-terra", ["light-dark(#6c9247, #a5c978)", "#a5c978"]],
-      ["gpt-6-luna", ["light-dark(#8462c9, #b99af0)", "#b99af0"]],
-      [quotaExemptModel, ["light-dark(#6d819c, #8fa6c4)", "#8fa6c4"]],
+      ["gpt-6.3-astra", ["var(--p-model-0)", "var(--p-model-tip-0)"]],
+      ["gpt-6.2-sol", ["var(--p-model-1)", "var(--p-model-tip-1)"]],
+      ["gpt-6.2-astra", ["var(--p-model-2)", "var(--p-model-tip-2)"]],
+      ["gpt-6.1-sol", ["var(--p-model-3)", "var(--p-model-tip-3)"]],
+      ["gpt-6.1-terra", ["var(--p-model-4)", "var(--p-model-tip-4)"]],
+      ["gpt-6-luna", ["var(--p-model-5)", "var(--p-model-tip-5)"]],
+      [quotaExemptModel, ["var(--p-model-6)", "var(--p-model-tip-6)"]],
     ]);
-    const otherColor = ["light-dark(#b0b3b8, #7b7f86)", "#9da3ad"];
+    const otherColor = ["var(--p-model-other)", "var(--p-model-tip-other)"];
     // Reserve the known models' colors first. Volume changes must not recolor other models.
     const spare = [...palette].filter(([model]) => !volumes.has(model)).map(([, entry]) => entry);
     for (const model of [...modelOrder].sort()) {
@@ -123,9 +123,13 @@ export function renderSyncMembers(ui, {
         otherKey.dataset.model = "__other__";
         otherKey.style.setProperty("--cq-model-color", otherColor[0]);
         otherKey.hidden = true;
-        otherKey.onpointerenter = otherKey.onfocus = () => {
+        otherKey.onpointerenter = () => {
           highlight("__other__");
           showBreakdownHint(otherKey, otherKey, groupTipItems(otherModels));
+        };
+        otherKey.onfocus = () => {
+          highlight("__other__");
+          showBreakdownHint(otherKey, otherKey, groupTipItems(otherModels), true);
         };
         otherKey.onpointerleave = otherKey.onblur = () => {
           highlight(null);
@@ -223,15 +227,17 @@ export function renderSyncMembers(ui, {
         restoreFocus();
       };
       const fitGroupLayout = () => { fitLegend(); fitGroupBars(); };
-      overflowBtn.onpointerenter = overflowBtn.onfocus = () => {
+      const showOverflowTip = immediate => {
         if (overflowBtn.dataset.mode !== "more") return;
         const models = [...hiddenLegendKeys, ...otherModels];
         if (!models.length) return;
         const segTargets = new Set(hiddenLegendKeys);
         if (otherModels.length) segTargets.add("__other__");
         highlight(segTargets);
-        showBreakdownHint(overflowBtn, overflowBtn, groupTipItems(models));
+        showBreakdownHint(overflowBtn, overflowBtn, groupTipItems(models), immediate);
       };
+      overflowBtn.onpointerenter = () => showOverflowTip(false);
+      overflowBtn.onfocus = () => showOverflowTip(true);
       overflowBtn.onpointerleave = overflowBtn.onblur = () => {
         highlight(null);
         hideRefreshMessage(overflowBtn);
@@ -370,12 +376,14 @@ export function renderSyncMembers(ui, {
           if (row) return showBreakdownHint(track, event.target, [tipItem(row, true)]);
           showBreakdownHint(track, track, memberTipList(rows));
         };
-        track.onfocus = () => showBreakdownHint(track, track, memberTipList(rows));
+        track.onfocus = () => showBreakdownHint(track, track, memberTipList(rows), true);
         track.onpointerleave = track.onblur = () => hideRefreshMessage(track);
       } else track.setAttribute("aria-hidden", "true");
       const prior = shares.get(member.memberId);
-      if (fold.open && prior != null && Math.abs(prior - width) > .1)
-        move(fill, {width:[prior + "%", fill.style.width]}, {duration:.24,ease:[.22,1,.36,1]});
+      if (fold.open && prior != null && width > 0 && Math.abs(prior - width) > .1) {
+        const ratio = Math.max(0, prior / width);
+        move(fill, {transform:[`scaleX(${ratio})`, "scaleX(1)"]}, {duration:.22,ease:[.22,1,.36,1]}, () => fill.style.removeProperty("transform"));
+      }
       const meta = addText("div", "cq-group-meta", "", entry);
       const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
       addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;

@@ -327,7 +327,7 @@ test('long estimate ranges stay aligned when the viewport narrows the popup',asy
   const model={model:'gpt-6-astra',inputTokens:1000000,cachedInputTokens:0,cacheWriteInputTokens:1000000,cacheWriteKnown:true,outputTokens:0,totalTokens:1000000};
   const data=localUsagePayload(range,{models:[model],eventCount:1,reference:{planName:'pro',selectedPlan:'pro200',referenceKind:'legacy20x',status:'snapshot',models:{'gpt-6-astra':1000000/1.0614},apiModels:{'gpt-6-astra':12.5/1.0614}}});
   await updateLocalUsage(page,data,id);assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/106\.14.*212\.28/);
-  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'27px');
+  assert.equal(await page.locator('.cq-local-primary-estimate').evaluate(el=>getComputedStyle(el).fontSize),'26px');
   assert.ok(Math.abs((await geometry(page)).popup.width-228)<1);
 
   const primary=await page.locator('.cq-local-primary-estimate, .cq-local-highlight-metrics strong').evaluateAll(nodes=>nodes.map(node=>{const r=node.getBoundingClientRect(),p=node.parentElement.getBoundingClientRect();return {text:node.textContent,width:node.clientWidth,scrollWidth:node.scrollWidth,left:r.left,right:r.right,parentLeft:p.left,parentRight:p.right}}));

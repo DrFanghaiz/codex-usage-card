@@ -463,7 +463,7 @@ test('group model segments keep member shares and use one ordered palette at com
             separator:getComputedStyle(track).backgroundColor, gap:getComputedStyle(track.firstChild).gap};
         });
         assert.deepEqual(state.overflow,[],`${locale} ${width}px ${mode}`);
-        assert.equal(state.height,'4px');
+        assert.equal(state.height,'6px');
         assert.equal(state.gap,'1px');
         assert.ok(state.matches);
         assert.equal(new Set(state.swatches).size,mode==='forced'?1:5);

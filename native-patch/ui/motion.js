@@ -7,10 +7,19 @@ export function createMotion(ui) {
   let paneMotion = null;
   let localLayout = null;
   let summaryFocusFrame;
+  let breakdownTimer = null;
+  let breakdownPendingOwner = null;
+  let breakdownWarmUntil = 0;
   const hideRefreshMessage = (root) => {
     if (!root || root.id === "codex-quota-trigger") cancelAnimationFrame(summaryFocusFrame);
+    if (breakdownTimer && (!root || !breakdownPendingOwner || root.contains(breakdownPendingOwner))) {
+      clearTimeout(breakdownTimer);
+      breakdownTimer = null;
+      breakdownPendingOwner = null;
+    }
     const message = document.getElementById("cq-refresh-message");
     if (message && (!root || root.contains(message.cqOwner))) {
+      if (message.hasAttribute("data-cq-breakdown")) breakdownWarmUntil = Date.now() + 260;
       if (message.hasAttribute("data-cq-summary")) {
         message.cqOwner.removeAttribute("aria-describedby");
         window.removeEventListener("keydown", dismissSummaryOnEscape);
@@ -61,9 +70,22 @@ export function createMotion(ui) {
     message.style.left = Math.max(8, Math.min(innerWidth - width - 8, left)) / scale + "px";
     message.style.top = Math.max(8, Math.min(innerHeight - height - 8, top)) / scale + "px";
   };
-  const showBreakdownHint = (track, anchor, items) => {
+  const showBreakdownHint = (track, anchor, items, immediate = false) => {
     if (!items.length || !track.isConnected || !track.getClientRects().length || document.visibilityState !== "visible" ||
         typeof HTMLElement.prototype.showPopover !== "function") return;
+    clearTimeout(breakdownTimer);
+    breakdownTimer = null;
+    breakdownPendingOwner = null;
+    if (!immediate && !reducedMotion.matches && !document.querySelector("#cq-refresh-message[data-cq-breakdown]") &&
+        Date.now() > breakdownWarmUntil) {
+      breakdownPendingOwner = track;
+      breakdownTimer = setTimeout(() => {
+        breakdownTimer = null;
+        breakdownPendingOwner = null;
+        if (!ui.disposed && track.isConnected && track.matches(":hover")) showBreakdownHint(track, anchor, items, true);
+      }, 180);
+      return;
+    }
     let message = document.getElementById("cq-refresh-message");
     if (message?.cqOwner !== track || !message.hasAttribute("data-cq-breakdown")) {
       hideRefreshMessage();
@@ -148,7 +170,8 @@ export function createMotion(ui) {
   const slideSelection = (marker, index, animated) => {
     const target = `translateX(${index * 100}%)`;
     if (animated) {
-      move(marker, {transform:[getComputedStyle(marker).transform,target]}, {duration:.24,ease:[.22,1,.36,1]}, () => {marker.style.transform=target;});
+      const from = motions.has(marker) ? getComputedStyle(marker).transform : (marker.style.transform || "translateX(0%)");
+      move(marker, {transform:[from,target]}, {duration:.2,ease:[.22,1,.36,1]}, () => {marker.style.transform=target;});
     } else {
       stopMotion(marker);
       marker.style.transform=target;
@@ -221,6 +244,9 @@ export function createMotion(ui) {
     ui.disposed = true;
     ui.alerts.removeNotice();
     clearInterval(ui.installRetryTimer);
+    clearTimeout(breakdownTimer);
+    breakdownTimer = null;
+    breakdownPendingOwner = null;
     ui.official.cancelTimers();
     ui.usage.stopMembers();
 
@@ -266,6 +292,7 @@ export function createMotion(ui) {
     if (!state) return;
     localLayout = null;
     for (const animation of state.animations) {animation.onfinish = null;animation.cancel();}
+    state.popup.removeAttribute("data-cq-layout-motion");
     for (const [node, styles] of state.styles) for (const [name,value,priority] of styles) {
       if (value) node.style.setProperty(name,value,priority);else node.style.removeProperty(name);
     }
@@ -278,6 +305,13 @@ export function createMotion(ui) {
     .flatMap(node => node.matches(".cq-local-body,.cq-settings-body") ? [...node.children] : [node])
     .flatMap(node => node.matches(".cq-local-result,.cq-more-pane") ? [...node.children] :
       node.matches(".cq-sync") ? [...node.querySelector("fieldset").children,node.lastElementChild] : [node]);
+  const blockKey = node => {
+    if (node.parentElement?.classList.contains("cq-local-result")) {
+      for (const name of ["cq-local-recent", "cq-local-daily", "rows", "cq-local-budget-status", "cq-local-placeholder"])
+        if (node.classList.contains(name)) return "result:" + name;
+    }
+    return node;
+  };
   const verticalClip = popup => {
     const clip = getComputedStyle(popup).clipPath;
     const edges = /^inset\(([^)]*?)(?: round|\))/.exec(clip)?.[1].split(" ").map(parseFloat);
@@ -303,63 +337,123 @@ export function createMotion(ui) {
     if (!enabled) {finishLocalLayout();change();localDetailBodies(panel);ui.layout.positionPopover();return;}
     const oldBox = popup.getBoundingClientRect(), clip = verticalClip(popup);
     const before = new Map(localBlocks(panel).filter(node=>node.getClientRects().length && !node.hasAttribute("data-cq-quiet"))
-      .map(node => [node, node.getBoundingClientRect()]));
+      .map(node => [blockKey(node), {node, rect: node.getBoundingClientRect()}]));
+    const beforeInsetDetails = new Map([...panel.querySelectorAll(".inset-group > details")]
+      .filter(node => node.getClientRects().length)
+      .map(node => [node.className, node.getBoundingClientRect()]));
+    const priorDailyNode = panel.querySelector(".cq-local-result:not([hidden]) > .cq-local-daily");
+    const priorDaily = priorDailyNode?.getClientRects().length ? (() => {
+      const scroller = priorDailyNode.closest(".cq-local-body") || panel;
+      const area = scroller.getBoundingClientRect();
+      return {
+        rect: priorDailyNode.getBoundingClientRect(),
+        areaTop: area.top, areaLeft: area.left, scrollTop: scroller.scrollTop,
+        copy: priorDailyNode.cloneNode(true),
+      };
+    })() : null;
     const arrows = new Map([...panel.querySelectorAll(".cq-local-detail-arrow")].map(node => [node,getComputedStyle(node).transform]));
     const bodies = [...panel.querySelectorAll("details[open] > .cq-local-detail-body"),...(localLayout?.ghosts || [])]
-      .filter(body=>body.getClientRects().length)
+      .filter(body=>body.getClientRects().length && !body.classList.contains("cq-local-daily"))
       .map(visible => {
         const css=getComputedStyle(visible);
-        return {node:visible.cqSource || visible,box:visible.getBoundingClientRect(),copy:visible.cloneNode(true),opacity:css.opacity,clipPath:css.clipPath,padding:css.padding};
+        const source=visible.cqSource || visible;
+        return {node:source,className:source.parentElement?.className || "",box:visible.getBoundingClientRect(),copy:visible.cloneNode(true),opacity:css.opacity,transform:css.transform,padding:css.padding};
       });
     finishLocalLayout(true);
     change();localDetailBodies(panel);ui.layout.positionPopover();
     if (!panel.isConnected) return;
+    // Batch all post-mutation reads before writing layout-motion styles.
     const end = popup.getBoundingClientRect(), targets = new Map(localBlocks(panel).map(node=>[node,node.getBoundingClientRect()]));
+    const targetInsetDetails = new Map([...panel.querySelectorAll(".inset-group > details")]
+      .filter(node => node.getClientRects().length)
+      .map(node => [node, node.getBoundingClientRect()]));
     const panelBox = panel.getBoundingClientRect(), css = getComputedStyle(popup);
-    const scale = end.width/(parseFloat(css.width) || end.width || 1) || 1;
+    const arrowTargets = new Map([...arrows.keys()].filter(a=>a.isConnected).map(a=>[a,getComputedStyle(a).transform]));
+    const closingBodies = bodies.filter(({node}) => node.isConnected && !node.parentElement.open &&
+      !node.parentElement.parentElement.closest("details:not([open])") && !node.closest(".cq-local-page")?.inert)
+      .map(item => {
+        const scroller = item.node.closest(".cq-local-body,.cq-settings-body") || panel;
+        return {...item, scroller, area: scroller.getBoundingClientRect(), scrollTop: scroller.scrollTop};
+      });
+    const openingBodies = [...panel.querySelectorAll("details[open] > .cq-local-detail-body")]
+      .filter(body => body.getClientRects().length && !body.closest(".cq-local-page")?.inert);
+    const scale = popup.currentCSSZoom || end.width/(parseFloat(css.width) || end.width || 1) || 1;
     const oldTop = oldBox.top + clip.top*scale, oldBottom = oldBox.bottom - clip.bottom*scale;
     const state = {popup,scroll:popup.scrollTop,animations:[],ghosts:[],styles:[[popup,["height","top","overflow"]],[panel,["position","left","top","width"]]]
       .map(([node,names])=>[node,names.map(name=>[name,node.style.getPropertyValue(name),node.style.getPropertyPriority(name)])])};
     const canvasTop=Math.min(oldTop,end.top), canvasBottom=Math.max(oldBottom,end.bottom);
+    popup.setAttribute("data-cq-layout-motion","");
     popup.style.height = (canvasBottom-canvasTop)/scale + "px";
     // The opening spring's translation is already included in the measured rectangles.
     const sharedY = sharedPopover ? new DOMMatrixReadOnly(css.transform).m42 : 0;
     popup.style.top = (canvasTop/scale - sharedY) + "px";
     popup.style.overflow = "clip";
-    const box = popup.getBoundingClientRect(), from = (oldTop-box.top)/scale, to = (end.top-box.top)/scale;
+    const boxTop = canvasTop;
+    const boxBottom = canvasBottom;
+    const from = (oldTop-boxTop)/scale, to = (end.top-boxTop)/scale;
     Object.assign(panel.style,{position:"absolute",left:css.paddingLeft,top:(parseFloat(css.paddingTop)-state.scroll)+"px",width:panelBox.width/scale+"px"});
     localLayout = state;
-    const run = (node,frames,duration=220) => {
+    const run = (node,frames,duration=200) => {
       const animation = node.animate(frames,{duration,easing:"cubic-bezier(.22,1,.36,1)",fill:"both"});
       state.animations.push(animation);return animation;
     };
-    const inset = (top, bottom) => `inset(${Math.max(0,top)}px 0 ${Math.max(0,(box.bottom-bottom)/scale)}px 0 round ${css.borderTopLeftRadius})`;
+    const inset = (top, bottom) => `inset(${Math.max(0,top)}px 0 ${Math.max(0,(boxBottom-bottom)/scale)}px 0 round ${css.borderTopLeftRadius})`;
     const clock = run(popup,{clipPath:[inset(from,oldBottom),inset(to,end.bottom)]});
     if (Math.abs(from-to)>.05)run(panel,{transform:[`translateY(${from}px)`,`translateY(${to}px)`]});
+    const blockOffsets = new Map();
     for (const [node, target] of targets) {
-      const old = before.get(node);
+      const key = blockKey(node);
+      const old = before.get(key)?.rect;
       if (old && target.height) {
         const offset=(old.top-target.top-oldTop+end.top)/scale;
+        blockOffsets.set(key, offset);
         if (Math.abs(offset)>.05)run(node,{transform:[`translateY(${offset}px)`,"translateY(0px)"]});
       }
-      else if (target.height && !node.hasAttribute("data-cq-quiet")) run(node,{opacity:[.4,1],clipPath:["inset(0 0 100% 0)","inset(0)"]});
+      else if (target.height && !node.hasAttribute("data-cq-quiet")) {
+        const isFooter = node.classList.contains("cq-local-footer");
+        run(node, isFooter
+          ? {opacity:[0,1]}
+          : {opacity:[0,1],transform:["translateY(-6px)","translateY(0px)"]});
+      }
     }
-    for (const [arrow, transform] of arrows) if (arrow.isConnected) {
-      const target=getComputedStyle(arrow).transform;
-      if (transform!==target)run(arrow,{transform:[transform,target]},200);
+    const rowsOffset = blockOffsets.get("result:rows") || 0;
+    for (const [node, target] of targetInsetDetails) {
+      const old = beforeInsetDetails.get(node.className);
+      if (old && target.height) {
+        const offset=(old.top-target.top-oldTop+end.top)/scale - rowsOffset;
+        if (Math.abs(offset)>.05)run(node,{transform:[`translateY(${offset}px)`,"translateY(0px)"]});
+      }
     }
-    for (const {node,box:bodyBox,copy,opacity,clipPath,padding} of bodies) if (node.isConnected && !node.parentElement.open &&
-        !node.parentElement.parentElement.closest("details:not([open])") && !node.closest(".cq-local-page")?.inert) {
+    const resultNode = panel.querySelector(".cq-local-result");
+    if (priorDaily && resultNode && !resultNode.hidden && !resultNode.querySelector(":scope > .cq-local-daily")) {
+      const scroller = resultNode.closest(".cq-local-body") || panel;
+      const ghost = priorDaily.copy;
+      ghost.setAttribute("aria-hidden","true");ghost.inert=true;
+      Object.assign(ghost.style,{
+        position:"absolute",
+        left:(priorDaily.rect.left-priorDaily.areaLeft)/scale+"px",
+        top:((priorDaily.rect.top-priorDaily.areaTop)/scale+scroller.scrollTop)+"px",
+        width:priorDaily.rect.width/scale+"px",
+        pointerEvents:"none",margin:"0",zIndex:"0",
+      });
+      scroller.append(ghost);state.ghosts.push(ghost);
+      run(ghost,{opacity:[1,0],transform:["translateY(0px)","translateY(-10px)"]},130);
+    }
+    for (const [arrow, transform] of arrows) {
+      const target = arrowTargets.get(arrow);
+      if (target && transform!==target)run(arrow,{transform:[transform,target]},180);
+    }
+    for (const {node,box:bodyBox,copy,opacity,transform,padding,scroller,area,scrollTop} of closingBodies) {
       copy.setAttribute("aria-hidden","true");copy.inert=true;copy.cqSource=node;
       copy.className=node.className+" "+node.parentElement.className;
-      const scroller=node.closest(".cq-local-body,.cq-settings-body") || panel, area=scroller.getBoundingClientRect();
-      Object.assign(copy.style,{position:"absolute",left:(bodyBox.left-area.left)/scale+"px",top:((bodyBox.top-area.top)/scale+scroller.scrollTop)+"px",width:bodyBox.width/scale+"px",pointerEvents:"none",margin:"0",padding,boxSizing:"border-box",border:"0"});
+      Object.assign(copy.style,{position:"absolute",left:(bodyBox.left-area.left)/scale+"px",top:((bodyBox.top-area.top)/scale+scrollTop)+"px",width:bodyBox.width/scale+"px",pointerEvents:"none",margin:"0",padding,boxSizing:"border-box",border:"0"});
       scroller.append(copy);state.ghosts.push(copy);
-      run(copy,{opacity:[opacity,0],clipPath:[clipPath==="none"?"inset(0)":clipPath,"inset(0 0 100% 0)"]});
+      run(copy,{opacity:[opacity,0],transform:[transform==="none"?"translateY(0px)":transform,"translateY(-4px)"]},180);
     }
-    for (const body of panel.querySelectorAll("details[open] > .cq-local-detail-body")) if (body.getClientRects().length && !body.closest(".cq-local-page")?.inert) {
-      const prior = bodies.find(item=>item.node===body);
-      if (!prior || Number(prior.opacity)<1 || prior.clipPath!=="none") run(body,{opacity:[prior?.opacity || .4,1],clipPath:[prior?.clipPath || "inset(0 0 100% 0)","inset(0)"]});
+    for (const body of openingBodies) {
+      const cls = body.parentElement?.className || "";
+      const prior = bodies.find(item=>item.node===body || (cls && item.className===cls));
+      if (!prior || Number(prior.opacity)<1 || prior.transform!=="none") run(body,{opacity:[prior?.opacity || .25,1],transform:[prior?.transform && prior.transform!=="none" ? prior.transform : "translateY(-4px)","translateY(0px)"]});
     }
     clock.onfinish = () => {if (localLayout===state) finishLocalLayout();};
   };
@@ -399,9 +493,9 @@ export function createMotion(ui) {
     const velocity = state.generator ? state.generator.velocity(elapsed) : state.velocity || 0;
     for (const animation of state.animations || []) { animation.onfinish = null; animation.cancel(); }
     const generator = spring({keyframes: [current, target], velocity,
-      stiffness: 420, damping: 42, mass: 1, restDelta: .001, restSpeed: .01});
+      stiffness: 520, damping: 44, mass: 1, restDelta: .003, restSpeed: .03});
     const samples = [];
-    for (let time = 0; ; time += 1000 / 120) {
+    for (let time = 0; ; time += 1000 / 60) {
       const sample = generator.next(time);
       samples.push({time, value: sample.value});
       if (sample.done && time > 0) break;
@@ -421,7 +515,7 @@ export function createMotion(ui) {
         const animation = element.animate(keyframes.map(frame => ({[property]: frame[property], offset: frame.offset})),
           {duration, fill: "both", easing: "linear"});
         animation.startTime = startTime;
-        if(state.panel?.id==="cq-settings")animation.playbackRate=duration/260;
+        if(state.panel?.id==="cq-settings")animation.playbackRate=duration/240;
         return animation;
       }));
     const clock = state.animations[0];

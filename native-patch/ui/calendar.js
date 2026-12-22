@@ -198,6 +198,15 @@ export function createCalendar(ui) {
         else slideSelection(marker,next,animate);
       }
     };
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "cq-interval-cancel";
+    cancel.textContent = words("取消", "Cancel");
+    cancel.onclick = () => {
+      panel.cqCloseCalendar?.(false);
+      animateLocalLayout(panel, () => panel.cqSetIntervalEditor(false));
+      if (panel.cqBillingDirty && !ui.usage.readingUsage) ui.usage.requestLocalUsage(panel);
+    };
     const setNow = document.createElement("button");
     setNow.type = "button";
     setNow.textContent = words("现在", "Now");
@@ -207,7 +216,7 @@ export function createCalendar(ui) {
       form.setAttribute("data-cq-dirty","");
       sync();
     };
-    form.querySelector('[type=submit]').before(setNow);
+    form.querySelector('[type=submit]').before(cancel,setNow);
     for(const input of [...inputs,...times]){
       input.oninput=()=>{
         form.setAttribute("data-cq-dirty","");

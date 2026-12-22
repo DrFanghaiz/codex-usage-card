@@ -700,3 +700,70 @@ test('layout and hints reuse the bundled stylesheet and theme snapshot until the
   assert.equal(await page.evaluate(()=>testStyle.dataset.cqBuild),nextHash);
  }finally{await close(page);}
 });
+
+test('appearance settings adapt accent modes, data palettes, and 1x ClearType clarity without overflow',async()=>{
+ for(const [locale,width] of [['zh-CN',228],['en-US',252]]){
+  const page=await sparkbarPage({footer:true,locale,viewport:{width:900,height:720},deviceScaleFactor:1});try{
+   await page.addStyleTag({content:`[data-sidebar-navigation-root]{--color-accent:#4d347b;--color-text-accent:#4d347b;--color-background-accent-solid:#4d347b;--color-text-accent-solid:#ffffff}`});
+   await showLocalUsage(page);
+   const {range,id}=await localUsageRequest(page);
+   await updateLocalUsage(page,localUsagePayload(range),id);
+   await page.locator('.cq-local-usage-details > summary').click();
+   const popup=page.locator('#codex-quota-popover');
+   assert.equal(await popup.evaluate(el=>getComputedStyle(el).webkitFontSmoothing),'auto','1x DPI hands font smoothing to OS ClearType');
+   await page.locator('.cq-settings-button').click();
+   const settings=page.locator('#cq-settings');
+   await popup.evaluate((el,w)=>{el.style.width=w+'px';},width);
+   const accentSelect=settings.locator('select[name=accentMode]');
+   const paletteSelect=settings.locator('select[name=dataPalette]');
+   const track=settings.locator('[name=turnBadges] + .cq-switch-track');
+
+   // Custom accent with automatic contrast ink + zero overflow when swatch row opens.
+   await accentSelect.selectOption('custom');
+   assert.equal(await popup.getAttribute('data-cq-accent-mode'),'custom');
+   assert.equal(await settings.locator('.cq-accent-color-row').isVisible(),true);
+   const overflow=await settings.evaluate(el=>[el,...el.querySelectorAll('section,div,label,button')].filter(n=>n.clientWidth&&n.scrollWidth>n.clientWidth).map(n=>n.className||n.tagName));
+   assert.deepEqual(overflow,[],`${locale} ${width}px custom swatches`);
+   await settings.locator('.cq-accent-swatch[data-color="#2563eb"]').click();
+   assert.deepEqual(await track.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el,'::after').backgroundColor]),
+     ['rgb(37, 99, 235)','rgb(255, 255, 255)']);
+   await settings.locator('input[name=accentColor]').fill('#eab308');
+   await settings.locator('input[name=accentColor]').dispatchEvent('input');
+   assert.deepEqual(await track.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el,'::after').backgroundColor]),
+     ['rgb(234, 179, 8)','rgb(17, 17, 19)']);
+
+   // System AccentColor and neutral modes.
+   await accentSelect.selectOption('system');
+   assert.equal(await popup.getAttribute('data-cq-accent-mode'),'system');
+   const [sysBg,sysFg]=await cssColors(page,['AccentColor','AccentColorText']);
+   assert.deepEqual(await track.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el,'::after').backgroundColor]),[sysBg,sysFg]);
+   await accentSelect.selectOption('neutral');
+   assert.equal(await popup.getAttribute('data-cq-accent-mode'),'neutral');
+   assert.deepEqual(await track.evaluate(el=>[getComputedStyle(el).backgroundColor,getComputedStyle(el,'::after').backgroundColor]),
+     ['rgb(29, 29, 31)','rgb(255, 255, 255)']);
+
+   // Data palette switches composition bars between semantic, monochrome, and colorblind-safe Okabe-Ito.
+   await paletteSelect.selectOption('monochrome');
+   assert.equal(await popup.getAttribute('data-cq-data-palette'),'monochrome');
+   await settings.locator('header button').click();
+   assert.deepEqual(await page.locator('.cq-local-composition-track i').evaluateAll(nodes=>nodes.map(n=>getComputedStyle(n).backgroundColor)),
+     await cssColors(page,[22,86,48].map(p=>`color-mix(in srgb, #1d1d1f ${p}%, #ffffff)`)));
+   await page.locator('.cq-settings-button').click();
+   await settings.locator('select[name=dataPalette]').selectOption('colorblind');
+   await settings.locator('header button').click();
+   assert.deepEqual(await page.locator('.cq-local-composition-track i').evaluateAll(nodes=>nodes.map(n=>getComputedStyle(n).backgroundColor)),
+     ['rgb(100, 116, 139)','rgb(0, 114, 178)','rgb(213, 94, 0)']);
+
+   // Persistence in localStorage.
+   const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')));
+   assert.equal(saved.accentMode,'neutral');
+   assert.equal(saved.accentColor,'#eab308');
+   assert.equal(saved.dataPalette,'colorblind');
+  }finally{await close(page);}
+ }
+ // HiDPI keeps antialiased smoothing.
+ const hidpi=await sparkbarPage({footer:true,viewport:{width:900,height:720},deviceScaleFactor:2});try{
+  await open(hidpi);
+  assert.equal(await hidpi.locator('#codex-quota-popover').evaluate(el=>getComputedStyle(el).webkitFontSmoothing),'antialiased');
+ }finally{await close(hidpi);}
+});

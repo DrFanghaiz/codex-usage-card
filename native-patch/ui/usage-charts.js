@@ -46,12 +46,10 @@ export function createUsageCharts(ui) {
     if(loading) {
       placeholder.setAttribute("aria-label",words("正在读取本机日志…","Reading local logs…"));
       const skeleton=document.createElement("div");skeleton.className="cq-local-skeleton";skeleton.setAttribute("aria-hidden","true");
-      const reading='<span class="cq-local-metric-label">&nbsp;</span><strong>&nbsp;</strong>';
       const {start,end}=globalThis.__codexQuotaLocalUsageRange;
       const showDays=panel.cqPeriod==="week" || panel.cqPeriod==="custom" && start!==end;
-      skeleton.innerHTML=`<section class="cq-local-recent">${localOnly ? '<i class="cq-local-skeleton-meta"></i>' : `<div class="cq-local-recent-row"><div class="cq-local-recent-local">${reading}</div><div class="cq-local-recent-account">${reading}</div></div>`}</section>
-        <i class="cq-local-skeleton-meta"></i>
-        ${showDays ? '<i class="cq-local-skeleton-chart"></i><i class="cq-local-skeleton-meta"></i>' : '<i class="cq-local-skeleton-mix"></i>'}`;
+      skeleton.innerHTML=`<section class="cq-local-recent"><i class="cq-skeleton-range"></i>${localOnly ? "" : '<i class="cq-skeleton-hero"></i>'}<div class="cq-skeleton-kpi"><i></i><i></i></div></section>
+        ${showDays ? '<i class="cq-local-skeleton-chart"></i><i class="cq-local-skeleton-row"></i>' : '<i class="cq-local-skeleton-mix"></i>'}`;
       placeholder.append(skeleton);
     } else {
       const label=document.createElement("p");label.textContent=words("本机用量暂不可用","Local usage unavailable");
@@ -82,6 +80,7 @@ export function createUsageCharts(ui) {
       const compactShare=share===null ? "—" : share>0 && share<1 ? "<1%" : share>99 && share<100 ? ">99%" : `${Math.round(share)}%`;
       addText("dt","",legend[kind],row).title=quantity;
       addText("dd","",compactShare,row).title=quantity;
+      addText("small","cq-comp-vol",compactLocalTokens(value).text,row).title=quantity;
       row.setAttribute("aria-label",`${quantity}${share!==null ? ` · ${words("占总 token","of total tokens")} ${localPercent(share)}%` : ""}`);
     }
   };
@@ -130,13 +129,14 @@ export function createUsageCharts(ui) {
     chart.setAttribute("aria-label", words("每日 token 用量", "Daily token usage"));
     const dayDate=document.createElement("span");dayDate.className="cq-local-day-date";
     if (!data.daily) {addText("p", "cq-local-day-note", words("每日明细暂不可用，请更新 Helper。", "Daily details unavailable; update the helper."),chart);return;}
-    const models = addText("details","cq-local-day-models","",chart);
+    const dayHead = addText("div", "cq-local-day-head", "", chart);
+    const models = addText("details","cq-local-day-models","",dayHead);
     const modelSummary = addText("summary","","",models);
     const detail = addText("div", "cq-local-day-detail", "", modelSummary);
     detail.setAttribute("role","status");detail.setAttribute("aria-atomic","true");
     const modelBody=addText("div","cq-local-detail-body","",models);
     modelSummary.addEventListener("click", event => { if (models.hasAttribute("data-empty")) event.preventDefault(); });
-    const heading = addText("div", "cq-local-chart-heading", "", chart);
+    const heading = addText("div", "cq-local-chart-heading", "", dayHead);
     const peak = addText("span", "cq-local-chart-scale", "", heading);
     const navigation = addText("span", "cq-local-chart-nav", "", heading);
     const previous = addText("button", "", "", navigation);
@@ -146,6 +146,9 @@ export function createUsageCharts(ui) {
     previous.setAttribute("aria-label", words("查看更早日期", "Earlier dates"));next.setAttribute("aria-label",words("查看更晚日期", "Later dates"));
     const plot = addText("div", "cq-local-chart-plot", "", chart);
     plot.setAttribute("role","group");plot.setAttribute("aria-label",words("按日期选择用量", "Select a usage date"));
+    const peakGuide = document.createElement("span");
+    peakGuide.className = "cq-local-peak-guide";
+    peakGuide.setAttribute("aria-hidden", "true");
     const first = localDayIndex(data.start), last = localDayIndex(data.end),today=localDayIndex(localDate(new Date()));
     const pageSize=7;
     const pageCount=Math.ceil((last-first+1)/pageSize);
@@ -203,9 +206,11 @@ export function createUsageCharts(ui) {
       for (let index=pageStart;index<=displayEnd;index++) visible.push(localDayKey(index));
       const maximum = Math.max(0,...visible.map(date=>dailyTotal(days.get(date))));
       peak.hidden = !visible.some(date=>days.get(date)?.eventCount);
+      peakGuide.hidden = peak.hidden;
       peak.textContent = words(`峰值 ${compactLocalTokens(maximum).text}`,`Peak ${compactLocalTokens(maximum).text}`);
       peak.title = `${numberText(maximum)} token`;
       plot.style.gridTemplateColumns = `repeat(${visible.length},minmax(0,1fr))`;
+      if (!peakGuide.hidden) plot.append(peakGuide);
       const bars=[];
       for (const [slot,date] of visible.entries()) {
         const day = days.get(date), total = dailyTotal(day),future=weekly && localDayIndex(date)>today;

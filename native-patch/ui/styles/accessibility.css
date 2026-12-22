@@ -4,17 +4,18 @@
   }
 }
 @media (prefers-contrast:more) {
-  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger) {
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger,#cq-local-usage) {
     --p-ink-2:var(--p-ink); --p-ink-3:var(--p-ink); --p-line:var(--p-ink); --p-rim:var(--p-ink);
+    --p-surface-border:var(--p-ink);
   }
 }
 @media (forced-colors:active) {
-  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger),
-  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger):is([data-cq-dark],[data-cq-custom-accent],[data-cq-accent-solid]) {
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger,#cq-local-usage),
+  :is(#codex-quota-popover,#cq-conversation-total,#cq-refresh-message,#codex-quota-trigger,#cq-local-usage):is([data-cq-dark],[data-cq-custom-accent],[data-cq-accent-solid],[data-cq-accent-mode],[data-cq-data-palette]) {
     --p-bg:Canvas; --p-ink:CanvasText; --p-ink-2:CanvasText; --p-ink-3:GrayText; --p-rim:ButtonBorder;
-    --p-line:ButtonBorder; --p-surface:Canvas; --p-surface-hover:ButtonFace; --p-track:Canvas;
+    --p-line:ButtonBorder; --p-surface:Canvas; --p-surface-border:ButtonBorder; --p-surface-hover:ButtonFace; --p-track:Canvas;
     --p-thumb:Highlight; --p-thumb-shadow:none; --p-bar:GrayText; --p-bar-hover:CanvasText; --p-bar-active:Highlight;
-    --p-green-text:CanvasText; --p-green-bg:Canvas; --p-green-rim:ButtonBorder;
+    --p-green:Highlight; --p-green-text:CanvasText; --p-green-bg:Canvas; --p-green-rim:ButtonBorder;
     --p-accent:Highlight; --p-accent-ink:CanvasText; --p-accent-bg:Canvas; --p-accent-rim:ButtonBorder;
     --p-accent-solid:Highlight; --p-accent-solid-ink:HighlightText;
     --cq-warning:CanvasText; --cq-warning-bg:Canvas; --cq-warning-border:ButtonBorder;
@@ -22,18 +23,31 @@
     --p-mix-in:CanvasText; --p-mix-cache:Highlight; --p-mix-out:GrayText;
     box-shadow:none;
   }
-  #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker,.cq-local-day-bar,.cq-local-composition-track i),
+  #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker,.cq-local-day-bar,.cq-local-composition-track i,.cq-footer-dot),
   #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { forced-color-adjust:none; }
   #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker),
   #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) i { background:Highlight; }
   #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
   #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; }
-  #cq-local-usage .inset-group, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
+  #cq-local-usage .inset-group, #cq-local-usage .cq-local-highlight-metrics, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
+  #cq-local-usage .cq-local-peak-guide { border-top-color:GrayText; }
+  #cq-local-usage .cq-local-day[aria-pressed=true] .cq-local-day-rail::after { forced-color-adjust:none; background:Highlight; }
+  #cq-local-usage .cq-local-footer { border-top-color:ButtonBorder; box-shadow:none; }
+  #cq-local-usage .cq-footer-dot { background:Highlight; }
+  #cq-local-usage .cq-local-report-actions button[data-copied="true"] { forced-color-adjust:none; background:Highlight; color:HighlightText; border-color:Highlight; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot { forced-color-adjust:none; background:GrayText; box-shadow:none; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active] { background:Highlight; box-shadow:none; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=active]::after { display:none; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=online] { background:Canvas; border:2px solid Highlight; outline:0; }
+  :is(#cq-local-usage,#cq-settings) .cq-presence-dot[data-presence=unknown] { background:Canvas; border:2px solid GrayText; outline:0; }
+  #cq-local-usage .cq-group-member[data-self] { background:Canvas; outline:1px solid ButtonBorder; outline-offset:-1px; }
   #cq-local-usage .cq-group-track { forced-color-adjust:none; background:Canvas; outline:1px solid ButtonBorder; }
   #cq-local-usage .cq-group-member:has(.cq-presence-dot[data-presence=offline]) .cq-group-track > i { opacity:1; }
   #cq-local-usage .cq-group-legend button::before { forced-color-adjust:none; background:Highlight; }
   #cq-local-usage .cq-group-legend .cq-group-legend-more { outline:1px solid ButtonBorder; }
   #cq-local-usage .cq-local-model-track i, #cq-local-usage .cq-group-track > i:empty, #cq-local-usage .cq-group-seg { background:Highlight; opacity:1; }
+  #cq-settings .cq-accent-swatch { forced-color-adjust:none; border-color:ButtonBorder; }
+  #cq-settings .cq-accent-swatch[aria-pressed="true"] { outline-color:Highlight; }
   #cq-settings .cq-release-row :is(.cq-check-release,.cq-self-update) { forced-color-adjust:none; background:Highlight; color:HighlightText; }
   #cq-settings .cq-sync .cq-sync-primary { forced-color-adjust:none; }
   #cq-settings .cq-release-row button:disabled { background:ButtonFace; color:GrayText; opacity:1; outline:1px solid GrayText; }
