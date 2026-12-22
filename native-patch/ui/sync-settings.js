@@ -357,6 +357,7 @@ export function createSyncSettings(ui) {
             if (data?.errorCode === "SYNC_AUTH_FAILED") {
               controls.querySelector(".cq-sync-admin")?.remove();
               inviteCode = "";
+              ui.usage.invalidateMembers();
               syncChanged = true;
             }
             for (const toggle of controls.querySelectorAll('[role="switch"]')) toggle.checked = toggle.defaultChecked;
@@ -367,8 +368,11 @@ export function createSyncSettings(ui) {
           return;
         }
         feedback.textContent = "";
-        if ((!data.enabled || data.lastError === "SYNC_AUTH_FAILED") && document.querySelector("#cq-local-usage .cq-group-usage") ||
-            ["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
+        if (data.enabled === false || data.lastError === "SYNC_AUTH_FAILED" || data.action === "revoke_member") {
+          if (document.querySelector("#cq-local-usage .cq-group-usage")) syncChanged = true;
+          ui.usage.invalidateMembers();
+        }
+        if (["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
         if (data.action === "create_invite") inviteCode = data.inviteCode;
         else if (data.action === "revoke_member" || data.lastError === "SYNC_AUTH_FAILED") inviteCode = "";
         animateLocalLayout(panel, () => render(data));

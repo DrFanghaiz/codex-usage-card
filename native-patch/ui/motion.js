@@ -202,6 +202,7 @@ export function createMotion(ui) {
     chevron: [["path", {d: "M6.2 3.8 10.4 8l-4.2 4.2"}]],
     close: [["path", {d: "m4 4 8 8M12 4l-8 8"}]],
     calendar: [["rect", {x:"2.2",y:"3.2",width:"11.6",height:"10.6",rx:"2"}], ["path", {d:"M5.2 1.8v2.4M10.8 1.8v2.4M2.2 6.5h11.6"}]],
+    users: [["circle", {cx:"6",cy:"5.5",r:"2.25"}], ["path", {d:"M2 13c.4-2.2 1.9-3.5 4-3.5s3.6 1.3 4 3.5"}], ["circle", {cx:"11.2",cy:"6",r:"1.75"}], ["path", {d:"M11.4 9.7c1.4.2 2.4 1.2 2.7 3.3"}]],
   };
   const toolIcon = (name, className) => createElement(toolIcons[name], {
     class: className, viewBox: "0 0 16 16", width: "16", height: "16",

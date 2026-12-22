@@ -30,6 +30,7 @@
   #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true],
   #cq-settings :is(.cq-settings-tabs,.cq-sync-modes) button[aria-pressed=true] { color:HighlightText; }
   #cq-local-usage .inset-group, #cq-local-usage .cq-local-highlight-metrics, #cq-settings .cq-release { outline:1px solid ButtonBorder; outline-offset:-1px; }
+  #cq-local-usage .cq-member-total-icon { color:CanvasText; }
   #cq-local-usage .cq-local-peak-guide { border-top-color:GrayText; }
   #cq-local-usage .cq-local-day[aria-pressed=true] .cq-local-day-rail::after { forced-color-adjust:none; background:Highlight; }
   #cq-local-usage .cq-local-footer { border-top-color:ButtonBorder; box-shadow:none; }

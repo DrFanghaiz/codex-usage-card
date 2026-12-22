@@ -19,9 +19,37 @@
 #cq-local-usage .cq-range-dates:hover { color:var(--p-ink); }
 #cq-local-usage .cq-range-dates svg { width:11px; height:11px; opacity:0.5; transition:opacity 140ms ease; }
 #cq-local-usage .cq-range-dates:hover svg { opacity:0.9; }
+#cq-local-usage .cq-local-hero-row {
+  display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between;
+  gap:4px 10px; margin:6px 0 0; min-width:0;
+}
+#cq-local-usage .cq-local-hero-row:not(:has(> :not([hidden]):not(:empty))) { display:none; }
 #cq-local-usage .cq-local-primary-estimate {
-  display:flex; flex-wrap:wrap; align-items:baseline; margin:6px 0 0; max-width:100%; font-variant-numeric:tabular-nums;
-  color:var(--p-ink); font-size:26px; font-weight:600; line-height:1.08; letter-spacing:-0.03em; overflow-wrap:anywhere;
+  display:flex; flex-wrap:wrap; align-items:baseline; flex:0 1 auto; margin:0; min-width:0; max-width:100%;
+  font-variant-numeric:tabular-nums; color:var(--p-ink); font-size:26px; font-weight:600;
+  line-height:1.08; letter-spacing:-0.03em; overflow-wrap:anywhere;
+}
+#cq-local-usage .cq-member-estimate-total:not(:empty) {
+  display:inline-flex; align-items:baseline; flex:0 0 auto; gap:4px;
+  min-width:0; max-width:100%; margin-inline-start:auto; text-align:right; font-variant-numeric:tabular-nums;
+}
+#cq-local-usage .cq-member-estimate-total:empty { display:none; }
+#cq-local-usage .cq-member-total-icon {
+  align-self:center; flex:none; width:12px; height:12px; color:var(--p-ink-3);
+}
+#cq-local-usage .cq-member-total-value {
+  display:inline; max-width:100%; font-size:13px; font-weight:600; line-height:16px; letter-spacing:-0.015em;
+  color:var(--p-ink); overflow-wrap:anywhere;
+}
+#cq-local-usage .cq-member-total-approx { font-size:11px; font-weight:400; color:var(--p-ink-3); }
+#cq-local-usage .cq-member-total-dash { font-weight:400; color:var(--p-ink-3); margin:0 1px; }
+#cq-local-usage .cq-member-total-unit { font-size:10px; font-weight:500; letter-spacing:0; color:var(--p-ink-2); margin-left:1px; }
+#cq-local-usage .cq-member-estimate-total[data-unavailable] .cq-member-total-value {
+  font-weight:500; color:var(--p-ink-3);
+}
+@container cq-usage-body (width < 240px) {
+  #cq-local-usage .cq-local-hero-row { column-gap:8px; }
+  #cq-local-usage .cq-member-total-value { font-size:12px; line-height:15px; }
 }
 #cq-local-usage .cq-local-primary-estimate > span { min-width:0; max-width:100%; }
 #cq-local-usage .cq-local-approx { font-size:16px; font-weight:400; color:var(--p-ink-3); margin-right:2px; }

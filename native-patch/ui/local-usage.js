@@ -157,7 +157,7 @@ export function createLocalUsage(ui) {
     delete globalThis.__codexQuotaLocalUsageRange;
     delete globalThis.__codexQuotaUpdateLocalUsage;
   };
-  let memberTimer, memberRequestId;
+  let memberTimer, memberRequestId, invalidatedGroupRequest;
   const visibleMembers = () => document.visibilityState === "visible" && !ui.disposed &&
     document.querySelector("#codex-quota-popover:popover-open #cq-local-usage:not([hidden]) .cq-local-result:not([hidden]) .cq-group-usage[open]");
   const restoreMemberFocus = (panel, focused, next) => {
@@ -451,7 +451,7 @@ export function createLocalUsage(ui) {
     const recent = addText("section", "cq-local-recent", "");
 
     recent.setAttribute("aria-label",words("区间额度摘要", "Interval quota summary"));
-    const row = data.interval;
+    const row = requestId === invalidatedGroupRequest ? {...data.interval, group:null} : data.interval;
     const billing = !localOnly && row.billing;
     const inRange = seconds => Number.isSafeInteger(seconds) && seconds >= Math.floor(Date.parse(row.start)/1000) &&
       seconds <= Date.parse(row.end)/1000;
@@ -537,7 +537,8 @@ export function createLocalUsage(ui) {
     syncLocalClock();
     const needsProTier = !localOnly && !ui.pricing.localReferencePlan && (data.reference?.status === "needs_plan" ||
       globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
-    const intervalValue=addText("strong","cq-local-primary-estimate","",recent);
+    const heroRow=addText("div","cq-local-hero-row","",recent);
+    const intervalValue=addText("strong","cq-local-primary-estimate","",heroRow);
     intervalValue.hidden=localOnly && Boolean(data.eventCount);
     if (tokenHeadline && data.eventCount) {
       addText("span", "", compactLocalTokens(totals.tokens).text, intervalValue).title = `${numberText(totals.tokens)} token`;
@@ -579,7 +580,9 @@ export function createLocalUsage(ui) {
       if(partialEstimate || split?.pending) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
     }
     if(intervalValue.title)intervalValue.setAttribute("aria-description",intervalValue.title);
-    const account = row.account, used = account?.usedPercent;
+    const account = row.account?.mergedFromSync && (row.group?.enabled !== true || row.group.lastError === "SYNC_AUTH_FAILED")
+      ? null : row.account;
+    const used = account?.usedPercent;
     const sampledStart = Date.parse(account?.sampledStartAt), sampledEnd = Date.parse(account?.sampledEndAt);
     const validBounds = releaseDate(account?.sampledStartAt) && releaseDate(account?.sampledEndAt) &&
       sampledStart >= Date.parse(row.start) && sampledStart < sampledEnd && sampledEnd <= Date.parse(row.end);
@@ -601,6 +604,7 @@ export function createLocalUsage(ui) {
     const peers = billing && row.group?.enabled === true && row.group.lastError !== "SYNC_AUTH_FAILED" &&
       Array.isArray(row.group.members) && validLocalModels(row.group.combined?.models)
       ? row.group.members.filter(member=>member?.isLocal === false && validLocalModels(member.models)) : [];
+    let memberTotal;
     const renderSampling = showWeekly => {
       const label = lastState === "credits" ? "Credits" :
         lastState === "capped" ? words("已达限额","Limit reached") : "";
@@ -621,6 +625,8 @@ export function createLocalUsage(ui) {
       accountRow.title=words("官方周进度实测变化","Measured change in official weekly usage");
       const measurement = billing ? words("周实测 ","Week ")+change+" pp" : words("实测 ","Measured ")+change+"%";
       addText("strong","",measurement,accountRow).dataset.cqMeasured="";
+      memberTotal=addText("div","cq-member-estimate-total","",heroRow);
+      memberTotal.setAttribute("role","img");
       const bounds = intervalStamp(account.sampledStartAt,account.sampledEndAt);
       const sameDay = localDate(new Date(sampledStart)) === localDate(new Date(sampledEnd));
       const times = sameDay ? [sampledStart,sampledEnd].map(t=>new Date(t).toLocaleTimeString(navigator.language,timeOptions)).join("–") : bounds;
@@ -902,31 +908,37 @@ export function createLocalUsage(ui) {
       for (const issue of issues) addText("p", "", `${localIssueLabels[issue.code]}: ${numberText(issue.count)}${issue.missingTokens ? ` · ${numberText(issue.missingTokens)} token` : ""}${issue.dateUnknown ? words("（日期未知）", " (date unknown)") : ""}`, details);
     }
     renderSyncMembers(ui, {
-      panel, result, foldStates, shares, hasBaselines, addText, row, inset, planMaps:memberMaps,
+      panel, result, foldStates, shares, hasBaselines, addText, row, inset, memberTotal, planMaps:memberMaps,
     });
+    panel.cqClearMembers = () => {
+      const fold = inset.querySelector(".cq-group-usage");
+      if (fold) {
+        ui.motion.hideRefreshMessage(fold);
+        fold.remove();
+        if (!inset.childElementCount) rows.remove();
+        scheduleMembers();
+      }
+      memberTotal?.remove();
+      if (account?.mergedFromSync === true) {
+        recent.querySelector(".cq-account-sampling")?.remove();
+        renderSampling(false);
+        localDetailBodies(recent);
+      }
+    };
     panel.cqUpdateMembers = (fold, interval) => {
       if (interval.start !== row.start || interval.end !== row.end || !fold.parentElement) return;
       const staging = document.createElement("div");
       renderSyncMembers(ui, {panel, result, foldStates:new Map([["cq-group-usage",true]]), shares:new Map(),
-        hasBaselines, addText, row:interval, inset:staging, planMaps:memberMaps});
+        hasBaselines, addText, row:interval, inset:staging, memberTotal, planMaps:memberMaps});
       const body = panel.querySelector(".cq-local-body");
       const top = body.scrollTop;
       const focused = fold.contains(document.activeElement) ? document.activeElement : null;
       const next = staging.firstElementChild;
-      ui.motion.hideRefreshMessage(fold);
       if (next) {
+        ui.motion.hideRefreshMessage(fold);
         fold.replaceWith(next);
         localDetailBodies(inset);
-      } else {
-        fold.remove();
-        if (account?.mergedFromSync === true) {
-          recent.querySelector(".cq-account-sampling")?.remove();
-          renderSampling(false);
-          localDetailBodies(recent);
-        }
-        if (!inset.childElementCount) rows.remove();
-        scheduleMembers();
-      }
+      } else panel.cqClearMembers();
       ui.layout.positionPopover();
       body.scrollTop = top;
       restoreMemberFocus(panel, focused, next);
@@ -1131,6 +1143,12 @@ export function createLocalUsage(ui) {
     sparkbarDays, renderSparkbar, openLocalUsage,
     get sparkbar() { return sparkbar; },
     resetLocalUsage, scheduleMembers,
+    invalidateMembers() {
+      // A pre-revocation reply can still supply local statistics, never group data.
+      invalidatedGroupRequest = localUsageRequestId;
+      memberRequestId = null;
+      document.getElementById("cq-local-usage")?.cqClearMembers?.();
+    },
     stopMembers() {
       clearTimeout(memberTimer);
       document.removeEventListener("visibilitychange", scheduleMembers);

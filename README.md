@@ -1,8 +1,10 @@
 # Codex Usage Card
 
-Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打开显示「今日」，也支持近 10 分钟、本周期和自选区间，参考套餐按账号保存在本机。
+Codex Usage Card 是一款第三方 Windows 桌面增强工具。它在 Codex 侧栏显示用量卡片，支持查看近 10 分钟、今日、本周期和自选区间的用量。
 
-以下安装命令对应 v3.7.0。
+**想使用卡片，请选择一键安装。** Windows 后台助手负责统计和更新，Codex 桌面端显示卡片。随附的 `codex-usage-card` Skill 供 Codex 执行安装、诊断和维护。只安装 Skill 不会启动卡片，日常使用也无需调用 Skill。
+
+以下安装命令对应 v3.7.1。
 
 ## 一键安装
 
@@ -24,18 +26,24 @@ Codex Usage Card 支持每小时检查更新与必更版本。统计页首次打
 在 Windows PowerShell 或 PowerShell 7 中运行以下命令。
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.0/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.1/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 安装器会校验发布包的 SHA-256，把 Skill 安装到 `$CODEX_HOME\skills`（未设置时为 `$env:USERPROFILE\.codex\skills`），把无窗口修复器部署到 `$env:LOCALAPPDATA\CodexUsageCard`，并注册当前用户的计划任务 `Codex Usage Card`。从旧版升级时，只迁移路径与动作完全匹配的旧任务。安装完成后会输出 `ActivationState`、`StageCodes` 和 `CardVisible` 等只读验收结果；Codex 未运行时显示等待状态，不把已完成安装误报为失败。
 
-如果只安装 Skill，不立即部署控件：
+### 仅安装维护 Skill
+
+如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.0'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.1'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
+
+## v3.7.1 成员周额度合计（必更）
+
+「周实测」下方的双人图标显示成员估算合计，包含本机，不含 Credits 和未确认用量。悬停可查看覆盖说明。详见 [v3.7.1 发布记录](docs/releases/v3.7.1.md)。
 
 ## v3.7.0 用量卡片与配色升级（必更）
 

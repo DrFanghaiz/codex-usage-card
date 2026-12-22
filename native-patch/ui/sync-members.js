@@ -2,7 +2,7 @@ import { compactLocalTokens, numberText, validLocalModels } from "./config.js";
 import { billingEstimate, localPercent } from "./pricing.js";
 
 export function renderSyncMembers(ui, {
-  panel, result, foldStates, shares, hasBaselines, addText, row, inset, planMaps,
+  panel, result, foldStates, shares, hasBaselines, addText, row, inset, memberTotal, planMaps,
 }) {
   const {localOnly} = ui;
   const {words} = ui.config;
@@ -10,6 +10,14 @@ export function renderSyncMembers(ui, {
   const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
   const {memberStatus, syncPresence, appendPresenceDot} = ui.sync;
 
+  if (memberTotal) {
+    memberTotal.replaceChildren();
+    memberTotal.removeAttribute("title");
+    memberTotal.removeAttribute("aria-label");
+    memberTotal.removeAttribute("aria-description");
+    memberTotal.removeAttribute("data-unavailable");
+    memberTotal.removeAttribute("data-partial");
+  }
   const group = row.group;
   if (!localOnly && group?.enabled === true && group.lastError !== "SYNC_AUTH_FAILED" && Array.isArray(group.members) && group.members.length &&
       validLocalModels(group.combined?.models) && group.members.every(member => validLocalModels(member?.models))) {
@@ -25,6 +33,53 @@ export function renderSyncMembers(ui, {
     // Only share a unit when every non-empty row uses it.
     const combinedQuota = splitBilling ? null : localQuotaEstimate(combined.models);
     const combinedEstimate = splitBilling ? compactLocalTokens(total).text + " tokens" : localEstimateText(combinedQuota);
+    if (memberTotal) {
+      let range = combinedQuota?.range;
+      let partial = Boolean(combined.partial || combined.staleMembers > 0 || combinedQuota?.partial);
+      if (splitBilling) {
+        // Sum unrounded weekly equivalents, preserving each member's daily rates.
+        for (const {member, count, split} of sorted) {
+          // Coverage is interval-specific. A current sync error can postdate this range.
+          partial ||= Boolean(member.stale || member.partial);
+          if (!count) continue;
+          if (split.pending || split.plan === undefined || split.estimate?.partial)
+            partial = true;
+          if (!split.estimate?.range) {
+            if (split.plan) partial = true;
+            continue;
+          }
+          range ??= [0, 0];
+          range[0] += split.estimate.range[0];
+          range[1] += split.estimate.range[1];
+        }
+        if (!partial && total && combined.models.every(model => model.model === quotaExemptModel))
+          range = [0, 0];
+      }
+      memberTotal.append(toolIcon("users", "cq-member-total-icon"));
+      const value = addText("strong", "cq-member-total-value", "", memberTotal);
+      if (range) {
+        const [low, high] = range.map(localPercent);
+        addText("span", "cq-member-total-approx", "≈ ", value);
+        addText("span", "", low, value);
+        if (low !== high) {
+          addText("span", "cq-member-total-dash", "–", value);
+          addText("span", "", high, value);
+        }
+        addText("span", "cq-member-total-unit", "%", value);
+        if (partial) memberTotal.dataset.partial = "";
+      } else {
+        value.textContent = "—";
+        memberTotal.dataset.unavailable = "";
+      }
+      const label = words("成员合计 ", "Members ") + localEstimateText({range}) +
+        (range && partial ? words("（部分）", " (partial)") : "");
+      const desc = words("成员合计 · 所选时段内所有成员（含本机）的周额度估算，不含 Credits",
+        "Members total · Estimated weekly quota used by all members in this interval, including this device and excluding Credits") +
+        (range && partial ? words("（部分数据未完整）", " (partial coverage)") : "");
+      memberTotal.setAttribute("aria-label", label);
+      memberTotal.title = desc;
+      memberTotal.setAttribute("aria-description", desc);
+    }
     const fold = addText("details", "cq-group-usage", "", inset);
     fold.open = foldStates.get("cq-group-usage") ?? false;
     const summary = addText("summary", "", "", fold);

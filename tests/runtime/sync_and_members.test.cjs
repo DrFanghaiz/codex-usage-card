@@ -151,8 +151,17 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       assert.match(await page.locator('.cq-local-primary-estimate').textContent(),/^≈\s*1\.5%/);
       assert.match(await peerPlan.textContent(),/1\.5%/);
       assert.match(await page.locator('.cq-group-member[data-self] .cq-billing-plan').textContent(),/1\.5%/);
+      const memberTotal=page.locator('.cq-member-estimate-total');
+      assert.equal(await memberTotal.locator('.cq-member-total-icon').count(),1);
+      assert.equal(await memberTotal.locator('.cq-member-total-value').innerText(),'≈ 3%');
+      assert.equal(await memberTotal.getAttribute('aria-label'),zh ? '成员合计 ≈ 3%（部分）' : 'Members ≈ 3% (partial)');
+      const box=await badge.boundingBox(), sumBox=await memberTotal.boundingBox(), heroBox=await page.locator('.cq-local-primary-estimate').boundingBox();
+      assert.ok(sumBox.y>=box.y+box.height && Math.abs(sumBox.x+sumBox.width-box.x-box.width)<1);
+      assert.ok(heroBox.x+heroBox.width<=sumBox.x && sumBox.y<heroBox.y+heroBox.height && sumBox.y+sumBox.height>heroBox.y);
+      assert.equal(await memberTotal.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
       peer.billing.planSlices=[slices[1]];
       await updateLocalUsage(page,data,id);
+      assert.match(await memberTotal.innerText(),/2\.5%/);
       assert.match(await peerPlan.textContent(),zh ? /1%（部分）/ : /1% \(partial\)/);
       peer.billing={included:[],credits:[],unknown:peer.models,planSlices:[]};
       await updateLocalUsage(page,data,id);
@@ -259,9 +268,11 @@ test('peer-only Credits never become local charges or survive paused sync',async
     await page.locator('.cq-group-usage > summary').click();
     await settle(page);
     await page.clock.fastForward(61000);
+    assert.match(await page.locator('.cq-member-estimate-total .cq-member-total-value').innerText(),/—/);
     row.group.enabled=false;
     await updateLocalUsage(page,{interval:row},(await localUsageRequest(page)).id);
     assert.equal(await account.innerText(),'周实测 +20 pp');
+    assert.equal(await page.locator('.cq-member-estimate-total').isVisible(),false);
     assert.equal(await page.locator('.cq-group-usage').count(),0);
   } finally {await close(page);}
 });
@@ -728,6 +739,40 @@ async function syncReply(page, query, response) {
   assert.deepEqual(call?.query, query);
   await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
 }
+
+test('member estimates use interval coverage and disappear on revocation even if the next read fails', async () => {
+  const page = await pageFor();
+  try {
+    await page.clock.install({time:new Date('2026-12-18T15:01:20Z')});
+    await showLocalUsage(page);
+    const {range,id} = await localUsageRequest(page);
+    const data = localUsagePayload(range,{models:[],eventCount:0});
+    const row = data.interval;
+    row.account = {status:'ok', usedPercent:8, sampledStartAt:row.start, sampledEndAt:row.end, mergedFromSync:true};
+    row.billing = {included:[],credits:[],unknown:[]};
+    const models = localUsagePayload(range).models.slice(0,1);
+    const peer = {memberId:'peer',nickname:'Peer',isLocal:false,models,eventCount:1,stale:false,
+      syncError:'NETWORK',billing:{included:models,credits:[],unknown:[]}};
+    row.group = {enabled:true,members:[peer],combined:{models,partial:false,staleMembers:0}};
+    await updateLocalUsage(page,data,id);
+    const total = page.locator('.cq-member-estimate-total');
+    assert.equal(await total.getAttribute('aria-label'),'成员合计 ≈ 1%');
+    assert.equal(await page.getByRole('img',{name:'成员合计 ≈ 1%',exact:true}).count(),1);
+    models[0].model = 'codex-auto-review';
+    await updateLocalUsage(page,data,id);
+    assert.equal(await total.innerText(),'≈ 0%');
+    const local = await page.locator('.cq-local-primary-estimate').innerText();
+    await collapse(page);
+    await openSync(page);
+    await syncReply(page,{action:'status'},{...syncOn,lastError:'SYNC_AUTH_FAILED'});
+    await page.locator('#cq-settings header button').click();
+    const fresh = await localUsageRequest(page);
+    assert.notEqual(fresh.id,id);
+    await updateLocalUsage(page,{errorCode:'TIMEOUT'},fresh.id);
+    assert.equal(await page.locator('.cq-group-usage,.cq-account-sampling,.cq-member-estimate-total:visible').count(),0);
+    assert.equal(await page.locator('.cq-local-primary-estimate').innerText(),local);
+  } finally { await close(page); }
+});
 
 test('lost credentials take precedence over a previous incomplete local scan',async()=>{
   const page=await pageFor(officialPayload());
