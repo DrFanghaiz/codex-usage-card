@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.4 缩小历史缺口影响范围（必更）
+
+修复首次登录验证较晚时，一笔累计用量可能阻断整段历史校准的问题。成员更正缺口后自动复核样本，组主可查看各成员的缺口影响和沿用的校准日期。详见 [v3.7.4 发布记录](docs/releases/v3.7.4.md)。
+
 ## v3.7.3 多人估算选择与历史校准修复（必更）
 
 组主可以比较滑动估计与 ModelDial 网站参考的实际误差，选择全组使用的估算方式。升级后重新核对历史用量，缩小有证据可核实的缺口。临时缺少样本时可沿用同一额度周期内的可靠校准值。详见 [v3.7.3 发布记录](docs/releases/v3.7.3.md)。

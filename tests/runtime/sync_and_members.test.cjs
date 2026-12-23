@@ -772,17 +772,27 @@ test('group estimate choice compares two errors, respects save failures and is o
       assert.match(await box.innerText(),locale==='zh-CN'?/上次可信.*4 个样本/:/Last valid.*4 samples/);
       assert.equal(await box.evaluate(el=>[el,...el.querySelectorAll('*')].every(n=>n.scrollWidth<=n.clientWidth+1)),true);
       await choice('rolling').click();
-      await syncReply(page,{...query,estimateMode:'rolling'},{...data,estimateMode:'rolling',estimateAccuracy:null});
+      const gaps={carriedDates:["2026-12-22"],members:[syncSelf,{memberId:'peer',nickname:'Peer',
+        gapBefore:'2026-12-22T11:20:00Z',gapTraining:29,gapValidation:4}]};
+      await syncReply(page,{...query,estimateMode:'rolling'},{...data,...gaps,estimateMode:'rolling',estimateAccuracy:null});
       assert.equal(await choice('rolling').getAttribute('aria-pressed'),'true');
       assert.equal(await box.getAttribute('data-accuracy-state'),'none');
+      assert.match(await box.innerText(),/2026-12-22/);
+      const rows=page.locator('.cq-sync-member');
+      assert.match(await rows.last().textContent(),locale==='zh-CN'?/起点未知.*:20.*训练 29 段、验证 4 段/:/Unknown gap start.*:20.*29 training \/ 4 validation/);
+      await page.locator('.cq-sync-admin-fold > summary').click();
+      assert.equal(await rows.last().evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
       await page.locator('.cq-sync [data-action=sync_now]').click();
       await syncReply(page,{action:'sync_now'},{...data,
         estimateAccuracy:{status:'historical',sampleCount:4,rollingMaePp:0.42,modelDialMaePp:1.85}});
       assert.equal(await box.getAttribute('data-accuracy-state'),'none');
       assert.match(await box.innerText(),locale==='zh-CN'?/暂无可比样本/:/No comparable samples/);
       assert.doesNotMatch(await box.innerText(),/0\.00|1\.02|1\.85|2026-12-21/);
+      assert.doesNotMatch(await box.innerText(),/2026-12-22/);
+      assert.equal(await rows.count(),1);
       await page.locator('.cq-sync [data-action=sync_now]').click();
-      await syncReply(page,{action:'sync_now'},{...data,role:'member',estimateMode:'modeldial'});
+      await syncReply(page,{action:'sync_now'},{...data,...gaps,role:'member',estimateMode:'modeldial'});
+      assert.doesNotMatch(await rows.last().textContent(),/起点未知|Unknown gap|训练|training/);
       assert.equal(await box.locator('button').count(),0);
       assert.match(await box.innerText(),/ModelDial/);
       assert.doesNotMatch(await box.innerText(),/1\.02|1\.85/);

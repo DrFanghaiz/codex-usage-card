@@ -127,6 +127,34 @@ $code += @'
             var held=bookCopy.Holdouts.Single();
             Check(EstimateAccuracy(bookCopy,held.Day)==null && EstimateAccuracy(bookCopy,held.Day+15)==null &&
                 Count(EstimateAccuracy(bookCopy,held.Day+14)["sampleCount"])==1,"Only the previous 14 closed days can be scored");
+            // A sync can update coverage before the next rolling worker pass.
+            var blockedAt=(held.First-Epoch.UtcTicks)/TimeSpan.TicksPerSecond/300*300;
+            var beforeRescanCache=new Map { ["heldSlots"]=new object[]{blockedAt} };
+            var interim=OwnerAccuracy(root,account,keyA,now,cfg,beforeRescanCache);
+            Check(Str(interim,"status")=="historical" && Str(interim,"asOf")==Str(summary,"asOf") &&
+                Count(interim["sampleCount"])==1 && File.ReadAllText(path)==before,
+                "A newly blocked validation period cannot keep reporting a current score before the next scan");
+            beforeRescanCache["heldSlots"]=new object[]{blockedAt-86400L};
+            Check(Str(OwnerAccuracy(root,account,keyA,now,cfg,beforeRescanCache),"status")=="current",
+                "A gap outside the validation sample cannot hide its score");
+            var late=new Map { ["gapInfo"]=new Map{["v"]=1,["openUntil"]=blockedAt} };
+            beforeRescanCache["localGaps"]=late;
+            Func<Map> readGap=()=>Status(root,"status",cfg,beforeRescanCache,logs,keyA);
+            var interimStatus=readGap();
+            var affected=ArrayField(interimStatus,"members").Cast<Map>().Single();
+            Check(Str(interimStatus["estimateAccuracy"] as Map,"status")=="historical" &&
+                DateTimeOffset.Parse(Str(affected,"gapBefore")).ToUnixTimeSeconds()==blockedAt+300 &&
+                Count(affected["gapValidation"])==1 && Count(affected["gapTraining"])>0,
+                "Open prefix reports exclusive end and affected intervals before recalibration");
+            late["gapInfo"]=new Map { ["v"]=1, ["held"]=new object[]{blockedAt} };
+            var cleared=readGap();
+            Check(Str(cleared["estimateAccuracy"] as Map,"status")=="current" &&
+                !ArrayField(cleared,"members").Cast<Map>().Single().ContainsKey("gapBefore"),
+                "Retention alone cannot keep a withdrawn open gap or a stale score");
+            beforeRescanCache["localGaps"]=LocalGapSnapshot(new Map { ["gapInfo"]=new Map { ["v"]=1,["ranges"]=new long[][]{
+                new long[]{blockedAt-300,blockedAt}} } });
+            Check(Str(readGap()["estimateAccuracy"] as Map,"status")=="historical",
+                "A localized range on the validation sample still suspends the live score");
             var forecast=bookCopy.Forecasts.Single(f=>f.Day==held.Day && f.Model==held.Model);
             forecast.Days=0;
             Check(EstimateAccuracy(bookCopy,held.Day+1)==null,"A website-only cold start cannot score as a rolling estimate");
@@ -4580,6 +4608,7 @@ $code += @'
 
         // 2. Persistent LastAccuracy snapshot across temporary coverage loss, real paid revocation, and recovery.
         UsageSync.PersistentAccuracyChecks(Path.Combine(root,"persistent-accuracy"));
+        UsageSync.PersistentAccuracyChecks(Path.Combine(root,"peer-coverage"),true);
     }
 }
 '@
@@ -4619,7 +4648,7 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
             Check(gaps.Contains("2026-12-22") && MissingUsage(gaps, Epoch.AddSeconds(s05 - 3600).UtcTicks, Epoch.AddSeconds(s05 - 3300).UtcTicks),
                 "Missing paidBlob degrades safely to conservative whole-day partialDays protection");
         }
-        public static void PersistentAccuracyChecks(string root)
+        public static void PersistentAccuracyChecks(string root,bool staggered=false)
         {
             const string model="gpt-6.3-astra";
             var now=DateTimeOffset.Now.AddMinutes(-10);
@@ -4654,6 +4683,74 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
                     samples,b,rows,peers,true,new GapDays(),official,logs,new PeerView(root,keyA));
             };
             // Day 2: creates first forecast; Day 3: records 1 valid holdout; Day 4 (now): current accuracy has 2 samples or 1 sample
+            if (staggered)
+            {
+                // Two members correct different prefixes within one relay timestamp.
+                // Use the real v3 attachment so old partial dates/slots cannot linger.
+                var wireKey=new byte[32];
+                var cache=new Map(cfg) { ["etag"]="unchanged", ["lastSyncAt"]=now.ToString("o") };
+                Func<string,int,Map> send=(id,day)=>{
+                    var snapshot=new Map { ["format"]="codex-bar-sync",["v"]=3,["accountHash"]=account,
+                        ["memberId"]=id,["nickname"]=id,["bucketSeconds"]=300,["retentionDays"]=90,
+                        ["models"]=new object[0],["buckets"]=new object[0],["partialDays"]=new object[0] };
+                    if (day>=0)
+                    {
+                        var end=first.AddDays(day).AddHours(2);
+                        var slot=end.ToUnixTimeSeconds()/300*300;
+                        snapshot["partialDays"]=Enumerable.Range(0,91).Select(i=>now.UtcDateTime.Date.AddDays(i-90))
+                            .Where(d=>d<=end.UtcDateTime.Date).Select(d=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)).ToArray();
+                        snapshot["gapInfo"]=new Map { ["v"]=1, ["openUntil"]=slot };
+                        snapshot["gapSlots"]=Enumerable.Range(0,(int)(slot%86400/300)+1).Select(i=>slot-slot%86400+i*300).ToArray();
+                    }
+                    bool omitted;
+                    var body=UploadBody(snapshot,now.ToUnixTimeSeconds(),wireKey,"G",id,null,out omitted);
+                    body["memberId"]=id;
+                    var peer=OpenSnapshot(body,wireKey,"G",account);
+                    peer["relayUpdatedAt"]=now.ToUniversalTime().ToString("o");
+                    peer["scanBinding"]=B64(DigestBlob(Str(body,"blob")+"|"+Str(body,"paidBlob")));
+                    return peer;
+                };
+                Action<Map[]> save=items=>{ cache["peers"]=items; SaveCache(CachePath(root,account),cache); };
+                var clear=new[]{send("A",-1),send("B",-1)};
+                save(clear);
+                fit(first.AddDays(2),clear,false);
+                fit(first.AddDays(3),clear,false);
+                fit(now,clear,false);
+                Func<Map> read=()=>Status(root,"status",cfg,cache,logs,keyA);
+                Check(Str(read()["estimateAccuracy"] as Map,"status")=="current","Full coverage has a current comparison");
+                var revision=new PeerView(root,keyA).Revision;
+                var corrected=new Map(clear[0]) { ["paidRanges"]=new object[]{new object[]{
+                    first.AddDays(2).AddHours(2).ToUnixTimeSeconds(),first.AddDays(2).AddHours(2).AddMinutes(6).ToUnixTimeSeconds()}} };
+                save(new[]{corrected,clear[1]});
+                Check(Field(read(),"estimateAccuracy")==null,"A paid correction invalidates the previous comparison even before the next worker scan");
+                var both=new[]{send("A",3),send("B",1)};
+                save(both);
+                var pending=read();
+                Check(new PeerView(root,keyA).Revision!=revision && Str(pending["estimateAccuracy"] as Map,"status")=="historical",
+                    "A new binding invalidates cached coverage and current error before the worker runs");
+                Func<Map,string,Map> member=(reply,id)=>ArrayField(reply,"members").Cast<Map>().Single(p=>Str(p,"memberId")==id);
+                Check(Count(member(pending,"A")["gapTraining"])>Count(member(pending,"B")["gapTraining"]) &&
+                    Count(member(pending,"A")["gapValidation"])>0 && Count(member(pending,"B")["gapValidation"])==0,
+                    "Overlap is computed per member, without double-counting the other sender");
+                fit(now,both,false);
+                var paused=read();
+                Check(Count(member(paused,"A")["gapValidation"])==Count(member(pending,"A")["gapValidation"]) &&
+                    Str(paused["estimateAccuracy"] as Map,"status")=="historical",
+                    "The next worker scan keeps the suspended validation count and dated comparison");
+                var one=new[]{clear[0],both[1]};
+                save(one);
+                fit(now.AddSeconds(1),one,false);
+                var partial=read();
+                Check(!member(partial,"A").ContainsKey("gapBefore") && member(partial,"B").ContainsKey("gapBefore") &&
+                    Str(partial["estimateAccuracy"] as Map,"status")=="current",
+                    "Partial recovery restores independent validation but preserves the other member's earlier gap");
+                save(clear);
+                fit(now.AddSeconds(2),clear,false);
+                var restored=read();
+                Check(ArrayField(restored,"members").Cast<Map>().All(m=>!m.ContainsKey("gapTraining") && !m.ContainsKey("gapBefore")) &&
+                    Str(restored["estimateAccuracy"] as Map,"status")=="current","A clean replacement retracts both prior gap formats");
+                return;
+            }
             fit(first.AddDays(2),new Map[0],false);
             fit(first.AddDays(3),new Map[0],false);
             var accBefore=OwnerAccuracy(root,account,keyA,first.AddDays(3),cfg,new Map());
@@ -4676,6 +4773,8 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
                 {"partialDays",Enumerable.Range(0,5).Select(i=>first.AddDays(i).UtcDateTime.ToString("yyyy-MM-dd")).ToArray()}}};
             fit(now,gapPeer,false);
             var statusDuring=Handle(root,logs,keyA,new Map{{"action","status"}},()=>true);
+            Check(ArrayField(statusDuring,"carriedDates").Contains(first.AddDays(3).LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)),
+                "A fully blocked day shows the original date of the carried quote");
             var accDuring=Field(statusDuring,"estimateAccuracy") as Map;
             Check(accDuring!=null && Str(accDuring,"status")=="historical" &&
                 Count(accDuring["sampleCount"])==1 &&

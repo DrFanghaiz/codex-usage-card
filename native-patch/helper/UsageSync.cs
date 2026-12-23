@@ -971,6 +971,26 @@ internal static partial class CodexNativeQuotaPatch
             return Str(cfg,"role")=="admin" && (owner==null || owner==Str(cfg,"memberId")) &&
                 Str(cache,"lastError")!="SYNC_AUTH_FAILED";
         }
+        // Retain only local coverage for the owner's status between scans. Training
+        // still reads the ledger. Normalize typed slot arrays as on a received snapshot.
+        private static Map LocalGapSnapshot(Map snapshot)
+        {
+            var local=new Map();
+            foreach (var name in new[]{"partialDays","gapInfo","priorGaps","paidRanges","priorRanges"})
+                if (snapshot.ContainsKey(name)) local[name]=snapshot[name];
+            return (Map)Json.DeserializeObject(Json.Serialize(local));
+        }
+
+        private static void DescribeOpenGap(Map member,Map snapshot,DateTimeOffset now)
+        {
+            var info=Field(snapshot,"gapInfo") as Map;
+            if (Field(info,"openUntil")==null) return;
+            // openUntil is the start of the final five-minute slot, not an
+            // event timestamp. Only show gaps still in the training window.
+            var end=Epoch.AddSeconds(Count(info["openUntil"])+300);
+            if (end.LocalDateTime>now.LocalDateTime.Date.AddDays(-28))
+                member["gapBefore"]=end.ToString("o",CultureInfo.InvariantCulture);
+        }
         private static Map Status(string root, string action, Map cfg, Map cache, string logs, string accountKey)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
@@ -1012,7 +1032,10 @@ internal static partial class CodexNativeQuotaPatch
                 if (EstimateOwner(cfg,cache))
                 {
                     result["estimateMode"]=EstimateMode(cfg,now);
-                    result["estimateAccuracy"]=OwnerAccuracy(root,account,accountKey,now,cfg,cache);
+                    foreach (var peer in Peers(cache))
+                        DescribeOpenGap(members[Str(peer,"memberId")],peer,now);
+                    DescribeOpenGap(members[Str(cfg,"memberId")],Field(cache,"localGaps") as Map,now);
+                    result["estimateAccuracy"]=OwnerAccuracy(root,account,accountKey,now,cfg,cache,members,result);
                 }
                 else
                 {
@@ -2105,6 +2128,11 @@ internal static partial class CodexNativeQuotaPatch
                     if (upload.BucketHash != Str(cache, "lastBucketHash") || previousBlob!=Str(cache,"ownBlob")) persist = true;
                     if (Json.Serialize(Field(cache,"usageQuality"))!=Json.Serialize(upload.Quality)) persist=true;
                     cache["usageQuality"]=upload.Quality;
+                    if (Str(cfg,"role")=="admin" && (upload.BucketHash!=Str(cache,"lastBucketHash") || !cache.ContainsKey("localGaps")))
+                    {
+                        cache["localGaps"]=LocalGapSnapshot(snapshot);
+                        persist=true;
+                    }
                     cache["lastBucketHash"] = upload.BucketHash;
                     cache["ownBlob"] = previousBlob;
                     if (Str(cache,"eventCheckpoint")!=upload.Checkpoint) persist=true;
@@ -2301,6 +2329,8 @@ internal static partial class CodexNativeQuotaPatch
                                 cache["scanReceipt"] = ScanReceipt(Un64(Secret(cfg,"groupKey")), Str(cfg,"groupId"),
                                     Str(cfg,"memberId"), Str(cache,"scanBinding"), upload.ScannedAt.ToUnixTimeSeconds());
                                 cache["lastScannedAt"] = upload.ScannedAt.ToString("o",CultureInfo.InvariantCulture);
+                                if (Str(cfg,"role")=="admin" && !cache.ContainsKey("localGaps") && upload.BucketHash==Str(cache,"lastBucketHash"))
+                                    cache["localGaps"]=LocalGapSnapshot(upload.Snapshot);
                                 lock (StoreGate) Caches[path] = new Map(cache);
                             }
                             return false;

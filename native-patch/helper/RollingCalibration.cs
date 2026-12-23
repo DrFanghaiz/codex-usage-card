@@ -53,6 +53,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             public TokenStudy TokenExperiment;
             public string Zone;
+            public string CoverageScope;
             public long CycleStart, CycleReset;
             public string[] Suspect = new string[0];
             // A correction can pause or restore today's external quote without
@@ -82,6 +83,17 @@ internal static partial class CodexNativeQuotaPatch
         }
         private static RollingBook book;
         private static string bookPath;
+        // Bind diagnostic counts even when there were no comparable holdouts.
+        // The directory already isolates the account, plan and reference type.
+        private static string CoverageScope(Map cfg,IEnumerable<Map> peers,long membership,long plan,long start,long reset)
+        {
+            if (Str(cfg,"role")!="admin") return null;
+            return ContentHash(new Map {
+                ["group"]=Str(cfg,"groupId"), ["owner"]=Str(cfg,"memberId"),
+                ["peers"]=peers.Select(p=>Str(p,"memberId")).OrderBy(id=>id,StringComparer.Ordinal).ToArray(),
+                ["membership"]=membership, ["plan"]=plan, ["start"]=start, ["reset"]=reset
+            });
+        }
         private static bool SameCycle(Forecast f, long start, long reset)
         {
             // Old ledgers only recorded the timestamp of the pin.
@@ -984,14 +996,15 @@ internal static partial class CodexNativeQuotaPatch
                         (SameAccuracySnapshot(book.LastAccuracy,nextAccuracy) || nextAccuracy==null &&
                         CanRetainAccuracySnapshot(book.LastAccuracy,forecasts,holdouts,suspendedHoldouts,periods,live,partialDays,trial)))
                         nextAccuracy=book.LastAccuracy;
-                    if (book.ComparedOn!=date || book.LastAccuracy!=nextAccuracy || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
+                    var scope=CoverageScope(view?.ConfigData,view?.Members ?? new Map[0],trial.MembershipFrom,planChangeAt,cycleStart,reset);
+                    if (book.CoverageScope!=scope || book.ComparedOn!=date || book.LastAccuracy!=nextAccuracy || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
                         !book.SuspendedDays.SequenceEqual(suspendedDays,MeterComparer.Instance) ||
                         !book.SuspendedHoldouts.SequenceEqual(suspendedHoldouts,MeterComparer.Instance) ||
                         !book.MigratedHoldouts.SequenceEqual(migratedHoldouts) || !book.Holdouts.SequenceEqual(holdouts,MeterComparer.Instance) ||
                         book.Forecasts.Count!=forecasts.Count || (forecasts.Count>0 && forecasts.Last()!=book.Forecasts.Last()) ||
                         !book.Days.SequenceEqual(retained,MeterComparer.Instance))
                     {
-                        revised=new RollingBook { Zone=zone,
+                        revised=new RollingBook { Zone=zone, CoverageScope=scope,
                             Rejections=rejected, ClosedRejections=closed, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
                             SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts, LastAccuracy=nextAccuracy,
                             Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };

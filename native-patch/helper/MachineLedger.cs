@@ -258,9 +258,10 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Before rule 14, gaps with missing baselines or unrecorded zero-points
-                        // did not retain prefix token_usage_record or zero-point origin evidence.
-                        // Re-read just those families once; missing files keep their prior frames and protection.
+                        // Before rule 15, gaps with missing baselines or unrecorded zero-points
+                        // could lack prefix token_usage_record, zero-point origin or separated
+                        // time-bound evidence. Re-read those families once; missing files keep
+                        // their prior frames and protection.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
                             if (version.Step())
                             {
@@ -270,7 +271,7 @@ FROM events CROSS JOIN meta"))
     (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
         (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
-                                if (currentRules < 14)
+                                if (currentRules < 15)
                                     using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
                             }
@@ -345,7 +346,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=14;
+            const int RulesVersion=15;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -502,6 +503,8 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     foreach (var root in log.StartedTurns) link.Run("u"+root,id);
                     var ticks=log.Entries.Select(e=>e.At.UtcTicks)
                         .Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt))
+                        .Concat(log.Entries.Where(e=>e.ResponseAt>0).Select(e=>e.ResponseAt))
+                        .Concat((log.BaselineRecords??new List<PrefixRecord>()).Select(r=>r.At.UtcTicks))
                         .Concat((log.WeeklySamples??new List<WeeklyLogSample>()).Select(s=>s.UtcTicks))
                         .Concat(log.Snapshots.Select(s=>s.At.UtcTicks))
                         .Concat(log.Issues.Where(i=>i.At!=default(DateTimeOffset)).Select(i=>i.At.UtcTicks))
@@ -569,6 +572,7 @@ CREATE TEMP TABLE kept_samples(rowid INTEGER PRIMARY KEY);
 DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
             using (var get=db.Prepare("SELECT o.frame,t.frame FROM observations o LEFT JOIN tails t USING(id) WHERE id=?"))
             using (var set=db.Prepare("UPDATE sources SET family=? WHERE id=? AND family<>?"))
+            using (var spanStart=db.Prepare("UPDATE sources SET firstAt=? WHERE id=? AND firstAt>?"))
             foreach (var group in groups)
             {
                 Logs.Clear(); ClearMerged();
@@ -579,6 +583,14 @@ DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
                     {
                         if (!get.Bind(id).Step()) throw new InvalidDataException("Missing usage ledger observations");
                         log=LedgerPage(id,get.Blob(0),get.Blob(1));
+                        if (reproject)
+                        {
+                            long earliest=long.MaxValue;
+                            if (log.BaselineRecords!=null)
+                                foreach (var rec in log.BaselineRecords) if (rec.At.UtcTicks<earliest) earliest=rec.At.UtcTicks;
+                            foreach (var e in log.Entries) if (e.ResponseAt>0 && e.ResponseAt<earliest) earliest=e.ResponseAt;
+                            if (earliest<long.MaxValue) spanStart.Run(earliest,id,earliest);
+                        }
                     }
                     Logs.Add(id,log);
                     set.Run(group[0],id,group[0]);
@@ -843,7 +855,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         {
                             issue.Before=true;
                             int pos=log.Snapshots.FindIndex(s=>s.EventKey==e.Key);
-                            if (pos>0 && log.Snapshots[pos-1].At<e.At) issue.Since=log.Snapshots[pos-1].At;
+                            if (pos>0 && log.Snapshots[pos-1].At<=e.At) issue.Since=log.Snapshots[pos-1].At;
                         }
                         gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : e.At.UtcTicks,
                             e.At.UtcTicks,"?",LedgerBytes(issue:issue));

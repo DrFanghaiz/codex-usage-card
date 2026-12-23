@@ -287,6 +287,10 @@ export function createSyncSettings(ui) {
                 ? words(`上次可信误差（${scores.asOf}）· ${count} 个样本`,
                     `Last valid error (${scores.asOf}) · ${count} sample${count === 1 ? "" : "s"}`)
                 : words("暂无可比样本", "No comparable samples"));
+            const dates = Array.isArray(data.carriedDates) ?
+              data.carriedDates.filter(d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) : [];
+            if (data.estimateMode === "rolling" && dates.length)
+              add(box, "small", words("沿用校准值 · ", "Prior calibration · ") + dates.join(" / "));
             box.title = words("与官方周额度变化比较，每个模型每天最多一个样本，误差越小越准。切换从今天起生效，成员同步后采用。",
               "Lower error against official weekly usage is better. At most one sample per model per day. Changes apply from today and reach members on sync.");
           } else add(box, "span", label + " · " + methods[data.estimateMode]);
@@ -335,6 +339,16 @@ export function createSyncSettings(ui) {
           appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
           if (member.clientVersion) add(name, "span", "v" + member.clientVersion).className = "cq-mini-tag";
+          if (isAdmin && data.enabled) {
+            if (releaseDate(member.gapBefore)) {
+              const end = new Date(member.gapBefore).toLocaleString(navigator.language,
+                {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
+              add(name, "small", words(`缺口起点未知 · 截至 ${end}`, `Unknown gap start · until ${end}`));
+            }
+            const {gapTraining:t, gapValidation:v} = member;
+            if ([t,v].every(n => Number.isSafeInteger(n) && n >= 0) && (t || v))
+              add(name, "small", words(`缺口涉及训练 ${t} 段、验证 ${v} 段`, `Gap overlaps ${t} training / ${v} validation intervals`));
+          }
           const {text, title} = memberStatus(member);
           const status=add(item,"small",text);
           status.title=title;

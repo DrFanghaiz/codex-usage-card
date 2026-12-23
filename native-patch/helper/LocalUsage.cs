@@ -161,6 +161,7 @@ internal static partial class CodexNativeQuotaPatch
                 copy.ServiceTier = tier;
                 copy.TierAtTicks = tierAt;
                 copy.Response = Response ?? other.Response;
+                if (Response == null && other.Response != null) copy.ResponseAt = other.ResponseAt;
                 return copy;
             }
             public Entry WithTier(byte tier, long tierAtTicks)
@@ -1627,7 +1628,8 @@ internal static partial class CodexNativeQuotaPatch
                     var issueDay = issue.At != default(DateTimeOffset) ? TimeZoneInfo.ConvertTime(issue.At, issueZone).Date : issue.Day;
                     var lowerDay = issue.Since.HasValue ? TimeZoneInfo.ConvertTime(issue.Since.Value, issueZone).Date : issue.Before ? (DateTime?)null : issueDay;
                     bool inInterval = hasInterval && (!issueDay.HasValue || issue.At > selectedStart &&
-                        (issue.Before ? !issue.Since.HasValue || issue.Since.Value < selectedEnd : issue.At <= selectedEnd));
+                        (issue.Before ? !issue.Since.HasValue || issue.Since.Value < selectedEnd ||
+                            (issue.Since.Value == issue.At && issue.At <= selectedEnd) : issue.At <= selectedEnd));
                     bool inRange = (!issueDay.HasValue || issueDay.Value >= issueFirstDay) && (!lowerDay.HasValue || lowerDay.Value <= issueLastDay);
                     if (!inRange && !inInterval) continue;
 
@@ -2022,11 +2024,11 @@ internal static partial class CodexNativeQuotaPatch
             if (issue.At<windowStart) return true;
             long from=issue.At.UtcTicks;
             if (issue.Before)
-                from=issue.Since.HasValue && issue.Since.Value<issue.At
+                from=issue.Since.HasValue && issue.Since.Value<=issue.At
                     ? Math.Max(issue.Since.Value.UtcTicks,windowStart.UtcTicks) : windowStart.UtcDateTime.Date.Ticks;
             if (from>windowEnd.UtcTicks) return true;
             long last=Math.Min(issue.At.UtcTicks,windowEnd.UtcTicks)/width;
-            if (recordRange!=null) recordRange(from/width,last,issue.Before,!issue.Since.HasValue || issue.Since.Value>=issue.At);
+            if (recordRange!=null) recordRange(from/width,last,issue.Before,!issue.Since.HasValue || issue.Since.Value>issue.At);
             for (long slot=from/width; slot<=last;)
             {
                 if (slot%perDay==0 && last-slot>=perDay-1)
@@ -2084,6 +2086,16 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var entry = page.Entries[i];
                 if (entry.At <= through && entry.Origin != OfficialOrigin) return true;
+            }
+            for (int i = 0; i < page.Snapshots.Count; i++)
+            {
+                var snap = page.Snapshots[i];
+                if (snap.At <= through && snap.ZeroOrigin == OtherOrigin) return true;
+            }
+            for (int i = 0; i < page.Issues.Count; i++)
+            {
+                var issue = page.Issues[i];
+                if (issue.Excluded && (issue.At == default(DateTimeOffset) || issue.At <= through)) return true;
             }
             return false;
         }
@@ -2167,55 +2179,238 @@ internal static partial class CodexNativeQuotaPatch
             return page.AccountKey == null && log.LegacyOwner && page.LegacyOwner;
         }
 
-        // The scanner has already checked the complete sum against total minus last.
-        // Only original, authenticated responses can retire it. A conflicting copy
-        // must veto the proof regardless of iteration order.
-        private static bool ReconcileBaselineRecords(Log log, Issue issue, Snapshot first, Entry last,
-            bool machine, string accountKey, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
-            out DateTimeOffset? since)
+        private static bool BaselineAccountConsistent(Log log, IEnumerable<Log> otherPages, DateTimeOffset startAt, DateTimeOffset endAt, out string expected)
         {
-            since = null;
-            if (last == null || last.Response == null || last.ResponseAt == 0 || log.Provider != "openai" ||
-                log.AccountKey == null || log.Subagent || log.Parent != null || log.Session != issue.Session ||
-                log.Thread != first.Thread || log.TurnIssues.Count != 0 || log.Issues.Any(b =>
-                    (b.Code == "INVALID_TIMESTAMP" || b.Code == "INVALID_TOKEN_EVENT") &&
-                    (b.Line > 0 && b.Line < issue.Line || b.At == default(DateTimeOffset) || b.At <= issue.At))) return false;
-            var records = log.BaselineRecords;
-            var owner = machine ? VerifiedSnapshotOwner(log, first) : log.AccountKey;
-            if (machine && (owner != log.AccountKey || SnapshotOrigin(log,first) != OfficialOrigin ||
-                PageHasNonOfficialBefore(log,issue.At) || PageContradictsAccount(log,owner,issue.At) ||
-                SnapshotContradictsAccount(log,first,owner) || ActiveLedgerOwner(records[0].At.UtcTicks,true) != owner ||
-                ObservationRun(records[0].At.UtcTicks,owner) != ObservationRun(issue.At.UtcTicks,owner))) return false;
-            foreach (var r in records)
-            {
-                if (r.At.UtcTicks > last.ResponseAt || !log.OwnRoots.Contains(r.RootTurn) || log.ExcludedRoots.Contains(r.RootTurn))
-                    return false;
-            }
-            since = records[0].At;
-            DateTimeOffset? firstUnmatched = null;
-            foreach (var r in records)
-            {
-                bool matched = false;
-                List<Tuple<Entry, Log>> candidates;
-                if (responseEntries.TryGetValue(r.Response, out candidates))
+            string current = log.AccountKey;
+            expected = null;
+            Func<string, bool> accept = acct => {
+                if (acct == null) return false;
+                if (current == null) { current = acct; return true; }
+                return current == acct;
+            };
+            Func<Log, bool> checkPage = page => {
+                if (page.AccountKey != null && !accept(page.AccountKey)) return false;
+                string owner;
+                if (page.WeeklySamples != null)
+                    for (int i = 0; i < page.WeeklySamples.Count; i++)
+                    {
+                        var sample = page.WeeklySamples[i];
+                        if (sample.UtcTicks <= endAt.UtcTicks && sample.Reset > 0 &&
+                            cycles.TryGetValue(sample.Reset, out owner) && !accept(owner)) return false;
+                    }
+                for (int i = 0; i < page.Entries.Count; i++)
                 {
-                    foreach (var pair in candidates)
+                    var entry = page.Entries[i];
+                    if (entry.At <= endAt && entry.Reset > 0 &&
+                        cycles.TryGetValue(entry.Reset, out owner) && !accept(owner)) return false;
+                }
+                return true;
+            };
+            if (!checkPage(log)) return false;
+            if (otherPages != null)
+                foreach (var page in otherPages)
+                    if (!checkPage(page)) return false;
+            var activeStart = ActiveLedgerOwner(startAt.UtcTicks);
+            if (activeStart != null && !accept(activeStart)) return false;
+            var activeEnd = ActiveLedgerOwner(endAt.UtcTicks);
+            if (activeEnd != null && !accept(activeEnd)) return false;
+            if (observationConflicts.Contains(startAt.UtcTicks) || observationConflicts.Contains(endAt.UtcTicks))
+                return false;
+            for (int i = NextObservation(startAt.UtcTicks); i < observations.Count && observations.Keys[i] <= endAt.UtcTicks; i++)
+            {
+                long tick = observations.Keys[i];
+                if (observationConflicts.Contains(tick)) return false;
+                double reset = observations.Values[i];
+                if (reset <= 0)
+                {
+                    // Allow only a synthetic segment-break marker immediately preceding a
+                    // consistent observation (never a same-timestamp conflict or cross-account jump).
+                    string nextOwner;
+                    if (i + 1 < observations.Count && observations.Keys[i + 1] == tick + 1 &&
+                        observations.Values[i + 1] > 0 && !observationConflicts.Contains(observations.Keys[i + 1]) &&
+                        cycles.TryGetValue(observations.Values[i + 1], out nextOwner) && accept(nextOwner))
+                        continue;
+                    return false;
+                }
+                string observed;
+                if (cycles.TryGetValue(reset, out observed) && !accept(observed)) return false;
+            }
+            expected = current;
+            return true;
+        }
+        private static bool ValidBaselineRecords(Log log, Snapshot first, Entry last)
+        {
+            var records = log.BaselineRecords;
+            if (records == null || records.Count == 0 || last == null || last.Response == null || last.ResponseAt == 0 ||
+                log.Provider != "openai" || log.Subagent || log.Parent != null || log.TurnIssues.Count != 0 ||
+                (log.AccountKey == null && !log.LegacyOwner)) return false;
+            var firstCounts = Entry.Counter(first.Key);
+            if (firstCounts == null) return false;
+            foreach (var next in log.Snapshots.Skip(1))
+            {
+                if (next.At < first.At) return false;
+                if (next.At != first.At) continue;
+                var counts = Entry.Counter(next.Key);
+                if (counts == null || counts.Minus(firstCounts) == null) return false;
+            }
+            var remaining = firstCounts.Minus(last.Usage);
+            if (remaining == null || remaining.Total == 0) return false;
+            var seen = new HashSet<string>(StringComparer.Ordinal) { last.Response };
+            long prevTicks = long.MinValue;
+            foreach (var r in records)
+            {
+                if (r == null || String.IsNullOrEmpty(r.Response) || r.Usage == null || r.Compacted ||
+                    r.At.UtcTicks < prevTicks || r.At.UtcTicks > last.ResponseAt || r.At > first.At ||
+                    !seen.Add(r.Response) || !log.OwnRoots.Contains(r.RootTurn) || log.ExcludedRoots.Contains(r.RootTurn))
+                    return false;
+                remaining = remaining.Minus(r.Usage);
+                if (remaining == null) return false;
+                prevTicks = r.At.UtcTicks;
+            }
+            return remaining.Total == 0;
+        }
+        private static bool HasBaselineRecordConflict(Log log, Snapshot first, Entry last, bool machine, string expectedOwner,
+            Dictionary<string, List<Tuple<Entry, Log>>> responseEntries, ILookup<string,Tuple<PrefixRecord,Log>> prefixes)
+        {
+            var records = log.BaselineRecords;
+            List<Tuple<Entry, Log>> copies;
+            if (responseEntries != null && responseEntries.TryGetValue(last.Response, out copies))
+            {
+                foreach (var pair in copies)
+                {
+                    var e = pair.Item1;
+                    var page = pair.Item2;
+                    if (page == log) continue;
+                    if (page.Subagent || page.Parent != null || e.RootTurn != last.RootTurn ||
+                        (e.ResponseAt != 0 && e.ResponseAt != last.ResponseAt) || e.Model != last.Model ||
+                        !e.Usage.SameTokens(last.Usage) ||
+                        (e.Usage.WriteKnown && last.Usage.WriteKnown && e.Usage.Written != last.Usage.Written) ||
+                        e.Key.StartsWith("compaction/", StringComparison.Ordinal) ||
+                        (expectedOwner != null && page.AccountKey != null && page.AccountKey != expectedOwner))
+                        return true;
+                }
+            }
+            foreach (var r in records)
+            foreach (var copy in prefixes[r.Response])
+            {
+                var other = copy.Item2;
+                if (other == log) continue;
+                var o = copy.Item1;
+                if (o.RootTurn != r.RootTurn || o.At != r.At || o.Model != r.Model || !o.Usage.SameTokens(r.Usage) ||
+                    (o.Usage.WriteKnown && r.Usage.WriteKnown && o.Usage.Written != r.Usage.Written) ||
+                    (expectedOwner != null && other.AccountKey != null && other.AccountKey != expectedOwner))
+                    return true;
+            }
+            if (responseEntries != null)
+            {
+                foreach (var r in records)
+                {
+                    if (!responseEntries.TryGetValue(r.Response, out copies)) continue;
+                    foreach (var pair in copies)
                     {
                         var e = pair.Item1;
                         var page = pair.Item2;
-                        if (page == log || e.Key == issue.Key || e.RootTurn != r.RootTurn || e.ResponseAt != r.At.UtcTicks ||
-                            !page.OwnRoots.Contains(r.RootTurn) || page.ExcludedRoots.Contains(r.RootTurn) ||
-                            page.Subagent || page.Parent != null || page.Thread != e.Thread ||
-                            !SameBaselineAccount(log,page,machine,accountKey) || e.Model != r.Model ||
-                            !e.Usage.SameTokens(r.Usage) || e.Usage.WriteKnown && r.Usage.WriteKnown && e.Usage.Written != r.Usage.Written ||
-                            e.At < r.At || e.At > issue.At || !e.HasBaseline || e.LastKey != e.Usage.Key ||
-                            e.Key.StartsWith("compaction/",StringComparison.Ordinal)) return false;
-                        if (machine && (e.Origin != OfficialOrigin || AuthenticatedOwner(page,e.ObservedAt,e.Reset) != owner ||
-                            PageContradictsAccount(page,owner,issue.At) || PageHasNonOfficialBefore(page,issue.At))) return false;
-                        matched = true;
+                        if (page == log || e.Key == first.EventKey || page.Subagent || page.Parent != null ||
+                            page.Thread != e.Thread || e.RootTurn != r.RootTurn ||
+                            (e.ResponseAt != 0 && e.ResponseAt != r.At.UtcTicks) ||
+                            e.Model != r.Model || !e.Usage.SameTokens(r.Usage) ||
+                            (e.Usage.WriteKnown && r.Usage.WriteKnown && e.Usage.Written != r.Usage.Written) ||
+                            e.At < r.At || e.At > first.At ||
+                            e.Key.StartsWith("compaction/", StringComparison.Ordinal) ||
+                            (expectedOwner != null && page.AccountKey != null && page.AccountKey != expectedOwner))
+                            return true;
+                        if (machine && e.Reset > 0)
+                        {
+                            string resetOwner;
+                            if (cycles.TryGetValue(e.Reset, out resetOwner) && (resetOwner == null ||
+                                (expectedOwner != null && resetOwner != expectedOwner)))
+                                return true;
+                        }
                     }
                 }
-                if (!matched && !firstUnmatched.HasValue) firstUnmatched = r.At;
+            }
+            return false;
+        }
+        private static bool HasProvenBaselineStart(Log page, Snapshot snapshot, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin,
+            Dictionary<string, List<Tuple<Entry, Log>>> responseEntries, ILookup<string,Tuple<PrefixRecord,Log>> prefixes)
+        {
+            if (page.Snapshots.Count == 0 || page.Snapshots[0] != snapshot || page.BaselineRecords == null || page.BaselineRecords.Count == 0)
+                return false;
+            if (lastBadAt.HasValue && page.BaselineRecords[0].At <= lastBadAt.Value) return false;
+            var entry = SnapshotEntry(page, snapshot);
+            if (entry == null || (machine && (entry.Origin != expectedOrigin || expectedOrigin != OfficialOrigin))) return false;
+            if (!ValidBaselineRecords(page, snapshot, entry)) return false;
+            if (page.Issues.Any(b => (b.Code == "INVALID_TIMESTAMP" || b.Code == "INVALID_TOKEN_EVENT") &&
+                (b.At == default(DateTimeOffset) || b.At <= snapshot.At))) return false;
+            string expectedOwner = page.AccountKey;
+            if (machine && (PageHasNonOfficialBefore(page, snapshot.At) ||
+                !BaselineAccountConsistent(page, null, page.BaselineRecords[0].At, snapshot.At, out expectedOwner)))
+                return false;
+            return !HasBaselineRecordConflict(page, snapshot, entry, machine, expectedOwner, responseEntries, prefixes);
+        }
+
+        // Stage 1 proves the independent time range [records[0].At, issue.At] without
+        // requiring continuous authentication. Stage 2 strictly requires verified
+        // ownership before reconciling or clearing any missing-baseline protection.
+        private static bool ReconcileBaselineRecords(Log log, Issue issue, Snapshot first, Entry last,
+            bool machine, string accountKey, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
+            ILookup<string,Tuple<PrefixRecord,Log>> prefixes, List<Log> allSessionPages, bool sessionMonotonic, bool hasUntimedBad,
+            DateTimeOffset? lastBadAt, Snapshot sessionPrior, Counts sessionPriorCounts,
+            out DateTimeOffset? since)
+        {
+            since = null;
+            if (!ValidBaselineRecords(log, first, last) ||
+                log.Session == null || log.Session != issue.Session || log.Thread == null || log.Thread != first.Thread ||
+                log.Issues.Any(b => (b.Code == "INVALID_TIMESTAMP" || b.Code == "INVALID_TOKEN_EVENT") &&
+                    (b.Line > 0 && b.Line < issue.Line || b.At == default(DateTimeOffset) || b.At <= issue.At)))
+                return false;
+            var records = log.BaselineRecords;
+            if (allSessionPages != null && allSessionPages.Count > 0)
+            {
+                if (!sessionMonotonic || hasUntimedBad || lastBadAt.HasValue ||
+                    machine && allSessionPages.Any(p => PageHasNonOfficialBefore(p, issue.At)) ||
+                    sessionPrior != null && sessionPriorCounts != null && sessionPriorCounts.Total > 0 && sessionPrior.At < records[0].At)
+                    return false;
+            }
+            string expectedOwner = log.AccountKey;
+            if (machine && (SnapshotOrigin(log, first) != OfficialOrigin || PageHasNonOfficialBefore(log, issue.At) ||
+                !BaselineAccountConsistent(log, allSessionPages, records[0].At, issue.At, out expectedOwner)))
+                return false;
+            if (HasBaselineRecordConflict(log, first, last, machine, expectedOwner, responseEntries, prefixes))
+                return false;
+
+            // Stage 1 succeeded: the complete response chain independently proves the time lower bound.
+            since = records[0].At;
+
+            // Stage 2: strictly require continuous verified ownership before advancing past or retiring missing baselines.
+            if (log.AccountKey == null) return false;
+            var owner = machine ? VerifiedSnapshotOwner(log, first) : log.AccountKey;
+            if (machine && (owner == null || owner != log.AccountKey ||
+                PageContradictsAccount(log, owner, issue.At) || SnapshotContradictsAccount(log, first, owner) ||
+                ActiveLedgerOwner(records[0].At.UtcTicks, true) != owner ||
+                ObservationRun(records[0].At.UtcTicks, owner) != ObservationRun(issue.At.UtcTicks, owner)))
+                return false;
+
+            DateTimeOffset? firstUnmatched = null;
+            foreach (var r in records)
+            {
+                List<Tuple<Entry, Log>> candidates;
+                if (!responseEntries.TryGetValue(r.Response, out candidates))
+                {
+                    if (!firstUnmatched.HasValue) firstUnmatched = r.At;
+                    continue;
+                }
+                foreach (var pair in candidates)
+                {
+                    var e = pair.Item1;
+                    var page = pair.Item2;
+                    if (e.ResponseAt == 0 || !page.OwnRoots.Contains(r.RootTurn) || page.ExcludedRoots.Contains(r.RootTurn) ||
+                        !SameBaselineAccount(log, page, machine, accountKey) ||
+                        !e.HasBaseline || e.LastKey != e.Usage.Key ||
+                        machine && (e.Origin != OfficialOrigin || AuthenticatedOwner(page, e.ObservedAt, e.Reset) != owner ||
+                            PageContradictsAccount(page, owner, issue.At) || PageHasNonOfficialBefore(page, issue.At)))
+                        return false;
+                }
             }
             since = firstUnmatched;
             return !since.HasValue;
@@ -2249,6 +2444,7 @@ internal static partial class CodexNativeQuotaPatch
         // Only the two endpoint percentages at a break are needed for the
         // independent per-call check. No account name or login token is stored.
         private static readonly Dictionary<long,Tuple<long,double,double>> cycleBreaks=new Dictionary<long,Tuple<long,double,double>>();
+        private static HashSet<long> observationConflicts = new HashSet<long>();
         private static DateTime nextCycleRead;
 
         private static CycleDay ReadCycleDay(FileInfo file)
@@ -2328,11 +2524,12 @@ internal static partial class CodexNativeQuotaPatch
             }
             // Consecutive samples from one account/cycle have the same meaning.
             var timeline=new SortedList<long,double>();
+            var conflicts=new HashSet<long>();
             long previous=0;
             foreach (var group in readings.GroupBy(r=>r.Key).OrderBy(g=>g.Key))
             {
                 var reset=group.First().Value;
-                if (group.Any(r=>r.Value!=reset)) reset=0;
+                if (group.Any(r=>r.Value!=reset)) { reset=0; conflicts.Add(group.Key); }
                 // The history writer rotates segments on a login change,
                 // restart or sampling failure, even for an identical deadline.
                 bool boundary=UseLedger && previous!=0 && (segments[previous].Length==0 ||
@@ -2357,9 +2554,11 @@ internal static partial class CodexNativeQuotaPatch
                 timeline.Add(previous,timeline.Values[timeline.Count-1]);
             cycleDays=days;
             if (found.Count==cycles.Count && found.All(pair=>cycles.ContainsKey(pair.Key) &&
-                cycles[pair.Key]==pair.Value) && observations.SequenceEqual(timeline)) return;
+                cycles[pair.Key]==pair.Value) && observations.SequenceEqual(timeline) &&
+                conflicts.SetEquals(observationConflicts)) return;
             cycles=found;
             observations=timeline;
+            observationConflicts=conflicts;
             MergedVersion=-1;
         }
 
@@ -2493,7 +2692,7 @@ internal static partial class CodexNativeQuotaPatch
                                 {
                                     var prior = log.Snapshots[snapshotIndex - 1];
                                     var baseline = Entry.Counter(log.Snapshots[snapshotIndex].Key).Minus(entry.Usage);
-                                    if (baseline != null && baseline.Key == prior.Key && prior.At < entry.At) problem.Since = prior.At;
+                                    if (baseline != null && baseline.Key == prior.Key && prior.At <= entry.At) problem.Since = prior.At;
                                 }
                             }
                             queryIssues.Add(problem);
@@ -2525,8 +2724,13 @@ internal static partial class CodexNativeQuotaPatch
             var shared = logs.Where(l=>l.Thread!=null).GroupBy(l=>l.Thread)
                 .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries = null;
+            ILookup<string,Tuple<PrefixRecord,Log>> prefixes = null;
             if (logs.Any(l => l.BaselineRecords != null && l.BaselineRecords.Count > 0))
             {
+                // Compare copies by response identity without rescanning every page for each record.
+                prefixes = logs.Where(l => l.BaselineRecords != null)
+                    .SelectMany(l => l.BaselineRecords, (l,r) => Tuple.Create(r,l))
+                    .ToLookup(p => p.Item1.Response, StringComparer.Ordinal);
                 responseEntries = new Dictionary<string, List<Tuple<Entry, Log>>>(StringComparer.Ordinal);
                 foreach (var src in logs)
                 foreach (var ent in src.Entries)
@@ -2555,15 +2759,19 @@ internal static partial class CodexNativeQuotaPatch
                     var pending=issue;
                     byte firstOrigin=machine ? SnapshotOrigin(log,first) : OfficialOrigin;
                     var verifiedEntry=machine && entry!=null && entry.Origin!=firstOrigin ? null : entry;
+                    List<Log> allSessionPages=null;
+                    bool sessionMonotonic=true;
+                    bool hasUntimedBad=false;
+                    DateTimeOffset? lastBadAt=null;
+                    Snapshot sessionPrior=null;
+                    Counts sessionPriorCounts=null;
                     if (issue.Session!=null && log.Thread!=null && shared.ContainsKey(log.Thread))
                     {
-                    var allSessionPages=shared[log.Thread].Where(p=>p!=log && p.Session==issue.Session).ToList();
+                    allSessionPages=shared[log.Thread].Where(p=>p!=log && p.Session==issue.Session).ToList();
 
                     // Collect malformed events up to issue.At on this session. An older
                     // malformed event before a trusted anchor must not disable overlap
                     // protection or invalidate a clean counter segment strictly after it.
-                    bool hasUntimedBad=false;
-                    DateTimeOffset? lastBadAt=null;
                     Action<Issue> recordBad=bad=>{
                         if (bad.At==default(DateTimeOffset)) hasUntimedBad=true;
                         else if (!lastBadAt.HasValue || bad.At>lastBadAt.Value) lastBadAt=bad.At;
@@ -2581,7 +2789,7 @@ internal static partial class CodexNativeQuotaPatch
                     // Verify a single monotonic, conflict-free and reset-free session counter
                     // chain up to issue.At before accepting baseline proof or overlap vetoes.
                     var sessionTimeline=new List<Tuple<Snapshot,Counts,Log>>();
-                    bool sessionMonotonic=firstCounts!=null && allSessionPages.Count>0;
+                    sessionMonotonic=firstCounts!=null && allSessionPages.Count>0;
                     foreach (var page in allSessionPages)
                     {
                         bool hasBefore=false, hasEqual=false;
@@ -2603,8 +2811,6 @@ internal static partial class CodexNativeQuotaPatch
                             if (afterCounts==null || afterCounts.Minus(firstCounts)==null) { sessionMonotonic=false; break; }
                         }
                     }
-                    Snapshot sessionPrior=null;
-                    Counts sessionPriorCounts=null;
                     if (sessionMonotonic && sessionTimeline.Count>0)
                     {
                         sessionTimeline.Sort((a,b)=>a.Item1.At.CompareTo(b.Item1.At));
@@ -2649,6 +2855,8 @@ internal static partial class CodexNativeQuotaPatch
                     Counts priorCounts=null;
                     Log priorPage=null;
                     bool priorAnchored=false;
+                    bool timeAnchored=false;
+                    DateTimeOffset? timeAnchorStart=null;
                     if (chainValid && timeline.Count>0)
                     {
                         for (int i=0;i<timeline.Count; )
@@ -2658,6 +2866,8 @@ internal static partial class CodexNativeQuotaPatch
                             Snapshot stepSnap=timeline[i].Item1;
                             Log stepPage=timeline[i].Item3;
                             bool stepAnchored=false;
+                            bool stepTimeAnchored=false;
+                            DateTimeOffset? stepStart=null;
                             while (i<timeline.Count && timeline[i].Item1.At==at)
                             {
                                 var s=timeline[i].Item1;
@@ -2676,43 +2886,80 @@ internal static partial class CodexNativeQuotaPatch
                                         chained=true;
                                 }
                                 bool ok=direct || chained;
+                                bool timeOk=ok;
+                                DateTimeOffset? candidateStart=ok ? s.At : (DateTimeOffset?)null;
+                                if (!timeOk)
+                                {
+                                    if (HasProvenBaselineStart(p,s,lastBadAt,machine,firstOrigin,responseEntries,prefixes))
+                                    {
+                                        timeOk=true;
+                                        candidateStart=p.BaselineRecords[0].At;
+                                    }
+                                    else if (timeAnchored && priorCounts!=null && (!lastBadAt.HasValue || prior.At>lastBadAt.Value))
+                                    {
+                                        var pe=SnapshotEntry(p,s);
+                                        if (s.ConfirmedConsumption && pe!=null && pe.LastKey!=null && (!machine || pe.Origin==firstOrigin))
+                                        {
+                                            var prev=c.Minus(Entry.Counter(pe.LastKey));
+                                            if (prev!=null && priorCounts.SameTokens(prev)) { timeOk=true; candidateStart=timeAnchorStart ?? prior.At; }
+                                        }
+                                        else if (c.SameTokens(priorCounts) && (!machine || SnapshotOrigin(p,s)==firstOrigin))
+                                        { timeOk=true; candidateStart=timeAnchorStart ?? prior.At; }
+                                    }
+                                }
                                 if (ok && (!stepAnchored || SnapshotConfirmed(p,s,machine,firstOrigin) && !SnapshotConfirmed(stepPage,stepSnap,machine,firstOrigin)))
                                 {
-                                    stepSnap=s; stepPage=p; stepAnchored=true;
+                                    stepSnap=s; stepPage=p; stepAnchored=true; stepTimeAnchored=true; stepStart=s.At;
                                 }
-                                else if (!stepAnchored && SnapshotConfirmed(p,s,machine,firstOrigin))
+                                else if (!stepAnchored && timeOk && (!stepTimeAnchored || SnapshotConfirmed(p,s,machine,firstOrigin) && !SnapshotConfirmed(stepPage,stepSnap,machine,firstOrigin)))
+                                {
+                                    stepSnap=s; stepPage=p; stepTimeAnchored=true; stepStart=candidateStart;
+                                }
+                                else if (!stepAnchored && !stepTimeAnchored && SnapshotConfirmed(p,s,machine,firstOrigin))
                                 {
                                     stepSnap=s; stepPage=p;
                                 }
                                 i++;
                             }
-                            prior=stepSnap; priorCounts=c; priorPage=stepPage; priorAnchored=stepAnchored;
+                            prior=stepSnap; priorCounts=c; priorPage=stepPage; priorAnchored=stepAnchored; timeAnchored=stepTimeAnchored; timeAnchorStart=stepStart;
                         }
                     }
-                    if (chainValid && (prior==null || !priorAnchored || lastBadAt.HasValue && prior.At<=lastBadAt.Value))
-                        chainValid=false;
-                    if (chainValid && machine && !pureOther)
+                    bool authChainValid = chainValid && prior!=null && priorAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
+                    bool timeChainValid = chainValid && prior!=null && timeAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
+                    if ((authChainValid || timeChainValid) && machine && !pureOther)
                     {
-                        var owner=VerifiedSnapshotOwner(log,first);
-                        if (owner==null || VerifiedSnapshotOwner(priorPage,prior)!=owner ||
-                            PageContradictsAccount(log,owner,issue.At) || allSessionPages.Any(p=>PageContradictsAccount(p,owner,issue.At)) ||
-                            SnapshotContradictsAccount(log,first,owner) || SnapshotContradictsAccount(priorPage,prior,owner))
-                            chainValid=false;
-                        // A switch away and back is invisible at both endpoints.
-                        for (int i=NextObservation(prior.At.UtcTicks); chainValid && i<observations.Count &&
-                            observations.Keys[i]<=issue.At.UtcTicks; i++)
+                        if (authChainValid)
                         {
-                            string observed;
-                            if (cycles.TryGetValue(observations.Values[i],out observed) && observed!=owner) chainValid=false;
+                            var owner=VerifiedSnapshotOwner(log,first);
+                            if (owner==null || VerifiedSnapshotOwner(priorPage,prior)!=owner ||
+                                observationConflicts.Contains(prior.At.UtcTicks) || observationConflicts.Contains(issue.At.UtcTicks) ||
+                                PageContradictsAccount(log,owner,issue.At) || allSessionPages.Any(p=>PageContradictsAccount(p,owner,issue.At)) ||
+                                SnapshotContradictsAccount(log,first,owner) || SnapshotContradictsAccount(priorPage,prior,owner))
+                                authChainValid=false;
+                            // A switch away and back (or same-second conflict) is invisible at both endpoints.
+                            for (int i=NextObservation(prior.At.UtcTicks); authChainValid && i<observations.Count &&
+                                observations.Keys[i]<=issue.At.UtcTicks; i++)
+                            {
+                                string observed;
+                                if (observationConflicts.Contains(observations.Keys[i]) ||
+                                    cycles.TryGetValue(observations.Values[i],out observed) && observed!=owner) authChainValid=false;
+                            }
+                        }
+                        if (!authChainValid && timeChainValid)
+                        {
+                            var checkFrom = timeAnchorStart.HasValue && timeAnchorStart.Value < prior.At ? timeAnchorStart.Value : prior.At;
+                            string consistentOwner;
+                            if (!BaselineAccountConsistent(log, allSessionPages, checkFrom, issue.At, out consistentOwner))
+                                timeChainValid=false;
                         }
                     }
-                    if (chainValid && prior!=null)
+                    if ((authChainValid || timeChainValid) && prior!=null)
                     {
                         var growth=firstCounts.Minus(priorCounts);
                         if (growth!=null)
                         {
-                            if (baseline!=null && priorCounts.SameTokens(baseline) ||
-                                !issue.Missing.HasValue && priorCounts.SameTokens(firstCounts) && SnapshotConfirmed(priorPage,prior,machine,firstOrigin))
+                            if (authChainValid && (baseline!=null && priorCounts.SameTokens(baseline) ||
+                                !issue.Missing.HasValue && priorCounts.SameTokens(firstCounts) && SnapshotConfirmed(priorPage,prior,machine,firstOrigin)))
                             {
                                 if (verifiedEntry!=null) verified.Add(verifiedEntry);
                                 continue;
@@ -2734,7 +2981,8 @@ internal static partial class CodexNativeQuotaPatch
                                     if (baseline.Cached<=baseline.Input) pending=issue.WithSince(prior.At);
                                 }
                             }
-                            else if (!issue.Missing.HasValue && growth.Total>0)
+                            else if (!issue.Missing.HasValue && (growth.Total>0 ||
+                                priorCounts.SameTokens(firstCounts) && SnapshotConfirmed(priorPage,prior,machine,firstOrigin)))
                                 pending=issue.WithSince(prior.At);
                         }
                     }
@@ -2749,7 +2997,7 @@ internal static partial class CodexNativeQuotaPatch
                             overlaps.Add(entry);
                     }
                     // A confirmed copy may cover only the last response.
-                    if (chainValid)
+                    if (authChainValid || timeChainValid)
                     {
                         var since = pages.SelectMany(p=>p.Issues).Where(i=>i.Code=="SOURCE_UNCONFIRMED" && i.Key==issue.Key)
                             .Min(i=>i.Since);
@@ -2760,7 +3008,8 @@ internal static partial class CodexNativeQuotaPatch
                     if (log.BaselineRecords != null && log.BaselineRecords.Count > 0 && baseline != null && !overlaps.Contains(entry))
                     {
                         DateTimeOffset? since;
-                        if (ReconcileBaselineRecords(log,issue,first,verifiedEntry,machine,accountKey,responseEntries,out since))
+                        if (ReconcileBaselineRecords(log,issue,first,verifiedEntry,machine,accountKey,responseEntries,
+                            prefixes,allSessionPages,sessionMonotonic,hasUntimedBad,lastBadAt,sessionPrior,sessionPriorCounts,out since))
                         {
                             verified.Add(verifiedEntry);
                             continue;

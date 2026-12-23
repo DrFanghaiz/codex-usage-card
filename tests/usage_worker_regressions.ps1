@@ -1,4 +1,5 @@
 # Exercise the shipped process and its real stdin/stdout protocol with no user data.
+param([string]$PreviousHelper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
@@ -23,7 +24,7 @@ function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
         $result=$lines[0] | ConvertFrom-Json
         $upload=$kind -eq 'upload'
         $success=if ($upload) { $result.ok } else { $result.complete }
-        $proof=if ($upload) { '^\+.+$' } else { '^-$' }
+        $proof=if (!$upload) { '^-$' } elseif ($result.snapshot.buckets.Count -eq 0) { '^\+$' } else { '^\+.+$' }
         if ($p.ExitCode -ne 0 -or $lines[1] -notmatch $proof -or $lines[2] -notmatch $proof -or
             $success -ne $expected) { throw "$kind reply invalid: $lines" }
         if ($kind -ne 'ledger-scan' -and $result.ledger -ne [bool]$request.ledger) { throw 'Worker used wrong backend' }
@@ -188,6 +189,85 @@ function Test-WorkerGapRecovery([string]$tmp) {
         ($recPeer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 20) {
         throw 'Packaged worker did not narrow token_usage_record prefix to 3 slots with 20 confirmed tokens'
     }
+    # Exact prefix, but authentication begins after the first response or after
+    # all responses. Attribution changes, the independently proven times do not.
+    foreach ($delay in 10,20) {
+        $late = Join-Path $tmp "late-$delay"
+        $null=New-Item -ItemType Directory -Path "$late\home\sessions" -Force
+        $null=New-Item -ItemType Directory -Path "$late\account-usage-history\$hash" -Force
+        Copy-Item -LiteralPath "$recTmp\home\auth.json" -Destination "$late\home\auth.json"
+        $lateHistory=foreach ($t in @($origin.AddMinutes($delay),$cut)) {
+            @{at=$t.ToString('o');used=6;reset=$deadline;segment='fixture'} | ConvertTo-Json -Compress
+        }
+        [IO.File]::WriteAllLines("$late\account-usage-history\$hash\2026-12-22.jsonl",[string[]]$lateHistory)
+        [IO.File]::WriteAllLines("$late\home\sessions\response.jsonl",[string[]]$recLines)
+        $lateExe=(Copy-Item -LiteralPath $exe -Destination $late -PassThru).FullName
+        if ($PreviousHelper) {
+            # Start with the actual v3.7.3 database, including its serialized scanner state.
+            Copy-Item -LiteralPath $PreviousHelper -Destination $lateExe -Force
+            $seed=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
+            $orig=Receive-UsageSnapshot $seed.snapshot
+            if (!$orig.gapInfo.ContainsKey('openUntil') -or $orig.partialDays.Count -ne 91 -or
+                ($orig.gapSlots -join ',') -ne ($prefix -join ',')) { throw 'Unexpected original v3.7.3 gap' }
+            $file=Join-Path $late 'home\sessions\response.jsonl'
+            $detached=Join-Path $late 'detached'
+            if ($delay -eq 20) { Move-Item -LiteralPath $file -Destination $detached }
+            Copy-Item -LiteralPath $exe -Destination $lateExe -Force
+        }
+        foreach ($pass in 1,2) {
+            $lateResult=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
+            $latePeer=Receive-UsageSnapshot $lateResult.snapshot
+            $known=if ($delay -eq 10) { 20 } else { 0 }
+            $amount=[long](($latePeer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+            $lateGaps=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+            $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($latePeer,$lateGaps))
+            if ($latePeer.partialDays.Count -ne 1 -or ($latePeer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+                $latePeer.gapInfo.ContainsKey('openUntil') -or $latePeer.gapInfo.ranges.Count -ne 1 -or
+                [long]$latePeer.gapInfo.ranges[0][0] -ne $expectedSlots[0] -or
+                [long]$latePeer.gapInfo.ranges[0][1] -ne $expectedSlots[2] -or $amount -ne $known -or
+                $missing.Invoke($null,@($lateGaps,$origin.AddDays(-20).UtcTicks,$origin.AddDays(-20).AddMinutes(4).UtcTicks)) -or
+                !$missing.Invoke($null,@($lateGaps,$origin.AddMinutes(8).UtcTicks,$origin.AddMinutes(17).UtcTicks)) -or
+                $missing.Invoke($null,@($lateGaps,$origin.AddMinutes(20).UtcTicks,$cut.UtcTicks))) {
+                throw "Late auth minute $delay pass $pass. Expected 3 slots, $known confirmed. Got $($latePeer.partialDays.Count) dates, $($latePeer.gapSlots.Count) slots, $amount confirmed."
+            }
+            if ($PreviousHelper -and $delay -eq 20 -and $pass -eq 1) {
+                Move-Item -LiteralPath $detached -Destination $file
+            }
+        }
+        if ($PreviousHelper) { Write-Output "v3.7.3 upgrade, first authentication at minute $delay. 91 dates to 3 slots, $known confirmed tokens, stable across two scans." }
+        # Discontinuous auth (history-only switch to another account inside [r1, r3]) revokes the time bound;
+        # archiving the rollout to .jsonl.zst and deleting the plaintext file retains the 3-slot proof.
+        if ($delay -eq 10) {
+            $otherKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@('other-fixture'))
+            $otherHash=$otherKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+            $otherDeadline=$origin.AddDays(5).ToUnixTimeSeconds()
+            $null=New-Item -ItemType Directory -Path "$late\account-usage-history\$otherHash" -Force
+            $otherFile="$late\account-usage-history\$otherHash\2026-12-22.jsonl"
+            [IO.File]::WriteAllLines($otherFile,[string[]]@(
+                (@{at=$origin.AddMinutes(11).ToString('o');used=3;reset=$otherDeadline;segment='other'} | ConvertTo-Json -Compress),
+                (@{at=$origin.AddMinutes(12).ToString('o');used=3;reset=$otherDeadline;segment='other'} | ConvertTo-Json -Compress)
+            ))
+            $revoked=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
+            $revokedPeer=Receive-UsageSnapshot $revoked.snapshot
+            if ($revokedPeer.partialDays.Count -ne 91 -or !$revokedPeer.gapInfo.ContainsKey('openUntil')) {
+                throw "Intervening other account did not revoke bounded prefix: got $($revokedPeer.partialDays.Count) dates"
+            }
+            Remove-Item -LiteralPath $otherFile -Force
+            $null=New-Item -ItemType Directory -Path "$late\home\archived_sessions" -Force
+            $rawBytes=[Text.Encoding]::UTF8.GetBytes(($recLines -join "`n")+"`n")
+            $zstFrame=[byte[]]@(0x28,0xb5,0x2f,0xfd,0xa0)+[BitConverter]::GetBytes($rawBytes.Length)+
+                ([BitConverter]::GetBytes(($rawBytes.Length -shl 3) -bor 1)[0..2])+$rawBytes
+            [IO.File]::WriteAllBytes("$late\home\archived_sessions\response.jsonl.zst",$zstFrame)
+            Remove-Item -LiteralPath "$late\home\sessions\response.jsonl" -Force
+            $archived=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
+            $archivedPeer=Receive-UsageSnapshot $archived.snapshot
+            $archivedSum=[long](($archivedPeer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+            if ($archivedPeer.partialDays.Count -ne 1 -or ($archivedPeer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+                $archivedPeer.gapInfo.ContainsKey('openUntil') -or $archivedSum -ne 20) {
+                throw "Rotated .jsonl.zst archive lost bounded 3-slot proof: $($archivedPeer.partialDays.Count) dates, $archivedSum confirmed"
+            }
+        }
+    }
     $recHead=@(
         (@{timestamp=$origin.AddMinutes(8).ToString('o');type='session_meta';payload=@{id='rec-orig';session_id='rec-s0';creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Compress -Depth 5),
         (@{timestamp=$origin.AddMinutes(8).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='rt1';turn_id='rt1'}} | ConvertTo-Json -Compress -Depth 5),
@@ -204,9 +284,29 @@ function Test-WorkerGapRecovery([string]$tmp) {
     )) {
         [IO.File]::WriteAllText($headFile,$badCopy+"`n")
         $conflict=Receive-UsageSnapshot (Invoke-RecWorker $request).snapshot
-        if (!$conflict.partialDays.Count) { throw 'A conflicting response copy removed the original gap' }
+        if ($conflict.partialDays.Count -ne 91 -or !$conflict.gapInfo.ContainsKey('openUntil')) {
+            throw "A conflicting response copy must revoke the bounded prefix back to 91 days (got $($conflict.partialDays.Count) dates)"
+        }
     }
     [IO.File]::WriteAllLines($headFile,[string[]]$recHead)
+    # A segment break between responses prevents Stage 2 clearing (could be an
+    # unobserved account switch), while Stage 1 still bounds the gap to 3 slots.
+    $splitHistory=@(
+        (@{at=$origin.ToString('o');used=6;reset=$deadline;segment='one'} | ConvertTo-Json -Compress),
+        (@{at=$origin.AddMinutes(13).ToString('o');used=6;reset=$deadline;segment='one'} | ConvertTo-Json -Compress),
+        (@{at=$origin.AddMinutes(14).ToString('o');used=6;reset=$deadline;segment='two'} | ConvertTo-Json -Compress),
+        (@{at=$cut.ToString('o');used=6;reset=$deadline;segment='two'} | ConvertTo-Json -Compress)
+    )
+    [IO.File]::WriteAllLines("$recHist\2026-12-22.jsonl",[string[]]$splitHistory)
+    $recSplit=Receive-UsageSnapshot (Invoke-RecWorker $request).snapshot
+    if ($recSplit.partialDays.Count -ne 1 -or ($recSplit.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+        !$recSplit.ContainsKey('gapInfo') -or $recSplit.gapInfo.ContainsKey('openUntil') -or
+        $recSplit.gapInfo.ranges.Count -ne 1 -or
+        [long]$recSplit.gapInfo.ranges[0][0] -ne $expectedSlots[0] -or
+        [long]$recSplit.gapInfo.ranges[0][1] -ne $expectedSlots[2]) {
+        throw "Segment break must keep 3 bounded slots without clearing: got $($recSplit.partialDays.Count) dates, $($recSplit.gapSlots.Count) slots"
+    }
+    [IO.File]::WriteAllLines("$recHist\2026-12-22.jsonl",[string[]]$observations)
     $recCleared=Receive-UsageSnapshot (Invoke-RecWorker $request).snapshot
     if ($recCleared.partialDays.Count -ne 0 -or $recCleared.ContainsKey('gapInfo') -or
         ($recCleared.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {

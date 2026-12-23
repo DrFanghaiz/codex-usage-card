@@ -1,5 +1,6 @@
 # Isolated SQLite ledger backup & rollback regressions: uses disposable temp directories,
 # real winsqlite3.dll databases, and mocked tasks/processes/shortcuts. Never touches real installs.
+param([string]$PreviousHelper)
 $ErrorActionPreference = 'Stop'
 $workspace = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $installerSource = Join-Path $workspace 'skills\codex-usage-card\scripts\install.ps1'
@@ -28,9 +29,26 @@ internal static partial class CodexNativeQuotaPatch
     public static string ReadAsV371(string path, bool readOnly) { return LocalUsage.ReadAsV371(path, readOnly); }
     public static string ReadAsRules(string path, int maxRules, bool readOnly) { return LocalUsage.ReadAsRules(path, maxRules, readOnly); }
     public static IDisposable OpenWriterLock(string path) { return LocalUsage.OpenWriterLock(path); }
+    public static void StageRule14Wal(string path) { LocalUsage.StageRule14Wal(path); }
 
     private static partial class LocalUsage
     {
+        // Retain the real worker's schema and evidence. Put the event itself,
+        // not just a revision marker, exclusively in the committed WAL.
+        public static void StageRule14Wal(string path)
+        {
+            var stage=path+".seed";
+            File.Copy(path,stage);
+            using (var db=new LedgerDb(stage))
+            {
+                db.Exec("PRAGMA wal_autocheckpoint=0; UPDATE meta SET rules=14; "+
+                    "CREATE TEMP TABLE saved AS SELECT * FROM events; DELETE FROM events; "+
+                    "PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO events SELECT * FROM saved;");
+                File.Copy(stage,path,true);
+                File.Copy(stage+"-wal",path+"-wal",true);
+                File.Copy(stage+"-shm",path+"-shm",true);
+            }
+        }
         public static void SeedLedger(string path, int rev, int rules, string eventKey, long tokens)
         {
             using (var db = new LedgerDb(path))
@@ -139,6 +157,7 @@ internal static partial class CodexNativeQuotaPatch
 
 public static class LedgerRollbackSqlite
 {
+    public static void StageRule14Wal(string path) { CodexNativeQuotaPatch.StageRule14Wal(path); }
     public static void SeedLedger(string path, int rev, int rules, string eventKey, long tokens) { CodexNativeQuotaPatch.SeedLedger(path, rev, rules, eventKey, tokens); }
     public static void SeedUncheckpointedWal(string path, int baseRev, int walRev, int rules, string baseKey, string walKey) { CodexNativeQuotaPatch.SeedUncheckpointedWal(path, baseRev, walRev, rules, baseKey, walKey); }
     public static void MigrateLedger(string path, int newRev, int newRules, string newEventKey, bool keepWal) { CodexNativeQuotaPatch.MigrateLedger(path, newRev, newRules, newEventKey, keepWal); }
@@ -157,6 +176,26 @@ $ledgerId2 = 'B' * 43
 $ledgerName1 = "machine-usage.$ledgerId1.v1.sqlite"
 $ledgerName2 = "machine-usage.$ledgerId2.v1.sqlite"
 $fileNames = @('CodexNativeQuotaPatch.cs', 'CodexNativeQuotaPatch.next.exe', 'native_patch.js')
+
+function Invoke-RollbackScan([string]$Worker,[string]$FixtureHome) {
+  $info=[Diagnostics.ProcessStartInfo]::new($Worker,'--usage-worker')
+  $info.UseShellExecute=$false
+  $info.CreateNoWindow=$true
+  $info.RedirectStandardInput=$info.RedirectStandardOutput=$true
+  $info.EnvironmentVariables['CODEX_HOME']=$FixtureHome
+  $process=[Diagnostics.Process]::Start($info)
+  try {
+    $process.StandardInput.WriteLine('{"key":null,"kind":"ledger-scan"}')
+    $process.StandardInput.WriteLine('-')
+    $process.StandardInput.WriteLine('-')
+    $process.StandardInput.Close()
+    $output=$process.StandardOutput.ReadToEndAsync()
+    if (!$process.WaitForExit(20000)) { $process.Kill(); throw 'Rollback scan timed out' }
+    $result=($output.Result -split '\r?\n')[0] | ConvertFrom-Json
+    Assert ($process.ExitCode -eq 0 -and $result.complete) 'Rollback worker did not complete'
+    return $result
+  } finally { $process.Dispose() }
+}
 
 function New-IsolatedCase([string]$Name, [bool]$HasExistingInstall = $true, [bool]$DoctorFails = $true) {
   $caseRoot = Join-Path $testRoot $Name
@@ -837,6 +876,55 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
   }
   $passed++
 
+  & {
+    $case=New-IsolatedCase 'rules14-real-worker'
+    $worker=Join-Path $workspace 'skills\codex-usage-card\assets\native-patch\CodexNativeQuotaPatch.next.exe'
+    $seed=if ($PreviousHelper) { $PreviousHelper } else { $worker }
+    Copy-Item -LiteralPath $seed -Destination $case.Executable -Force
+    Copy-Item -LiteralPath $worker -Destination $case.Assets -Force
+    $fixtureHome=Join-Path $case.CaseRoot 'home'
+    $sessions=New-Item -ItemType Directory -Path "$fixtureHome\sessions" -Force
+    $sample=@'
+{"timestamp":"2026-12-22T11:01:00Z","type":"session_meta","payload":{"id":"fixture-one","model_provider":"openai","account_scoped":true,"creator_account_id":"fixture"}}
+{"timestamp":"2026-12-22T11:02:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":30,"cached_input_tokens":0,"output_tokens":0,"total_tokens":30},"last_token_usage":{"input_tokens":30,"cached_input_tokens":0,"output_tokens":0,"total_tokens":30}},"rate_limits":{"limit_id":"codex","plan_type":"pro"}}}
+'@
+    [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
+    Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
+    $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,15,$true)
+    if ($PreviousHelper) { Assert ($before -match ' rules=14 ') 'Expected an actual rule 14 helper' }
+    [LedgerRollbackSqlite]::StageRule14Wal($db)
+    $global:ledgerTest_ctx = [pscustomobject]@{
+      HasTask=$true; Registered=$false; Running=$false; StartStamp=[DateTime]::UtcNow
+      Executable=$case.Executable; Runtime=$case.Runtime; FixtureHome=$fixtureHome; Db=$db
+      StopTaskCount=0; StartTaskCount=0; UnregisteredCount=0; RestoredXml=$null
+      Events=(New-Object 'System.Collections.Generic.List[string]')
+      KilledPids=(New-Object 'System.Collections.Generic.List[int]')
+      OnStopTask=$null; CimProcesses=$null; GetProcessHook=$null; Migrated=$false
+      OnStartTask={
+        param($n)
+        $ctx=$global:ledgerTest_ctx
+        if ($n -eq 1) {
+          $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
+          $ctx.Migrated=$result.Events -eq 1 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,15,$true) -match ' rules=15 '
+        }
+      }
+    }
+    $err=$null
+    try { & (Join-Path $case.Scripts 'install.ps1') -InstallRoot $case.InstallRoot -ShortcutPath $case.ShortcutPath | Out-Null }
+    catch { $err=$_.Exception.Message }
+    Assert ($err -like '*Injected post-startup doctor failure*' -and $global:ledgerTest_ctx.Migrated) "Expected worker migration before installation failure. $err"
+    Assert ((Get-RealSha256 $case.Executable) -eq (Get-RealSha256 $seed)) 'Wrong worker restored'
+    Assert (([LedgerRollbackSqlite]::ReadAsRules($db,14,$true)) -ceq $before.Replace('rules=15','rules=14')) 'Rollback lost rule 14 WAL event'
+    [IO.File]::WriteAllText("$sessions\later.jsonl",$sample.Replace('fixture-one','fixture-two').Replace('11:02','11:04')+[char]10)
+    $again=Invoke-RollbackScan $case.Executable $fixtureHome
+    Assert ($again.Events -eq 2 -and $again.Tokens -eq 60) 'Restored worker failed to append the next log'
+    if ($PreviousHelper) {
+      Assert (([LedgerRollbackSqlite]::ReadAsRules($db,14,$true)) -match ' rules=14 ') 'Restored worker changed rules'
+      Write-Output 'Verified with the previous rule 14 executable.'
+    }
+  }
+  $passed++
   Write-Output ("Ledger rollback regressions: {0} scenarios passed, 0 failed." -f $passed)
 } finally {
   Remove-Variable -Name ledgerTest_ctx -Scope Global -ErrorAction SilentlyContinue

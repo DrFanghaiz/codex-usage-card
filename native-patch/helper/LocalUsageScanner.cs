@@ -714,9 +714,10 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
                         log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
+                        var recTimestamp = StringValue(root, "timestamp");
                         DateTimeOffset at;
                         if (!replayedHistory && thread == log.Thread && usage.Total > 0 &&
-                            DateTimeOffset.TryParse(StringValue(root, "timestamp"), CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
+                            DateTimeOffset.TryParse(recTimestamp, CultureInfo.InvariantCulture, DateTimeStyles.None, out at))
                         {
                             var model = StringValue(data, "model");
                             var tier = StringValue(data, "service_tier");
@@ -730,13 +731,14 @@ internal static partial class CodexNativeQuotaPatch
                             {
                                 var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
                                 if (list.Count >= 512 || !log.InTurn || log.RootTurn != rootTurn || !log.OwnRoots.Contains(rootTurn) ||
+                                    !Regex.IsMatch(recTimestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase) ||
                                     list.Any(r => r.Response == digest) || list.Count > 0 && list[list.Count-1].At > at)
                                 { log.PrefixCorrupt = true; log.PrefixRecords = null; }
                                 else list.Add(new PrefixRecord { At = at.ToUniversalTime(), RootTurn = rootTurn, Response = digest,
                                     Model = log.PendingRecord.Model, Usage = usage });
                             }
                         }
-                        else if (!log.SeenCounts) log.PrefixCorrupt = true;
+                        else if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
                     }
                     else
                     {
@@ -752,6 +754,7 @@ internal static partial class CodexNativeQuotaPatch
                 bool excluded = false;
                 bool confirmed = !log.Neutral && LocalOnly || OfficialEvent(log, data, out excluded);
                 if (excluded && !replayedHistory && log.InTurn && log.RootTurn != null) log.ExcludedRoots.Add(log.RootTurn);
+                if (excluded && !log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
                 var resetAt = hasStamp && (log.Neutral || !LocalOnly) ? ObserveWeeklyLogQuota(log, data, timestamp, stamp) : 0;
                 var origin = excluded ? OtherOrigin : confirmed ? OfficialOrigin : UnknownOrigin;
                 var info = data.TryGetValue("info", out raw) ? raw as Dictionary<string, object> : null;
@@ -760,7 +763,12 @@ internal static partial class CodexNativeQuotaPatch
                 var total = Counts.Parse(info.TryGetValue("total_token_usage", out raw) ? raw : null);
                 var current = Counts.Parse(info.TryGetValue("last_token_usage", out raw) ? raw : null);
                 var previous = log.Previous;
-                if (total == null) { log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded)); return; }
+                if (total == null)
+                {
+                    if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                    log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded));
+                    return;
+                }
                 var totalKey = total.Key;
                 var eventSuffix = (hasStamp ? timestamp : Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(timestamp)))) + "/" + totalKey;
                 var eventKey = log.Thread == null ? eventSuffix : log.Thread + "/" + eventSuffix;
@@ -832,20 +840,33 @@ internal static partial class CodexNativeQuotaPatch
                     // A list of matching amounts alone is ambiguous. Require an adjacent,
                     // identified final response and a complete, ordered chain of owned turns.
                     if (firstCountInFile && candidatePrefix != null && candidatePrefix.Count > 1 &&
+                        origin == OfficialOrigin && log.Provider == "openai" &&
+                        Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase) &&
                         baselineCounts != null && !replayedHistory && !log.Subagent && log.Parent == null &&
                         log.Session != null && !log.PrefixCorrupt && log.TurnIssues.Count == 0 &&
                         responseUsage != null && responseUsage.Response == candidatePrefix.Last().Response &&
                         !candidatePrefix.Last().Compacted && responseUsage.At <= stamp && log.RootTurn == responseUsage.RootTurn &&
-                        responseUsage.Usage.SameTokens(current) && !candidatePrefix.Any(r => log.ExcludedRoots.Contains(r.RootTurn)))
+                        responseUsage.Usage.SameTokens(current) &&
+                        !(responseUsage.Usage.WriteKnown && current.WriteKnown && responseUsage.Usage.Written != current.Written) &&
+                        !candidatePrefix.Any(r => log.ExcludedRoots.Contains(r.RootTurn)))
                     {
                         candidatePrefix.RemoveAt(candidatePrefix.Count-1);
                         var remaining = baselineCounts;
+                        // A missing write count can only account for that response's
+                        // uncached input. Either copy can establish the last count.
+                        var tail = current.WriteKnown ? current : responseUsage.Usage;
+                        long minWrites = tail.WriteKnown ? tail.Written : 0;
+                        long maxWrites = tail.WriteKnown ? tail.Written : tail.Input - tail.Cached;
                         foreach (var r in candidatePrefix)
                         {
-                            if (!r.Compacted) remaining = remaining.Minus(r.Usage);
+                            if (r.Compacted) continue;
+                            remaining = remaining.Minus(r.Usage);
                             if (remaining == null) break;
+                            if (r.Usage.WriteKnown) minWrites += r.Usage.Written;
+                            maxWrites += r.Usage.WriteKnown ? r.Usage.Written : r.Usage.Input - r.Usage.Cached;
                         }
-                        if (remaining != null && remaining.Total == 0)
+                        if (remaining != null && remaining.Total == 0 &&
+                            (!total.WriteKnown || total.Written >= minWrites && total.Written <= maxWrites))
                         {
                             log.BaselineRecords = candidatePrefix.Where(r => !r.Compacted).ToList();
                             foreach (var comp in candidatePrefix.Where(r => r.Compacted))
@@ -874,7 +895,8 @@ internal static partial class CodexNativeQuotaPatch
                 // delta the identity (or the price) of the last response alone.
                 bool paired = responseUsage != null && stamp >= responseUsage.At &&
                     (log.RootTurn == null || log.RootTurn == responseUsage.RootTurn) &&
-                    current != null && current.SameTokens(delta) && responseUsage.Usage.SameTokens(delta);
+                    current != null && current.SameTokens(delta) && responseUsage.Usage.SameTokens(delta) &&
+                    !(responseUsage.Usage.WriteKnown && current.WriteKnown && responseUsage.Usage.Written != current.Written);
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
                     Usage = delta, Key = key, Origin = origin, Reset = resetAt, ObservedAt = stamp.UtcTicks, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),

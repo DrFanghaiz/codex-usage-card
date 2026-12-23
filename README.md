@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.3，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.4，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.3/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.4/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -138,7 +138,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.3'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.4'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。

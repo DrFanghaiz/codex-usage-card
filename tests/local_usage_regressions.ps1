@@ -2142,6 +2142,80 @@ public static class LocalUsageRegressions
             slotsOf(compSync).SequenceEqual(threeSlots) &&
             Total(compLocal)==110 && IssueCount(compLocal,"BASELINE_MISSING")==1 && IssueCount(compLocal,"SOURCE_UNCONFIRMED")==1,
             "Pre-baseline compaction does not corrupt cumulative reconciliation and preserves its own unconfirmed issue");
+
+        // 8g. A missing optional cache-write field cannot cancel a known contradiction.
+        foreach (var kind in new[]{"mismatch","missing-final","too-small","too-large","compatible"})
+        {
+            clear();
+            int written=kind=="too-small" ? 39 : kind=="too-large" ? 361 : 99;
+            File.WriteAllText(pageB,meta("th-wc","sess-wc","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+                Model("gpt-6.3-astra")+
+                Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-w",turn_id="rt-w"}})+"\n"+
+                usageRec(t08,"th-wc","rt-w","resp-w1",CW(500,100,30,20))+
+                usageRec(t12,"th-wc","rt-w","resp-w2",kind=="mismatch" || kind=="missing-final" ? CW(400,80,20,20) : C(400,80,20))+
+                usageRec(t16b.AddMilliseconds(-200),"th-wc","rt-w","resp-w3",kind=="missing-final" ? C(100,20,10) : CW(100,20,10,10))+
+                ev(t16b,CW(1000,200,written,50),CW(100,20,10,10),"pro"),new UTF8Encoding(false));
+            Check(((string[])sync(acct)["partialDays"]).Length==(kind=="compatible" ? 1 : 91),
+                "Cache-write accounting on token_usage_record prefix: "+kind);
+        }
+
+        clear();
+        File.WriteAllText(pageB,meta("th-uz","sess-uz","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-u",turn_id="rt-u"}})+"\n"+
+            usageRec(t08,"th-uz","rt-u","resp-u1",C(500,100,20)).Replace(t08.ToString("o"),"2026-12-22T19:08:15")+
+            usageRec(t12,"th-uz","rt-u","resp-u2",C(400,80,20))+
+            usageRec(t16b.AddMilliseconds(-200),"th-uz","rt-u","resp-u3",C(100,20,10))+
+            ev(t16b,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
+        Check(((string[])sync(acct)["partialDays"]).Length==91,
+            "Unzoned token_usage_record timestamp must stay unbounded");
+
+        // 8h. Same-timestamp prefix (r1.At == issue.At) emits a 1-slot bounded range (not openUntil),
+        // and coexists cleanly with independent exact-slot SOURCE_UNCONFIRMED and whole-day INVALID_TOKEN_EVENT.
+        clear();
+        File.WriteAllText(pageB,meta("th-eq","sess-eq","acct-baseline-bounds",t16b.AddSeconds(-5),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t16b.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-e",turn_id="rt-e"}})+"\n"+
+            usageRec(t16b,"th-eq","rt-e","resp-e1",C(500,100,20))+
+            usageRec(t16b,"th-eq","rt-e","resp-e2",C(400,80,20))+
+            usageRec(t16b,"th-eq","rt-e","resp-e3",C(100,20,10))+
+            ev(t16b,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
+        File.WriteAllText(pageC,meta("th-ind","sess-ind","acct-baseline-bounds",t08,true)+
+            Model("gpt-6.3-astra")+
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-20T10:00:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{}}}\n"+
+            ev(new DateTimeOffset(2026,12,21,14,12,0,TimeSpan.Zero),C(50,0,5),C(50,0,5),null),new UTF8Encoding(false));
+        var mixedGapSync=sync(acct);
+        var mixedGapInfo=mixedGapSync["gapInfo"] as Dictionary<string,object>;
+        var mixedRanges=mixedGapInfo!=null && mixedGapInfo.ContainsKey("ranges") ? (long[][])mixedGapInfo["ranges"] : new long[0][];
+        var mixedSlots=mixedGapInfo!=null && mixedGapInfo.ContainsKey("slots") ? (long[])mixedGapInfo["slots"] : new long[0];
+        var mixedWhole=mixedGapInfo!=null && mixedGapInfo.ContainsKey("wholeDays") ? (string[])mixedGapInfo["wholeDays"] : new string[0];
+        var dec21Slot=new DateTimeOffset(2026,12,21,14,10,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        Check(((string[])mixedGapSync["partialDays"]).SequenceEqual(new[]{"2026-12-20","2026-12-21","2026-12-22"}) &&
+            slotsOf(mixedGapSync).SequenceEqual(new[]{dec21Slot,threeSlots[2]}) &&
+            mixedGapInfo!=null && !mixedGapInfo.ContainsKey("openUntil") &&
+            mixedRanges.Length==1 && mixedRanges[0][0]==threeSlots[2] && mixedRanges[0][1]==threeSlots[2] &&
+            mixedSlots.SequenceEqual(new[]{dec21Slot}) && mixedWhole.SequenceEqual(new[]{"2026-12-20"}),
+            "Same-timestamp bounded range, independent slot and whole-day gap reconstruct consistently across old and new formats");
+
+        // 8i. BaselineRecords-proven fresh-start Page A bounds continuation Page B on the same session,
+        // and a contradicting response copy revokes both back to 91 days.
+        clear();
+        File.WriteAllText(pageA,recPage,new UTF8Encoding(false));
+        File.WriteAllText(pageB,meta("th-rec","sess-rec","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+ev(t16b.AddMinutes(5),C(1200,240,60),C(50,10,5),"pro"),new UTF8Encoding(false));
+        var contSync=sync(acct);
+        var contInfo=contSync["gapInfo"] as Dictionary<string,object>;
+        Check(((string[])contSync["partialDays"]).SequenceEqual(new[]{"2026-12-22"}) &&
+            contInfo!=null && !contInfo.ContainsKey("openUntil") &&
+            slotsOf(contSync).SequenceEqual(threeSlots.Concat(new[]{threeSlots[2]+300})),
+            "BaselineRecords fresh-start Page A bounds same-session continuation Page B");
+        File.WriteAllText(pageC,meta("th-bad","sess-bad","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="wrong-turn",turn_id="wrong-turn"}})+"\n"+
+            usageRec(t08,"th-bad","wrong-turn","resp-1",C(500,100,20))+
+            ev(t08.AddMilliseconds(100),C(500,100,20),C(500,100,20),"pro"),new UTF8Encoding(false));
+        Check(((string[])sync(acct)["partialDays"]).Length==91,
+            "Contradicting response copy revokes both Page A and continuation Page B back to 91 days");
     }
     private static void TestLeafPairSupplementalProfiles(string home, Type localType, System.Reflection.BindingFlags flags)
     {

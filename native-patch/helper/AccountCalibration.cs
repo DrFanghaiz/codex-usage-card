@@ -160,6 +160,14 @@ internal static partial class CodexNativeQuotaPatch
                 if (!narrowed.Contains(day)) days.Add(day);
         }
 
+        private static void AddCalibrationGaps(Map peer,HashSet<string> days)
+        {
+            AddPeerGaps(peer,days);
+            // Missing paid history vetoes calibration, even when the token scan was complete.
+            foreach (var gap in ArrayField(peer,"priorGaps"))
+                days.Add(DateTimeOffset.FromUnixTimeSeconds(Count(gap)).UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+        }
+
         private static GapDays CalibrationGaps(Map cache)
         {
             var gaps = new GapDays();
@@ -206,10 +214,12 @@ internal static partial class CodexNativeQuotaPatch
             return false;
         }
 
-        private static string HeldRevision(Map cache)
+        private static string CoverageRevision(Map cache,Map[] peers)
         {
+            // The binding includes the optional v3 attachment, even on a
+            // same-second correction with unchanged usage and membership.
             return String.Join(",",ArrayField(cache,"heldDays").Cast<string>()) + "/" +
-                String.Join(",",ArrayField(cache,"heldSlots"));
+                String.Join(",",ArrayField(cache,"heldSlots")) + "/" + String.Join(",",peers.Select(p=>Str(p,"scanBinding")));
         }
 
         // Use the same API-equivalent units as pricing.js. Never substitute a proxy model or a cache-write price range.
@@ -276,9 +286,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (!AccountScopedSnapshot(peer)) { complete = false; continue; }
                 if (SnapshotVersion(peer) != TierAwareSnapshotVersion) complete = false;
                 through = Math.Min(through, DateTimeOffset.FromUnixTimeSeconds(Coverage(peer)).UtcTicks);
-                AddPeerGaps(peer,partialDays);
-                foreach (var gap in ArrayField(peer,"priorGaps"))
-                    partialDays.Add(DateTimeOffset.FromUnixTimeSeconds(Count(gap)).UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                AddCalibrationGaps(peer,partialDays);
                 var names = ArrayField(peer,"models");
                 var phases = Str(peer,"phases");
                 var buckets = ArrayField(peer,"buckets");
@@ -645,7 +653,7 @@ internal static partial class CodexNativeQuotaPatch
                     RecentUsage.ClosedRevision(root,key,since,from,now)+"/"+LocalUsage.ClosedRevision(key,since.UtcTicks,from.UtcTicks)+"/"+
                     Str(view.ConfigData,"groupId")+"/"+Str(view.ConfigData,"memberId")+"/"+CalendarDay(now.UtcTicks)+"/"+from.ToUnixTimeSeconds()+"/"+reset+"/"+
                     Str(view.CacheData,"etag")+"/"+String.Join(",",view.Members.Select(p=>Count(p["updatedAt"])))+"/"+
-                    HeldRevision(view.CacheData);
+                    CoverageRevision(view.CacheData,view.Members);
                 if (scanKey!=lastHistoryScan)
                 {
                     if (!TryReadClosedPeriods(root,logs,key,view,since,from,now,changes,plan,out periods))
@@ -852,7 +860,8 @@ internal static partial class CodexNativeQuotaPatch
                 now>=activeStart && now.ToUnixTimeSeconds()<activeReset;
         }
 
-        private static Map OwnerAccuracy(string root,string account,string key,DateTimeOffset now,Map cfg,Map cache)
+        private static Map OwnerAccuracy(string root,string account,string key,DateTimeOffset now,Map cfg,Map cache,
+            Dictionary<string,Map> members=null, Map status=null)
         {
             lock (ReferenceGate)
             {
@@ -868,7 +877,6 @@ internal static partial class CodexNativeQuotaPatch
                     // Apply the same account, owner, roster and cycle checks before
                     // showing either a current score or a saved one.
                     var snap=ledger.LastAccuracy;
-                    if (snap==null) return null;
                     var dir=Path.GetDirectoryName(activeDirectory);
                     var membership=Path.Combine(dir,"membership.json");
                     long changedAt=0, planAt=0;
@@ -884,10 +892,51 @@ internal static partial class CodexNativeQuotaPatch
                         if (latest==null || latest.Plan!=Str(activeReference,"selectedPlan")) return null;
                         planAt=latest.At;
                     }
-                    if (!AccuracyScopeMatches(snap,cfg,Peers(cache),now,ledger.CycleStart,ledger.CycleReset,changedAt,planAt))
-                        return null;
+                    var peers=Peers(cache).ToArray();
                     int today=CalendarDay(now.UtcTicks);
-                    var current=snap.AsOfDay==today ? EstimateAccuracy(ledger,today) : null;
+                    bool valid=AccuracyScopeMatches(snap,cfg,peers,now,ledger.CycleStart,ledger.CycleReset,changedAt,planAt);
+                    bool scoped=members!=null && ledger.CoverageScope!=null &&
+                        ledger.CoverageScope==CoverageScope(cfg,peers,changedAt,planAt,ledger.CycleStart,ledger.CycleReset);
+                    if (!valid && !scoped) return null;
+                    // A corrected snapshot can arrive before the next worker pass. Check
+                    // the same intervals as training, without changing any saved outcomes.
+                    bool blocked=false;
+                    var localGaps=Field(cache,"localGaps") as Map;
+                    var reported=new LocalUsage.Billing();
+                    foreach (var peer in peers.Concat(new[]{localGaps}))
+                    {
+                        bool local=peer==localGaps;
+                        var gaps=local ? CalibrationGaps(cache) : new GapDays();
+                        if (peer!=null) AddCalibrationGaps(peer,gaps);
+                        if (valid)
+                        {
+                            // Received snapshots already merge recent and prior paid ranges.
+                            foreach (object[] pair in ArrayField(peer,"paidRanges").Concat(ArrayField(peer,"priorRanges")))
+                                reported.ObservePaid(Count(pair[0]),Count(pair[1]));
+                            if (snap.Samples.Any(d=>MissingUsage(gaps,d.First,d.Last))) blocked=true;
+                        }
+                        Map member;
+                        if (!scoped || !members.TryGetValue(Str(local ? cfg : peer,"memberId"),out member)) continue;
+                        int training=ledger.Days.Concat(ledger.SuspendedDays).Count(d=>d.Day>=today-28 && d.Day<today &&
+                            d.Last>d.First && MissingUsage(gaps,d.First,d.Last));
+                        int validation=ledger.Holdouts.Concat(ledger.SuspendedHoldouts).Count(d=>d.Day>=today-14 && d.Day<today &&
+                            d.Last>d.First && MissingUsage(gaps,d.First,d.Last));
+                        if (training>0 || validation>0)
+                        {
+                            member["gapTraining"]=training;
+                            member["gapValidation"]=validation;
+                        }
+                    }
+                    if (scoped && Str(status,"estimateMode")=="rolling" &&
+                        (Field(activeReference,"previousQuote")==null || today>=Count(activeReference["quoteDay"])))
+                    {
+                        var quote=RollingSelection(ledger,activeReference,activeSuspect,now,ledger.CycleStart,ledger.CycleReset);
+                        var carried=((Map)quote["rollingEvidence"]).Values.OfType<Map>()
+                            .Where(e=>Object.Equals(Field(e,"carried"),true)).Select(e=>Str(e,"asOf")).Distinct().OrderBy(d=>d).ToArray();
+                        if (carried.Length>0) status["carriedDates"]=carried;
+                    }
+                    if (!valid || snap.Samples.Any(d=>reported.ReportedPaid(d.First+1,d.Last))) return null;
+                    var current=!blocked && snap.AsOfDay==today ? EstimateAccuracy(ledger,today) : null;
                     if (current!=null) return current;
                     return new Map {
                         ["status"]="historical",
@@ -897,7 +946,7 @@ internal static partial class CodexNativeQuotaPatch
                         ["modelDialMaePp"]=snap.ModelDialMaePp
                     };
                 }
-                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                catch (Exception e) when (e is IOException || e is InvalidDataException || e is UnauthorizedAccessException ||
                     e is ArgumentException || e is InvalidOperationException || e is FormatException || e is OverflowException)
                 {
                     LogStartup("estimate-comparison-unavailable",0,e);
@@ -1374,7 +1423,7 @@ internal static partial class CodexNativeQuotaPatch
                         !Members.Any(p=>Str(Field(presence,Str(p,"memberId")) as Map,"syncError")!=null);
                     Revision = Str(ConfigData,"groupId") + "/" + Str(ConfigData,"memberId") + "/" + enabled + "/" +
                         Str(CacheData,"etag") + "/" + Complete + "/" + Members.Select(Coverage).DefaultIfEmpty().Min() +
-                        "/" + HeldRevision(CacheData) + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
+                        "/" + CoverageRevision(CacheData,Members) + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                     e is InvalidOperationException || e is InvalidCastException || e is InvalidDataException ||
