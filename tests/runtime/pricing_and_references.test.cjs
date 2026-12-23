@@ -34,6 +34,10 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
     };
     await checkSplit('≈ 1%');
     assert.match(await note.innerText(),zh ? /初始参考/ : /Initial reference/);
+    reference.estimateMode='modeldial';
+    await render();
+    await checkSplit('≈ 1%');
+    assert.equal(await note.innerText(),'ModelDial');
     reference.suspect=[model];
     reference.trialApiModels={[model]:1600};
     await render();
@@ -140,6 +144,11 @@ test('rolling calibration prices the matching model, keeps weights in settings a
     reference.suspect=[];
     await render();
     assert.match(await weights.innerText(),/60%.*35%.*ModelDial 5%/);
+    signal.carried=true;
+    await render();
+    assert.equal(await note.innerText(),zh?'沿用上次校准':'Previous calibration');
+    assert.equal(await settings.locator('dt span').filter({hasText:'2026-12-18'}).count(),1);
+    assert.equal(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
     signal.weekly=2400;
     await render();
     assert.equal(await weights.count(),0);

@@ -740,6 +740,56 @@ async function syncReply(page, query, response) {
   await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
 }
 
+test('group estimate choice compares two errors, respects save failures and is owner-only',async()=>{
+  for (const locale of ['zh-CN','en-US']) {
+    const page=await pageFor(officialPayload(),{width:228,height:720},{locale});
+    try {
+      await openSync(page);
+      const data={...syncOn,groupId:'owner-group',estimateMode:'rolling',
+        estimateAccuracy:{sampleCount:3,rollingMaePp:0.125,modelDialMaePp:1.02}};
+      await syncReply(page,{action:'status'},data);
+      const box=page.locator('.cq-sync-estimate');
+      const choice=mode=>box.locator(`button[data-estimate="${mode}"]`);
+      assert.equal(await box.locator('button').count(),2);
+      assert.equal(await choice('rolling').getAttribute('aria-pressed'),'true');
+      assert.match(await choice('rolling').innerText(),/0\.13/);
+      assert.match(await choice('modeldial').innerText(),/1\.02/);
+      assert.match(await box.innerText(),locale==='zh-CN'?/3 个样本/:/3 samples/);
+      assert.equal(await box.getAttribute('data-accuracy-state'),'current');
+      assert.equal(await box.evaluate(el=>[el,...el.querySelectorAll('*')].every(n=>n.scrollWidth<=n.clientWidth+1)),true);
+      const query={action:'set_estimate_mode',groupId:data.groupId,memberId:data.memberId,estimateMode:'modeldial'};
+      await choice('modeldial').click();
+      await syncReply(page,query,{ok:false,errorCode:'SYNC_ACCOUNT_MISMATCH'});
+      assert.equal(await choice('rolling').getAttribute('aria-pressed'),'true');
+      await choice('modeldial').click();
+      await syncReply(page,query,{...data,estimateMode:'modeldial',
+        estimateAccuracy:{status:'historical',asOf:'2026-12-21',sampleCount:4,rollingMaePp:0.42,modelDialMaePp:1.85}});
+      assert.equal(await choice('modeldial').getAttribute('aria-pressed'),'true');
+      assert.equal(await box.getAttribute('data-accuracy-state'),'historical');
+      assert.match(await choice('rolling').innerText(),/0\.42/);
+      assert.match(await choice('modeldial').innerText(),/1\.85/);
+      assert.match(await box.innerText(),/2026-12-21/);
+      assert.match(await box.innerText(),locale==='zh-CN'?/上次可信.*4 个样本/:/Last valid.*4 samples/);
+      assert.equal(await box.evaluate(el=>[el,...el.querySelectorAll('*')].every(n=>n.scrollWidth<=n.clientWidth+1)),true);
+      await choice('rolling').click();
+      await syncReply(page,{...query,estimateMode:'rolling'},{...data,estimateMode:'rolling',estimateAccuracy:null});
+      assert.equal(await choice('rolling').getAttribute('aria-pressed'),'true');
+      assert.equal(await box.getAttribute('data-accuracy-state'),'none');
+      await page.locator('.cq-sync [data-action=sync_now]').click();
+      await syncReply(page,{action:'sync_now'},{...data,
+        estimateAccuracy:{status:'historical',sampleCount:4,rollingMaePp:0.42,modelDialMaePp:1.85}});
+      assert.equal(await box.getAttribute('data-accuracy-state'),'none');
+      assert.match(await box.innerText(),locale==='zh-CN'?/暂无可比样本/:/No comparable samples/);
+      assert.doesNotMatch(await box.innerText(),/0\.00|1\.02|1\.85|2026-12-21/);
+      await page.locator('.cq-sync [data-action=sync_now]').click();
+      await syncReply(page,{action:'sync_now'},{...data,role:'member',estimateMode:'modeldial'});
+      assert.equal(await box.locator('button').count(),0);
+      assert.match(await box.innerText(),/ModelDial/);
+      assert.doesNotMatch(await box.innerText(),/1\.02|1\.85/);
+    } finally {await close(page);}
+  }
+});
+
 test('member estimates use interval coverage and disappear on revocation even if the next read fails', async () => {
   const page = await pageFor();
   try {

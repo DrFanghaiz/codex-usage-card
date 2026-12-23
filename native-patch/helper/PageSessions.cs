@@ -778,8 +778,15 @@ internal static partial class CodexNativeQuotaPatch
         if (CurrentLogin != login || login.Dormant) return;
         var result = UsageSync.Handle(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, request.Query, () => CurrentLogin == login);
         if (CurrentLogin == login && !login.Dormant)
+        {
             Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(login.Scope) +
                 ")globalThis.__codexQuotaUpdateSync?.(" + Json.Serialize(result) + "," + Json.Serialize(request.Id) + ")");
+            if (result.ContainsKey("estimateChanged"))
+            {
+                NotifyReferenceUpdated(login.Scope);
+                if (result.ContainsKey("needOffer")) RunFollowUpCalibrationAsync(AppDomain.CurrentDomain.BaseDirectory,login);
+            }
+        }
     }
     #endregion
 
@@ -923,6 +930,8 @@ internal static partial class CodexNativeQuotaPatch
                     var fields = new[] {"ValidDays","FitDays","Recent","History","ModelDial"};
                     if (!fields.All(k=>row.ContainsKey(k) && row[k] is int && (int)row[k]>=0 && (int)row[k]<=100)) continue;
                     var model=fields.ToDictionary(k=>k,k=>row[k]);
+                    if (row.ContainsKey("CarriedDays") && row["CarriedDays"] is int &&
+                        (int)row["CarriedDays"]>0 && (int)row["CarriedDays"]<=28) model["CarriedDays"]=row["CarriedDays"];
                     model["Model"]=name;
                     models.Add(model);
                 }

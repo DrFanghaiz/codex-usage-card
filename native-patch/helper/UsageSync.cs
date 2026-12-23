@@ -210,6 +210,8 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 peer["gapSlots"]=slots;
             }
+            if (extra.ContainsKey("gapInfo"))
+                peer["gapInfo"]=ValidateGapInfo(extra["gapInfo"],updated,new HashSet<string>(ArrayField(peer,"partialDays").Cast<string>()));
             if (Object.Equals(Field(extra,"identityOnly"),true)) return;
             var recent=ReadRanges(extra["ranges"],Math.Max(clock,cutoff),updated);
             long covered=recent.Length==2000 ? Count(((object[])recent[0])[0]) : Math.Max(0,cutoff);
@@ -236,6 +238,82 @@ internal static partial class CodexNativeQuotaPatch
             if (extra.ContainsKey("phases")) peer["phases"] = ValidatePhases(peer, extra["phases"]);
             peer["paidRanges"] = ranges;
             peer["paidFrom"]=covered;
+        }
+
+        private static Map ValidateGapInfo(object raw, long updated, HashSet<string> days)
+        {
+            var info = raw as Map;
+            if (info == null || Count(Field(info, "v")) != 1 ||
+                info.Keys.Except(new[] { "v", "slots", "ranges", "openUntil", "held", "wholeDays" }).Any())
+                throw new InvalidDataException();
+            var normalized = new Map { { "v", 1 } };
+            Func<object, bool, object[]> readSlots = (arrRaw, requireDay) => {
+                var slots = arrRaw as object[];
+                if (slots == null || slots.Length > 92 * 288) throw new InvalidDataException();
+                long prev = updated - 91 * 86400L;
+                foreach (var item in slots)
+                {
+                    long slot = Count(item);
+                    if (slot <= prev || slot % 300 != 0 || slot > updated + 300 || slot > 253402300799L ||
+                        requireDay && !days.Contains(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                    prev = slot;
+                }
+                return slots;
+            };
+            if (info.ContainsKey("slots")) normalized["slots"] = readSlots(info["slots"],true);
+            if (info.ContainsKey("held")) normalized["held"] = readSlots(info["held"],false);
+            if (info.ContainsKey("ranges"))
+            {
+                var ranges = info["ranges"] as object[];
+                // Disjoint ranges cannot outnumber the slots validated below.
+                if (ranges == null || ranges.Length > 92 * 288) throw new InvalidDataException();
+                long prevEnd = updated - 91 * 86400L;
+                foreach (var item in ranges)
+                {
+                    var pair = item as object[];
+                    if (pair == null || pair.Length != 2) throw new InvalidDataException();
+                    long a = Count(pair[0]), b = Count(pair[1]);
+                    if (a % 300 != 0 || b % 300 != 0 || a > b || a <= prevEnd || b > updated + 300 || b > 253402300799L)
+                        throw new InvalidDataException();
+                    var firstDay = Epoch.AddSeconds(a).UtcDateTime.Date;
+                    var lastDay = Epoch.AddSeconds(b).UtcDateTime.Date;
+                    for (var d = firstDay; d <= lastDay; d = d.AddDays(1))
+                        if (!days.Contains(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                            throw new InvalidDataException();
+                    prevEnd = b;
+                }
+                normalized["ranges"] = ranges;
+            }
+            if (info.ContainsKey("openUntil"))
+            {
+                long until = Count(info["openUntil"]);
+                if (until % 300 != 0 || until <= updated - 91 * 86400L || until > updated + 300 || until > 253402300799L)
+                    throw new InvalidDataException();
+                var startDay = Epoch.AddSeconds(Math.Max(0, updated - 90 * 86400L)).UtcDateTime.Date;
+                var endDay = Epoch.AddSeconds(until).UtcDateTime.Date;
+                for (var d = startDay; d <= endDay; d = d.AddDays(1))
+                    if (!days.Contains(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                normalized["openUntil"] = until;
+            }
+            if (info.ContainsKey("wholeDays"))
+            {
+                var whole = info["wholeDays"] as object[];
+                if (whole == null || whole.Length > 93) throw new InvalidDataException();
+                string prevDay = null;
+                DateTime parsed;
+                foreach (var item in whole)
+                {
+                    var day = item as string;
+                    if (day == null || !DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed) ||
+                        !days.Contains(day) || (prevDay != null && String.CompareOrdinal(day, prevDay) <= 0))
+                        throw new InvalidDataException();
+                    prevDay = day;
+                }
+                normalized["wholeDays"] = whole;
+            }
+            return normalized;
         }
 
         private static object[] ReadRanges(object raw,long previous,long through)
@@ -887,7 +965,13 @@ internal static partial class CodexNativeQuotaPatch
             else
                 item["presence"] = "offline";
         }
-        private static Map Status(string action, Map cfg, Map cache, string logs = null, string accountKey = null)
+        private static bool EstimateOwner(Map cfg,Map cache)
+        {
+            var owner=Str(cache,"ownerMemberId");
+            return Str(cfg,"role")=="admin" && (owner==null || owner==Str(cfg,"memberId")) &&
+                Str(cache,"lastError")!="SYNC_AUTH_FAILED";
+        }
+        private static Map Status(string root, string action, Map cfg, Map cache, string logs, string accountKey)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
             if (cfg != null)
@@ -914,13 +998,35 @@ internal static partial class CodexNativeQuotaPatch
                 AttachPresence(selfItem, cache, true, localActive, now, fresh);
                 members[local] = selfItem;
             }
-            return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
+            var result = new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
+            if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
+            {
+                var account=AccountHash(accountKey);
+                var now=DateTimeOffset.UtcNow;
+                if (EstimateOwner(cfg,cache))
+                {
+                    result["estimateMode"]=EstimateMode(cfg,now);
+                    result["estimateAccuracy"]=OwnerAccuracy(root,account,accountKey,now,cfg,cache);
+                }
+                else
+                {
+                    var rates=VerifiedRates(cfg,cache,account);
+                    var plan=Str(rates,"plan");
+                    if (plan!=null && (plan=="plus" || plan==ReferencePlans.Read(root,accountKey)) &&
+                        NumberValue(rates,"reset",out double reset) && reset>now.ToUnixTimeSeconds())
+                    {
+                        var quote=TeamReference(rates,new Map{{"selectedPlan",plan}},now,(long)reset);
+                        if (Str(quote,"basis")!=null) result["estimateMode"]=Str(quote,"estimateMode") ?? "rolling";
+                    }
+                }
+            }
+            return result;
         }
         private static string GroupsUrl(Map cfg)
         {
@@ -943,7 +1049,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (action == "status")
                 {
                     cfg = Config(root, account);
-                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg), logs, key);
+                    return Status(root, action, cfg, cfg == null ? null : Cache(path, cfg), logs, key);
                 }
                 lock (Operation(path))
                 {
@@ -951,6 +1057,7 @@ internal static partial class CodexNativeQuotaPatch
                     cfg = Config(root, account);
                     if (cfg != null) cache = Cache(path, cfg);
                     string invitation = null, invitedMemberId = null;
+                    bool changedMode=false, needOffer=false;
                     if (action == "create_group" || action == "join_invite")
                     {
                         if (cfg != null) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
@@ -1021,6 +1128,34 @@ internal static partial class CodexNativeQuotaPatch
                             }
                             ReplacePeers(root,account,cache,new Map[0],DateTimeOffset.UtcNow);
                             SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account);
+                        }
+                        else if (action == "set_estimate_mode")
+                        {
+                            if (!EstimateOwner(cfg,cache)) throw new SyncError("SYNC_AUTH_FAILED");
+                            if (!Object.Equals(Field(cfg,"enabled"),true)) throw new SyncError("SYNC_DISABLED");
+                            if (Str(query,"groupId")!=Str(cfg,"groupId") || Str(query,"memberId")!=Str(cfg,"memberId"))
+                                throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                            var mode=Str(query,"estimateMode");
+                            if (mode!="rolling" && mode!="modeldial") throw new SyncError("SYNC_ESTIMATE_INVALID");
+                            var now=DateTimeOffset.UtcNow;
+                            if (EstimateMode(cfg,now)!=mode)
+                            {
+                                lock (ReferenceGate)
+                                {
+                                    CheckLogin(active);
+                                    var history=new Map(Field(cfg,"estimateModes") as Map ?? new Map());
+                                    history[now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]=mode;
+                                    var next=new Map(cfg) { ["estimateModes"]=history };
+                                    needOffer=!CurrentEstimate(root,account,key,now);
+                                    if (!needOffer)
+                                        SaveOffer(root,key,next,BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
+                                    SaveConfig(root,account,next);
+                                    cfg=next;
+                                    Interlocked.Increment(ref workerRevision);
+                                    changedMode=true;
+                                }
+                                Reschedule(account);
+                            }
                         }
                         else if (action == "update_settings")
                         {
@@ -1121,14 +1256,16 @@ internal static partial class CodexNativeQuotaPatch
                             SaveCache(path, cache);
                         }
                     }
-                    var result = Status(action, cfg, cache, logs, key);
+                    var result = Status(root, action, cfg, cache, logs, key);
+                    if (changedMode) result["estimateChanged"]=true;
+                    if (needOffer) result["needOffer"]=true;
                     if (invitation != null) { result["inviteCode"] = invitation; result["invitedMemberId"] = invitedMemberId; }
                     return result;
                 }
             }
             catch (Exception error)
             {
-                var result = Status(action, cfg, cache, logs, key);
+                var result = Status(root, action, cfg, cache, logs, key);
                 result["ok"] = false; result["errorCode"] = ErrorCode(error);
                 return result;
             }
@@ -1243,7 +1380,7 @@ internal static partial class CodexNativeQuotaPatch
             public string HeldScan;
             public long HeldFrom;
             // Recheck slots protected under the old all-or-nothing policy once, even when idle.
-            public string ScanFingerprint() { return "2."+B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
+            public string ScanFingerprint() { return "3."+B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
             public string[] HeldDays = new string[0];
             public object[] HeldSlots;
             public readonly DateTimeOffset ScannedAt;
@@ -1485,6 +1622,13 @@ internal static partial class CodexNativeQuotaPatch
                 var narrowed=precise.Union(gaps.Where(t=>!broad.Contains(Epoch.AddSeconds(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))))
                     .OrderBy(t=>t).ToArray();
                 if (narrowed.Length>0) Snapshot["gapSlots"]=narrowed;
+                var gapInfo = Field(Snapshot,"gapInfo") is Map existingGapInfo ? new Map(existingGapInfo) : new Map { { "v", 1 } };
+                // Every currently frozen component also has unresolved receipts.
+                // Keep the veto explicit even if the legacy slot list is omitted.
+                gapInfo["held"] = HeldSlots;
+                var unresolved = (long[])Field(gapInfo,"slots") ?? new long[0];
+                gapInfo["slots"] = unresolved.Union(gaps).OrderBy(t=>t).ToArray();
+                Snapshot["gapInfo"] = gapInfo;
                 Snapshot["partialDays"]=partial.Union(HeldDays).ToArray();
                 Quality["partialDays"]=((string[])Snapshot["partialDays"]).Length;
                 BucketHash=ContentHash(Snapshot);
@@ -1572,19 +1716,27 @@ internal static partial class CodexNativeQuotaPatch
             core.Remove("priorRanges");
             core.Remove("priorGaps");
             core.Remove("gapSlots");
+            core.Remove("gapInfo");
             core.Remove("clockFrom");
             core.Remove("retireTag");
             core.Remove("retired");
             core["updatedAt"] = updated;
             var blob = Encrypt(Json.Serialize(core), key, group, member);
             var body = new Map { { "contentHash", hash }, { "blob", blob } };
-            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots")) return body;
+            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots") && !snapshot.ContainsKey("gapInfo")) return body;
             var extra = new Map { { "snapshot", B64(DigestBlob(blob)) }, { "ranges", paid ?? new long[0][] } };
             if (phases != null) extra["phases"] = phases;
-            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots"))) extra["identityOnly"]=true;
-            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","clockFrom","retireTag","retired","teamRates"})
+            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo"))) extra["identityOnly"]=true;
+            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","gapInfo","clockFrom","retireTag","retired","teamRates"})
                 if (snapshot.ContainsKey(field)) extra[field]=snapshot[field];
-            var paidBlob = Encrypt(Json.Serialize(extra), key, group, member);
+            var attachment = Json.Serialize(extra);
+            if (snapshot.ContainsKey("gapInfo") && Utf8.GetByteCount(attachment) > MaxPlaintext)
+            {
+                var fallback=new Map(snapshot);
+                fallback.Remove("gapInfo");
+                return UploadBody(fallback,updated,key,group,member,previous,out omitted);
+            }
+            var paidBlob = Encrypt(attachment, key, group, member);
             // Optional rates never displace usage, identity or billing evidence.
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("teamRates"))
             {
@@ -1594,9 +1746,16 @@ internal static partial class CodexNativeQuotaPatch
             }
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapSlots"))
             {
-                // Fall back to the same conservative day-level gaps legacy clients see.
+                // Drop redundant expanded slots first; compact gapInfo still fits for v3+ peers.
                 var coarse=new Map(snapshot);
                 coarse.Remove("gapSlots");
+                return UploadBody(coarse,updated,key,group,member,previous,out omitted);
+            }
+            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapInfo"))
+            {
+                // Fall back to the same conservative day-level gaps legacy clients see.
+                var coarse=new Map(snapshot);
+                coarse.Remove("gapInfo");
                 return UploadBody(coarse,updated,key,group,member,previous,out omitted);
             }
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && extra.ContainsKey("priorRanges"))

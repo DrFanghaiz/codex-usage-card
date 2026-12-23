@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.3 多人估算选择与历史校准修复（必更）
+
+组主可以比较滑动估计与 ModelDial 网站参考的实际误差，选择全组使用的估算方式。升级后重新核对历史用量，缩小有证据可核实的缺口。临时缺少样本时可沿用同一额度周期内的可靠校准值。详见 [v3.7.3 发布记录](docs/releases/v3.7.3.md)。
+
 ## v3.7.2 订阅用量校准与升级保护（必更）
 
 API 登录时隐藏用量卡并暂停统计和同步，切回官方账号后自动恢复。修复 Plus 和 Pro 的额度估算及历史用量归属问题。升级失败时配套恢复程序和账本。详见 [v3.7.2 发布记录](docs/releases/v3.7.2.md)。

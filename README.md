@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.2，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.3，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.2/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.3/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -51,6 +51,10 @@ The card hides and pauses tracking and sync during API login, custom provider us
 
 多人同步按需开启，需[配置中继](sync-relay/README.md)或通过邀请加入已有组。会话正文和原始日志保留在本机。
 
+组主可以在同步设置的「全组周额度估算」中选择「滑动估计」（默认）或 ModelDial 网站参考。切换从组主本地的当天起生效，成员同步到新报价后跟随，之前日期的报价保持不变。切换不影响官方读数、原始用量或后台校准。
+
+两个选项下方的数字是最近 14 个完整自然日内，估计值与官方周额度实际变化之间的平均绝对误差，单位为百分点，越小越准。两边比较的是同一批提前作出预测、事后可核验的记录，每个模型每天最多一个样本。例如实际用了 5%，估计用了 6%，误差就是 1 个百分点。临时缺口导致近 14 天暂无可比样本时，如存在未失效的历史验证快照，会标注日期显示上次可信误差；从未有过样本或历史样本已被付费纠正/成员变化撤销时不显示分数。历史误差仅供选择时参考。
+
 ## English guide
 
 Codex Usage Card is a third-party desktop tool for Windows 11. It reads local Codex session logs and adds a usage chart to the sidebar. The bundled Skill helps Codex install, diagnose, and remove the tool. Installing the Skill alone will not start the card.
@@ -60,6 +64,8 @@ Codex Usage Card is a third-party desktop tool for Windows 11. It reads local Co
 3. **Read the numbers.** In the dark screenshot, this device used an estimated **4.52%** of the weekly allowance. The **6.99%** group estimate includes this device. **Week +7 pp** means the account’s measured usage rose by seven percentage points. The dollar figure estimates what the same usage would cost at API rates.
 
 Device sync is optional. Group members share encrypted usage summaries through a [relay](sync-relay/README.md). Conversations and raw session logs stay on the device. To remove the tool, use the [uninstall command](#命令行自检代理配置与卸载).
+
+Under **Group weekly estimate** in sync settings, the owner can choose **Rolling** (default) or **ModelDial**. The change applies from the owner's current local day and reaches members on sync. Earlier days keep their prices. Both methods continue to be evaluated against the same official readings over the previous 14 complete days, with at most one sample per model per day. Lower mean absolute error in percentage points (pp) is better. If a temporary coverage gap leaves no current 14-day samples, the last valid dated comparison is shown until revoked or superseded; if there have never been comparable predictions made before measured usage (or prior ones were invalidated), no score is shown.
 
 ## 命令行自检、代理配置与卸载
 
@@ -112,6 +118,8 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - 有新用量时，后台每 5 分钟更新本地索引并检查官方额度。最近 5 分钟内已有成功的桌面端采样时，后台复用该结果。只有包含周额度的官方成功响应才会写入实测历史，缺失时段不补造。
 - 同一 Codex 配置目录使用一份本机 SQLite 账本，登录后按账号查询。独立且来源明确的 API 或第三方日志不影响订阅校准。混合来源、账号归属不明或缺少原始证据的时段仍受保护。
 - 跨页累计用量与末笔用量重叠时，暂不计入有冲突的末笔。已上传的历史值需要充分证据才能更正，旧回执不会因升级被清空。Pro 档位按成功保存的时间分段，后台校准延迟不改变归属。
+- 缺口按实际可能影响的五分钟时段排除，并在同步附加数据中区分精确槽、已定界区间、未知起点前缀、已确认上传保留槽与独立整日缺口。累计记录缺少起点时，只有在存在经验证的同计数链前驱、独立计数零点或完整逐笔 `token_usage_record` 对账证明时才会消除或收窄范围，否则保留此前的不确定状态并保护到该笔记录所在时段结束。其他独立缺口仍然生效。
+- 缺口造成样本不足时，同账号、同档位、同一额度周期可沿用上次可靠的模型校准值，并在未发生真实撤销时保留带日期的上次可信误差对比。基准详情显示原日期，沿用期间不会凭空增加样本。补齐后可在当天重新校准，付费纠正、成员变化、切档和额度重置会阻止或撤销沿用旧值。
 - 安装器在替换程序前备份账本及相关事务日志。安装失败时配套恢复程序和账本。手动降级也需要恢复对应版本的账本备份，只换回旧程序可能导致扫描和上传失败。
 - 连续 10 分钟没有可归属的新增用量，暂停后台额度采样和定时用量上传，释放历史缓存。休眠期间只检查变化的日志。手动查询重新加载的历史缓存会在最后一次查询约 2 分钟后释放。
 - 启用定时同步后，活跃期间按设置的 2、5、15 或 30 分钟间隔同步，约每 2 分钟检查活动状态。休眠前比较最近 90 天用量内容，补传升级后恢复或延迟写入的数据。休眠时每 5 分钟只交换在线状态，不重新扫描历史或上传用量。“仅打开时”不启动定时同步、休眠心跳或补传。
@@ -130,7 +138,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.2'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.3'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。

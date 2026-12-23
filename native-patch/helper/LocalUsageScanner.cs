@@ -132,6 +132,9 @@ internal static partial class CodexNativeQuotaPatch
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log, same) ||
                     !PrefixMatches(input, log, recent || file.Length > log.Length);
+                // An older frame can remember a pending response but not its predecessors.
+                if (!log.SeenCounts && log.TurnRecords.Count > 0 && log.PrefixRecords == null && !log.PrefixCorrupt &&
+                    file.Length > log.Length) reset = true;
                 // Persist a completed deferred pass even when no bytes were appended.
                 if (same && !reset && log.Anchor != null && log.Offset == file.Length)
                     return pendingVerification && log.VerifyAfter == 0;
@@ -163,6 +166,9 @@ internal static partial class CodexNativeQuotaPatch
                     log.LegacyOwner = false;
                     log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
+                    log.PrefixRecords = null;
+                    log.BaselineRecords = null;
+                    log.PrefixCorrupt = false;
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
@@ -561,6 +567,9 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         log.Compacted = true;
                         log.RecordLine = log.Line;
+                        if (!log.SeenCounts && log.PrefixRecords != null && log.PrefixRecords.Count > 0 &&
+                            log.PrefixRecords[log.PrefixRecords.Count - 1].Response == log.PendingRecord.Response)
+                            log.PrefixRecords[log.PrefixRecords.Count - 1].Compacted = true;
                         return;
                     }
                     if (log.Compacted && (type == "world_state" || type == "turn_context" ||
@@ -577,6 +586,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (type == "session_meta")
                 {
                     // A later metadata record may change the source or parent.
+                    if (!log.SeenCounts && log.Line != 1) log.PrefixCorrupt = true;
                     log.BaseEntries=0;
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
                     if (replayedHistory)
@@ -716,9 +726,23 @@ internal static partial class CodexNativeQuotaPatch
                                 Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
                                 Response = digest, ServiceTier = String.IsNullOrEmpty(tier) ? log.ActiveTier : ParseTier(tier),
                                 TierAtTicks = String.IsNullOrEmpty(tier) ? log.ActiveTierTicks : at.UtcTicks };
+                            if (!log.SeenCounts && !log.PrefixCorrupt)
+                            {
+                                var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
+                                if (list.Count >= 512 || !log.InTurn || log.RootTurn != rootTurn || !log.OwnRoots.Contains(rootTurn) ||
+                                    list.Any(r => r.Response == digest) || list.Count > 0 && list[list.Count-1].At > at)
+                                { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                                else list.Add(new PrefixRecord { At = at.ToUniversalTime(), RootTurn = rootTurn, Response = digest,
+                                    Model = log.PendingRecord.Model, Usage = usage });
+                            }
                         }
+                        else if (!log.SeenCounts) log.PrefixCorrupt = true;
                     }
-                    else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                    else
+                    {
+                        if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                    }
                     return;
                 }
                 if (type != "event_msg" || StringValue(data, "type") != "token_count") return;
@@ -748,7 +772,12 @@ internal static partial class CodexNativeQuotaPatch
                 var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
                 var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = totalKey, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
-                    Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line };
+                    Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line,
+                    ZeroOrigin = !replayedHistory && total.Total == 0 && current != null && current.Total == 0 &&
+                        !log.Subagent && log.Parent == null && log.Provider == "openai" ? origin : UnknownOrigin };
+                bool firstCountInFile = !log.SeenCounts;
+                var candidatePrefix = firstCountInFile ? log.PrefixRecords : null;
+                log.PrefixRecords = null;
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
@@ -793,15 +822,43 @@ internal static partial class CodexNativeQuotaPatch
                 // matching snapshot may resolve one without resolving the other.
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP", excluded)); return; }
                 if (!hasBaseline && (current == null || !total.SameTokens(current)))
+                {
+                    var rawBaseline = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output
+                        ? new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output } : null;
+                    var baselineCounts = current != null ? total.Minus(current) : null;
                     log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line, Excluded = excluded,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
-                        BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
-                            new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
+                        BaselineKey = rawBaseline != null ? rawBaseline.Key : null });
+                    // A list of matching amounts alone is ambiguous. Require an adjacent,
+                    // identified final response and a complete, ordered chain of owned turns.
+                    if (firstCountInFile && candidatePrefix != null && candidatePrefix.Count > 1 &&
+                        baselineCounts != null && !replayedHistory && !log.Subagent && log.Parent == null &&
+                        log.Session != null && !log.PrefixCorrupt && log.TurnIssues.Count == 0 &&
+                        responseUsage != null && responseUsage.Response == candidatePrefix.Last().Response &&
+                        !candidatePrefix.Last().Compacted && responseUsage.At <= stamp && log.RootTurn == responseUsage.RootTurn &&
+                        responseUsage.Usage.SameTokens(current) && !candidatePrefix.Any(r => log.ExcludedRoots.Contains(r.RootTurn)))
+                    {
+                        candidatePrefix.RemoveAt(candidatePrefix.Count-1);
+                        var remaining = baselineCounts;
+                        foreach (var r in candidatePrefix)
+                        {
+                            if (!r.Compacted) remaining = remaining.Minus(r.Usage);
+                            if (remaining == null) break;
+                        }
+                        if (remaining != null && remaining.Total == 0)
+                        {
+                            log.BaselineRecords = candidatePrefix.Where(r => !r.Compacted).ToList();
+                            foreach (var comp in candidatePrefix.Where(r => r.Compacted))
+                                log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = "compaction/" + comp.Response,
+                                    Day = comp.At.UtcDateTime.Date, At = comp.At, Missing = comp.Usage.Total, RootTurn = comp.RootTurn, Line = log.Line });
+                        }
+                    }
+                }
                 if (delta.Total == 0) return;
                 if (!confirmed && !log.Neutral)
                 {
-                    // A catch-up delta may cover multiple earlier requests. Only a
-                    // single known event can safely use the narrow calibration gap.
+                    // A catch-up covers the entire interval from the previous
+                    // counter. Never attribute it just to the final request.
                     bool catchUp = hasBaseline && (current == null || !current.SameTokens(delta));
                     var prior = catchUp && log.Snapshots.Count >= 2 ? log.Snapshots[log.Snapshots.Count - 2] : null;
                     log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = key, Day = day, At = stamp,
@@ -822,7 +879,7 @@ internal static partial class CodexNativeQuotaPatch
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
                     Usage = delta, Key = key, Origin = origin, Reset = resetAt, ObservedAt = stamp.UtcTicks, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
                     RootTurn = log.LegacyOwner && !log.InTurn ? null : log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
-                    Response = paired ? responseUsage.Response : null,
+                    Response = paired ? responseUsage.Response : null, ResponseAt = paired ? responseUsage.At.UtcTicks : 0,
                     ServiceTier = aggregate ? TierUnknown : paired ? responseUsage.ServiceTier : log.ActiveTier,
                     TierAtTicks = aggregate ? stamp.UtcTicks : paired ? responseUsage.TierAtTicks : log.ActiveTierTicks });
             }

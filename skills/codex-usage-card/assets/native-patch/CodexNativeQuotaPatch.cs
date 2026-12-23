@@ -89,28 +89,18 @@ internal static class CodexNativeQuotaPatch
                     if (log.WeeklySamples != null)
                         foreach (var p in log.WeeklySamples)
                             if (p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks && SampleOwner(log,p)==key) billing.Points.Add(p);
+                var precise = partialDays as UsageSync.GapDays;
+                Action<DateTime> blockDay=date=>partialDays.Add(date.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                Action<long> blockSlot=slot=>precise.Slots.Add(slot);
                 foreach (var issue in Issues)
                 {
                     if (!issue.AffectsTotals || ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
-                    // Only a decoded event or a proven baseline interval can narrow
-                    // the veto. Malformed lines and open prefixes still block days.
-                    var precise = partialDays as UsageSync.GapDays;
-                    if (precise != null && !issue.Before && (issue.Code=="SOURCE_UNCONFIRMED" || issue.Code=="ACCOUNT_UNCONFIRMED") && issue.At!=default(DateTimeOffset))
-                    {
-                        precise.Slots.Add(issue.At.UtcTicks / TimeSpan.TicksPerMinute / 5);
-                        continue;
-                    }
-                    long firstSlot, lastSlot;
-                    if (precise != null && TryBoundedBaselineSlots(issue, start, end, out firstSlot, out lastSlot))
-                    {
-                        for (long slot = firstSlot; slot <= lastSlot; slot++) precise.Slots.Add(slot);
-                        continue;
-                    }
+                    if (precise!=null && ProjectGap(issue,start,end,blockDay,blockSlot)) continue;
                     var day = issue.At == default(DateTimeOffset) ? (DateTime?)null : issue.At.UtcDateTime.Date;
                     var first = issue.Since?.UtcDateTime.Date ?? (issue.Before || !day.HasValue ? start.UtcDateTime.Date : day.Value);
                     var last = day ?? end.UtcDateTime.Date;
                     for (var d = first; d <= last && d <= end.UtcDateTime.Date; d = d.AddDays(1))
-                        if (d >= start.UtcDateTime.Date) partialDays.Add(d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                        if (d >= start.UtcDateTime.Date) blockDay(d);
                 }
                 var rows = new List<UsageSync.Charge>();
                 for (int i = LowerBound(start.UtcTicks + 1), stop = LowerBound(end.UtcTicks + 1); i < stop; i++)
@@ -130,15 +120,57 @@ internal static class CodexNativeQuotaPatch
         public sealed class GapDays : HashSet<string>
         {
             public readonly HashSet<long> Slots = new HashSet<long>();
+            public readonly HashSet<long> HeldSlots = new HashSet<long>();
+            public readonly List<Tuple<long, long>> Ranges = new List<Tuple<long, long>>();
+            public long? OpenUntilSlot;
         }
         private static void AddPeerGaps(Map peer,HashSet<string> days)
         {
             var precise=days as GapDays;
             var narrowed=new HashSet<string>();
+            const long width=300*TimeSpan.TicksPerSecond;
+            var info = precise!=null ? Field(peer,"gapInfo") as Map : null;
+            if (info!=null)
+            {
+                foreach (var item in ArrayField(info,"slots"))
+                {
+                    var at=Epoch.AddSeconds(Count(item));
+                    precise.Slots.Add(at.UtcTicks/width);
+                    narrowed.Add(at.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                }
+                foreach (var item in ArrayField(info,"held"))
+                {
+                    var at=Epoch.AddSeconds(Count(item));
+                    // Retention records the fate of an upload. It cannot narrow a
+                    // whole-day veto or establish that a receipt is missing.
+                    precise.HeldSlots.Add(at.UtcTicks/width);
+                }
+                foreach (var item in ArrayField(info,"ranges"))
+                {
+                    var pair=item as object[];
+                    if (pair==null || pair.Length!=2) continue;
+                    var a=Epoch.AddSeconds(Count(pair[0]));
+                    var b=Epoch.AddSeconds(Count(pair[1]));
+                    precise.Ranges.Add(Tuple.Create(a.UtcTicks/width,b.UtcTicks/width));
+                    for (var d=a.UtcDateTime.Date; d<=b.UtcDateTime.Date; d=d.AddDays(1))
+                        narrowed.Add(d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                }
+                if (info.ContainsKey("openUntil"))
+                {
+                    var until=Epoch.AddSeconds(Count(info["openUntil"]));
+                    long slot=until.UtcTicks/width;
+                    precise.OpenUntilSlot=precise.OpenUntilSlot.HasValue ? Math.Max(precise.OpenUntilSlot.Value,slot) : slot;
+                    string untilDay=until.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                    foreach (string day in ArrayField(peer,"partialDays"))
+                        if (String.CompareOrdinal(day,untilDay)<=0) narrowed.Add(day);
+                }
+                foreach (string day in ArrayField(info,"wholeDays")) days.Add(day);
+            }
+            // A sender may include both formats. Their coverage is a union.
             if (precise!=null) foreach (var item in ArrayField(peer,"gapSlots"))
             {
                 var at=Epoch.AddSeconds(Count(item));
-                precise.Slots.Add(at.UtcTicks/(300*TimeSpan.TicksPerSecond));
+                precise.Slots.Add(at.UtcTicks/width);
                 narrowed.Add(at.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
             }
             // Never clear a whole-day gap reported independently by another device.
@@ -156,7 +188,11 @@ internal static class CodexNativeQuotaPatch
                 if (at % 300 != 0) continue;
                 var slot = DateTimeOffset.FromUnixTimeSeconds(at);
                 covered.Add(slot.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
-                gaps.Slots.Add(slot.UtcTicks / TimeSpan.TicksPerMinute / 5);
+                // Local heldSlots originate in Reconcile only when receipt proof is
+                // incomplete. Keep that independent veto until the next verified scan.
+                long index=slot.UtcTicks / (5 * TimeSpan.TicksPerMinute);
+                gaps.HeldSlots.Add(index);
+                gaps.Slots.Add(index);
             }
             // HeldDays is derived from HeldSlots. Old caches may only have dates.
             // Peer partialDays and priorGaps are added independently by MergeCharges.
@@ -168,11 +204,19 @@ internal static class CodexNativeQuotaPatch
         private static bool MissingUsage(HashSet<string> partialDays, long first, long last)
         {
             var gaps = partialDays as GapDays;
-            if (gaps != null && gaps.Slots.Count != 0)
+            if (gaps != null)
             {
                 const long width = 5 * TimeSpan.TicksPerMinute;
-                for (long slot = (first + 1) / width; slot <= last / width; slot++)
-                    if (gaps.Slots.Contains(slot)) return true;
+                long s0 = (first + 1) / width, s1 = last / width;
+                if (gaps.OpenUntilSlot.HasValue && s0 <= gaps.OpenUntilSlot.Value) return true;
+                for (int i = 0; i < gaps.Ranges.Count; i++)
+                {
+                    var r = gaps.Ranges[i];
+                    if (s0 <= r.Item2 && s1 >= r.Item1) return true;
+                }
+                if (gaps.Slots.Count != 0)
+                    for (long slot = s0; slot <= s1; slot++)
+                        if (gaps.Slots.Contains(slot)) return true;
             }
             if (partialDays.Count==0) return false;
             for (var day=new DateTime(first+1).Date; day.Ticks<=last; day=day.AddDays(1))
@@ -735,7 +779,8 @@ internal static class CodexNativeQuotaPatch
                 if (trial != null || !active)
                 {
                     result = RollingReference(dir, original, suspect, start, now, from, reset, trial,
-                        samples, billing, rows, partialDays, periods, multiplePlans);
+                        samples, billing, rows, partialDays, periods, multiplePlans,
+                        view, changes == null || changes.Count == 0 ? 0L : changes.Last().At);
                     if (periods!=null && !book.Forecasts.Any(p=>p.At>now.UtcTicks)) lastHistoryScan=scanKey;
                 }
                 if (active)
@@ -766,13 +811,13 @@ internal static class CodexNativeQuotaPatch
                         if (next>start)
                         {
                             var quote=RollingSelection(book,original,suspect,date,from.ToUnixTimeSeconds(),reset,active ? CalendarDay(now.UtcTicks) : -1);
-                            var priced=TeamReference(team,WithFeedStatus(quote,source,date.UtcTicks),date,reset);
+                            var priced=TeamReference(team,DisplayQuote(view?.ConfigData,original,quote,source,date),date,reset);
                             selection.PlanWindows.Add(Tuple.Create(date.UtcTicks,next.UtcTicks,priced));
                         }
                         date=next;
                     }
                 }
-                result=WithFeedStatus(result,source,start.UtcTicks);
+                result=DisplayQuote(view?.ConfigData,original,result,source,start);
                 if (active && view!=null) result=TeamReference(view.TeamRates,result,start,reset);
                 // A backfilled peer can change the next prediction but must never
                 // reprice a past interval. Even historical queries use the as-of pin.
@@ -787,6 +832,95 @@ internal static class CodexNativeQuotaPatch
                     ["windows"] = ArrayField(pin,"windows"), ["rejected"] = Field(pin,"rejected")
                 };
                 return result;
+            }
+        }
+
+        // The owner chooses per local calendar day, just like the forecast pins.
+        // The published UTC day boundaries keep other time zones on the same price.
+        private static string EstimateMode(Map cfg,DateTimeOffset when)
+        {
+            var history=Field(cfg,"estimateModes") as Map;
+            if (history==null || Str(cfg,"role")!="admin" || !Object.Equals(Field(cfg,"enabled"),true)) return "rolling";
+            string day=when.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+            var latest=history.Keys.Where(k=>String.CompareOrdinal(k,day)<=0).OrderBy(k=>k,StringComparer.Ordinal).LastOrDefault();
+            return latest!=null && Str(history,latest)=="modeldial" ? "modeldial" : "rolling";
+        }
+
+        private static Map DisplayQuote(Map cfg,Map original,Map rolling,Map source,DateTimeOffset when)
+        {
+            if (EstimateMode(cfg,when)!="modeldial") return WithFeedStatus(rolling,source,when.UtcTicks);
+            // Use the original cycle quote including its availability and upgrade
+            // dates. Keep the existing deviation veto, even for an explicit choice.
+            var external=new Map(original) { ["basis"]="cycle", ["calibrated"]=new string[0],
+                ["suspect"]=Field(rolling,"suspect"), ["evidence"]=new Map() };
+            var result=WithFeedStatus(external,source,when.UtcTicks);
+            result["estimateMode"]="modeldial";
+            result["rollingEvidence"]=new Map();
+            return result;
+        }
+
+        // Called under ReferenceGate. A preview returned by the Worker omits
+        // training data, so the owner reads the committed book for the comparison.
+        private static bool CurrentEstimate(string root,string account,string key,DateTimeOffset now)
+        {
+            string plan=Str(activeReference,"selectedPlan");
+            return activeBook!=null && (activeBook.Zone==null || activeBook.Zone==TimeZoneInfo.Local.Id) && !String.IsNullOrEmpty(plan) &&
+                activeDirectory==Path.Combine(root,"account-calibration",account,plan) &&
+                (plan=="plus" || plan==ReferencePlans.Read(root,key)) &&
+                now>=activeStart && now.ToUnixTimeSeconds()<activeReset;
+        }
+
+        private static Map OwnerAccuracy(string root,string account,string key,DateTimeOffset now,Map cfg,Map cache)
+        {
+            lock (ReferenceGate)
+            {
+                if (!CurrentEstimate(root,account,key,now)) return null;
+                var path=Path.Combine(activeDirectory,Str(activeReference,"referenceKind")=="legacy20x" &&
+                    Field(activeReference,"provisional")==null ? "rolling-legacy-v1.json" : "rolling-v1.json");
+                if (!File.Exists(path)) return null;
+                try
+                {
+                    var ledger=Json.Deserialize<RollingBook>(File.ReadAllText(path,Utf8));
+                    if (ledger?.Holdouts==null || ledger.Forecasts==null || ledger.Zone!=TimeZoneInfo.Local.Id || Math.Abs(ledger.CycleReset-activeReset)>1 ||
+                        Math.Abs(ledger.CycleStart-activeStart.ToUnixTimeSeconds())>1) return null;
+                    // Apply the same account, owner, roster and cycle checks before
+                    // showing either a current score or a saved one.
+                    var snap=ledger.LastAccuracy;
+                    if (snap==null) return null;
+                    var dir=Path.GetDirectoryName(activeDirectory);
+                    var membership=Path.Combine(dir,"membership.json");
+                    long changedAt=0, planAt=0;
+                    if (File.Exists(membership))
+                    {
+                        var history=Json.Deserialize<Dictionary<string,long>>(File.ReadAllText(membership,Utf8));
+                        if (history==null || !history.TryGetValue("changedAt",out changedAt)) return null;
+                    }
+                    var plans=Path.Combine(dir,"plan-changes.json");
+                    if (File.Exists(plans))
+                    {
+                        var latest=Json.Deserialize<List<PlanChange>>(File.ReadAllText(plans,Utf8))?.LastOrDefault();
+                        if (latest==null || latest.Plan!=Str(activeReference,"selectedPlan")) return null;
+                        planAt=latest.At;
+                    }
+                    if (!AccuracyScopeMatches(snap,cfg,Peers(cache),now,ledger.CycleStart,ledger.CycleReset,changedAt,planAt))
+                        return null;
+                    int today=CalendarDay(now.UtcTicks);
+                    var current=snap.AsOfDay==today ? EstimateAccuracy(ledger,today) : null;
+                    if (current!=null) return current;
+                    return new Map {
+                        ["status"]="historical",
+                        ["asOf"]=snap.AsOf,
+                        ["sampleCount"]=snap.SampleCount,
+                        ["rollingMaePp"]=snap.RollingMaePp,
+                        ["modelDialMaePp"]=snap.ModelDialMaePp
+                    };
+                }
+                catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                    e is ArgumentException || e is InvalidOperationException || e is FormatException || e is OverflowException)
+                {
+                    LogStartup("estimate-comparison-unavailable",0,e);
+                    return null;
+                }
             }
         }
 
@@ -813,6 +947,7 @@ internal static class CodexNativeQuotaPatch
             try { rates=Json.DeserializeObject(File.ReadAllText(path,Utf8)) as Map; }
             catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException) { return null; }
             if (rates==null || Str(rates,"group")!=Str(cfg,"groupId") || Str(rates,"account")!=account ||
+                (Str(rates,"estimateMode") ?? "rolling")!=EstimateMode(cfg,now) ||
                 !NumberValue(rates,"reset",out double reset) || reset<=now.ToUnixTimeSeconds()) return null;
             var plan=Str(rates,"plan");
             return plan=="plus" || plan=="pro"+ReferencePlans.Tier(ReferencePlans.Read(root,key)) ? rates : null;
@@ -832,23 +967,24 @@ internal static class CodexNativeQuotaPatch
             return Str(rates,"group")==Str(cfg,"groupId") && Str(rates,"account")==account ? rates : null;
         }
 
-        private static Map BuildTeamRates(string key,string group,Map source,DateTimeOffset now)
+        private static Map BuildTeamRates(string key,string group,Map source,DateTimeOffset now,Map cfg=null)
         {
             var days=new List<Map>();
             var first=activeStart;
             while (first<=now && days.Count<9)
             {
                 var next=new DateTimeOffset(first.LocalDateTime.Date.AddDays(1));
-                var quote=WithFeedStatus(RollingSelection(activeBook,activeReference,activeSuspect,first,
-                    activeStart.ToUnixTimeSeconds(),activeReset),source,first.UtcTicks);
+                var quote=DisplayQuote(cfg,activeReference,RollingSelection(activeBook,activeReference,activeSuspect,first,
+                    activeStart.ToUnixTimeSeconds(),activeReset),source,first);
                 var day=new Map { {"from",first.ToUnixTimeSeconds()}, {"to",Math.Min(activeReset,next.ToUnixTimeSeconds())} };
+                if (Str(quote,"estimateMode")=="modeldial") day["estimateMode"]="modeldial";
                 foreach (var field in new[]{"models","apiModels","calibrated","suspect","rollingEvidence","basis","referenceKind","status"})
                     day[field]=Field(quote,field);
                 days.Add(day);
                 first=next;
             }
             return new Map { {"account",AccountHash(key)}, {"group",group}, {"reset",activeReset},
-                {"plan",Str(source,"selectedPlan")}, {"days",days.ToArray()} };
+                {"plan",Str(source,"selectedPlan")}, {"estimateMode",EstimateMode(cfg,now)}, {"days",days.ToArray()} };
         }
 
         internal static Map TeamReference(Map rates,Map local,DateTimeOffset first,long reset)
@@ -862,11 +998,16 @@ internal static class CodexNativeQuotaPatch
             {
                 var day=raw as Map;
                 if (day==null || !NumberValue(day,"from",out double start) || !NumberValue(day,"to",out double end) ||
-                    start>at || end<=at || end>deadline || end-start>26*3600) continue;
+                    start>at || end<=start || end>deadline || end-start>26*3600) continue;
                 var basis=Str(day,"basis");
                 var kind=Str(day,"referenceKind");
+                var website=Str(day,"estimateMode")=="modeldial" && basis=="cycle";
+                // The website quote is fixed for the cycle. Between midnight and
+                // the owner's next upload, never fall back to a member's personal fit.
+                if (end<=at && !(website && at<deadline && day==days.Last() && Str(rates,"estimateMode")=="modeldial")) continue;
+                var missing=website && Str(day,"status")=="unavailable";
                 if ((basis!="cycle" && basis!="account") || (kind!="current" && kind!="legacy20x") ||
-                    !new[]{"ok","stale","snapshot"}.Contains(Str(day,"status"))) return local;
+                    !missing && !new[]{"ok","stale","snapshot"}.Contains(Str(day,"status"))) return local;
                 var result=new Map(local);
                 foreach (var name in new[]{"models","apiModels"})
                 {
@@ -875,7 +1016,7 @@ internal static class CodexNativeQuotaPatch
                         !NumberValue(prices,m,out double rate) || rate<=0 || rate>=(name=="models"?1e14:1e9))) return local;
                     result[name]=prices;
                 }
-                if (!HasQuote(result)) return local;
+                if (missing ? HasQuote(result) : !HasQuote(result)) return local;
                 foreach (var field in new[]{"calibrated","suspect"})
                 {
                     var names=ArrayField(day,field);
@@ -884,9 +1025,10 @@ internal static class CodexNativeQuotaPatch
                     result[field]=names;
                 }
                 result["basis"]=basis;
+                if (website) result["estimateMode"]="modeldial";
                 result["referenceKind"]=kind;
                 result["status"]=day["status"];
-                result["rollingEvidence"]=Field(day,"rollingEvidence") as Map;
+                result["rollingEvidence"]=website ? new Map() : Field(day,"rollingEvidence") as Map;
                 return result;
             }
             return local;
@@ -1208,8 +1350,12 @@ internal static class CodexNativeQuotaPatch
                 if (activeReference != null && activeDirectory == Path.Combine(root,"account-calibration",AccountHash(key),Str(source,"selectedPlan") ?? "") &&
                     (activeBook == null || activeBook.Zone == null || activeBook.Zone == TimeZoneInfo.Local.Id) &&
                     from >= activeStart.UtcTicks && through < Epoch.UtcTicks + activeReset*TimeSpan.TicksPerSecond)
-                    return TeamReference(shared,WithFeedStatus(activeBook == null ? activeReference :
-                        RollingSelection(activeBook,activeReference,activeSuspect,new DateTimeOffset(from,TimeSpan.Zero),activeStart.ToUnixTimeSeconds(),activeReset),source,from),new DateTimeOffset(from,TimeSpan.Zero),activeReset);
+                {
+                    var when=new DateTimeOffset(from,TimeSpan.Zero);
+                    var quote=activeBook==null ? activeReference :
+                        RollingSelection(activeBook,activeReference,activeSuspect,when,activeStart.ToUnixTimeSeconds(),activeReset);
+                    return TeamReference(shared,DisplayQuote(cfg,activeReference,quote,source,when),when,activeReset);
+                }
                 return new Map(source) { ["basis"] = "unverified" };
             }
         }
@@ -1246,7 +1392,7 @@ internal static class CodexNativeQuotaPatch
                         !Members.Any(p=>Str(Field(presence,Str(p,"memberId")) as Map,"syncError")!=null);
                     Revision = Str(ConfigData,"groupId") + "/" + Str(ConfigData,"memberId") + "/" + enabled + "/" +
                         Str(CacheData,"etag") + "/" + Complete + "/" + Members.Select(Coverage).DefaultIfEmpty().Min() +
-                        "/" + HeldRevision(CacheData);
+                        "/" + HeldRevision(CacheData) + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                     e is InvalidOperationException || e is InvalidCastException || e is InvalidDataException ||
@@ -1344,7 +1490,7 @@ internal static class CodexNativeQuotaPatch
                     var historical = cycle ?? RecentUsage.CurrentCycle(root,key,end,null,view.Samples);
                     if (historical == null) return fallback;
                     return ApplyCycle(root,key,source,historical,start,end,DateTimeOffset.MaxValue,
-                        new List<LocalUsage.WeeklyLogSample>(),new LocalUsage.Billing(),null,view.Members,false,selection:selection);
+                        new List<LocalUsage.WeeklyLogSample>(),new LocalUsage.Billing(),null,view.Members,false,view:view,selection:selection);
                 }
                 if (cycle != null && Math.Abs(Convert.ToDouble(cycle["resetAt"])-Convert.ToDouble(current["resetAt"])) > 1) return fallback;
                 var billing = new LocalUsage.Billing();
@@ -1853,7 +1999,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.2";
+    internal const string ProductVersion = "3.7.3";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -3048,7 +3194,7 @@ internal static class CodexNativeQuotaPatch
             public double Reset;
             public long ObservedAt;
             public byte ServiceTier;
-            public long TierAtTicks;
+            public long TierAtTicks, ResponseAt;
 
             // The last three fields of a token_count key are the cumulative counters.
             // Standalone compaction records have no place on this counter chain.
@@ -3122,11 +3268,19 @@ internal static class CodexNativeQuotaPatch
                 return copy;
             }
         }
+        private sealed class PrefixRecord
+        {
+            public DateTimeOffset At;
+            public string Model, RootTurn, Response;
+            public Counts Usage;
+            public bool Compacted;
+        }
         private sealed class Snapshot
         {
             public string Session, Thread, Parent, Key, EventKey, HistoryKey, Fingerprint;
             public DateTimeOffset At;
             public bool Startup, ConfirmedConsumption;
+            public byte ZeroOrigin;
         }
         private sealed class Issue
         {
@@ -3173,6 +3327,9 @@ internal static class CodexNativeQuotaPatch
             public bool Compacted;
             public int Line;
             public Issue Tail;
+            public List<PrefixRecord> PrefixRecords;
+            public List<PrefixRecord> BaselineRecords;
+            public bool PrefixCorrupt;
             public List<WeeklyLogSample> WeeklySamples;
             public List<TierChange> TierChanges;
             public bool LegacyOwner, Neutral;
@@ -4539,9 +4696,21 @@ internal static class CodexNativeQuotaPatch
                         baselines[issue.Key] = issue;
                 }
                 var issueKeys = new HashSet<string>();
-                var syncPartial = syncBuckets ? new SortedSet<DateTime>() : null;
                 var wholeDays = syncBuckets ? new HashSet<DateTime>() : null;
+                var explicitWholeDays = syncBuckets ? new SortedSet<DateTime>() : null;
                 var gapSlots = syncBuckets ? new SortedSet<long>() : null;
+                var exactGapSlots = syncBuckets ? new SortedSet<long>() : null;
+                var boundedGapRanges = syncBuckets ? new List<long[]>() : null;
+                long? openGapUntil = null;
+                Action<DateTime> blockDay=day=>wholeDays.Add(day);
+                Action<long> blockSlot=slot=>gapSlots.Add(new DateTimeOffset(slot*5*TimeSpan.TicksPerMinute,TimeSpan.Zero).ToUnixTimeSeconds());
+                Action<long,long,bool,bool> recordRange=(firstSlot,lastSlot,isPrefix,open)=>{
+                    const long width=5*TimeSpan.TicksPerMinute;
+                    long to=new DateTimeOffset(lastSlot*width,TimeSpan.Zero).ToUnixTimeSeconds();
+                    if (!isPrefix) exactGapSlots.Add(to);
+                    else if (open) openGapUntil=openGapUntil.HasValue ? Math.Max(openGapUntil.Value,to) : to;
+                    else boundedGapRanges.Add(new[]{new DateTimeOffset(firstSlot*width,TimeSpan.Zero).ToUnixTimeSeconds(),to});
+                };
                 long accountTokens=0, sourceTokens=0;
                 int accountEvents=0, sourceEvents=0;
                 var issueZone = syncBuckets ? TimeZoneInfo.Utc : zone;
@@ -4560,41 +4729,27 @@ internal static class CodexNativeQuotaPatch
 
                     var key = OriginalEventKey(history, issue.Key);
                     if (ResolvedIssue(issue, key)) continue;
-                    if (!issueKeys.Add(issue.Code + "/" + key)) continue;
+                    // Count a copied event once, but merge coverage from every
+                    // copy: the same total may follow different observed counters.
+                    bool firstIssue=issueKeys.Add(issue.Code + "/" + key);
+                    if (!firstIssue && !syncBuckets) continue;
                     if (syncBuckets)
                     {
                         if (issue.AffectsTotals)
                         {
                             var lower = lowerDay ?? issueFirstDay;
                             var upper = issueDay.HasValue && issueDay.Value < issueLastDay ? issueDay.Value : issueLastDay;
-                            if (issue.At!=default(DateTimeOffset) && (issue.Code=="ACCOUNT_UNCONFIRMED" || issue.Code=="SOURCE_UNCONFIRMED"))
+                            if (firstIssue && issue.At>=syncStart && issue.At<=now)
                             {
-                                if (issue.At>=syncStart && issue.At<=now)
-                                {
-                                    if (issue.Code=="ACCOUNT_UNCONFIRMED") { accountEvents++; accountTokens+=issue.Missing??0; }
-                                    else { sourceEvents++; sourceTokens+=issue.Missing??0; }
-                                    if (!issue.Before)
-                                    {
-                                        syncPartial.Add(upper);
-                                        gapSlots.Add(issue.At.ToUnixTimeSeconds()/300*300);
-                                    }
-                                }
-                                if (!issue.Before) continue;
+                                if (issue.Code=="ACCOUNT_UNCONFIRMED") { accountEvents++; accountTokens+=issue.Missing??0; }
+                                if (issue.Code=="SOURCE_UNCONFIRMED") { sourceEvents++; sourceTokens+=issue.Missing??0; }
                             }
-                            long firstSlot, lastSlot;
-                            if (TryBoundedBaselineSlots(issue, syncStart, now, out firstSlot, out lastSlot))
-                            {
-                                const long width = 5 * TimeSpan.TicksPerMinute;
-                                for (long slot = firstSlot; slot <= lastSlot; slot++)
-                                {
-                                    var at = new DateTimeOffset(slot * width, TimeSpan.Zero);
-                                    syncPartial.Add(at.UtcDateTime.Date);
-                                    gapSlots.Add(at.ToUnixTimeSeconds());
-                                }
-                                continue;
-                            }
+                            if (ProjectGap(issue,syncStart,now,blockDay,blockSlot,recordRange)) continue;
                             for (var day = lower < issueFirstDay ? issueFirstDay : lower; day <= upper; day = day.AddDays(1))
-                            { syncPartial.Add(day); wholeDays.Add(day); }
+                            {
+                                wholeDays.Add(day);
+                                explicitWholeDays.Add(day);
+                            }
                         }
                         continue;
                     }
@@ -4622,10 +4777,40 @@ internal static class CodexNativeQuotaPatch
                     // Separate the extension so older receivers still validate the last 14 days.
                     if (syncBilling!=null)
                         result["priorRanges"]=syncBilling.ConfirmedRanges(asOf.AddDays(-30).ToUnixTimeSeconds(),asOf.AddDays(-14).ToUnixTimeSeconds());
-                    result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
                     // Only narrow a date if every missing record on that date is localized.
                     gapSlots.RemoveWhere(slot=>wholeDays.Contains(DateTimeOffset.FromUnixTimeSeconds(slot).UtcDateTime.Date));
+                    var syncPartial=new SortedSet<DateTime>(wholeDays);
+                    foreach (var slot in gapSlots) syncPartial.Add(DateTimeOffset.FromUnixTimeSeconds(slot).UtcDateTime.Date);
+                    result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
                     if (gapSlots.Count>0) result["gapSlots"]=gapSlots.ToArray();
+                    var mergedRanges=new List<long[]>();
+                    if (boundedGapRanges.Count>0)
+                    {
+                        boundedGapRanges.Sort((a,b)=>a[0]!=b[0] ? a[0].CompareTo(b[0]) : a[1].CompareTo(b[1]));
+                        foreach (var r in boundedGapRanges)
+                        {
+                            long a=r[0], b=r[1];
+                            if (openGapUntil.HasValue && b<=openGapUntil.Value) continue;
+                            if (openGapUntil.HasValue && a<=openGapUntil.Value) a=openGapUntil.Value+300;
+                            if (a>b) continue;
+                            var prev=mergedRanges.Count>0 ? mergedRanges[mergedRanges.Count-1] : null;
+                            if (prev!=null && a<=prev[1]+300) prev[1]=Math.Max(prev[1],b);
+                            else mergedRanges.Add(new[]{a,b});
+                        }
+                    }
+                    // Slots already covered by a range are redundant on the wire.
+                    if (openGapUntil.HasValue) exactGapSlots.RemoveWhere(s=>s<=openGapUntil.Value);
+                    foreach (var range in mergedRanges)
+                        if (exactGapSlots.Count>0) exactGapSlots.GetViewBetween(range[0],range[1]).Clear();
+                    if (exactGapSlots.Count>0 || mergedRanges.Count>0 || openGapUntil.HasValue || explicitWholeDays.Count>0)
+                    {
+                        var gapInfo=new Dictionary<string,object>{{"v",1}};
+                        if (exactGapSlots.Count>0) gapInfo["slots"]=exactGapSlots.ToArray();
+                        if (mergedRanges.Count>0) gapInfo["ranges"]=mergedRanges.ToArray();
+                        if (openGapUntil.HasValue) gapInfo["openUntil"]=openGapUntil.Value;
+                        if (explicitWholeDays.Count>0) gapInfo["wholeDays"]=explicitWholeDays.Select(d=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)).ToArray();
+                        result["gapInfo"]=gapInfo;
+                    }
                     if (quality!=null)
                     {
                         quality["accountEvents"]=accountEvents; quality["accountTokens"]=accountTokens;
@@ -4920,18 +5105,32 @@ internal static class CodexNativeQuotaPatch
             return present;
         }
 
-        private static bool TryBoundedBaselineSlots(Issue issue, DateTimeOffset windowStart, DateTimeOffset windowEnd, out long firstSlot, out long lastSlot)
+        // One coverage rule for local calibration and the v3 upload. A missing
+        // predecessor leaves the left edge open, never the right edge. Encode
+        // entire UTC dates once instead of sending 288 slots per interior day.
+        private static bool ProjectGap(Issue issue, DateTimeOffset windowStart, DateTimeOffset windowEnd,
+            Action<DateTime> wholeDay, Action<long> addSlot, Action<long,long,bool,bool> recordRange=null)
         {
-            firstSlot = 0; lastSlot = -1;
-            if (issue.Code != "BASELINE_MISSING" || !issue.Since.HasValue || issue.At == default(DateTimeOffset) ||
-                issue.Since.Value >= issue.At) return false;
-            long from = Math.Max(issue.Since.Value.UtcTicks, windowStart.UtcTicks);
-            long to = Math.Min(issue.At.UtcTicks, windowEnd.UtcTicks);
-            if (from <= to)
+            if (issue.At==default(DateTimeOffset) || (issue.Code!="BASELINE_MISSING" &&
+                issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED")) return false;
+            const long width=5*TimeSpan.TicksPerMinute;
+            const long perDay=TimeSpan.TicksPerDay/width;
+            if (issue.At<windowStart) return true;
+            long from=issue.At.UtcTicks;
+            if (issue.Before)
+                from=issue.Since.HasValue && issue.Since.Value<issue.At
+                    ? Math.Max(issue.Since.Value.UtcTicks,windowStart.UtcTicks) : windowStart.UtcDateTime.Date.Ticks;
+            if (from>windowEnd.UtcTicks) return true;
+            long last=Math.Min(issue.At.UtcTicks,windowEnd.UtcTicks)/width;
+            if (recordRange!=null) recordRange(from/width,last,issue.Before,!issue.Since.HasValue || issue.Since.Value>=issue.At);
+            for (long slot=from/width; slot<=last;)
             {
-                const long width = 5 * TimeSpan.TicksPerMinute;
-                firstSlot = from / width;
-                lastSlot = to / width;
+                if (slot%perDay==0 && last-slot>=perDay-1)
+                {
+                    wholeDay(new DateTime(slot*width,DateTimeKind.Utc));
+                    slot+=perDay;
+                }
+                else addSlot(slot++);
             }
             return true;
         }
@@ -4946,6 +5145,7 @@ internal static class CodexNativeQuotaPatch
             if (!String.IsNullOrEmpty(log.Provider) && log.Provider != "openai") return OtherOrigin;
             var entry = SnapshotEntry(log, snapshot);
             if (entry != null) return entry.Origin;
+            if (snapshot.Key == "0/0/0" && snapshot.ZeroOrigin != UnknownOrigin) return snapshot.ZeroOrigin;
             if (log.Provider == "openai" && log.WeeklySamples != null)
                 for (int i = 0; i < log.WeeklySamples.Count; i++)
                     if (log.WeeklySamples[i].UtcTicks == snapshot.At.UtcTicks) return OfficialOrigin;
@@ -4985,6 +5185,8 @@ internal static class CodexNativeQuotaPatch
         }
         private static bool IsDirectTrustedAnchor(Log page, Snapshot snapshot, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin)
         {
+            if (snapshot.Key == "0/0/0" && snapshot.ZeroOrigin == expectedOrigin && expectedOrigin != UnknownOrigin)
+                return !lastBadAt.HasValue || snapshot.At > lastBadAt.Value;
             if (!snapshot.ConfirmedConsumption) return false;
             var entry = SnapshotEntry(page, snapshot);
             if (entry == null) return !machine && !lastBadAt.HasValue;
@@ -5059,6 +5261,60 @@ internal static class CodexNativeQuotaPatch
             if (log.Provider != "openai" || page.Provider != "openai") return false;
             if (log.AccountKey != null) return page.AccountKey == log.AccountKey;
             return page.AccountKey == null && log.LegacyOwner && page.LegacyOwner;
+        }
+
+        // The scanner has already checked the complete sum against total minus last.
+        // Only original, authenticated responses can retire it. A conflicting copy
+        // must veto the proof regardless of iteration order.
+        private static bool ReconcileBaselineRecords(Log log, Issue issue, Snapshot first, Entry last,
+            bool machine, string accountKey, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
+            out DateTimeOffset? since)
+        {
+            since = null;
+            if (last == null || last.Response == null || last.ResponseAt == 0 || log.Provider != "openai" ||
+                log.AccountKey == null || log.Subagent || log.Parent != null || log.Session != issue.Session ||
+                log.Thread != first.Thread || log.TurnIssues.Count != 0 || log.Issues.Any(b =>
+                    (b.Code == "INVALID_TIMESTAMP" || b.Code == "INVALID_TOKEN_EVENT") &&
+                    (b.Line > 0 && b.Line < issue.Line || b.At == default(DateTimeOffset) || b.At <= issue.At))) return false;
+            var records = log.BaselineRecords;
+            var owner = machine ? VerifiedSnapshotOwner(log, first) : log.AccountKey;
+            if (machine && (owner != log.AccountKey || SnapshotOrigin(log,first) != OfficialOrigin ||
+                PageHasNonOfficialBefore(log,issue.At) || PageContradictsAccount(log,owner,issue.At) ||
+                SnapshotContradictsAccount(log,first,owner) || ActiveLedgerOwner(records[0].At.UtcTicks,true) != owner ||
+                ObservationRun(records[0].At.UtcTicks,owner) != ObservationRun(issue.At.UtcTicks,owner))) return false;
+            foreach (var r in records)
+            {
+                if (r.At.UtcTicks > last.ResponseAt || !log.OwnRoots.Contains(r.RootTurn) || log.ExcludedRoots.Contains(r.RootTurn))
+                    return false;
+            }
+            since = records[0].At;
+            DateTimeOffset? firstUnmatched = null;
+            foreach (var r in records)
+            {
+                bool matched = false;
+                List<Tuple<Entry, Log>> candidates;
+                if (responseEntries.TryGetValue(r.Response, out candidates))
+                {
+                    foreach (var pair in candidates)
+                    {
+                        var e = pair.Item1;
+                        var page = pair.Item2;
+                        if (page == log || e.Key == issue.Key || e.RootTurn != r.RootTurn || e.ResponseAt != r.At.UtcTicks ||
+                            !page.OwnRoots.Contains(r.RootTurn) || page.ExcludedRoots.Contains(r.RootTurn) ||
+                            page.Subagent || page.Parent != null || page.Thread != e.Thread ||
+                            !SameBaselineAccount(log,page,machine,accountKey) || e.Model != r.Model ||
+                            !e.Usage.SameTokens(r.Usage) || e.Usage.WriteKnown && r.Usage.WriteKnown && e.Usage.Written != r.Usage.Written ||
+                            e.At < r.At || e.At > issue.At || !e.HasBaseline || e.LastKey != e.Usage.Key ||
+                            e.Key.StartsWith("compaction/",StringComparison.Ordinal)) return false;
+                        if (machine && (e.Origin != OfficialOrigin || AuthenticatedOwner(page,e.ObservedAt,e.Reset) != owner ||
+                            PageContradictsAccount(page,owner,issue.At) || PageHasNonOfficialBefore(page,issue.At))) return false;
+                        matched = true;
+                    }
+                }
+                if (!matched && !firstUnmatched.HasValue) firstUnmatched = r.At;
+            }
+            since = firstUnmatched;
+            return !since.HasValue;
         }
 
         // Caller holds Gate over the merged account index.
@@ -5364,6 +5620,20 @@ internal static class CodexNativeQuotaPatch
             }
             var shared = logs.Where(l=>l.Thread!=null).GroupBy(l=>l.Thread)
                 .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
+            Dictionary<string, List<Tuple<Entry, Log>>> responseEntries = null;
+            if (logs.Any(l => l.BaselineRecords != null && l.BaselineRecords.Count > 0))
+            {
+                responseEntries = new Dictionary<string, List<Tuple<Entry, Log>>>(StringComparer.Ordinal);
+                foreach (var src in logs)
+                foreach (var ent in src.Entries)
+                {
+                    if (String.IsNullOrEmpty(ent.Response)) continue;
+                    List<Tuple<Entry, Log>> list;
+                    if (!responseEntries.TryGetValue(ent.Response, out list))
+                        responseEntries[ent.Response] = list = new List<Tuple<Entry, Log>>();
+                    list.Add(Tuple.Create(ent, src));
+                }
+            }
             // Page evidence belongs only to this merge. Removing or replacing a
             // supporting page must not leave a certified entry in the file index.
             var verified = new HashSet<Entry>();
@@ -5372,13 +5642,17 @@ internal static class CodexNativeQuotaPatch
             foreach (var log in logs)
             foreach (var issue in log.Issues)
             {
-                if (issue.NeedsBaseline && issue.Session!=null && log.Thread!=null && shared.ContainsKey(log.Thread) &&
-                    log.Snapshots.Count>0 && log.Snapshots[0].EventKey==issue.Key && issue.At!=default(DateTimeOffset))
+                if (issue.NeedsBaseline && log.Snapshots.Count>0 && log.Snapshots[0].EventKey==issue.Key && issue.At!=default(DateTimeOffset))
                 {
                     var first=log.Snapshots[0];
                     var firstCounts=Entry.Counter(first.Key);
                     var entry=first.ConfirmedConsumption ? log.Entries.FirstOrDefault(e=>e.Key==issue.Key) : null;
                     var baseline=issue.BaselineKey!=null ? Entry.Counter(issue.BaselineKey) : null;
+                    var pending=issue;
+                    byte firstOrigin=machine ? SnapshotOrigin(log,first) : OfficialOrigin;
+                    var verifiedEntry=machine && entry!=null && entry.Origin!=firstOrigin ? null : entry;
+                    if (issue.Session!=null && log.Thread!=null && shared.ContainsKey(log.Thread))
+                    {
                     var allSessionPages=shared[log.Thread].Where(p=>p!=log && p.Session==issue.Session).ToList();
 
                     // Collect malformed events up to issue.At on this session. An older
@@ -5446,7 +5720,6 @@ internal static class CodexNativeQuotaPatch
                     }
 
                     // Positive baseline proof and gap bounding stay strictly isolated by source.
-                    byte firstOrigin=machine ? SnapshotOrigin(log,first) : OfficialOrigin;
                     bool pureOther=machine && firstOrigin==OtherOrigin && IsPureOtherPage(log) &&
                         allSessionPages.All(p=>p.Provider==log.Provider && IsPureOtherPage(p));
                     List<Log> pages;
@@ -5529,8 +5802,6 @@ internal static class CodexNativeQuotaPatch
                             if (cycles.TryGetValue(observations.Values[i],out observed) && observed!=owner) chainValid=false;
                         }
                     }
-                    var pending=issue;
-                    var verifiedEntry=machine && entry!=null && entry.Origin!=firstOrigin ? null : entry;
                     if (chainValid && prior!=null)
                     {
                         var growth=firstCounts.Minus(priorCounts);
@@ -5581,6 +5852,21 @@ internal static class CodexNativeQuotaPatch
                         if (since.HasValue && (!pending.Since.HasValue || since<pending.Since)) pending=issue.WithSince(since.Value);
                     }
                     pageOwners[pending]=log;
+                    }
+                    if (log.BaselineRecords != null && log.BaselineRecords.Count > 0 && baseline != null && !overlaps.Contains(entry))
+                    {
+                        DateTimeOffset? since;
+                        if (ReconcileBaselineRecords(log,issue,first,verifiedEntry,machine,accountKey,responseEntries,out since))
+                        {
+                            verified.Add(verifiedEntry);
+                            continue;
+                        }
+                        if (since.HasValue && !pending.Since.HasValue)
+                        {
+                            pending = pending.WithSince(since.Value);
+                            if (shared.ContainsKey(log.Thread)) pageOwners[pending] = log;
+                        }
+                    }
                     queryIssues.Add(pending);
                     continue;
                 }
@@ -6669,6 +6955,11 @@ internal static class CodexNativeQuotaPatch
                 Field(ref v.ServiceTier); Field(ref v.TierAtTicks); Field(ref v.Response);
                 if (LedgerFrame) { Field(ref v.Origin); Field(ref v.Reset); Field(ref v.ObservedAt); }
             }
+            private void Field(ref PrefixRecord v)
+            {
+                if (reader != null) v = new PrefixRecord();
+                Field(ref v.At); Field(ref v.Model); Field(ref v.RootTurn); Field(ref v.Response); Field(ref v.Usage); Field(ref v.Compacted);
+            }
             private void Field(ref Snapshot v)
             {
                 if (reader != null) v = new Snapshot();
@@ -6724,6 +7015,29 @@ internal static class CodexNativeQuotaPatch
                 {
                     writer.Write(log.VerifyAfter);
                     foreach (var range in log.Ranges) { writer.Write(range.End); writer.Write(range.Hash); }
+                    int snapStart = suffix ? log.BaseSnapshots : 0;
+                    var zeroOrigins = new List<Tuple<int, byte>>();
+                    for (int i = snapStart; i < log.Snapshots.Count; i++)
+                        if (log.Snapshots[i].Key == "0/0/0" && log.Snapshots[i].ZeroOrigin != UnknownOrigin)
+                            zeroOrigins.Add(Tuple.Create(i - snapStart, log.Snapshots[i].ZeroOrigin));
+                    // The worker may restart between the per-response events and the
+                    // first cumulative counter. Persist pending evidence and vetoes, too.
+                    var records = suffix ? null : log.SeenCounts ? log.BaselineRecords : log.PrefixRecords;
+                    int entryStart = suffix ? log.BaseEntries : 0;
+                    bool responseTimes = false;
+                    for (int i = entryStart; i < log.Entries.Count; i++)
+                        if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
+                    if (records != null || !log.SeenCounts && log.PrefixCorrupt || zeroOrigins.Count > 0 || responseTimes)
+                    {
+                        writer.Write(-1L);
+                        writer.Write((byte)2);
+                        writer.Write(!log.SeenCounts && log.PrefixCorrupt);
+                        Items(records ?? new List<PrefixRecord>(), Field);
+                        writer.Write(zeroOrigins.Count);
+                        foreach (var z in zeroOrigins) { writer.Write(z.Item1); writer.Write(z.Item2); }
+                        for (int i = entryStart; i < log.Entries.Count; i++)
+                            if (log.Entries[i].Response != null) writer.Write(log.Entries[i].ResponseAt);
+                    }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
                 {
@@ -6731,7 +7045,34 @@ internal static class CodexNativeQuotaPatch
                     long start = 0;
                     while (reader.BaseStream.Position < reader.BaseStream.Length)
                     {
-                        var range = new ReadRange { End = reader.ReadInt64(), Hash = reader.ReadBytes(32) };
+                        long end = reader.ReadInt64();
+                        if (end == -1L)
+                        {
+                            byte extVersion = reader.ReadByte();
+                            if (extVersion != 2) throw new InvalidDataException();
+                            log.PrefixCorrupt = reader.ReadBoolean();
+                            var records = new List<PrefixRecord>();
+                            Items(records, Field);
+                            if (records.Count > 512) throw new InvalidDataException();
+                            if (records.Count > 0)
+                            {
+                                if (log.SeenCounts) log.BaselineRecords = records;
+                                else log.PrefixRecords = records;
+                            }
+                            int zCount = reader.ReadInt32();
+                            if (zCount < 0 || zCount > log.Snapshots.Count) throw new InvalidDataException();
+                            for (int i = 0; i < zCount; i++)
+                            {
+                                int idx = reader.ReadInt32();
+                                byte origin = reader.ReadByte();
+                                if (idx < 0 || idx >= log.Snapshots.Count || origin > OtherOrigin) throw new InvalidDataException();
+                                log.Snapshots[idx].ZeroOrigin = origin;
+                            }
+                            foreach (var e in log.Entries)
+                                if (e.Response != null) e.ResponseAt = reader.ReadInt64();
+                            break;
+                        }
+                        var range = new ReadRange { End = end, Hash = reader.ReadBytes(32) };
                         if (range.End <= start || range.End > log.Length || range.Hash.Length != 32) throw new InvalidDataException();
                         log.Ranges.Add(range);
                         start = range.End;
@@ -7079,6 +7420,9 @@ internal static class CodexNativeQuotaPatch
                     (log.Offset == file.Length && log.Written != file.LastWriteTimeUtc) ||
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log, same) ||
                     !PrefixMatches(input, log, recent || file.Length > log.Length);
+                // An older frame can remember a pending response but not its predecessors.
+                if (!log.SeenCounts && log.TurnRecords.Count > 0 && log.PrefixRecords == null && !log.PrefixCorrupt &&
+                    file.Length > log.Length) reset = true;
                 // Persist a completed deferred pass even when no bytes were appended.
                 if (same && !reset && log.Anchor != null && log.Offset == file.Length)
                     return pendingVerification && log.VerifyAfter == 0;
@@ -7110,6 +7454,9 @@ internal static class CodexNativeQuotaPatch
                     log.LegacyOwner = false;
                     log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
+                    log.PrefixRecords = null;
+                    log.BaselineRecords = null;
+                    log.PrefixCorrupt = false;
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
@@ -7508,6 +7855,9 @@ internal static class CodexNativeQuotaPatch
                     {
                         log.Compacted = true;
                         log.RecordLine = log.Line;
+                        if (!log.SeenCounts && log.PrefixRecords != null && log.PrefixRecords.Count > 0 &&
+                            log.PrefixRecords[log.PrefixRecords.Count - 1].Response == log.PendingRecord.Response)
+                            log.PrefixRecords[log.PrefixRecords.Count - 1].Compacted = true;
                         return;
                     }
                     if (log.Compacted && (type == "world_state" || type == "turn_context" ||
@@ -7524,6 +7874,7 @@ internal static class CodexNativeQuotaPatch
                 if (type == "session_meta")
                 {
                     // A later metadata record may change the source or parent.
+                    if (!log.SeenCounts && log.Line != 1) log.PrefixCorrupt = true;
                     log.BaseEntries=0;
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
                     if (replayedHistory)
@@ -7663,9 +8014,23 @@ internal static class CodexNativeQuotaPatch
                                 Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
                                 Response = digest, ServiceTier = String.IsNullOrEmpty(tier) ? log.ActiveTier : ParseTier(tier),
                                 TierAtTicks = String.IsNullOrEmpty(tier) ? log.ActiveTierTicks : at.UtcTicks };
+                            if (!log.SeenCounts && !log.PrefixCorrupt)
+                            {
+                                var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
+                                if (list.Count >= 512 || !log.InTurn || log.RootTurn != rootTurn || !log.OwnRoots.Contains(rootTurn) ||
+                                    list.Any(r => r.Response == digest) || list.Count > 0 && list[list.Count-1].At > at)
+                                { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                                else list.Add(new PrefixRecord { At = at.ToUniversalTime(), RootTurn = rootTurn, Response = digest,
+                                    Model = log.PendingRecord.Model, Usage = usage });
+                            }
                         }
+                        else if (!log.SeenCounts) log.PrefixCorrupt = true;
                     }
-                    else if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                    else
+                    {
+                        if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                    }
                     return;
                 }
                 if (type != "event_msg" || StringValue(data, "type") != "token_count") return;
@@ -7695,7 +8060,12 @@ internal static class CodexNativeQuotaPatch
                 var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
                 var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = totalKey, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
-                    Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line };
+                    Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line,
+                    ZeroOrigin = !replayedHistory && total.Total == 0 && current != null && current.Total == 0 &&
+                        !log.Subagent && log.Parent == null && log.Provider == "openai" ? origin : UnknownOrigin };
+                bool firstCountInFile = !log.SeenCounts;
+                var candidatePrefix = firstCountInFile ? log.PrefixRecords : null;
+                log.PrefixRecords = null;
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
@@ -7740,15 +8110,43 @@ internal static class CodexNativeQuotaPatch
                 // matching snapshot may resolve one without resolving the other.
                 if (!day.HasValue) { log.Issues.Add(ParseIssue(line, log, "INVALID_TIMESTAMP", excluded)); return; }
                 if (!hasBaseline && (current == null || !total.SameTokens(current)))
+                {
+                    var rawBaseline = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output
+                        ? new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output } : null;
+                    var baselineCounts = current != null ? total.Minus(current) : null;
                     log.Issues.Add(new Issue { Code = "BASELINE_MISSING", Key = key, Day = day, Before = true, NeedsBaseline = true, Line = log.Line, Excluded = excluded,
                         Missing = current == null ? (long?)null : Math.Max(0, total.Total - current.Total), Session = log.Session, At = stamp, RootTurn = log.RootTurn,
-                        BaselineKey = current != null && total.Input >= current.Input && total.Cached >= current.Cached && total.Output >= current.Output ?
-                            new Counts { Input = total.Input - current.Input, Cached = total.Cached - current.Cached, Output = total.Output - current.Output }.Key : null });
+                        BaselineKey = rawBaseline != null ? rawBaseline.Key : null });
+                    // A list of matching amounts alone is ambiguous. Require an adjacent,
+                    // identified final response and a complete, ordered chain of owned turns.
+                    if (firstCountInFile && candidatePrefix != null && candidatePrefix.Count > 1 &&
+                        baselineCounts != null && !replayedHistory && !log.Subagent && log.Parent == null &&
+                        log.Session != null && !log.PrefixCorrupt && log.TurnIssues.Count == 0 &&
+                        responseUsage != null && responseUsage.Response == candidatePrefix.Last().Response &&
+                        !candidatePrefix.Last().Compacted && responseUsage.At <= stamp && log.RootTurn == responseUsage.RootTurn &&
+                        responseUsage.Usage.SameTokens(current) && !candidatePrefix.Any(r => log.ExcludedRoots.Contains(r.RootTurn)))
+                    {
+                        candidatePrefix.RemoveAt(candidatePrefix.Count-1);
+                        var remaining = baselineCounts;
+                        foreach (var r in candidatePrefix)
+                        {
+                            if (!r.Compacted) remaining = remaining.Minus(r.Usage);
+                            if (remaining == null) break;
+                        }
+                        if (remaining != null && remaining.Total == 0)
+                        {
+                            log.BaselineRecords = candidatePrefix.Where(r => !r.Compacted).ToList();
+                            foreach (var comp in candidatePrefix.Where(r => r.Compacted))
+                                log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = "compaction/" + comp.Response,
+                                    Day = comp.At.UtcDateTime.Date, At = comp.At, Missing = comp.Usage.Total, RootTurn = comp.RootTurn, Line = log.Line });
+                        }
+                    }
+                }
                 if (delta.Total == 0) return;
                 if (!confirmed && !log.Neutral)
                 {
-                    // A catch-up delta may cover multiple earlier requests. Only a
-                    // single known event can safely use the narrow calibration gap.
+                    // A catch-up covers the entire interval from the previous
+                    // counter. Never attribute it just to the final request.
                     bool catchUp = hasBaseline && (current == null || !current.SameTokens(delta));
                     var prior = catchUp && log.Snapshots.Count >= 2 ? log.Snapshots[log.Snapshots.Count - 2] : null;
                     log.Issues.Add(new Issue { Code = "SOURCE_UNCONFIRMED", Key = key, Day = day, At = stamp,
@@ -7769,7 +8167,7 @@ internal static class CodexNativeQuotaPatch
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
                     Usage = delta, Key = key, Origin = origin, Reset = resetAt, ObservedAt = stamp.UtcTicks, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),
                     RootTurn = log.LegacyOwner && !log.InTurn ? null : log.RootTurn, Thread = log.Thread, LastKey = current == null ? null : current.Key,
-                    Response = paired ? responseUsage.Response : null,
+                    Response = paired ? responseUsage.Response : null, ResponseAt = paired ? responseUsage.At.UtcTicks : 0,
                     ServiceTier = aggregate ? TierUnknown : paired ? responseUsage.ServiceTier : log.ActiveTier,
                     TierAtTicks = aggregate ? stamp.UtcTicks : paired ? responseUsage.TierAtTicks : log.ActiveTierTicks });
             }
@@ -8217,6 +8615,7 @@ internal static class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
+        private const string PrefixFamilies = "SELECT DISTINCT family FROM gaps WHERE at<untilAt";
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -8317,6 +8716,7 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.Entries.InsertRange(0,prefix.Entries);
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
+                if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
             return log;
@@ -8451,15 +8851,22 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Before rule 13, gaps with no corresponding event did not
-                        // retain source evidence. Re-read just those families once.
-                        // Missing files keep their prior frames and protection.
+                        // Before rule 14, gaps with missing baselines or unrecorded zero-points
+                        // did not retain prefix token_usage_record or zero-point origin evidence.
+                        // Re-read just those families once; missing files keep their prior frames and protection.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
-                            if (version.Step() && version.Int(0)<13)
-                                using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
+                            if (version.Step())
+                            {
+                                long currentRules = version.Int(0);
+                                if (currentRules < 13)
+                                    using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
     (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
         (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
-                                    while (rows.Step()) cursors.Remove(rows.Text(0));
+                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                                if (currentRules < 14)
+                                    using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
+                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                            }
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
                         var batch=new List<Log>();
@@ -8487,7 +8894,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                                 if (cursors.TryGetValue(id,out c) && c[0]==file.Length && c[1]==file.CreationTimeUtc.Ticks &&
                                     c[2]==file.LastWriteTimeUtc.Ticks && (c[3]==0 || c[3]>DateTime.UtcNow.Ticks) &&
                                     (DateTime.UtcNow-file.LastWriteTimeUtc).Duration()>=TimeSpan.FromSeconds(2)) continue;
-                                var log=c==null || c[1]==0 || !get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
+                                var log=c==null || c[1]==0 || c[3]<0 || !get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
                                     get.Int(2)==1 ? ReadFrame(id,get.Blob(0)) : LedgerPage(id,get.Blob(0),get.Blob(1));
                                 log.FileKey=file.FullName;
                                 log.PreviousEntries=log.Tail==null ? log.Entries.Count : 0;
@@ -8531,7 +8938,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=13;
+            const int RulesVersion=14;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -8567,6 +8974,10 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                     if (!error.Step()) return;
             }
             db.Exec("BEGIN IMMEDIATE");
+            // Missing files keep their last known frame. Leave a durable rescan
+            // request even if the file returns with its original timestamps.
+            // Publishing a newly scanned page below replaces the marker.
+            if (reproject) db.Exec("UPDATE sources SET verify=-1 WHERE family IN ("+PrefixFamilies+")");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -8679,6 +9090,8 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     if (log.Thread!=null) link.Run("t"+log.Thread,id);
                     if (log.Parent!=null) link.Run("t"+log.Parent,id);
                     foreach (var response in log.Entries.Where(e=>e.Response!=null).Select(e=>e.Response).Distinct()) link.Run("r"+response,id);
+                    if (log.BaselineRecords!=null)
+                        foreach (var response in log.BaselineRecords.Where(r=>r.Response!=null).Select(r=>r.Response).Distinct()) link.Run("r"+response,id);
                     foreach (var root in log.StartedTurns) link.Run("u"+root,id);
                     var ticks=log.Entries.Select(e=>e.At.UtcTicks)
                         .Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt))
@@ -11516,8 +11929,15 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         if (CurrentLogin != login || login.Dormant) return;
         var result = UsageSync.Handle(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), login.AccountKey, request.Query, () => CurrentLogin == login);
         if (CurrentLogin == login && !login.Dormant)
+        {
             Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(login.Scope) +
                 ")globalThis.__codexQuotaUpdateSync?.(" + Json.Serialize(result) + "," + Json.Serialize(request.Id) + ")");
+            if (result.ContainsKey("estimateChanged"))
+            {
+                NotifyReferenceUpdated(login.Scope);
+                if (result.ContainsKey("needOffer")) RunFollowUpCalibrationAsync(AppDomain.CurrentDomain.BaseDirectory,login);
+            }
+        }
     }
     #endregion
 
@@ -11661,6 +12081,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     var fields = new[] {"ValidDays","FitDays","Recent","History","ModelDial"};
                     if (!fields.All(k=>row.ContainsKey(k) && row[k] is int && (int)row[k]>=0 && (int)row[k]<=100)) continue;
                     var model=fields.ToDictionary(k=>k,k=>row[k]);
+                    if (row.ContainsKey("CarriedDays") && row["CarriedDays"] is int &&
+                        (int)row["CarriedDays"]>0 && (int)row["CarriedDays"]<=28) model["CarriedDays"]=row["CarriedDays"];
                     model["Model"]=name;
                     models.Add(model);
                 }
@@ -12860,7 +13282,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             public int Day;
             public long Start, Reset, First, Last;
             public string Model;
-            public bool Recovered;
+            public bool Recovered, CoverageOnly;
             public double Points, Cost, LowerCost, UpperCost, EffectivePoints, EffectiveCost;
             public MeterDay Copy() { return (MeterDay)MemberwiseClone(); }
         }
@@ -12873,6 +13295,24 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             public double RecentWeight, HistoryWeight, DialWeight;
             // Local experiment only. RollingSelection never reads these rates.
             public Dictionary<string,double> FixedWeekly;
+        }
+        private sealed class AccuracySample
+        {
+            public int Day;
+            public long Start, Reset, First, Last, ForecastAt;
+            public string Model;
+            public double Points, Cost, Weekly, Dial;
+        }
+        private sealed class AccuracySnapshot
+        {
+            public int AsOfDay;
+            public string AsOf, GroupId, MemberId;
+            // Local evidence only. The owner UI receives only aggregate errors.
+            public Dictionary<string,long> Coverage = new Dictionary<string,long>();
+            public long ComputedAt, CycleStart, CycleReset, MembershipFrom, PlanChangeAt;
+            public int SampleCount;
+            public double RollingMaePp, ModelDialMaePp;
+            public List<AccuracySample> Samples = new List<AccuracySample>();
         }
         private sealed class RollingBook
         {
@@ -12896,6 +13336,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             // a reversible veto. Live intervals are rebuilt from source.
             public List<MeterDay> SuspendedDays = new List<MeterDay>();
             public List<MeterDay> SuspendedHoldouts = new List<MeterDay>();
+            public AccuracySnapshot LastAccuracy;
             public string ComparedOn;
             public Map Comparison = new Map();
             public Dictionary<string,int> Rejections = new Dictionary<string,int>();
@@ -13021,8 +13462,6 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             var billing=period.Billing;
             if (billing.OverlapsPaid(d.First+1,d.Last) || billing.ReportedPaid(d.First+1,d.Last) ||
                 InvalidSavedDay(d,billing,period.Samples,weeklyOnly,period.Trial.Official)) return true;
-            if (MissingUsage(period.Partial,d.First,d.Last)) return true;
-
             // A scan that spans the saved run must still prove its measured delta.
             // Log and peer readings can veto the run but cannot replace official endpoints.
             var official=period.Trial.Official;
@@ -13433,6 +13872,137 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             return comparison;
         }
 
+        // Score the two actual quotes known before the first reading, on exactly
+        // the same eligible work. A carried quote is never a new forecast.
+        private static AccuracySnapshot BuildAccuracySnapshot(List<MeterDay> holdouts, List<Forecast> forecasts, int today,
+            string date, long nowTicks, long cycleStart, long cycleReset, long membershipFrom, long planChangeAt, PeerView view)
+        {
+            var pairs=(from d in CombineDayParts(holdouts)
+                       where d.Day>=today-14 && d.Day<today
+                       join f in forecasts on new {d.Model,d.Day} equals new {f.Model,f.Day}
+                       where f.At>=membershipFrom && f.At>=planChangeAt &&
+                           f.Days>0 && f.Weekly>0 && f.Weekly<1e9 && f.Dial>0 && f.Dial<1e9 &&
+                           f.At<d.First && SameCycle(f,d.Start,d.Reset)
+                       group new {d,f} by new {d.Model,d.Day} into day
+                       select day.OrderByDescending(p=>p.d.Points).First())
+                       .OrderBy(p=>p.d.Day).ThenBy(p=>p.d.Model,StringComparer.Ordinal).ToList();
+            if (pairs.Count==0) return null;
+            return new AccuracySnapshot {
+                AsOfDay=today,
+                AsOf=date,
+                GroupId=Str(view?.ConfigData,"groupId"),
+                MemberId=Str(view?.ConfigData,"memberId"),
+                Coverage=(view?.Members ?? new Map[0]).ToDictionary(p=>Str(p,"memberId"),Coverage),
+                ComputedAt=nowTicks,
+                CycleStart=cycleStart,
+                CycleReset=cycleReset,
+                MembershipFrom=membershipFrom,
+                PlanChangeAt=planChangeAt,
+                SampleCount=pairs.Count,
+                RollingMaePp=pairs.Average(p=>Math.Abs(p.d.Cost*100/p.f.Weekly-p.d.Points)),
+                ModelDialMaePp=pairs.Average(p=>Math.Abs(p.d.Cost*100/p.f.Dial-p.d.Points)),
+                Samples=pairs.Select(p=>new AccuracySample {
+                    Day=p.d.Day, Start=p.d.Start, Reset=p.d.Reset, First=p.d.First, Last=p.d.Last,
+                    ForecastAt=p.f.At, Model=p.d.Model, Points=p.d.Points, Cost=p.d.Cost,
+                    Weekly=p.f.Weekly, Dial=p.f.Dial
+                }).ToList()
+            };
+        }
+
+        private static bool SameAccuracySnapshot(AccuracySnapshot a, AccuracySnapshot b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            if (a.AsOfDay != b.AsOfDay || a.AsOf != b.AsOf || a.GroupId != b.GroupId || a.MemberId != b.MemberId ||
+                Math.Abs(a.CycleStart-b.CycleStart)>1 || Math.Abs(a.CycleReset-b.CycleReset)>1 ||
+                a.Coverage==null || b.Coverage==null || !new HashSet<string>(a.Coverage.Keys).SetEquals(b.Coverage.Keys) ||
+                a.MembershipFrom != b.MembershipFrom || a.PlanChangeAt != b.PlanChangeAt ||
+                a.SampleCount != b.SampleCount ||
+                Math.Abs(a.RollingMaePp - b.RollingMaePp) > 1e-12 ||
+                Math.Abs(a.ModelDialMaePp - b.ModelDialMaePp) > 1e-12 ||
+                (a.Samples?.Count ?? 0) != (b.Samples?.Count ?? 0)) return false;
+            for (int i = 0; i < a.Samples.Count; i++)
+            {
+                var x = a.Samples[i]; var y = b.Samples[i];
+                if (x.Day != y.Day || x.Model != y.Model || x.First != y.First || x.Last != y.Last ||
+                    x.ForecastAt != y.ForecastAt || Math.Abs(x.Start - y.Start) > 1 || Math.Abs(x.Reset - y.Reset) > 1 ||
+                    Math.Abs(x.Points - y.Points) > 1e-9 || Math.Abs(x.Cost - y.Cost) > 1e-9 ||
+                    Math.Abs(x.Weekly - y.Weekly) > 1e-9 || Math.Abs(x.Dial - y.Dial) > 1e-9) return false;
+            }
+            return true;
+        }
+
+        private static bool AccuracyScopeMatches(AccuracySnapshot snap, Map cfg, IEnumerable<Map> peers,
+            DateTimeOffset now, long cycleStart, long reset, long membershipFrom, long planChangeAt)
+        {
+            if (snap==null || snap.Coverage==null || snap.Samples==null || snap.SampleCount<=0 ||
+                snap.SampleCount!=snap.Samples.Count || snap.ComputedAt<=0 || snap.ComputedAt>now.UtcTicks ||
+                snap.GroupId!=Str(cfg,"groupId") || snap.MemberId!=Str(cfg,"memberId") ||
+                Math.Abs(snap.CycleStart-cycleStart)>1 || Math.Abs(snap.CycleReset-reset)>1 ||
+                snap.MembershipFrom!=membershipFrom || snap.PlanChangeAt!=planChangeAt ||
+                !new HashSet<string>(snap.Coverage.Keys).SetEquals(peers.Select(p=>Str(p,"memberId")))) return false;
+            var at=new DateTime(snap.ComputedAt,DateTimeKind.Utc).ToLocalTime();
+            return snap.AsOfDay==at.Ticks/TimeSpan.TicksPerDay && snap.AsOf==at.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture) &&
+                snap.Samples.All(s=>s!=null && s.Day>=snap.AsOfDay-14 && s.Day<snap.AsOfDay &&
+                    s.Day>=CalendarDay(now.UtcTicks)-28 && s.ForecastAt<s.First && s.First<s.Last && s.Last<=snap.ComputedAt &&
+                    s.ForecastAt>=membershipFrom && s.ForecastAt>=planChangeAt && s.Points>0 && s.Cost>0 &&
+                    s.Weekly>0 && s.Weekly<1e9 && s.Dial>0 && s.Dial<1e9) &&
+                Math.Abs(snap.RollingMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Weekly-s.Points)))<1e-9 &&
+                Math.Abs(snap.ModelDialMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Dial-s.Points)))<1e-9;
+        }
+
+        private static bool CanRetainAccuracySnapshot(AccuracySnapshot snap, List<Forecast> forecasts,
+            List<MeterDay> holdouts, List<MeterDay> suspendedHoldouts, List<ClosedPeriod> periods, ClosedPeriod live,
+            HashSet<string> partialDays, Trial trial)
+        {
+            var allPeriods = (periods ?? new List<ClosedPeriod>()).Concat(new[] { live }).ToList();
+            foreach (var s in snap.Samples)
+            {
+                if (trial.Owns != null && (!trial.Owns(s.First) || !trial.Owns(s.Last) || !trial.Owns(s.ForecastAt)))
+                    return false;
+                bool hasForecast = forecasts.Any(f => f.Model == s.Model && f.Day == s.Day && f.At == s.ForecastAt &&
+                    f.Days > 0 && SameCycle(f, s.Start, s.Reset) &&
+                    Math.Abs(f.Weekly - s.Weekly) < 1e-9 && Math.Abs(f.Dial - s.Dial) < 1e-9);
+                if (!hasForecast) return false;
+                var scan = allPeriods.FirstOrDefault(p => Math.Abs(p.Reset - s.Reset) <= 1 &&
+                    p.Trial.Official.First().UtcTicks <= s.Last && p.Trial.Official.Last().UtcTicks >= s.First);
+                if (scan != null && (scan.Billing.OverlapsPaid(s.First + 1, s.Last) || scan.Billing.ReportedPaid(s.First + 1, s.Last)))
+                    return false;
+                var activeParts = holdouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
+                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
+                    d.First >= s.First && d.Last <= s.Last).ToList();
+                var suspParts = suspendedHoldouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
+                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
+                    d.First >= s.First && d.Last <= s.Last).ToList();
+                if (suspParts.Any(d => !d.CoverageOnly)) return false;
+                // Reused closed periods do not put local gaps into the live set.
+                // A confirmed correction still vetoes retention via CoverageOnly.
+                bool missing = (periods==null && scan==null && suspParts.Count>0) ||
+                    MissingUsage(partialDays, s.First, s.Last) ||
+                    (scan != null && scan != live && MissingUsage(scan.Partial, s.First, s.Last));
+                var combined = CombineDayParts(missing ? activeParts.Concat(suspParts) : activeParts)
+                    .FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
+                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9)
+                    return false;
+            }
+            return true;
+        }
+
+        private static Map EstimateAccuracy(RollingBook ledger, int today)
+        {
+            var snap = BuildAccuracySnapshot(ledger.Holdouts, ledger.Forecasts, today,
+                new DateTime(today * TimeSpan.TicksPerDay).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                0, 0, 0, ledger.LastAccuracy?.MembershipFrom ?? 0, ledger.LastAccuracy?.PlanChangeAt ?? 0, null);
+            if (snap == null) return null;
+            return new Map {
+                ["status"]="current",
+                ["asOf"]=snap.AsOf,
+                ["sampleCount"]=snap.SampleCount,
+                ["rollingMaePp"]=snap.RollingMaePp,
+                ["modelDialMaePp"]=snap.ModelDialMaePp
+            };
+        }
+
         private static void AddObservations(Trial trial,List<LocalUsage.WeeklyLogSample> samples,LocalUsage.Billing billing,
             List<Charge> rows,HashSet<string> partialDays,long reset,long cycleStart,bool plus,int today,bool recovered,
             List<Forecast> forecasts,List<MeterDay> retained,List<MeterDay> holdouts,
@@ -13468,7 +14038,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
 
         private static Map RollingReference(string dir, Map original, HashSet<string> suspect, DateTimeOffset start,
             DateTimeOffset now, DateTimeOffset from, long reset, Trial trial, List<LocalUsage.WeeklyLogSample> samples,
-            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans)
+            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans,
+            PeerView view = null, long planChangeAt = 0)
         {
             var legacyPath=Path.Combine(dir,"rolling-legacy-v1.json");
             var path=Str(original,"referenceKind")=="legacy20x" && Field(original,"provisional")==null ?
@@ -13520,19 +14091,28 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             var d=veto ? blocked[i-accepted.Count] : accepted[i];
                             if (d.Day<today-28) continue;
                             long end=d.Last==0 ? d.First : d.Last;
-                            // A missing official file may leave us no matching scan.
-                            // The account-wide usage gap still vetoes this day.
-                            if (MissingUsage(partialDays,d.First,end))
+                            // An unchanged closed scan must preserve its veto too.
+                            // Local gaps in that period need not appear in the live scan.
+                            bool missing=MissingUsage(partialDays,d.First,end);
+                            if (periods==null && end<from.UtcTicks-TimeSpan.TicksPerSecond)
                             {
-                                suspended.Add(d);
-                                continue;
-                            }
-                            if (end>=trial.MembershipFrom)
-                            {
-                                if (periods==null && end<from.UtcTicks-TimeSpan.TicksPerSecond) active.Add(d);
+                                (veto || missing ? suspended : active).Add(d);
                                 continue;
                             }
                             var scan=scans.FirstOrDefault(p=>Math.Abs(p.Period.Reset-d.Reset)<=1 && p.First<=end && p.Last>=d.First);
+                            // Missing coverage disqualifies the interval for training.
+                            // Still check independent corrections before allowing the
+                            // last published estimate to survive a loss of coverage.
+                            if (missing || scan!=null && scan.Period!=live && MissingUsage(scan.Period.Partial,d.First,end))
+                            {
+                                bool coverageOnly=scan!=null && scan.First<=d.First && scan.Last>=end &&
+                                    scan.Period.Trial.Through>=end && !InvalidFrozenInterval(d,scan.Period,scan.WeeklyOnly,true);
+                                if (d.CoverageOnly!=coverageOnly) { d=d.Copy(); d.CoverageOnly=coverageOnly; }
+                                suspended.Add(d);
+                                continue;
+                            }
+                            if (end>=trial.MembershipFrom) continue;
+                            if (d.CoverageOnly) { d=d.Copy(); d.CoverageOnly=false; }
                             // Live history is read every time, even when an unchanged
                             // closed-cycle scan is skipped. Both must cover the saved run.
                             if ((end>=from.UtcTicks || periods!=null) && (scan==null || scan.First>d.First || scan.Last<end))
@@ -13605,9 +14185,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         // A complete rescan can withdraw every sample for a model
                         // with no API quote. Supersede yesterday's fit with an empty
                         // forecast instead of silently carrying it into another day.
-                        var previousFits=book.Forecasts.Where(f=>SameCycle(f,cycleStart,reset))
-                            .GroupBy(f=>f.Model).Select(g=>g.Last()).Where(f=>f.Days>0).Select(f=>f.Model);
-                        foreach (var name in training.Select(d=>d.Model).Concat(rates.Keys).Concat(previousFits).Distinct())
+                        var previousFits=forecasts.Where(f=>f.Day<today && SameCycle(f,cycleStart,reset))
+                            .GroupBy(f=>f.Model).Select(g=>g.Last()).Where(f=>f.Days>0).ToDictionary(f=>f.Model);
+                        foreach (var name in training.Select(d=>d.Model).Concat(rates.Keys).Concat(previousFits.Keys).Distinct())
                         {
                             var existing=forecasts.FirstOrDefault(f=>f.Day==today && SameCycle(f,cycleStart,reset) && f.Model==name);
                             if (existing!=null && existing.Weekly>0 && existing.Days>0) continue;
@@ -13616,6 +14196,31 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             double dial;
                             if (suspect.Contains(name) || !NumberValue(rates,name,out dial) || dial>=1e9) dial=0;
                             var candidate=Predict(name,days,validation,today,cycleStart,reset,now.UtcTicks,dial);
+                            // A blind rescan is not a new price. Leave the last actual
+                            // pin in place (including its date), never score a copy.
+                            // A real withdrawal, rejected fit or reset breaks the chain.
+                            Forecast prior;
+                            if (candidate.Recent==0 && candidate.History==0 && (dial==0 || candidate.Weekly>0) &&
+                                !suspect.Contains(name) && previousFits.TryGetValue(name,out prior) && prior.Weekly>0 &&
+                                prior.At>trial.MembershipFrom && (trial.Owns==null || trial.Owns(prior.At)) &&
+                                (existing==null || existing.Recent==0 && existing.History==0 && existing.Weekly>0))
+                            {
+                                var lost=suspendedDays.Where(d=>d.Model==name && eligible(d) && d.Day<prior.Day).ToList();
+                                // Partial recovery can restore a day before there is
+                                // enough evidence to fit. Never count a split day twice.
+                                if (lost.Count>0 && lost.All(d=>d.CoverageOnly) &&
+                                    lost.Concat(days.Where(d=>d.Day<prior.Day)).Select(d=>d.Day).Distinct().Count()>=prior.Days)
+                                {
+                                    // v3.7.2 may already have written today's external-only fallback.
+                                    if (existing!=null)
+                                    {
+                                        forecasts.Remove(existing);
+                                        holdouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                                        suspendedHoldouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                                    }
+                                    continue;
+                                }
+                            }
                             if (existing!=null)
                             {
                                 if (existing.Recent==0 && existing.History==0 && candidate.Recent==0 && candidate.History==0)
@@ -13637,7 +14242,14 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     // Rebuild the active cycle from the latest complete snapshot.
                     // Late arrivals change future fits, never a saved forecast.
                     string date=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
-                    if (book.ComparedOn!=date || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
+                    var nextAccuracy=BuildAccuracySnapshot(holdouts,forecasts,today,date,now.UtcTicks,cycleStart,reset,
+                        trial.MembershipFrom,planChangeAt,view);
+                    if (AccuracyScopeMatches(book.LastAccuracy,view?.ConfigData,view?.Members ?? new Map[0],now,
+                        cycleStart,reset,trial.MembershipFrom,planChangeAt) &&
+                        (SameAccuracySnapshot(book.LastAccuracy,nextAccuracy) || nextAccuracy==null &&
+                        CanRetainAccuracySnapshot(book.LastAccuracy,forecasts,holdouts,suspendedHoldouts,periods,live,partialDays,trial)))
+                        nextAccuracy=book.LastAccuracy;
+                    if (book.ComparedOn!=date || book.LastAccuracy!=nextAccuracy || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
                         !book.SuspendedDays.SequenceEqual(suspendedDays,MeterComparer.Instance) ||
                         !book.SuspendedHoldouts.SequenceEqual(suspendedHoldouts,MeterComparer.Instance) ||
                         !book.MigratedHoldouts.SequenceEqual(migratedHoldouts) || !book.Holdouts.SequenceEqual(holdouts,MeterComparer.Instance) ||
@@ -13646,7 +14258,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     {
                         revised=new RollingBook { Zone=zone,
                             Rejections=rejected, ClosedRejections=closed, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
-                            SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts,
+                            SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts, LastAccuracy=nextAccuracy,
                             Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };
                         revised.Comparison=CompareWindows(revised,today);
                     }
@@ -13669,6 +14281,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 !book.QuoteOverrides.SequenceEqual(quotes)))
             {
                 if (revised==null) revised=book.CopyForDiagnosis();
+                if (revised.LastAccuracy!=null && (Math.Abs(revised.LastAccuracy.CycleStart-cycleStart)>1 ||
+                    Math.Abs(revised.LastAccuracy.CycleReset-reset)>1)) revised.LastAccuracy=null;
                 revised.CycleStart=cycleStart;
                 revised.CycleReset=reset;
                 revised.Suspect=suspect.ToArray();
@@ -13693,7 +14307,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             {
                 // A later idle reading with unchanged points and cost does not
                 // invalidate the earlier measured endpoint or require a disk write.
-                return a.Recovered==b.Recovered && a.Day==b.Day && a.Model==b.Model && a.First==b.First && Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
+                return a.Recovered==b.Recovered && a.CoverageOnly==b.CoverageOnly && a.Day==b.Day && a.Model==b.Model && a.First==b.First && Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
                     a.Points==b.Points && Math.Abs(a.LowerCost-b.LowerCost)<1e-9 && Math.Abs(a.UpperCost-b.UpperCost)<1e-9 &&
                     Math.Abs(a.EffectivePoints-b.EffectivePoints)<1e-9 && Math.Abs(a.EffectiveCost-b.EffectiveCost)<1e-9;
             }
@@ -13735,6 +14349,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     ["asOf"]=new DateTime(f.Day*TimeSpan.TicksPerDay).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
                     ["weights"]=new Map { ["recent"]=f.RecentWeight, ["history"]=f.HistoryWeight, ["modeldial"]=f.DialWeight }
                 };
+                if (f.Day<day) ((Map)details[f.Model])["carried"]=true;
             }
             var result=new Map(original) {
                 ["apiModels"]=api, ["rollingEvidence"]=details, ["calibrated"]=details.Keys.ToArray(),
@@ -14592,6 +15207,8 @@ try {
                 }
                 peer["gapSlots"]=slots;
             }
+            if (extra.ContainsKey("gapInfo"))
+                peer["gapInfo"]=ValidateGapInfo(extra["gapInfo"],updated,new HashSet<string>(ArrayField(peer,"partialDays").Cast<string>()));
             if (Object.Equals(Field(extra,"identityOnly"),true)) return;
             var recent=ReadRanges(extra["ranges"],Math.Max(clock,cutoff),updated);
             long covered=recent.Length==2000 ? Count(((object[])recent[0])[0]) : Math.Max(0,cutoff);
@@ -14618,6 +15235,82 @@ try {
             if (extra.ContainsKey("phases")) peer["phases"] = ValidatePhases(peer, extra["phases"]);
             peer["paidRanges"] = ranges;
             peer["paidFrom"]=covered;
+        }
+
+        private static Map ValidateGapInfo(object raw, long updated, HashSet<string> days)
+        {
+            var info = raw as Map;
+            if (info == null || Count(Field(info, "v")) != 1 ||
+                info.Keys.Except(new[] { "v", "slots", "ranges", "openUntil", "held", "wholeDays" }).Any())
+                throw new InvalidDataException();
+            var normalized = new Map { { "v", 1 } };
+            Func<object, bool, object[]> readSlots = (arrRaw, requireDay) => {
+                var slots = arrRaw as object[];
+                if (slots == null || slots.Length > 92 * 288) throw new InvalidDataException();
+                long prev = updated - 91 * 86400L;
+                foreach (var item in slots)
+                {
+                    long slot = Count(item);
+                    if (slot <= prev || slot % 300 != 0 || slot > updated + 300 || slot > 253402300799L ||
+                        requireDay && !days.Contains(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                    prev = slot;
+                }
+                return slots;
+            };
+            if (info.ContainsKey("slots")) normalized["slots"] = readSlots(info["slots"],true);
+            if (info.ContainsKey("held")) normalized["held"] = readSlots(info["held"],false);
+            if (info.ContainsKey("ranges"))
+            {
+                var ranges = info["ranges"] as object[];
+                // Disjoint ranges cannot outnumber the slots validated below.
+                if (ranges == null || ranges.Length > 92 * 288) throw new InvalidDataException();
+                long prevEnd = updated - 91 * 86400L;
+                foreach (var item in ranges)
+                {
+                    var pair = item as object[];
+                    if (pair == null || pair.Length != 2) throw new InvalidDataException();
+                    long a = Count(pair[0]), b = Count(pair[1]);
+                    if (a % 300 != 0 || b % 300 != 0 || a > b || a <= prevEnd || b > updated + 300 || b > 253402300799L)
+                        throw new InvalidDataException();
+                    var firstDay = Epoch.AddSeconds(a).UtcDateTime.Date;
+                    var lastDay = Epoch.AddSeconds(b).UtcDateTime.Date;
+                    for (var d = firstDay; d <= lastDay; d = d.AddDays(1))
+                        if (!days.Contains(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                            throw new InvalidDataException();
+                    prevEnd = b;
+                }
+                normalized["ranges"] = ranges;
+            }
+            if (info.ContainsKey("openUntil"))
+            {
+                long until = Count(info["openUntil"]);
+                if (until % 300 != 0 || until <= updated - 91 * 86400L || until > updated + 300 || until > 253402300799L)
+                    throw new InvalidDataException();
+                var startDay = Epoch.AddSeconds(Math.Max(0, updated - 90 * 86400L)).UtcDateTime.Date;
+                var endDay = Epoch.AddSeconds(until).UtcDateTime.Date;
+                for (var d = startDay; d <= endDay; d = d.AddDays(1))
+                    if (!days.Contains(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                normalized["openUntil"] = until;
+            }
+            if (info.ContainsKey("wholeDays"))
+            {
+                var whole = info["wholeDays"] as object[];
+                if (whole == null || whole.Length > 93) throw new InvalidDataException();
+                string prevDay = null;
+                DateTime parsed;
+                foreach (var item in whole)
+                {
+                    var day = item as string;
+                    if (day == null || !DateTime.TryParseExact(day, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed) ||
+                        !days.Contains(day) || (prevDay != null && String.CompareOrdinal(day, prevDay) <= 0))
+                        throw new InvalidDataException();
+                    prevDay = day;
+                }
+                normalized["wholeDays"] = whole;
+            }
+            return normalized;
         }
 
         private static object[] ReadRanges(object raw,long previous,long through)
@@ -15269,7 +15962,13 @@ try {
             else
                 item["presence"] = "offline";
         }
-        private static Map Status(string action, Map cfg, Map cache, string logs = null, string accountKey = null)
+        private static bool EstimateOwner(Map cfg,Map cache)
+        {
+            var owner=Str(cache,"ownerMemberId");
+            return Str(cfg,"role")=="admin" && (owner==null || owner==Str(cfg,"memberId")) &&
+                Str(cache,"lastError")!="SYNC_AUTH_FAILED";
+        }
+        private static Map Status(string root, string action, Map cfg, Map cache, string logs, string accountKey)
         {
             var members = new Dictionary<string, Map>(StringComparer.Ordinal);
             if (cfg != null)
@@ -15296,13 +15995,35 @@ try {
                 AttachPresence(selfItem, cache, true, localActive, now, fresh);
                 members[local] = selfItem;
             }
-            return new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
+            var result = new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
                 { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
+            if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
+            {
+                var account=AccountHash(accountKey);
+                var now=DateTimeOffset.UtcNow;
+                if (EstimateOwner(cfg,cache))
+                {
+                    result["estimateMode"]=EstimateMode(cfg,now);
+                    result["estimateAccuracy"]=OwnerAccuracy(root,account,accountKey,now,cfg,cache);
+                }
+                else
+                {
+                    var rates=VerifiedRates(cfg,cache,account);
+                    var plan=Str(rates,"plan");
+                    if (plan!=null && (plan=="plus" || plan==ReferencePlans.Read(root,accountKey)) &&
+                        NumberValue(rates,"reset",out double reset) && reset>now.ToUnixTimeSeconds())
+                    {
+                        var quote=TeamReference(rates,new Map{{"selectedPlan",plan}},now,(long)reset);
+                        if (Str(quote,"basis")!=null) result["estimateMode"]=Str(quote,"estimateMode") ?? "rolling";
+                    }
+                }
+            }
+            return result;
         }
         private static string GroupsUrl(Map cfg)
         {
@@ -15325,7 +16046,7 @@ try {
                 if (action == "status")
                 {
                     cfg = Config(root, account);
-                    return Status(action, cfg, cfg == null ? null : Cache(path, cfg), logs, key);
+                    return Status(root, action, cfg, cfg == null ? null : Cache(path, cfg), logs, key);
                 }
                 lock (Operation(path))
                 {
@@ -15333,6 +16054,7 @@ try {
                     cfg = Config(root, account);
                     if (cfg != null) cache = Cache(path, cfg);
                     string invitation = null, invitedMemberId = null;
+                    bool changedMode=false, needOffer=false;
                     if (action == "create_group" || action == "join_invite")
                     {
                         if (cfg != null) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
@@ -15403,6 +16125,34 @@ try {
                             }
                             ReplacePeers(root,account,cache,new Map[0],DateTimeOffset.UtcNow);
                             SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account);
+                        }
+                        else if (action == "set_estimate_mode")
+                        {
+                            if (!EstimateOwner(cfg,cache)) throw new SyncError("SYNC_AUTH_FAILED");
+                            if (!Object.Equals(Field(cfg,"enabled"),true)) throw new SyncError("SYNC_DISABLED");
+                            if (Str(query,"groupId")!=Str(cfg,"groupId") || Str(query,"memberId")!=Str(cfg,"memberId"))
+                                throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                            var mode=Str(query,"estimateMode");
+                            if (mode!="rolling" && mode!="modeldial") throw new SyncError("SYNC_ESTIMATE_INVALID");
+                            var now=DateTimeOffset.UtcNow;
+                            if (EstimateMode(cfg,now)!=mode)
+                            {
+                                lock (ReferenceGate)
+                                {
+                                    CheckLogin(active);
+                                    var history=new Map(Field(cfg,"estimateModes") as Map ?? new Map());
+                                    history[now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]=mode;
+                                    var next=new Map(cfg) { ["estimateModes"]=history };
+                                    needOffer=!CurrentEstimate(root,account,key,now);
+                                    if (!needOffer)
+                                        SaveOffer(root,key,next,BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
+                                    SaveConfig(root,account,next);
+                                    cfg=next;
+                                    Interlocked.Increment(ref workerRevision);
+                                    changedMode=true;
+                                }
+                                Reschedule(account);
+                            }
                         }
                         else if (action == "update_settings")
                         {
@@ -15503,14 +16253,16 @@ try {
                             SaveCache(path, cache);
                         }
                     }
-                    var result = Status(action, cfg, cache, logs, key);
+                    var result = Status(root, action, cfg, cache, logs, key);
+                    if (changedMode) result["estimateChanged"]=true;
+                    if (needOffer) result["needOffer"]=true;
                     if (invitation != null) { result["inviteCode"] = invitation; result["invitedMemberId"] = invitedMemberId; }
                     return result;
                 }
             }
             catch (Exception error)
             {
-                var result = Status(action, cfg, cache, logs, key);
+                var result = Status(root, action, cfg, cache, logs, key);
                 result["ok"] = false; result["errorCode"] = ErrorCode(error);
                 return result;
             }
@@ -15625,7 +16377,7 @@ try {
             public string HeldScan;
             public long HeldFrom;
             // Recheck slots protected under the old all-or-nothing policy once, even when idle.
-            public string ScanFingerprint() { return "2."+B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
+            public string ScanFingerprint() { return "3."+B64(DigestBlob(BucketHash+Evidence.Checkpoint)); }
             public string[] HeldDays = new string[0];
             public object[] HeldSlots;
             public readonly DateTimeOffset ScannedAt;
@@ -15867,6 +16619,13 @@ try {
                 var narrowed=precise.Union(gaps.Where(t=>!broad.Contains(Epoch.AddSeconds(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))))
                     .OrderBy(t=>t).ToArray();
                 if (narrowed.Length>0) Snapshot["gapSlots"]=narrowed;
+                var gapInfo = Field(Snapshot,"gapInfo") is Map existingGapInfo ? new Map(existingGapInfo) : new Map { { "v", 1 } };
+                // Every currently frozen component also has unresolved receipts.
+                // Keep the veto explicit even if the legacy slot list is omitted.
+                gapInfo["held"] = HeldSlots;
+                var unresolved = (long[])Field(gapInfo,"slots") ?? new long[0];
+                gapInfo["slots"] = unresolved.Union(gaps).OrderBy(t=>t).ToArray();
+                Snapshot["gapInfo"] = gapInfo;
                 Snapshot["partialDays"]=partial.Union(HeldDays).ToArray();
                 Quality["partialDays"]=((string[])Snapshot["partialDays"]).Length;
                 BucketHash=ContentHash(Snapshot);
@@ -15954,19 +16713,27 @@ try {
             core.Remove("priorRanges");
             core.Remove("priorGaps");
             core.Remove("gapSlots");
+            core.Remove("gapInfo");
             core.Remove("clockFrom");
             core.Remove("retireTag");
             core.Remove("retired");
             core["updatedAt"] = updated;
             var blob = Encrypt(Json.Serialize(core), key, group, member);
             var body = new Map { { "contentHash", hash }, { "blob", blob } };
-            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots")) return body;
+            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots") && !snapshot.ContainsKey("gapInfo")) return body;
             var extra = new Map { { "snapshot", B64(DigestBlob(blob)) }, { "ranges", paid ?? new long[0][] } };
             if (phases != null) extra["phases"] = phases;
-            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots"))) extra["identityOnly"]=true;
-            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","clockFrom","retireTag","retired","teamRates"})
+            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo"))) extra["identityOnly"]=true;
+            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","gapInfo","clockFrom","retireTag","retired","teamRates"})
                 if (snapshot.ContainsKey(field)) extra[field]=snapshot[field];
-            var paidBlob = Encrypt(Json.Serialize(extra), key, group, member);
+            var attachment = Json.Serialize(extra);
+            if (snapshot.ContainsKey("gapInfo") && Utf8.GetByteCount(attachment) > MaxPlaintext)
+            {
+                var fallback=new Map(snapshot);
+                fallback.Remove("gapInfo");
+                return UploadBody(fallback,updated,key,group,member,previous,out omitted);
+            }
+            var paidBlob = Encrypt(attachment, key, group, member);
             // Optional rates never displace usage, identity or billing evidence.
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("teamRates"))
             {
@@ -15976,9 +16743,16 @@ try {
             }
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapSlots"))
             {
-                // Fall back to the same conservative day-level gaps legacy clients see.
+                // Drop redundant expanded slots first; compact gapInfo still fits for v3+ peers.
                 var coarse=new Map(snapshot);
                 coarse.Remove("gapSlots");
+                return UploadBody(coarse,updated,key,group,member,previous,out omitted);
+            }
+            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapInfo"))
+            {
+                // Fall back to the same conservative day-level gaps legacy clients see.
+                var coarse=new Map(snapshot);
+                coarse.Remove("gapInfo");
                 return UploadBody(coarse,updated,key,group,member,previous,out omitted);
             }
             if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && extra.ContainsKey("priorRanges"))
@@ -17334,7 +18108,13 @@ try {
                     if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
                     if (Str(view.ConfigData,"role")=="admin")
-                        SaveOffer(root,key,view.ConfigData,BuildTeamRates(key,Str(view.ConfigData,"groupId"),source,now));
+                    {
+                        // A selection can change while the separate Worker computes a forecast.
+                        var latest=Config(root,AccountHash(key));
+                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
+                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
+                            SaveOffer(root,key,latest,BuildTeamRates(key,Str(latest,"groupId"),source,now,latest));
+                    }
                     return true;
                 }
             }

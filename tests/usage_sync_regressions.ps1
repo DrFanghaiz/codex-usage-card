@@ -57,6 +57,121 @@ $code += @'
     }
     private static partial class UsageSync
     {
+        public static void EstimateChoices(string root,string plan)
+        {
+            const string model="gpt-6.3-astra";
+            var now=DateTimeOffset.Now;
+            var first=new DateTimeOffset(now.LocalDateTime.Date.AddDays(-3).AddHours(7));
+            long reset=first.AddDays(7).ToUnixTimeSeconds();
+            var cycle=new Map{{"startAt",first.ToString("o")},{"resetAt",reset},{"kind","weekly"}};
+            var source=new Map{{"selectedPlan",plan},{"apiModels",new Map{{model,1800d}}},
+                {"models",new Map{{model,5000000}}},{"status","ok"},{"referenceKind","current"}};
+            var cfg=new Map{{"groupId","estimate-group"},{"memberId","host"},{"role","admin"},{"enabled",true}};
+            var logs=Directory.CreateDirectory(Path.Combine(root,"logs")).FullName;
+            Directory.CreateDirectory(Path.Combine(root,"account-usage-history",account));
+            if (plan!="plus") ReferencePlans.Write(root,keyA,plan);
+            SaveConfig(root,account,cfg);
+            Func<string,Map> mode=value=>Handle(root,logs,keyA,value==null ? new Map{{"action","status"}} :
+                new Map{{"action","set_estimate_mode"},{"groupId","estimate-group"},{"memberId","host"},{"estimateMode",value}},()=>true);
+            var initial=mode(null);
+            Check(Str(initial,"estimateMode")=="rolling" && Field(initial,"estimateAccuracy")==null,
+                "An existing owner defaults to rolling, without a fabricated accuracy");
+            Func<DateTimeOffset,LocalUsage.Billing,Map> fit=(when,selection)=>{
+                var b=new LocalUsage.Billing();
+                var rows=new List<Charge>();
+                int used=0;
+                for(int i=0;i<3;i++){
+                    var at=first.AddDays(i).AddHours(2);
+                    if(at>when) break;
+                    b.Observe(at,used,reset,0);
+                    rows.Add(new Charge(at.AddMinutes(2).UtcTicks,model,25000000,0,0,0,0));
+                    used+=10;
+                    b.Observe(at.AddMinutes(5),used,reset,0);
+                }
+                b.Observe(when,used,reset,0);
+                var official=b.Points.ToList();
+                var samples=b.Points;
+                b.Resolve(first,when);
+                return ApplyCycle(root,keyA,source,cycle,selection==null ? when : first.AddDays(2),when,when,
+                    samples,b,rows,new Map[0],true,new GapDays(),official,logs,new PeerView(root,keyA),selection);
+            };
+            var pin=fit(first.AddDays(2),null);
+            var today=fit(now,null);
+            var rate=Convert.ToDouble(((Map)pin["apiModels"])[model]);
+            var summary=(Map)mode(null)["estimateAccuracy"];
+            Check(rate>1800 && Count(summary["sampleCount"])==1 &&
+                Math.Abs(Convert.ToDouble(summary["rollingMaePp"])-Math.Abs(20000/rate-10))<1e-8 &&
+                Math.Abs(Convert.ToDouble(summary["modelDialMaePp"])-10d/9)<1e-8,
+                "Both methods are scored on the same unseen complete day in quota percentage points");
+            var path=Path.Combine(root,"account-calibration",account,plan,"rolling-v1.json");
+            var before=File.ReadAllText(path);
+            var revision=CalibrationRevision;
+            var switched=mode("modeldial");
+            Check(Object.Equals(switched["ok"],true) && Str(mode(null),"estimateMode")=="modeldial" && CalibrationRevision>revision,
+                "Persist the owner choice and invalidate open previews");
+            var preview=PreviewReference(root,keyA,source,now.UtcTicks,now.UtcTicks);
+            var offer=LocalOffer(root,account,keyA,Config(root,account),now);
+            var received=TeamReference(offer,new Map{{"selectedPlan",plan}},now,reset);
+            var range=new LocalUsage.Billing();
+            fit(now,range);
+            foreach(var price in new[]{preview,received,fit(now,null),range.PlanWindows.Last().Item3})
+                Check(Str(price,"basis")=="cycle" && Convert.ToDouble(((Map)price["apiModels"])[model])==1800 &&
+                    Count(((Map)price["models"])[model])==5000000 && ArrayField(price,"calibrated").Length==0 &&
+                    ((Map)price["rollingEvidence"]).Count==0,"Website mode uses only the pinned website quote on all surfaces");
+            Check(Math.Abs(Convert.ToDouble(((Map)range.PlanWindows.First().Item3["apiModels"])[model])-rate)<1e-8 &&
+                Math.Abs(Convert.ToDouble(((Map)TeamReference(offer,new Map{{"selectedPlan",plan}},first.AddDays(2),reset)["apiModels"])[model])-rate)<1e-8,
+                "Switching today never rewrites yesterday for the owner or peers");
+            Check(File.ReadAllText(path)==before && Json.Serialize(mode(null)["estimateAccuracy"])==Json.Serialize(summary),
+                "Changing the display never changes forecasts or held-out scores");
+            var bookCopy=Json.Deserialize<RollingBook>(before);
+            var held=bookCopy.Holdouts.Single();
+            Check(EstimateAccuracy(bookCopy,held.Day)==null && EstimateAccuracy(bookCopy,held.Day+15)==null &&
+                Count(EstimateAccuracy(bookCopy,held.Day+14)["sampleCount"])==1,"Only the previous 14 closed days can be scored");
+            var forecast=bookCopy.Forecasts.Single(f=>f.Day==held.Day && f.Model==held.Model);
+            forecast.Days=0;
+            Check(EstimateAccuracy(bookCopy,held.Day+1)==null,"A website-only cold start cannot score as a rolling estimate");
+            forecast.Days=2;
+            forecast.At=held.First;
+            Check(EstimateAccuracy(bookCopy,held.Day+1)==null,"A prediction made after work began is not a validation sample");
+            var tomorrow=now.AddDays(1);
+            var next=TeamReference(offer,today,tomorrow,reset);
+            Check(Str(next,"estimateMode")=="modeldial" && Convert.ToDouble(((Map)next["apiModels"])[model])==1800,
+                "A member keeps the owner's fixed website quote across midnight until the next sync in the same cycle");
+            var day=(Map)ArrayField(offer,"days").Last();
+            day["status"]="unavailable";
+            day["models"]=day["apiModels"]=null;
+            var unavailable=TeamReference(offer,today,now,reset);
+            Check(Str(unavailable,"estimateMode")=="modeldial" && !HasQuote(unavailable) &&
+                ArrayField(unavailable,"calibrated").Length==0,"No local rolling substitution when the owner's website quote is unavailable");
+            var saved=Config(root,account);
+            if (plan!="plus")
+            {
+                ReferencePlans.Write(root,keyA,"pro100");
+                Check(Field(mode(null),"estimateAccuracy")==null && LocalOffer(root,account,keyA,saved,now)==null,
+                    "A tier change cannot expose a previous tier's scores or prices");
+                ReferencePlans.Write(root,keyA,plan);
+            }
+            SaveConfig(root,account,new Map(saved){["enabled"]=false});
+            Check(!mode(null).ContainsKey("estimateMode") && !Object.Equals(mode("rolling")["ok"],true) &&
+                Str(PreviewReference(root,keyA,source,now.UtcTicks,now.UtcTicks),"basis")=="account",
+                "Paused sync leaves local estimates independent and disallows group changes");
+            SaveConfig(root,account,saved);
+            Check(!Object.Equals(mode("bad")["ok"],true) && Str(mode(null),"estimateMode")=="modeldial","Reject unknown modes");
+            var back=mode("rolling");
+            Check(Object.Equals(back["ok"],true) && Str(back,"estimateMode")=="rolling" &&
+                Json.Serialize(fit(now,null)["rollingEvidence"])==Json.Serialize(today["rollingEvidence"]),
+                "Returning to rolling restores the actual daily prediction");
+            cfg["role"]="member";
+            SaveConfig(root,account,cfg);
+            Check(!Object.Equals(mode("modeldial")["ok"],true) && Field(mode(null),"estimateAccuracy")==null,
+                "A member cannot change the group method or read the owner's private scores");
+        }
+        public static Map TeamQuote(string key, DateTimeOffset when)
+        {
+            var rates=BuildTeamRates(key,"fixture",activeReference,when);
+            return TeamReference((Map)Json.DeserializeObject(Json.Serialize(rates)),
+                new Map{{"selectedPlan","pro200"}},when,activeReset);
+        }
         public static void TokenChecks()
         {
             var at=new DateTimeOffset(2026,12,2,8,0,0,TimeSpan.Zero);
@@ -345,6 +460,7 @@ $code += @'
         var home=Path.Combine(root,"rolling");
         bool recovered=false;
         int retryMinutes=0;
+        int firstMissing=0;
         Func<string,int,int,Map> run=(mode,n,query)=>{
             var first=start.AddDays(7*(n/7));
             if(n==7 && (mode=="sleep" || mode=="awake" || mode=="firstNight")) first=start;
@@ -388,7 +504,8 @@ $code += @'
                 if(mode=="gap") b.SegmentStarts.Add(at.AddMinutes(3).UtcTicks);
                 if(mode=="conflict") b.ObserveLimit(at,true);
                 if(mode=="short") b.Observe(at.AddMinutes(1),used,reset,at.AddHours(1).ToUnixTimeSeconds());
-                if(mode=="paid") b.ObservePaid(at.ToUnixTimeSeconds(),at.AddMinutes(4).ToUnixTimeSeconds());
+                if(mode=="paid" || mode=="coverage-paid" && n>3 && i==0)
+                    b.ObservePaid(at.ToUnixTimeSeconds(),at.AddMinutes(4).ToUnixTimeSeconds());
                 if(mode=="mixed") rows.Add(new UsageSync.Charge(at.AddMinutes(3).UtcTicks,"gpt-6-astra",15000000,0,0,0,0));
                 if(mode=="bucket") rows.Add(new UsageSync.Charge(at.UtcTicks,model,25000000,0,0,0,0,true));
                 used+=step;
@@ -401,12 +518,17 @@ $code += @'
             var official=samples.ToList();
             b.Resolve(first,now);
             var source=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{model,mode=="balanced"?2000d:1096d}}},{"status","ok"}};
+            if(mode.StartsWith("coverage-")) source["referenceKind"]="current";
             if(mode=="cold" || mode=="archive") source["referenceKind"]=n==7?"legacy20x":"current";
             if(mode=="secondModel") source["apiModels"]=recovered?new Map{{model,2000d},{"gpt-6.2-sol",800d}}:null;
             var peers=mode=="stale" || mode=="rejected" || (mode=="catchup" && !recovered)?new[]{new Map{{"v",3},{"models",new object[]{model}},
                 {"updatedAt",(mode=="rejected" && recovered?now:start.AddDays(mode=="catchup"?1:2).AddMinutes(4)).ToUnixTimeSeconds()},
                 {"relayUpdatedAt",now.ToString("o")},
                 {"partialDays",new object[0]},{"buckets",new object[0]}}}:new Map[0];
+            if(mode.StartsWith("coverage-") && n>3 && !recovered)
+                peers=new[]{new Map{{"v",3},{"models",new object[]{model}},{"buckets",new object[0]},
+                    {"updatedAt",now.ToUnixTimeSeconds()},{"relayUpdatedAt",now.ToUniversalTime().ToString("o")},
+                    {"partialDays",Enumerable.Range(firstMissing,4-firstMissing).Select(i=>start.AddDays(i).UtcDateTime.ToString("yyyy-MM-dd")).ToArray()}}};
             var meter=new LocalUsage.Billing();
             var result=UsageSync.ApplyCycle(home,AccountFingerprint("rolling-"+mode),source,cycle,
                 start.AddDays(query).AddHours(-1)<first?first:start.AddDays(query).AddHours(-1),now,now,
@@ -419,6 +541,46 @@ $code += @'
             var evidence=(Map)result["rollingEvidence"];
             return evidence.ContainsKey(model)?(Map)evidence[model]:null;
         };
+        // A single member can obscure the entire training window. No daily fit
+        // or validation may be invented when retaining the last usable price.
+        var gapPin=run("coverage-loss",3,3);
+        var held=run("coverage-loss",4,4);
+        Check(held!=null && (double)held["weekly"]==(double)gapPin["weekly"] && (string)held["asOf"]==(string)gapPin["asOf"] &&
+            Object.Equals(held["carried"],true),"A peer gap at midnight must not replace a local fit with ModelDial");
+        var gapKey=AccountFingerprint("rolling-coverage-loss");
+        var gapAt=start.AddDays(4).AddHours(-1);
+        var gapPreview=UsageSync.PreviewReference(home,gapKey,new Map{{"selectedPlan","pro200"}},
+            gapAt.UtcTicks,gapAt.AddMinutes(1).UtcTicks);
+        foreach (var quote in new[]{gapPreview,UsageSync.TeamQuote(gapKey,gapAt)})
+            Check(Convert.ToDouble(((Map)quote["apiModels"])[model])==(double)gapPin["weekly"] &&
+                Object.Equals(((Map)((Map)quote["rollingEvidence"])[model])["carried"],true),
+                "Preview and team member must both receive the original estimate and its carry status");
+        var gapId=B64(Convert.FromBase64String(gapKey));
+        var gapFile=Path.Combine(home,"account-calibration",gapId,"pro200","rolling-v1.json");
+        var paused=(Map)Json.DeserializeObject(File.ReadAllText(gapFile));
+        Check(((object[])paused["Days"]).Length==0 && ((object[])paused["SuspendedDays"]).Length==3 &&
+            ((object[])paused["Holdouts"]).Length==0 && ((object[])paused["Forecasts"]).Length==1,
+            "Carrying a price must not create a forecast, a training day or a score");
+        Check(run("coverage-cold",4,4)==null,"A new account has no price to carry");
+        // v3.7.2 had already written a zero-day external quote by the time of the upgrade.
+        var coldId=B64(Convert.FromBase64String(AccountFingerprint("rolling-coverage-cold")));
+        var coldBook=(Map)Json.DeserializeObject(File.ReadAllText(gapFile.Replace(gapId,coldId)));
+        paused["Forecasts"]=((object[])paused["Forecasts"]).Concat((object[])coldBook["Forecasts"]).ToArray();
+        File.WriteAllText(gapFile,Json.Serialize(paused));
+        Check(Json.Serialize(run("coverage-loss",4,4))==Json.Serialize(held),"Repair today's cold fallback after reload");
+        firstMissing=1;
+        Check(Json.Serialize(run("coverage-loss",4,4))==Json.Serialize(held),"Partial recovery cannot discard the last estimate");
+        firstMissing=0;
+        Check((string)run("coverage-loss",5,5)["asOf"]==(string)gapPin["asOf"],"One new day cannot supply a fresh fit");
+        recovered=true;
+        var repaired=run("coverage-loss",5,5);
+        Check(repaired!=null && (string)repaired["asOf"]!=(string)gapPin["asOf"] && !repaired.ContainsKey("carried"),
+            "Recompute on the day coverage returns");
+        recovered=false;
+        run("coverage-paid",3,3);
+        Check(run("coverage-paid",4,4)==null,"An overlapping gap cannot hide a paid correction");
+        run("coverage-reset",3,3);
+        Check(run("coverage-reset",4,4)!=null && run("coverage-reset",7,7)==null,"No carry across a quota reset");
         foreach(string mode in new[]{"gap","cap","short","missing","conflict","paid","mixed","bucket","missingWrites"})
             Check(run(mode,3,3)==null,"Rolling calibration rejects "+mode);
         Check(run("vary",1,1)==null && run("low",3,3)==null,"A single day or six points is insufficient");
@@ -1006,7 +1168,9 @@ $code += @'
         Check(pin.ContainsKey(model) && ((Map)pin[model])["points"].Equals(8d),"Two days produce a token-only account estimate");
         Check(Json.Serialize(review(now.AddMinutes(1),now,true,false)["rollingEvidence"])==Json.Serialize(pin),
             "Late withdrawal preserves today's pin");
-        Check(Json.Serialize(review(next,next,true,true)["rollingEvidence"])==Json.Serialize(pin),
+        var capped=(Map)review(next,next,true,true)["rollingEvidence"];
+        Check(Object.Equals(((Map)capped[model])["carried"],true) && ((Map)capped[model]).Remove("carried") &&
+            Json.Serialize(capped)==Json.Serialize(pin),
             "A cap freezes the last estimate until the next eligible evaluation");
         var cleared=review(next.AddMinutes(1),next,true,false);
         Check((string)cleared["basis"]=="cycle" && ((Map)cleared["rollingEvidence"]).Count==0 &&
@@ -1451,6 +1615,8 @@ $code += @'
         return new Map{{"result",new Map{{"value",observedUrl}}}};
     }
     static void Evaluate(CdpSocket socket,string expression) { replyExpression=expression; }
+    static void NotifyReferenceUpdated(string scope) {}
+    static void RunFollowUpCalibrationAsync(string root,LoginSession login) {}
     static void Ipc() {
         CurrentLogin=new LoginSession{Scope="test-scope",AccountKey=keyA};
         var args=new[]{new Map{{"type","string"},{"value","__codexQuotaSyncRequest__"}},
@@ -3814,6 +3980,8 @@ $code += @'
         keyA=AccountFingerprint("fixture-account-a");keyOther=AccountFingerprint("fixture-account-b");
         account=B64(Convert.FromBase64String(keyA));
         Ipc();
+        foreach (var plan in new[]{"pro200","plus"})
+            UsageSync.EstimateChoices(Path.Combine(baseRoot,"estimate-choices-"+plan),plan);
         CalibrationChecks(baseRoot);
         HistoryChecks(baseRoot);
         PlanSwitchChecks(baseRoot);
@@ -4159,6 +4327,29 @@ $code += @'
                 "Reader receives owner quote and clean restart does not repeat upload");
             var effectiveRate=UsageSync.TeamReference(rateView.TeamRates,new Map{{"selectedPlan","pro200"}},rt,rateReset);
             Check(Convert.ToInt64(((Map)effectiveRate["apiModels"])["gpt-6-astra"])==1234,"Peer uses shared quote");
+            var readerRoot=Path.Combine(baseRoot,"rateReader");
+            ReferencePlans.Write(readerRoot,keyA,"pro200");
+            Check((string)Act("rateReader","status")["estimateMode"]=="rolling","Old v3 quote defaults to rolling");
+            var setMode=new Map{{"groupId",rateCfg["groupId"]},{"memberId",rateCfg["memberId"]},{"estimateMode","modeldial"}};
+            Act("rateReader","set_estimate_mode",new Map(setMode),error:"SYNC_AUTH_FAILED");
+            Act("rateOwner","set_estimate_mode",new Map(setMode){["groupId"]="previous-group"},error:"SYNC_ACCOUNT_MISMATCH");
+            var website=new Map{{"selectedPlan","pro200"},{"referenceKind","current"},{"status","ok"},
+                {"apiModels",new Map{{"gpt-6-astra",1600}}}};
+            var week=new Map{{"startAt",rt.AddDays(-5).ToString("o")},{"kind","weekly"},{"resetAt",rateReset}};
+            var noSamples=new List<LocalUsage.WeeklyLogSample>();
+            UsageSync.ApplyCycle(rateRoot,keyA,website,week,rt,rt,rt,noSamples,new LocalUsage.Billing(),
+                new List<UsageSync.Charge>(),new Map[0],false,new HashSet<string>(),noSamples);
+            var setting=Act("rateOwner","set_estimate_mode",setMode);
+            Check(setting.ContainsKey("estimateChanged") && !setting.ContainsKey("needOffer") &&
+                !Act("rateOwner","set_estimate_mode",setMode).ContainsKey("estimateChanged"),"Publish a changed selection only once");
+            Act("rateOwner","sync_now");
+            var readerStatus=Act("rateReader","sync_now");
+            var selected=new UsageSync.PeerView(readerRoot,keyA).TeamRates;
+            var websitePrice=UsageSync.TeamReference(selected,new Map{{"selectedPlan","pro200"}},rt,rateReset);
+            Check((string)readerStatus["estimateMode"]=="modeldial" && (string)websitePrice["estimateMode"]=="modeldial" &&
+                Convert.ToInt64(((Map)websitePrice["apiModels"])["gpt-6-astra"])==1600 &&
+                !readerStatus.ContainsKey("estimateAccuracy") && !Json.Serialize(selected).Contains("estimateAccuracy"),
+                "v3 transports the owner's actual selected price without the owner's private comparison");
         }
         // Start from a snapshot without a receipt. The relay coalesces changes
         // to an existing receipt inside its presence write interval.
@@ -4314,10 +4505,252 @@ $code += @'
         LedgerMigrationChecks();
         LedgerGroupChecks();
         MixedLedgerSlotChecks();
+        StructuredGapAndAccuracyChecks(baseRoot);
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
+    }
+
+    static void StructuredGapAndAccuracyChecks(string root)
+    {
+        // 1. v3 structured gapInfo wire validation, degradation, held separation, and local/remote parity.
+        var wireKey=Enumerable.Range(0,32).Select(i=>(byte)i).ToArray();
+        var updated=new DateTimeOffset(2026,12,22,12,0,0,TimeSpan.Zero);
+        long s05=new DateTimeOffset(2026,12,22,11,5,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        long s10=new DateTimeOffset(2026,12,22,11,10,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        long s15=new DateTimeOffset(2026,12,22,11,15,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        long sHeld=new DateTimeOffset(2026,12,20,10,0,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        long sExact=new DateTimeOffset(2026,12,21,8,0,0,TimeSpan.Zero).ToUnixTimeSeconds();
+        var snap=new Map {
+            {"format","codex-bar-sync"},{"v",3},{"accountHash",account},{"memberId","M"},{"nickname","Peer"},
+            {"bucketSeconds",300},{"retentionDays",90},{"models",new object[0]},{"buckets",new object[0]},
+            {"partialDays",new object[]{"2026-12-19","2026-12-20","2026-12-21","2026-12-22"}},
+            {"gapSlots",new object[]{sHeld,sExact,s05,s10,s15}},
+            {"gapInfo",new Map{
+                {"v",1},
+                {"slots",new object[]{sExact}},
+                {"ranges",new object[]{new object[]{s05,s15}}},
+                {"held",new object[]{sHeld}},
+                {"wholeDays",new object[]{"2026-12-19"}}
+            }}
+        };
+        bool omitted;
+        var body=UsageSync.UploadBody(snap,updated.ToUnixTimeSeconds(),wireKey,"G","M",null,out omitted);
+        Check(body!=null && body.ContainsKey("paidBlob") && !omitted,"Structured gapInfo packs into v3 paidBlob");
+        var peer=UsageSync.Decrypt((string)body["blob"],wireKey,"G","M",account);
+        UsageSync.AttachPaid(peer,(string)body["blob"],(string)body["paidBlob"],wireKey,"G","M");
+        var peerGapInfo=peer.ContainsKey("gapInfo") ? peer["gapInfo"] as Map : null;
+        Check(peerGapInfo!=null && ((object[])peerGapInfo["held"]).Length==1 && ((object[])peerGapInfo["ranges"]).Length==1 &&
+            ((object[])peerGapInfo["slots"]).Length==1 && ((object[])peerGapInfo["wholeDays"]).Length==1,
+            "Receiver preserves structured gapInfo separating slots, ranges, held, and wholeDays");
+
+        // Independent wholeDay on the SAME date as held/slots/ranges must NEVER be cleared.
+        var sameDaySnap=new Map(snap) {
+            ["partialDays"]=new object[]{"2026-12-19","2026-12-20","2026-12-21","2026-12-22"},
+            ["gapInfo"]=new Map {
+                {"v",1},
+                {"slots",new object[]{sExact}},
+                {"ranges",new object[]{new object[]{s05,s15}}},
+                {"held",new object[]{sHeld}},
+                {"wholeDays",new object[]{"2026-12-19","2026-12-20"}}
+            }
+        };
+        var sameDayBody=UsageSync.UploadBody(sameDaySnap,updated.ToUnixTimeSeconds(),wireKey,"G","M",null,out omitted);
+        var sameDayPeer=UsageSync.Decrypt((string)sameDayBody["blob"],wireKey,"G","M",account);
+        UsageSync.AttachPaid(sameDayPeer,(string)sameDayBody["blob"],(string)sameDayBody["paidBlob"],wireKey,"G","M");
+        var peerGaps=new UsageSync.GapDays();
+        UsageSync.CheckStructuredPeerGaps(sameDayPeer,peerGaps,sExact,sHeld,s05,s15);
+
+        // Tampered gapInfo must be rejected on wire receipt.
+        foreach (var bad in new Map[]{
+            new Map{{"v",2}},
+            new Map{{"v",1},{"unknown",1}},
+            new Map{{"v",1},{"slots",new object[]{s05+1}}},
+            new Map{{"v",1},{"ranges",new object[]{new object[]{s15,s05}}}},
+            new Map{{"v",1},{"wholeDays",new object[]{"2026-12-18"}}},
+            new Map{{"v",1},{"openUntil",s15}}
+        }) {
+            var badExtra=new Map{{"snapshot",B64(UsageSync.DigestBlob((string)body["blob"]))},{"ranges",new object[0]},{"gapInfo",bad}};
+            var badPaid=UsageSync.Encrypt(Json.Serialize(badExtra),wireKey,"G","M");
+            var target=UsageSync.Decrypt((string)body["blob"],wireKey,"G","M",account);
+            Reject(()=>UsageSync.AttachPaid(target,(string)body["blob"],badPaid,wireKey,"G","M"),"Reject malformed gapInfo");
+        }
+
+        // Missing paidBlob degrades safely to conservative partialDays.
+        var noAttachPeer=UsageSync.Decrypt((string)body["blob"],wireKey,"G","M",account);
+        UsageSync.CheckLegacyDegradation(noAttachPeer,s05);
+
+        // 2. Persistent LastAccuracy snapshot across temporary coverage loss, real paid revocation, and recovery.
+        UsageSync.PersistentAccuracyChecks(Path.Combine(root,"persistent-accuracy"));
     }
 }
 '@
+$code = $code.Replace('        public static void EstimateChoices(string root,string plan)', @'
+        public static void CheckStructuredPeerGaps(Map peer, GapDays gaps, long sExact, long sHeld, long s05, long s15)
+        {
+            AddPeerGaps(peer, gaps);
+            const long width = 5 * TimeSpan.TicksPerMinute;
+            Check(gaps.Contains("2026-12-19") && gaps.Contains("2026-12-20") && !gaps.Contains("2026-12-21") && !gaps.Contains("2026-12-22"),
+                "Independent wholeDay on 2026-12-20 survives alongside held slot while 12/21 and 12/22 remain localized");
+            // Optional detail must never erase an additional slot from an older sender.
+            var independent = new GapDays();
+            var mixed = new Map(peer) { ["gapSlots"] = new object[]{sExact, s05 - 600} };
+            AddPeerGaps(mixed, independent);
+            Check(MissingUsage(independent,Epoch.AddSeconds(s05-600).UtcTicks,Epoch.AddSeconds(s05-570).UtcTicks),
+                "Union a legacy gap with structured detail on the same date");
+            var retained = new GapDays();
+            AddPeerGaps(new Map { {"gapInfo",new Map{{"v",1},{"held",new object[]{sHeld}}}} },retained);
+            Check(retained.HeldSlots.Count==1 && !MissingUsage(retained,Epoch.AddSeconds(sHeld).UtcTicks,Epoch.AddSeconds(sHeld+60).UtcTicks),
+                "Retention alone never vetoes a comparison without a usage gap");
+            Check(gaps.Slots.Contains(Epoch.AddSeconds(sExact).UtcTicks / width) &&
+                gaps.HeldSlots.Contains(Epoch.AddSeconds(sHeld).UtcTicks / width) &&
+                gaps.Slots.Contains(Epoch.AddSeconds(sHeld).UtcTicks / width),
+                "Preserve both receipt status and an independent unresolved gap in the same slot");
+            Check(MissingUsage(gaps, Epoch.AddSeconds(sHeld).UtcTicks, Epoch.AddSeconds(sHeld + 60).UtcTicks) &&
+                MissingUsage(gaps, Epoch.AddSeconds(sExact).UtcTicks, Epoch.AddSeconds(sExact + 60).UtcTicks) &&
+                MissingUsage(gaps, Epoch.AddSeconds(s05 + 300).UtcTicks, Epoch.AddSeconds(s05 + 420).UtcTicks) &&
+                !MissingUsage(gaps, Epoch.AddSeconds(s05 - 600).UtcTicks, Epoch.AddSeconds(s05 - 60).UtcTicks) &&
+                !MissingUsage(gaps, Epoch.AddSeconds(s15 + 300).UtcTicks, Epoch.AddSeconds(s15 + 600).UtcTicks) &&
+                MissingUsage(gaps, Epoch.AddSeconds(sHeld - 3600).UtcTicks, Epoch.AddSeconds(sHeld - 3300).UtcTicks),
+                "MissingUsage honors slots, held, ranges, and independent wholeDays consistently");
+        }
+        public static void CheckLegacyDegradation(Map peer, long s05)
+        {
+            var gaps = new GapDays();
+            AddPeerGaps(peer, gaps);
+            Check(gaps.Contains("2026-12-22") && MissingUsage(gaps, Epoch.AddSeconds(s05 - 3600).UtcTicks, Epoch.AddSeconds(s05 - 3300).UtcTicks),
+                "Missing paidBlob degrades safely to conservative whole-day partialDays protection");
+        }
+        public static void PersistentAccuracyChecks(string root)
+        {
+            const string model="gpt-6.3-astra";
+            var now=DateTimeOffset.Now.AddMinutes(-10);
+            var first=new DateTimeOffset(now.LocalDateTime.Date.AddDays(-4).AddHours(7));
+            long reset=first.AddDays(7).ToUnixTimeSeconds();
+            var cycle=new Map{{"startAt",first.ToString("o")},{"resetAt",reset},{"kind","weekly"}};
+            var source=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{model,1800d}}},
+                {"models",new Map{{model,5000000}}},{"status","ok"},{"referenceKind","current"}};
+            var cfg=new Map{{"groupId","acc-persist-group"},{"memberId","host"},{"role","admin"},{"enabled",true}};
+            var logs=Directory.CreateDirectory(Path.Combine(root,"logs")).FullName;
+            Directory.CreateDirectory(Path.Combine(root,"account-usage-history",account));
+            ReferencePlans.Write(root,keyA,"pro200");
+            SaveConfig(root,account,cfg);
+            Func<DateTimeOffset,Map[],bool,Map> fit=(when,peers,paidOnHoldout)=>{
+                var b=new LocalUsage.Billing();
+                var rows=new List<Charge>();
+                int used=0;
+                for(int i=0;i<4;i++){
+                    var at=first.AddDays(i).AddHours(2);
+                    if(at>when) break;
+                    b.Observe(at,used,reset,0);
+                    rows.Add(new Charge(at.AddMinutes(2).UtcTicks,model,25000000,0,0,0,0));
+                    used+=10;
+                    b.Observe(at.AddMinutes(5),used,reset,0);
+                    if (paidOnHoldout && i==2) b.ObservePaid(at.ToUnixTimeSeconds(),at.AddMinutes(6).ToUnixTimeSeconds());
+                }
+                b.Observe(when,used,reset,0);
+                var official=b.Points.ToList();
+                var samples=b.Points;
+                b.Resolve(first,when);
+                return ApplyCycle(root,keyA,source,cycle,when,when,when,
+                    samples,b,rows,peers,true,new GapDays(),official,logs,new PeerView(root,keyA));
+            };
+            // Day 2: creates first forecast; Day 3: records 1 valid holdout; Day 4 (now): current accuracy has 2 samples or 1 sample
+            fit(first.AddDays(2),new Map[0],false);
+            fit(first.AddDays(3),new Map[0],false);
+            var accBefore=OwnerAccuracy(root,account,keyA,first.AddDays(3),cfg,new Map());
+            Check(accBefore!=null && Count(accBefore["sampleCount"])==1 && Str(accBefore,"status")=="current",
+                "Current accuracy reports status=current before coverage loss");
+
+            foreach (string field in new[]{"groupId","memberId"})
+            {
+                SaveConfig(root,account,new Map(cfg){[field]="different"});
+                Check(Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy")==null,
+                    "Current accuracy never crosses a group or owner boundary");
+                SaveConfig(root,account,cfg);
+            }
+            var beforeScan=Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy") as Map;
+            Check(Str(beforeScan,"status")=="historical" && Str(beforeScan,"asOf")==Str(accBefore,"asOf"),
+                "Midnight without a new scan cannot stamp yesterday's validation as current");
+            // Temporary peer coverage gap masks all days on Day 4 (today):
+            var gapPeer=new[]{new Map{{"v",3},{"memberId","peer"},{"models",new object[]{model}},{"buckets",new object[0]},
+                {"updatedAt",now.ToUnixTimeSeconds()},{"relayUpdatedAt",now.ToUniversalTime().ToString("o")},
+                {"partialDays",Enumerable.Range(0,5).Select(i=>first.AddDays(i).UtcDateTime.ToString("yyyy-MM-dd")).ToArray()}}};
+            fit(now,gapPeer,false);
+            var statusDuring=Handle(root,logs,keyA,new Map{{"action","status"}},()=>true);
+            var accDuring=Field(statusDuring,"estimateAccuracy") as Map;
+            Check(accDuring!=null && Str(accDuring,"status")=="historical" &&
+                Count(accDuring["sampleCount"])==1 &&
+                Str(accDuring,"asOf")==first.AddDays(3).LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture) &&
+                Math.Abs(Convert.ToDouble(accDuring["rollingMaePp"])-Convert.ToDouble(accBefore["rollingMaePp"]))<1e-9 &&
+                Math.Abs(Convert.ToDouble(accDuring["modelDialMaePp"])-Convert.ToDouble(accBefore["modelDialMaePp"]))<1e-9,
+                "Temporary coverage loss preserves dated last valid accuracy with original date, sample count, and actual MAEs");
+            var bookFile=Path.Combine(root,"account-calibration",account,"pro200","rolling-v1.json");
+            var pausedJson=File.ReadAllText(bookFile);
+            fit(now,gapPeer,false);
+            Check(File.ReadAllText(bookFile)==pausedJson,"Identical temporary-gap scan does not churn rolling-v1.json");
+
+            foreach (string boundary in new[]{"future","cycle","owner","plan","incomplete"})
+            {
+                var prior=Json.Deserialize<RollingBook>(pausedJson);
+                if (boundary=="future") prior.LastAccuracy.ComputedAt=now.AddDays(1).UtcTicks;
+                if (boundary=="cycle") prior.LastAccuracy.CycleReset-=604800;
+                if (boundary=="plan") prior.LastAccuracy.PlanChangeAt=now.AddDays(-1).UtcTicks;
+                if (boundary=="incomplete") prior.LastAccuracy.Samples.Clear();
+                if (boundary=="owner") SaveConfig(root,account,new Map(cfg){["memberId"]="different"});
+                Write(bookFile,prior);
+                Check(Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy")==null,
+                    "Blocked historical accuracy with mismatched "+boundary);
+                SaveConfig(root,account,cfg);
+            }
+            File.WriteAllText(bookFile,pausedJson,Utf8);
+            // A subsequent worker can reuse an unchanged closed scan. Its suspended
+            // samples are absent from live gaps, but still belong to the saved score.
+            var frozen=Json.Deserialize<RollingBook>(pausedJson);
+            var active=new ClosedPeriod { Reset=reset+604800,
+                Trial=new Trial { Official=new List<LocalUsage.WeeklyLogSample>() } };
+            Check(CanRetainAccuracySnapshot(frozen.LastAccuracy,frozen.Forecasts,frozen.Holdouts,
+                frozen.SuspendedHoldouts,null,active,new GapDays(),active.Trial),
+                "Unchanged closed-period coverage preserves its last comparison across worker refreshes");
+            // Partial recovery keeps the date of the unaffected, previously verified comparison.
+            var partialPeer=new[]{new Map{{"v",3},{"memberId","peer"},{"models",new object[]{model}},{"buckets",new object[0]},
+                {"updatedAt",now.ToUnixTimeSeconds()},{"relayUpdatedAt",now.ToUniversalTime().ToString("o")},
+                {"partialDays",Enumerable.Range(2,3).Select(i=>first.AddDays(i).UtcDateTime.ToString("yyyy-MM-dd")).ToArray()}}};
+            fit(now.AddSeconds(30),partialPeer,false);
+            var accPartial=Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy") as Map;
+            Check(accPartial!=null && Str(accPartial,"status")=="historical" && Str(accPartial,"asOf")==Str(accDuring,"asOf") &&
+                Count(accPartial["sampleCount"])==1,"Partial recovery retains original dated last valid accuracy");
+
+            // Plan tier switch isolates historical accuracy (pro100 never sees pro200's LastAccuracy).
+            ReferencePlans.Write(root,keyA,"pro100");
+            Check(Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy")==null,
+                "Plan tier switch isolates historical accuracy from other tiers");
+            ReferencePlans.Write(root,keyA,"pro200");
+
+            // Real paid correction overlapping the suspended holdout MUST revoke LastAccuracy!
+            fit(now.AddMinutes(1),gapPeer,true);
+            var statusRevoked=Handle(root,logs,keyA,new Map{{"action","status"}},()=>true);
+            Check(Field(statusRevoked,"estimateAccuracy")==null,
+                "Paid correction overlapping suspended holdout revokes last valid accuracy");
+
+            // Full recovery without paid correction restores current accuracy!
+            fit(now.AddMinutes(2),new Map[0],false);
+            var statusRecovered=Handle(root,logs,keyA,new Map{{"action","status"}},()=>true);
+            var accRecovered=Field(statusRecovered,"estimateAccuracy") as Map;
+            Check(accRecovered!=null && Str(accRecovered,"status")=="current" && Count(accRecovered["sampleCount"])>=1,
+                "Full recovery without paid correction restores current accuracy");
+
+            // Group membership change revokes historical accuracy during coverage loss.
+            fit(now.AddMinutes(3),gapPeer,false);
+            Check(Str(Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy") as Map,"status")=="historical",
+                "Re-entering coverage loss preserves recovered LastAccuracy");
+            Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map{{"changedAt",now.AddMinutes(4).UtcTicks}});
+            Check(Field(Handle(root,logs,keyA,new Map{{"action","status"}},()=>true),"estimateAccuracy")==null,
+                "Membership boundary change immediately blocks stale historical accuracy");
+            fit(now.AddMinutes(5),gapPeer,false);
+            var afterMember=Json.Deserialize<RollingBook>(File.ReadAllText(bookFile));
+            Check(afterMember.LastAccuracy==null,"Membership boundary change revokes persisted LastAccuracy on disk");
+        }
+        public static void EstimateChoices(string root,string plan)
+'@)
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 # Leave room for the nested legacy-relay profile and atomic write suffix on Windows runners.
 $stage = Join-Path $tempRoot ('cq-sync-' + [guid]::NewGuid().ToString('N'))

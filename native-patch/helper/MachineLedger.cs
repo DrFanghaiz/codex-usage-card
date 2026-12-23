@@ -22,6 +22,7 @@ internal static partial class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
+        private const string PrefixFamilies = "SELECT DISTINCT family FROM gaps WHERE at<untilAt";
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -122,6 +123,7 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.Entries.InsertRange(0,prefix.Entries);
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
+                if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
             return log;
@@ -256,15 +258,22 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Before rule 13, gaps with no corresponding event did not
-                        // retain source evidence. Re-read just those families once.
-                        // Missing files keep their prior frames and protection.
+                        // Before rule 14, gaps with missing baselines or unrecorded zero-points
+                        // did not retain prefix token_usage_record or zero-point origin evidence.
+                        // Re-read just those families once; missing files keep their prior frames and protection.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
-                            if (version.Step() && version.Int(0)<13)
-                                using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
+                            if (version.Step())
+                            {
+                                long currentRules = version.Int(0);
+                                if (currentRules < 13)
+                                    using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
     (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
         (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
-                                    while (rows.Step()) cursors.Remove(rows.Text(0));
+                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                                if (currentRules < 14)
+                                    using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
+                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                            }
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
                         var batch=new List<Log>();
@@ -292,7 +301,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                                 if (cursors.TryGetValue(id,out c) && c[0]==file.Length && c[1]==file.CreationTimeUtc.Ticks &&
                                     c[2]==file.LastWriteTimeUtc.Ticks && (c[3]==0 || c[3]>DateTime.UtcNow.Ticks) &&
                                     (DateTime.UtcNow-file.LastWriteTimeUtc).Duration()>=TimeSpan.FromSeconds(2)) continue;
-                                var log=c==null || c[1]==0 || !get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
+                                var log=c==null || c[1]==0 || c[3]<0 || !get.Bind(id).Step() ? new Log {FileId=id,Neutral=true} :
                                     get.Int(2)==1 ? ReadFrame(id,get.Blob(0)) : LedgerPage(id,get.Blob(0),get.Blob(1));
                                 log.FileKey=file.FullName;
                                 log.PreviousEntries=log.Tail==null ? log.Entries.Count : 0;
@@ -336,7 +345,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=13;
+            const int RulesVersion=14;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -372,6 +381,10 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                     if (!error.Step()) return;
             }
             db.Exec("BEGIN IMMEDIATE");
+            // Missing files keep their last known frame. Leave a durable rescan
+            // request even if the file returns with its original timestamps.
+            // Publishing a newly scanned page below replaces the marker.
+            if (reproject) db.Exec("UPDATE sources SET verify=-1 WHERE family IN ("+PrefixFamilies+")");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -484,6 +497,8 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     if (log.Thread!=null) link.Run("t"+log.Thread,id);
                     if (log.Parent!=null) link.Run("t"+log.Parent,id);
                     foreach (var response in log.Entries.Where(e=>e.Response!=null).Select(e=>e.Response).Distinct()) link.Run("r"+response,id);
+                    if (log.BaselineRecords!=null)
+                        foreach (var response in log.BaselineRecords.Where(r=>r.Response!=null).Select(r=>r.Response).Distinct()) link.Run("r"+response,id);
                     foreach (var root in log.StartedTurns) link.Run("u"+root,id);
                     var ticks=log.Entries.Select(e=>e.At.UtcTicks)
                         .Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt))

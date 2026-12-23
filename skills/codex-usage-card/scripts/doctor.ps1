@@ -676,6 +676,7 @@ function Get-CalibrationDiagnosis($Directory, $Account) {
           [pscustomobject]@{
             Model = $f.Model
             ValidDays = $valid
+            CarriedDays = $(if ($usable -and $f.Days) { $today - [int]$f.Day } else { 0 })
             FitDays = $(if ($usable) { [int]$f.Days } else { 0 })
             Recent = $(if ($usable) { [int](100 * $f.RecentWeight) } else { 0 })
             History = $(if ($usable) { [int](100 * $f.HistoryWeight) } else { 0 })

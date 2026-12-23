@@ -307,7 +307,13 @@ internal static partial class CodexNativeQuotaPatch
                     if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
                     if (Str(view.ConfigData,"role")=="admin")
-                        SaveOffer(root,key,view.ConfigData,BuildTeamRates(key,Str(view.ConfigData,"groupId"),source,now));
+                    {
+                        // A selection can change while the separate Worker computes a forecast.
+                        var latest=Config(root,AccountHash(key));
+                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
+                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
+                            SaveOffer(root,key,latest,BuildTeamRates(key,Str(latest,"groupId"),source,now,latest));
+                    }
                     return true;
                 }
             }

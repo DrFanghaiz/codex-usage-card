@@ -26,6 +26,7 @@ internal static partial class CodexNativeQuotaPatch
     public static void SeedUncheckpointedWal(string path, int baseRev, int walRev, int rules, string baseKey, string walKey) { LocalUsage.SeedUncheckpointedWal(path, baseRev, walRev, rules, baseKey, walKey); }
     public static void MigrateLedger(string path, int newRev, int newRules, string newEventKey, bool keepWal) { LocalUsage.MigrateLedger(path, newRev, newRules, newEventKey, keepWal); }
     public static string ReadAsV371(string path, bool readOnly) { return LocalUsage.ReadAsV371(path, readOnly); }
+    public static string ReadAsRules(string path, int maxRules, bool readOnly) { return LocalUsage.ReadAsRules(path, maxRules, readOnly); }
     public static IDisposable OpenWriterLock(string path) { return LocalUsage.OpenWriterLock(path); }
 
     private static partial class LocalUsage
@@ -98,6 +99,11 @@ internal static partial class CodexNativeQuotaPatch
 
         public static string ReadAsV371(string path, bool readOnly)
         {
+            return ReadAsRules(path, 11, readOnly);
+        }
+
+        public static string ReadAsRules(string path, int maxRules, bool readOnly)
+        {
             try
             {
                 using (var db = new LedgerDb(path, readOnly))
@@ -109,7 +115,7 @@ internal static partial class CodexNativeQuotaPatch
                         rev = r.Int(0);
                         rules = r.Int(1);
                     }
-                    if (rules > 11) throw new IOException("Usage ledger migration required");
+                    if (rules > maxRules) throw new IOException("Usage ledger migration required");
                     var keys = new System.Collections.Generic.List<string>();
                     using (var e = db.Prepare("SELECT k FROM events ORDER BY k"))
                         while (e.Step()) keys.Add(e.Text(0));
@@ -137,6 +143,7 @@ public static class LedgerRollbackSqlite
     public static void SeedUncheckpointedWal(string path, int baseRev, int walRev, int rules, string baseKey, string walKey) { CodexNativeQuotaPatch.SeedUncheckpointedWal(path, baseRev, walRev, rules, baseKey, walKey); }
     public static void MigrateLedger(string path, int newRev, int newRules, string newEventKey, bool keepWal) { CodexNativeQuotaPatch.MigrateLedger(path, newRev, newRules, newEventKey, keepWal); }
     public static string ReadAsV371(string path, bool readOnly) { return CodexNativeQuotaPatch.ReadAsV371(path, readOnly); }
+    public static string ReadAsRules(string path, int maxRules, bool readOnly) { return CodexNativeQuotaPatch.ReadAsRules(path, maxRules, readOnly); }
     public static IDisposable OpenWriterLock(string path) { return CodexNativeQuotaPatch.OpenWriterLock(path); }
 }
 '@
@@ -793,6 +800,40 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     Assert ((Get-RealSha256 $db1) -ceq $origHash) 'E2E ledger was not rolled back'
     Assert (-not [IO.File]::Exists($db1 + '-wal') -and -not [IO.File]::Exists($db1 + '-shm')) 'E2E left stale sidecars'
     Assert (([LedgerRollbackSqlite]::ReadAsV371($db1, $false)) -ceq 'OK rev=10 rules=11 events=ev-e2e-old') 'E2E v3.7.1 read failed after rollback'
+  }
+  $passed++
+
+  # ---------------------------------------------------------------------------
+  # Rules 13 -> 14 upgrade with uncheckpointed WAL rollback & post-rollback write
+  # ---------------------------------------------------------------------------
+  & {
+    $case = New-IsolatedCase 'rules13-to-14-wal-rollback'
+    $db = Join-Path $case.Runtime $ledgerName1
+    [LedgerRollbackSqlite]::SeedUncheckpointedWal($db, 20, 21, 13, 'ev-r13-base', 'ev-r13-wal')
+    $now = [DateTime]::UtcNow
+    $global:ledgerTest_ctx = [pscustomobject]@{
+      HasTask = $true; Registered = $false; Running = $false; StartStamp = $now
+      Executable = $case.Executable; Runtime = $case.Runtime
+      StopTaskCount = 0; StartTaskCount = 0; UnregisteredCount = 0; RestoredXml = $null
+      Events = (New-Object 'System.Collections.Generic.List[string]')
+      KilledPids = (New-Object 'System.Collections.Generic.List[int]')
+      Db = $db
+      OnStopTask = $null; CimProcesses = $null; GetProcessHook = $null
+      OnStartTask = {
+        param($n)
+        $ctx = $global:ledgerTest_ctx
+        if ($n -eq 1) {
+          [LedgerRollbackSqlite]::MigrateLedger($ctx.Db, 22, 14, 'ev-r14-migrated', $true)
+        }
+      }
+    }
+    $err = $null
+    try { & (Join-Path $case.Scripts 'install.ps1') -InstallRoot $case.InstallRoot -ShortcutPath $case.ShortcutPath | Out-Null }
+    catch { $err = $_.Exception.Message }
+    Assert ($err -like '*Injected post-startup doctor failure*') "Rules 13->14 rollback unexpected error: $err"
+    Assert (([LedgerRollbackSqlite]::ReadAsRules($db, 13, $false)) -ceq 'OK rev=21 rules=13 events=ev-r13-base,ev-r13-wal') 'Rules 13 rollback lost WAL-committed data or left rules 14'
+    [LedgerRollbackSqlite]::MigrateLedger($db, 22, 13, 'ev-r13-new', $false)
+    Assert (([LedgerRollbackSqlite]::ReadAsRules($db, 13, $true)) -ceq 'OK rev=22 rules=13 events=ev-r13-base,ev-r13-new,ev-r13-wal') 'Old rules 13 could not append new log after rollback'
   }
   $passed++
 

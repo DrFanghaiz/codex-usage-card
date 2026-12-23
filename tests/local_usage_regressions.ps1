@@ -1800,14 +1800,16 @@ public static class LocalUsageRegressions
         var pageB=Path.Combine(sessions,"page-b.jsonl");
         var pageC=Path.Combine(sessions,"page-c.jsonl");
 
-        // 1. Unbounded BASELINE_MISSING with no predecessor must stay conservative (91 UTC days, no gapSlots),
+        // Unknown start covers every earlier day and the last day through the event slot.
+        var prefix=Enumerable.Range(0,19*12+4).Select(i=>t0.AddHours(-19).AddMinutes(5*i).ToUnixTimeSeconds()).ToArray();
+        // 1. Unbounded BASELINE_MISSING must still cover all 91 UTC dates,
         // even when session_meta timestamp and task_started occur on the same day.
         var tailContent=meta("th-1","sess-1","acct-baseline-bounds",t0,true)+
             Json.Serialize(new {type="event_msg",timestamp=t0.AddMinutes(5).ToString("o"),payload=new {type="task_started",root_turn_id="rt1",turn_id="rt1"}})+"\n"+
             Model("gpt-6.3-astra")+ev(t16,C(1000,200,50),C(100,20,10),"pro");
         File.WriteAllText(pageB,tailContent,new UTF8Encoding(false));
         var unboundedSync=sync(acct);
-        Check(((string[])unboundedSync["partialDays"]).Length==91 && !unboundedSync.ContainsKey("gapSlots"),
+        Check(((string[])unboundedSync["partialDays"]).Length==91 && slotsOf(unboundedSync).SequenceEqual(prefix),
             "Unbounded BASELINE_MISSING without predecessor stays conservative across all 91 UTC days");
 
         // 2. Reliable non-overlapping predecessor on same account/thread/session proves Since lower bound
@@ -1841,7 +1843,7 @@ public static class LocalUsageRegressions
             File.WriteAllText(pageC,swap ? tailContent : unrelated,new UTF8Encoding(false));
             var duplicates=sync(acct);
             var local=LocalUsage.Read(root,"2026-12-21","2026-12-22",now,timeZone:"UTC",accountKey:acct);
-            Check(((string[])duplicates["partialDays"]).Length==91 && !duplicates.ContainsKey("gapSlots") &&
+            Check(((string[])duplicates["partialDays"]).Length==91 && slotsOf(duplicates).SequenceEqual(prefix) &&
                 Total(local)==630 && IssueCount(local,"BASELINE_MISSING")==1 &&
                 ((List<Dictionary<string,object>>)local["daily"]).Count==2,
                 "An unbounded duplicate overrides a bounded one without double-counting the response");
@@ -1874,7 +1876,7 @@ public static class LocalUsageRegressions
             "Removing middle page reverts to bounded predecessor gap");
         File.Delete(pageA);
         var fullyReverted=sync(acct);
-        Check(((string[])fullyReverted["partialDays"]).Length==91 && !fullyReverted.ContainsKey("gapSlots"),
+        Check(((string[])fullyReverted["partialDays"]).Length==91 && slotsOf(fullyReverted).SequenceEqual(prefix),
             "Removing predecessor withdraws Since and reverts to conservative 91-day veto");
 
         // 5. Reset, drop, vector inconsistency, conflict, branching, or identity mismatch must reject Since.
@@ -1905,7 +1907,7 @@ public static class LocalUsageRegressions
             File.WriteAllText(pageA,bad,new UTF8Encoding(false));
             File.WriteAllText(pageB,tailContent,new UTF8Encoding(false));
             var s=sync(acct);
-            Check(((string[])s["partialDays"]).Length==91 && !s.ContainsKey("gapSlots"),
+            Check(((string[])s["partialDays"]).Length==91 && slotsOf(s).SequenceEqual(prefix),
                 "Reset, vector mismatch, branching, conflict or mismatched identity must not bound BASELINE_MISSING");
         }
         // Uncached input regression: P=(800,750,20) uncached=50, B=(900,880,40) uncached=20
@@ -1915,7 +1917,7 @@ public static class LocalUsageRegressions
         File.WriteAllText(pageB,meta("th-1","sess-1","acct-baseline-bounds",t0,true)+Model("gpt-6.3-astra")+
             ev(t16,C(1000,900,50),C(100,20,10),"pro"),new UTF8Encoding(false));
         var uncachedBad=sync(acct);
-        Check(((string[])uncachedBad["partialDays"]).Length==91 && !uncachedBad.ContainsKey("gapSlots"),
+        Check(((string[])uncachedBad["partialDays"]).Length==91 && slotsOf(uncachedBad).SequenceEqual(prefix),
             "Uncached input regression between predecessor and expected baseline must stay conservative");
         // Equal-time conflict across two earlier pages
         clear();
@@ -1924,7 +1926,7 @@ public static class LocalUsageRegressions
             ev(t10,C(550,100,20),C(550,100,20),"pro"),new UTF8Encoding(false));
         File.WriteAllText(pageB,tailContent,new UTF8Encoding(false));
         var eqConflict=sync(acct);
-        Check(((string[])eqConflict["partialDays"]).Length==91 && !eqConflict.ContainsKey("gapSlots"),
+        Check(((string[])eqConflict["partialDays"]).Length==91 && slotsOf(eqConflict).SequenceEqual(prefix),
             "Equal-time conflicting predecessors must not bound BASELINE_MISSING");
         // Unverifiable account_scoped:false pages in local-only mode must not match each other
         clear();
@@ -1933,7 +1935,7 @@ public static class LocalUsageRegressions
         File.WriteAllText(pageB,meta("th-1","sess-1",null,t0,false)+Model("gpt-6.3-astra")+
             ev(t16,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
         var unscopedSync=sync(null);
-        Check(((string[])unscopedSync["partialDays"]).Length==91 && !unscopedSync.ContainsKey("gapSlots"),
+        Check(((string[])unscopedSync["partialDays"]).Length==91 && slotsOf(unscopedSync).SequenceEqual(prefix),
             "Unverified account_scoped:false pages must not match each other across pages");
 
         // 6. Cross-UTC-midnight gapSlots, single-event coexistence, and same-day whole-day gap precedence.
@@ -1968,12 +1970,28 @@ public static class LocalUsageRegressions
         Check(((string[])mixedDaySync["partialDays"]).SequenceEqual(new[]{"2026-12-21","2026-12-22"}) &&
             slotsOf(mixedDaySync).SequenceEqual(expectedDec22Only),
             "Whole-day gap on 2026-12-21 takes precedence while 2026-12-22 preserves localized gapSlots");
-        // Catch-up SOURCE_UNCONFIRMED (Before=true) on 12/22 must NOT be relaxed to gapSlots.
+        // Catch-up protects the whole measured interval, including the slot before its final event.
         File.AppendAllText(pageC,ev(dec22Source.AddMinutes(8),C(250,0,25),C(10,0,1),null),new UTF8Encoding(false));
         var catchUpSourceSync=sync(acct);
         Check(((string[])catchUpSourceSync["partialDays"]).SequenceEqual(new[]{"2026-12-21","2026-12-22"}) &&
-            !catchUpSourceSync.ContainsKey("gapSlots"),
-            "Catch-up SOURCE_UNCONFIRMED retains whole-day veto and overrides same-day gapSlots");
+            slotsOf(catchUpSourceSync).SequenceEqual(expectedDec22Only.Concat(new[]{dec22Source.AddMinutes(3).ToUnixTimeSeconds(),
+                dec22Source.AddMinutes(8).ToUnixTimeSeconds()})),
+            "Catch-up SOURCE_UNCONFIRMED preserves every affected slot without vetoing the rest of the day");
+
+        // Two copies of the same unresolved reading can have different counters
+        // before them. The earlier possible start must survive either file order.
+        var endOfGap=dec22Source.AddMinutes(8);
+        Func<DateTimeOffset,int,string> copy=(at,n)=>meta("dup","dup","acct-baseline-bounds",dec21Late,true)+
+            Model("gpt-6.3-astra")+ev(at,C(n,0,5),C(n,0,5),"pro")+ev(endOfGap,C(250,0,25),C(10,0,1),null);
+        foreach (bool swap in new[]{false,true})
+        {
+            clear();
+            File.WriteAllText(swap?pageA:pageB,copy(dec22Source,50),new UTF8Encoding(false));
+            File.WriteAllText(swap?pageB:pageA,copy(dec22Early,30),new UTF8Encoding(false));
+            var union=sync(acct);
+            Check(slotsOf(union).SequenceEqual(Enumerable.Range(0,6).Select(i=>endOfGap.AddMinutes(-5*i).ToUnixTimeSeconds()).Reverse()),
+                "Duplicate unconfirmed deltas must protect the union of possible slots in either order");
+        }
 
         // 7. Overlap protection preserved and emits bounded gapSlots; window clamping respects 90-day syncStart.
         clear();
@@ -2002,6 +2020,128 @@ public static class LocalUsageRegressions
         Check(((string[])clampedSync["partialDays"]).SequenceEqual(new[]{"2026-09-23"}) &&
             slotsOf(clampedSync).SequenceEqual(expectedClamped),
             "Bounded BASELINE_MISSING gapSlots are clamped to the 90-day sync window");
+
+        // 8. Verifiable boundary evidence: exact token_usage_record prefix reconciliation and verified 0/0/0 zero-point.
+        Func<DateTimeOffset,string,string,string,object,string> usageRec=(at,threadId,rootTurn,respId,usage)=>
+            Json.Serialize(new {type="token_usage_record",timestamp=at.ToString("o"),payload=new {
+                thread_id=threadId,root_turn_id=rootTurn,response_id=respId,model="gpt-6.3-astra",usage=usage}})+"\n";
+        var t08=new DateTimeOffset(2026,12,22,19,8,15,TimeSpan.FromHours(8)); // 11:08:15Z -> 11:05 slot
+        var t12=new DateTimeOffset(2026,12,22,19,12,0,TimeSpan.FromHours(8)); // 11:12:00Z -> 11:10 slot
+        var t16b=new DateTimeOffset(2026,12,22,19,16,20,TimeSpan.FromHours(8)).AddMilliseconds(785); // 11:16:20.785Z -> 11:15 slot
+        var threeSlots=new[]{
+            new DateTimeOffset(2026,12,22,11,5,0,TimeSpan.Zero).ToUnixTimeSeconds(),
+            new DateTimeOffset(2026,12,22,11,10,0,TimeSpan.Zero).ToUnixTimeSeconds(),
+            new DateTimeOffset(2026,12,22,11,15,0,TimeSpan.Zero).ToUnixTimeSeconds()
+        };
+        // 8a. Single file with exact token_usage_record prefix (r1+r2+r3 == total, r3 paired with last):
+        // narrows gap to [19:08:15, 19:16:20.785] = 19:05/10/15 three slots only, counts r3 once without forging r1+r2.
+        clear();
+        var recPage=meta("th-rec","sess-rec","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-rec",turn_id="rt-rec"}})+"\n"+
+            usageRec(t08,"th-rec","rt-rec","resp-1",C(500,100,20))+
+            usageRec(t12,"th-rec","rt-rec","resp-2",C(400,80,20))+
+            usageRec(t16b.AddMilliseconds(-200),"th-rec","rt-rec","resp-3",C(100,20,10))+
+            ev(t16b,C(1000,200,50),C(100,20,10),"pro");
+        File.WriteAllText(pageB,recPage,new UTF8Encoding(false));
+        var recSync=sync(acct);
+        var recLocal=LocalUsage.Read(root,"2026-12-21","2026-12-22",now,timeZone:"UTC",accountKey:acct);
+        Check(((string[])recSync["partialDays"]).SequenceEqual(new[]{"2026-12-22"}) &&
+            slotsOf(recSync).SequenceEqual(threeSlots) &&
+            Total(recLocal)==110 && IssueCount(recLocal,"BASELINE_MISSING")==1,
+            "Exact token_usage_record prefix bounds BASELINE_MISSING to 19:05/10/15 and counts final response once");
+        var recGapInfo=recSync.ContainsKey("gapInfo") ? recSync["gapInfo"] as Dictionary<string,object> : null;
+        Check(recGapInfo!=null && recGapInfo.ContainsKey("ranges") && !recGapInfo.ContainsKey("openUntil"),
+            "Structured gapInfo encodes bounded token_usage_record prefix as a bounded range");
+
+        foreach (var invalid in new[] {
+            recPage.Replace(usageRec(t08,"th-rec","rt-rec","resp-1",C(500,100,20)),usageRec(t08,"th-rec","other-turn","resp-1",C(500,100,20))),
+            recPage.Replace(t12.ToString("o"),t16b.AddMilliseconds(-100).ToString("o")),
+            recPage.Replace(usageRec(t16b.AddMilliseconds(-200),"th-rec","rt-rec","resp-3",C(100,20,10)),String.Empty),
+            recPage.Replace(usageRec(t12,"th-rec","rt-rec","resp-2",C(400,80,20)),usageRec(t12,"th-rec","rt-rec","resp-1",C(400,80,20)))
+        }) {
+            File.WriteAllText(pageB,invalid,new UTF8Encoding(false));
+            Check(((string[])sync(acct)["partialDays"]).Length==91,
+                "Root mismatch, inverted timestamps, missing final pair or repeated response cannot locate the prefix");
+        }
+        File.WriteAllText(pageB,recPage,new UTF8Encoding(false));
+        // 8b. Cross-page exact response_id reconciliation eliminates BASELINE_MISSING completely without double-counting.
+        File.WriteAllText(pageA,meta("th-rec","sess-rec","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-rec",turn_id="rt-rec"}})+"\n"+
+            usageRec(t08,"th-rec","rt-rec","resp-1",C(500,100,20))+
+            ev(t08.AddMilliseconds(100),C(500,100,20),C(500,100,20),"pro")+
+            usageRec(t12,"th-rec","rt-rec","resp-2",C(400,80,20))+
+            ev(t12.AddMilliseconds(100),C(900,180,40),C(400,80,20),"pro"),new UTF8Encoding(false));
+        var recCross=sync(acct);
+        var recCrossLocal=LocalUsage.Read(root,"2026-12-21","2026-12-22",now,timeZone:"UTC",accountKey:acct);
+        Check(((string[])recCross["partialDays"]).Length==0 && !recCross.ContainsKey("gapInfo") &&
+            Total(recCrossLocal)==1050 && IssueCount(recCrossLocal,"BASELINE_MISSING")==0,
+            "Cross-page exact response_id reconciliation eliminates BASELINE_MISSING without double-counting");
+
+        // 8c. Same amount with DIFFERENT response_id on another thread must NOT reconcile prefix records.
+        File.Delete(pageA);
+        File.WriteAllText(pageA,meta("th-other-resp","sess-other-resp","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-o",turn_id="rt-o"}})+"\n"+
+            usageRec(t08,"th-other-resp","rt-o","resp-DIFFERENT-1",C(500,100,20))+
+            ev(t08.AddMilliseconds(100),C(500,100,20),C(500,100,20),"pro")+
+            usageRec(t12,"th-other-resp","rt-o","resp-DIFFERENT-2",C(400,80,20))+
+            ev(t12.AddMilliseconds(100),C(900,180,40),C(400,80,20),"pro"),new UTF8Encoding(false));
+        var sameAmtDiffResp=sync(acct);
+        Check(((string[])sameAmtDiffResp["partialDays"]).SequenceEqual(new[]{"2026-12-22"}) &&
+            slotsOf(sameAmtDiffResp).SequenceEqual(threeSlots),
+            "Same token amount with different response_id must not clear unconfirmed prefix");
+
+        // 8d. Partial token_usage_record prefix (sum < total - last) must remain unbounded 91 days.
+        clear();
+        File.WriteAllText(pageB,meta("th-part","sess-part","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-p",turn_id="rt-p"}})+"\n"+
+            usageRec(t12,"th-part","rt-p","resp-only-2",C(400,80,20))+
+            usageRec(t16b.AddMilliseconds(-200),"th-part","rt-p","resp-only-3",C(100,20,10))+
+            ev(t16b,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
+        var partialPrefixSync=sync(acct);
+        var partialGapInfo=partialPrefixSync.ContainsKey("gapInfo") ? partialPrefixSync["gapInfo"] as Dictionary<string,object> : null;
+        Check(((string[])partialPrefixSync["partialDays"]).Length==91 &&
+            partialGapInfo!=null && partialGapInfo.ContainsKey("openUntil"),
+            "Partial token_usage_record prefix must stay unbounded across 91 days with openUntil");
+
+        // 8e. Verified independent 0/0/0 counter zero-point on pageA narrows pageB to 19:05/10/15;
+        // unconfirmed 0/0/0 (rate_limits=null) must stay unbounded 91 days.
+        clear();
+        File.WriteAllText(pageA,meta("th-zero","sess-zero","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+ev(t08,C(0,0,0),C(0,0,0),"pro"),new UTF8Encoding(false));
+        File.WriteAllText(pageB,meta("th-zero","sess-zero","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+ev(t16b,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
+        var zeroSync=sync(acct);
+        Check(((string[])zeroSync["partialDays"]).SequenceEqual(new[]{"2026-12-22"}) &&
+            slotsOf(zeroSync).SequenceEqual(threeSlots),
+            "Verified 0/0/0 counter zero-point bounds BASELINE_MISSING to 19:05/10/15");
+        File.WriteAllText(pageA,meta("th-zero","sess-zero","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+ev(t08,C(0,0,0),C(0,0,0),null),new UTF8Encoding(false));
+        var unconfirmedZeroSync=sync(acct);
+        Check(((string[])unconfirmedZeroSync["partialDays"]).Length==91,
+            "Unconfirmed 0/0/0 snapshot without official source must stay unbounded");
+
+        // 8f. Pre-baseline compaction token_usage_record does not pollute cumulative sum and keeps its own exact-instant SOURCE_UNCONFIRMED.
+        clear();
+        var compAt=t08.AddSeconds(30);
+        File.WriteAllText(pageB,meta("th-comp","sess-comp","acct-baseline-bounds",t08.AddSeconds(-6),true)+
+            Model("gpt-6.3-astra")+
+            Json.Serialize(new {type="event_msg",timestamp=t08.AddSeconds(-2).ToString("o"),payload=new {type="task_started",root_turn_id="rt-c",turn_id="rt-c"}})+"\n"+
+            usageRec(t08,"th-comp","rt-c","resp-c1",C(500,100,20))+
+            usageRec(compAt,"th-comp","rt-c","resp-comp",C(77,10,3))+
+            Json.Serialize(new {type="compacted",timestamp=compAt.ToString("o"),payload=new {}})+"\n"+
+            usageRec(t12,"th-comp","rt-c","resp-c2",C(400,80,20))+
+            usageRec(t16b.AddMilliseconds(-200),"th-comp","rt-c","resp-c3",C(100,20,10))+
+            ev(t16b,C(1000,200,50),C(100,20,10),"pro"),new UTF8Encoding(false));
+        var compSync=sync(acct);
+        var compLocal=LocalUsage.Read(root,"2026-12-21","2026-12-22",now,timeZone:"UTC",accountKey:acct);
+        Check(((string[])compSync["partialDays"]).SequenceEqual(new[]{"2026-12-22"}) &&
+            slotsOf(compSync).SequenceEqual(threeSlots) &&
+            Total(compLocal)==110 && IssueCount(compLocal,"BASELINE_MISSING")==1 && IssueCount(compLocal,"SOURCE_UNCONFIRMED")==1,
+            "Pre-baseline compaction does not corrupt cumulative reconciliation and preserves its own unconfirmed issue");
     }
     private static void TestLeafPairSupplementalProfiles(string home, Type localType, System.Reflection.BindingFlags flags)
     {

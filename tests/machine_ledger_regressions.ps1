@@ -372,6 +372,25 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 db.Exec("UPDATE meta SET rules=12; UPDATE gaps SET scope=NULL");
             }
         }
+        public static void SimulateRules13LegacyBaseline(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                var pages=new List<Log>();
+                using (var row=db.Prepare("SELECT id,frame FROM observations"))
+                    while (row.Step()) pages.Add(ReadFrame(row.Text(0),row.Blob(1)));
+                using (var update=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
+                foreach (var page in pages)
+                {
+                    page.BaselineRecords=null;
+                    foreach (var entry in page.Entries) entry.ResponseAt=0;
+                    foreach (var s in page.Snapshots) s.ZeroOrigin=0;
+                    update.Run(LedgerBytes(page),page.FileId);
+                }
+                db.Exec("UPDATE meta SET rules=13; UPDATE gaps SET at=0");
+            }
+        }
         public static void SimulateRules11UnboundedGap(string root)
         {
             CloseLedgerQuery();
@@ -511,7 +530,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),13,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),14,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -524,8 +543,11 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Scan();
         Verify(110,110,0);
         var s1=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        var midnight=new DateTimeOffset(Start.UtcDateTime.Date,TimeSpan.Zero);
+        var prefix=Enumerable.Range(0,(int)(Start.AddSeconds(960)-midnight).TotalMinutes/5+1)
+            .Select(i=>midnight.AddMinutes(i*5).ToUnixTimeSeconds()).ToArray();
         Expect(((string[])s1["partialDays"]).Length,91,"Unbounded ledger BASELINE_MISSING stays conservative across 91 days");
-        Expect(s1.ContainsKey("gapSlots")?1:0,0,"Unbounded ledger BASELINE_MISSING emits no gapSlots");
+        Expect(((long[])s1["gapSlots"]).SequenceEqual(prefix)?1:0,1,"Keep the full unknown prefix through the last affected slot (s1)");
 
         // 2. Late non-overlapping predecessor bounds BASELINE_MISSING without fabricating missing tokens.
         File.WriteAllText(earlierPath,Meta("chain-1")+Point(600,Tokens(500,100,20),Tokens(500,100,20),A));
@@ -548,7 +570,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),13,"Ledger upgrades RulesVersion from 11 to 13");
+        Expect(LocalUsage.LedgerRulesVersion(home),14,"Ledger upgrades RulesVersion from 11 to 14");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -567,7 +589,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Scan();
         var s5=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])s5["partialDays"]).Length,91,"Equal-time conflicting page withdraws baseline recovery and Since");
-        Expect(s5.ContainsKey("gapSlots")?1:0,0,"Conflicting page emits no gapSlots");
+        Expect(((long[])s5["gapSlots"]).SequenceEqual(prefix)?1:0,1,"Keep the full unknown prefix through the last affected slot (s5)");
 
         // Overwrite conflict with a reset before tail -> still stays conservative.
         File.WriteAllText(conflictPath,Meta("chain-1")+Point(660,Tokens(950,180,40),Tokens(950,180,40),A)+
@@ -575,7 +597,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Scan();
         var sReset=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])sReset["partialDays"]).Length,91,"Counter reset on same thread prevents bounding BASELINE_MISSING");
-        Expect(sReset.ContainsKey("gapSlots")?1:0,0,"Reset thread emits no gapSlots");
+        Expect(((long[])sReset["gapSlots"]).SequenceEqual(prefix)?1:0,1,"Keep the full unknown prefix through the last affected slot (sReset)");
 
         // 6. Unverified account_scoped:false pages in MachineLedger must not match null==null.
         var unscopedHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"unscoped-home")).FullName;
@@ -585,7 +607,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         if (!LocalUsage.Prewarm(unscopedHome,false)) throw new Exception("Unscoped ledger scan failed");
         var sUnscoped=LocalUsage.ReadSyncBuckets(unscopedHome,Now,KeyA);
         Expect(((string[])sUnscoped["partialDays"]).Length,91,"Unverified account_scoped:false pages cannot bound BASELINE_MISSING in MachineLedger");
-        Expect(sUnscoped.ContainsKey("gapSlots")?1:0,0,"Unverified pages emit no gapSlots");
+        Expect(((long[])sUnscoped["gapSlots"]).SequenceEqual(prefix)?1:0,1,"Keep the full unknown prefix through the last affected slot (sUnscoped)");
 
         // The implied previous counter has 120 cached tokens but only 90 inputs.
         // Keep the old overlap protection without using that counter as proof.
@@ -643,7 +665,93 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         if (!LocalUsage.Prewarm(switchHome,false)) throw new Exception("Switch ledger scan failed");
         var sSwitch=LocalUsage.ReadSyncBuckets(switchHome,Now,KeyA);
         Expect(((string[])sSwitch["partialDays"]).Length,91,"Predecessor authenticated to another account cannot bound BASELINE_MISSING");
-        Expect(sSwitch.ContainsKey("gapSlots")?1:0,0,"Cross-account predecessor emits no gapSlots");
+        Expect(((long[])sSwitch["gapSlots"]).SequenceEqual(prefix)?1:0,1,"Keep the full unknown prefix through the last affected slot (sSwitch)");
+
+        // 8. Ledger token_usage_record prefix reconciliation, verified 0/0/0 zero-point, and rules 13->14 upgrade reprojection.
+        var recHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"rec-baseline-home")).FullName;
+        var recSessions=Directory.CreateDirectory(Path.Combine(recHome,"sessions")).FullName;
+        foreach (var dir in Directory.GetDirectories(Path.Combine(TestIndexDirectory,"account-usage-history")))
+            foreach (var f in Directory.GetFiles(dir)) File.Delete(f);
+        Anchor(KeyA,0,A,"rec-run");
+        Anchor(KeyA,1200,A,"rec-run");
+        Func<int,string,string,string,object,string> recLine=(sec,th,rt,resp,usage)=>
+            Line("token_usage_record",sec,new {thread_id=th,root_turn_id=rt,response_id=resp,model="gpt-6.3-astra",usage=usage});
+        var recBPath=Path.Combine(recSessions,"rec-b.jsonl");
+        File.WriteAllText(recBPath,Meta("rec-th","fixture-a")+
+            Line("event_msg",595,new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+            recLine(600,"rec-th","rt-1","ledger-r1",Tokens(500,100,20))+
+            recLine(780,"rec-th","rt-1","ledger-r2",Tokens(400,80,20))+
+            recLine(959,"rec-th","rt-1","ledger-r3",Tokens(100,20,10))+
+            Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+        if (!LocalUsage.Prewarm(recHome,false)) throw new Exception("Ledger rec scan failed");
+        var sRec=LocalUsage.ReadSyncBuckets(recHome,Now,KeyA);
+        Expect(((string[])sRec["partialDays"]).Length,1,"Ledger exact token_usage_record prefix narrows gap to affected day");
+        Expect(((List<long[]>)sRec["buckets"]).Sum(r=>r[2]+r[6]),110,"Ledger counts only confirmed final response once");
+        // Add page A with confirmed ledger-r1 and ledger-r2 on a different thread (linked by response_id!).
+        var recAPath=Path.Combine(recSessions,"rec-a.jsonl");
+        File.WriteAllText(recAPath,Meta("rec-th-orig","fixture-a")+
+            Line("event_msg",595,new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+            recLine(600,"rec-th-orig","rt-1","ledger-r1",Tokens(500,100,20))+
+            Point(601,Tokens(500,100,20),Tokens(500,100,20),A)+
+            recLine(780,"rec-th-orig","rt-1","ledger-r2",Tokens(400,80,20))+
+            Point(781,Tokens(900,180,40),Tokens(400,80,20),A));
+        if (!LocalUsage.Prewarm(recHome,false)) throw new Exception("Ledger cross-response scan failed");
+        var sRecCleared=LocalUsage.ReadSyncBuckets(recHome,Now,KeyA);
+        Expect(((string[])sRecCleared["partialDays"]).Length,0,"Ledger cross-file response_id link eliminates BASELINE_MISSING");
+        Expect(((List<long[]>)sRecCleared["buckets"]).Sum(r=>r[2]+r[6]),1050,"Ledger counts r1+r2+r3 once with zero double-counting");
+
+        // Mixed API + Pro response_id must NOT clear the subscription gap.
+        File.WriteAllText(recAPath,Meta("rec-th-orig","fixture-a")+
+            Line("event_msg",595,new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+            recLine(600,"rec-th-orig","rt-1","ledger-r1",Tokens(500,100,20))+
+            Point(601,Tokens(500,100,20),Tokens(500,100,20),0,"api")+
+            recLine(780,"rec-th-orig","rt-1","ledger-r2",Tokens(400,80,20))+
+            Point(781,Tokens(900,180,40),Tokens(400,80,20),A));
+        if (!LocalUsage.Prewarm(recHome,false)) throw new Exception("Ledger mixed-origin response scan failed");
+        var sRecMixed=LocalUsage.ReadSyncBuckets(recHome,Now,KeyA);
+        Expect(((string[])sRecMixed["partialDays"]).Length,1,"Mixed API+Pro response_id prefix stays protected instead of clearing");
+
+        // Verified 0/0/0 zero-point in ledger narrows gap to 1 day.
+        var zeroHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"zero-baseline-home")).FullName;
+        var zeroSessions=Directory.CreateDirectory(Path.Combine(zeroHome,"sessions")).FullName;
+        File.WriteAllText(Path.Combine(zeroSessions,"z-a.jsonl"),Meta("z-th","fixture-a")+Point(600,Tokens(0,0,0),Tokens(0,0,0),A));
+        File.WriteAllText(Path.Combine(zeroSessions,"z-b.jsonl"),Meta("z-th","fixture-a")+Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+        if (!LocalUsage.Prewarm(zeroHome,false)) throw new Exception("Ledger zero-point scan failed");
+        var sZero=LocalUsage.ReadSyncBuckets(zeroHome,Now,KeyA);
+        Expect(((string[])sZero["partialDays"]).Length,1,"Ledger verified 0/0/0 zero-point narrows gap to 1 day");
+
+        // 9. Rules 13->14 upgrade: re-reads original log on disk to narrow gap; keeps conservative 91-day protection if log is missing.
+        foreach (bool keepFile in new[]{true,false})
+        {
+            var upgHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"upg13-"+(keepFile?"present":"missing"))).FullName;
+            var upgSessions=Directory.CreateDirectory(Path.Combine(upgHome,"sessions")).FullName;
+            var upgFile=Path.Combine(upgSessions,"rec.jsonl");
+            File.WriteAllText(upgFile,Meta("upg-th","fixture-a")+
+                Line("event_msg",595,new {type="task_started",root_turn_id="rt-u",turn_id="rt-u"})+
+                recLine(600,"upg-th","rt-u","upg-r1",Tokens(500,100,20))+
+                recLine(780,"upg-th","rt-u","upg-r2",Tokens(400,80,20))+
+                recLine(959,"upg-th","rt-u","upg-r3",Tokens(100,20,10))+
+                Point(960,Tokens(1000,200,50),Tokens(100,20,10),A));
+            File.SetLastWriteTimeUtc(upgFile,DateTime.UtcNow.AddMinutes(-2));
+            if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade seed scan failed");
+            LocalUsage.SimulateRules13LegacyBaseline(upgHome);
+            string detached=Path.Combine(upgHome,"detached");
+            if (!keepFile) File.Move(upgFile,detached);
+            if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),14,"Upgraded ledger to RulesVersion 14");
+            var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
+            Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
+                keepFile ? "Rules 13->14 upgrade re-reads original log and narrows gap" :
+                "Rules 13->14 upgrade preserves conservative 91-day protection when original log is absent");
+            if (!keepFile)
+            {
+                // An archive may return with identical size, creation and modification times.
+                File.Move(detached,upgFile);
+                if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Restored upgrade log scan failed");
+                var restored=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
+                Expect(((string[])restored["partialDays"]).Length,1,"Reproject a missing-at-upgrade log on its first return");
+            }
+        }
     }
     public static int Main(string[] args)
     {

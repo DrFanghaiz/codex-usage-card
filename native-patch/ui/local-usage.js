@@ -406,7 +406,9 @@ export function createLocalUsage(ui) {
           const evidence = source.evidence?.[model];
           const rolling = policy.rolling?.get(model);
           const basis=document.createElement("span");
-          basis.textContent = rolling ? words("滑动校准", "Rolling calibration") :
+          basis.textContent = rolling?.carried === true && /^\d{4}-\d{2}-\d{2}$/.test(rolling.asOf)
+            ? words(`沿用 ${rolling.asOf} 校准值`, `Using ${rolling.asOf} estimate`) :
+            rolling ? words("滑动校准", "Rolling calibration") :
             calibrated ? words("账号校准","Account calibrated") : "ModelDial";
           name.append(basis);
           if (rolling) {

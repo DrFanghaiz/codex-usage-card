@@ -200,6 +200,11 @@ internal static partial class CodexNativeQuotaPatch
                 Field(ref v.ServiceTier); Field(ref v.TierAtTicks); Field(ref v.Response);
                 if (LedgerFrame) { Field(ref v.Origin); Field(ref v.Reset); Field(ref v.ObservedAt); }
             }
+            private void Field(ref PrefixRecord v)
+            {
+                if (reader != null) v = new PrefixRecord();
+                Field(ref v.At); Field(ref v.Model); Field(ref v.RootTurn); Field(ref v.Response); Field(ref v.Usage); Field(ref v.Compacted);
+            }
             private void Field(ref Snapshot v)
             {
                 if (reader != null) v = new Snapshot();
@@ -255,6 +260,29 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     writer.Write(log.VerifyAfter);
                     foreach (var range in log.Ranges) { writer.Write(range.End); writer.Write(range.Hash); }
+                    int snapStart = suffix ? log.BaseSnapshots : 0;
+                    var zeroOrigins = new List<Tuple<int, byte>>();
+                    for (int i = snapStart; i < log.Snapshots.Count; i++)
+                        if (log.Snapshots[i].Key == "0/0/0" && log.Snapshots[i].ZeroOrigin != UnknownOrigin)
+                            zeroOrigins.Add(Tuple.Create(i - snapStart, log.Snapshots[i].ZeroOrigin));
+                    // The worker may restart between the per-response events and the
+                    // first cumulative counter. Persist pending evidence and vetoes, too.
+                    var records = suffix ? null : log.SeenCounts ? log.BaselineRecords : log.PrefixRecords;
+                    int entryStart = suffix ? log.BaseEntries : 0;
+                    bool responseTimes = false;
+                    for (int i = entryStart; i < log.Entries.Count; i++)
+                        if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
+                    if (records != null || !log.SeenCounts && log.PrefixCorrupt || zeroOrigins.Count > 0 || responseTimes)
+                    {
+                        writer.Write(-1L);
+                        writer.Write((byte)2);
+                        writer.Write(!log.SeenCounts && log.PrefixCorrupt);
+                        Items(records ?? new List<PrefixRecord>(), Field);
+                        writer.Write(zeroOrigins.Count);
+                        foreach (var z in zeroOrigins) { writer.Write(z.Item1); writer.Write(z.Item2); }
+                        for (int i = entryStart; i < log.Entries.Count; i++)
+                            if (log.Entries[i].Response != null) writer.Write(log.Entries[i].ResponseAt);
+                    }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
                 {
@@ -262,7 +290,34 @@ internal static partial class CodexNativeQuotaPatch
                     long start = 0;
                     while (reader.BaseStream.Position < reader.BaseStream.Length)
                     {
-                        var range = new ReadRange { End = reader.ReadInt64(), Hash = reader.ReadBytes(32) };
+                        long end = reader.ReadInt64();
+                        if (end == -1L)
+                        {
+                            byte extVersion = reader.ReadByte();
+                            if (extVersion != 2) throw new InvalidDataException();
+                            log.PrefixCorrupt = reader.ReadBoolean();
+                            var records = new List<PrefixRecord>();
+                            Items(records, Field);
+                            if (records.Count > 512) throw new InvalidDataException();
+                            if (records.Count > 0)
+                            {
+                                if (log.SeenCounts) log.BaselineRecords = records;
+                                else log.PrefixRecords = records;
+                            }
+                            int zCount = reader.ReadInt32();
+                            if (zCount < 0 || zCount > log.Snapshots.Count) throw new InvalidDataException();
+                            for (int i = 0; i < zCount; i++)
+                            {
+                                int idx = reader.ReadInt32();
+                                byte origin = reader.ReadByte();
+                                if (idx < 0 || idx >= log.Snapshots.Count || origin > OtherOrigin) throw new InvalidDataException();
+                                log.Snapshots[idx].ZeroOrigin = origin;
+                            }
+                            foreach (var e in log.Entries)
+                                if (e.Response != null) e.ResponseAt = reader.ReadInt64();
+                            break;
+                        }
+                        var range = new ReadRange { End = end, Hash = reader.ReadBytes(32) };
                         if (range.End <= start || range.End > log.Length || range.Hash.Length != 32) throw new InvalidDataException();
                         log.Ranges.Add(range);
                         start = range.End;

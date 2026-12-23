@@ -97,17 +97,17 @@ ConvertTo-Json -Compress -InputObject $results
                 self.assertEqual(len(report),4)
                 report[2]["Models"].sort(key=lambda m: m["Model"],reverse=True)
                 self.assertEqual(report[2],dict(Plan="pro200",Rejections=dict(small=7),Models=[
-                    dict(Model=model,ValidDays=2,FitDays=2,Recent=95,History=0,ModelDial=5),
-                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100)]))
+                    dict(Model=model,ValidDays=2,FitDays=2,CarriedDays=1,Recent=95,History=0,ModelDial=5),
+                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,CarriedDays=0,Recent=0,History=0,ModelDial=100)]))
                 study = report[3]['TokenExperiment']
                 self.assertIsNone(study['TokenMAE'])
                 self.assertEqual(study['Rates'][0]['TokensPerPoint'],10000000)
                 self.assertEqual(study['Rates'][0]['State'],'Ready')
                 self.assertCountEqual(report[3]["Models"], [
                     report[2]["Models"][0],
-                    dict(Model='gpt-6.2-astra',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=100),
-                    dict(Model='gpt-6-astra',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=0),
-                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,Recent=0,History=0,ModelDial=0)])
+                    dict(Model='gpt-6.2-astra',ValidDays=0,FitDays=0,CarriedDays=0,Recent=0,History=0,ModelDial=100),
+                    dict(Model='gpt-6-astra',ValidDays=0,FitDays=0,CarriedDays=0,Recent=0,History=0,ModelDial=0),
+                    dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,CarriedDays=0,Recent=0,History=0,ModelDial=0)])
 
     @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('pwsh'), 'Both PowerShell versions required')
     def test_sync_diagnosis_separates_heartbeat_claim_and_confirmed_coverage(self):

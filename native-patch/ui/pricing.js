@@ -10,7 +10,10 @@ export function weeklyBasisText(words, estimate) {
   if (basis === "unverified") return words("缺少周期基准", "Cycle reference unavailable");
   if (basis === "blocked") return words("基准偏差大 · 暂停估算", "Reference mismatch · Estimate paused");
   if (basis === "missing") return words("暂无可用基准", "Reference unavailable");
-  const label = basis === "rolling" ? words("滑动校准", "Rolling calibration") :
+  const label = basis === "rolling" && estimate.carried ? words("沿用上次校准", "Previous calibration") :
+    estimate.carried ? words("含上次校准值", "Includes previous calibration") :
+    basis === "rolling" ? words("滑动校准", "Rolling calibration") :
+    basis === "modeldial" ? "ModelDial" :
     basis === "account" ? words("账号校准", "Account calibrated") :
     basis === "mixed" ? words("校准 + 初始参考", "Calibrated + initial") :
     basis === "cycle" ? words("初始参考", "Initial reference") : "";
@@ -31,7 +34,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
     if (Array.isArray(billing.planSlices)) {
       // Price each day at its own pinned rates. Round only the final total.
       const range = [0, 0], bases = new Set();
-      let assigned = 0, partial = false, suspect = false, blocked = false, proxy = false;
+      let assigned = 0, partial = false, suspect = false, blocked = false, proxy = false, carried = false;
       let api = [0, 0], token = 0;
       for (const slice of billing.planSlices) {
         if (!slice?.reference || !validLocalModels(slice.models)) continue;
@@ -45,6 +48,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
         if (!day.range) continue;
         assigned += tokens(rows);
         partial ||= day.partial;
+        carried ||= day.carried;
         proxy ||= day.proxy;
         bases.add(day.basis);
         token = token !== null && day.token !== null ? token + day.token : null;
@@ -55,7 +59,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
       const totalPlan = tokens(included);
       if (assigned > totalPlan) return {status:words("计费数据不足", "Billing unavailable")};
       estimate = {
-        range:assigned ? range : null, partial:partial || assigned < totalPlan, blocked, suspect, api, token, proxy,
+        range:assigned ? range : null, partial:partial || assigned < totalPlan, blocked, suspect, api, token, proxy, carried,
         accelerated:ui.pricing.speedTierSummary(included),
         basis:!assigned ? (blocked ? "blocked" : "unverified") : bases.size===1 ? [...bases][0] : "mixed",
       };
@@ -171,7 +175,7 @@ export function createPricing() {
     let counted = exempt.length, directCount = 0, excluded = 0, proxy = false, partial = false;
     let tokenTotal = 0, api = [0, 0], range = [0, 0];
     let hasToken = false, hasApi = false;
-    let calibrated = 0, rolling = 0, suspect = false, blocked = false;
+    let calibrated = 0, rolling = 0, suspect = false, blocked = false, carried = false;
     for (const row of models) {
       if (row.model === quotaExemptModel) continue;
       const matched = policy?.calibrated.has(row.model);
@@ -208,7 +212,9 @@ export function createPricing() {
       if (hasDirect) {
         directCount++;
         if (matched) calibrated++;
-        if (policy?.rolling?.has(row.model)) rolling++;
+        const fit = policy?.rolling?.get(row.model);
+        if (fit) rolling++;
+        carried ||= fit?.carried === true;
       } else proxy = true;
       // Missing write counts affect API estimates, not token ratios.
       excluded += unsupported;
@@ -227,10 +233,10 @@ export function createPricing() {
     const estimated = directCount > 0 || proxy;
     const basis = !policy || exemptOnly ? "" : policy.basis === "unverified" ? "unverified" :
       !estimated && models.length ? (blocked ? "blocked" : "missing") :
-      !calibrated ? "cycle" : calibrated !== counted - exempt.length ? "mixed" :
+      !calibrated ? (policy.website ? "modeldial" : "cycle") : calibrated !== counted - exempt.length ? "mixed" :
       rolling === calibrated ? "rolling" : "account";
     return {
-      basis, suspect, blocked,
+      basis, suspect, blocked, carried,
       token: estimated && hasToken ? tokenTotal : null,
       api: estimated && hasApi ? api : null,
       range: estimated || exemptOnly ? range : null,
@@ -275,7 +281,8 @@ export function createPricing() {
       if ([recent, history, modeldial].every(v => Number.isFinite(v) && v >= 0 && v <= 1) &&
           Math.abs(recent + history + modeldial - 1) < 1e-6) rolling.set(name, entry);
     }
-    return [...maps, {basis, suspect:new Set(suspect), calibrated:new Set(calibrated), rolling}];
+    const website = basis === "cycle" && reference.estimateMode === "modeldial";
+    return [...maps, {basis, suspect:new Set(suspect), calibrated:new Set(calibrated), rolling, website}];
   };
   const usageReferenceBaselines = (reference, selectedPlan) => {
     if (!["ok","stale","snapshot"].includes(reference?.status) ||

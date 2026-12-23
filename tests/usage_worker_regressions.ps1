@@ -66,11 +66,31 @@ function Test-WorkerGapRecovery([string]$tmp) {
         [IO.File]::WriteAllLines("$tmp\home\sessions\$Page.jsonl",[string[]]@(
             ($meta | ConvertTo-Json -Compress -Depth 5),($event | ConvertTo-Json -Compress -Depth 5)))
     }
+    function Receive-UsageSnapshot($snap) {
+        $snap['format']='codex-bar-sync'; $snap['v']=3; $snap['accountHash']=$hash
+        $snap['memberId']='M'; $snap['nickname']='Fixture'; $snap['bucketSeconds']=300; $snap['retentionDays']=90
+        $wireKey=[byte[]](0..31)
+        $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($snap,$cut.ToUnixTimeSeconds(),$wireKey,'G','M',$null,$false))
+        $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'G','M',$hash))
+        [void]$sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'G','M'))
+        return $peer
+    }
     $request=@{kind='upload';key=$gapKey;at=$cut.UtcTicks;ledger=$true}
     Write-UsagePage tail 16 150 20
     $open=Invoke-WorkerScan upload $true $request
-    if ($open.snapshot.partialDays.Count -ne 91 -or $open.snapshot.gapSlots) {
-        throw 'Session creation alone cannot bound the 91-date unknown prefix'
+    $prefix=0..135 | ForEach-Object { $origin.AddHours(-11).AddMinutes(5*$_).ToUnixTimeSeconds() }
+    $unbounded=Receive-UsageSnapshot $open.snapshot
+    if ($unbounded.partialDays.Count -ne 91 -or ($unbounded.gapSlots -join ',') -ne ($prefix -join ',') -or
+        !$unbounded.ContainsKey('gapInfo') -or [long]$unbounded.gapInfo.openUntil -ne $origin.AddMinutes(15).ToUnixTimeSeconds()) {
+        throw 'Cover all 91 dates through the 11:15 UTC slot with structured openUntil, ending at 11:20'
+    }
+    $openGaps=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+    $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($unbounded,$openGaps))
+    $missing=$sync.GetMethod('MissingUsage',$flags)
+    if (!$missing.Invoke($null,@($openGaps,$origin.AddDays(-20).UtcTicks,$origin.AddDays(-20).AddMinutes(4).UtcTicks)) -or
+        !$missing.Invoke($null,@($openGaps,$origin.AddMinutes(16).UtcTicks,$origin.AddMinutes(18).UtcTicks)) -or
+        $missing.Invoke($null,@($openGaps,$origin.AddMinutes(20).UtcTicks,$cut.UtcTicks))) {
+        throw 'The receiving member must keep the unknown prefix but allow later observations'
     }
     Write-UsagePage earlier 8 100 100
     # An independent API-only prefix must neither hide a real subscription gap
@@ -85,17 +105,15 @@ function Test-WorkerGapRecovery([string]$tmp) {
         ($snap.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 120) {
         throw "Expected one affected date and 120 known tokens. Got $($snap.partialDays.Count) dates, $($snap.buckets.Count) buckets."
     }
-    $snap['format']='codex-bar-sync'; $snap['v']=3; $snap['accountHash']=$hash
-    $snap['memberId']='M'; $snap['nickname']='Fixture'; $snap['bucketSeconds']=300; $snap['retentionDays']=90
-    $wireKey=[byte[]](0..31)
-    $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($snap,$cut.ToUnixTimeSeconds(),$wireKey,'G','M',$null,$false))
-    $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'G','M',$hash))
-    $sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'G','M'))
+    $peer=Receive-UsageSnapshot $snap
     $expectedSlots=5,10,15 | ForEach-Object { $origin.AddMinutes($_).ToUnixTimeSeconds() }
-    if (($peer.gapSlots -join ',') -ne ($expectedSlots -join ',')) { throw 'Peer lost the bounded five-minute gap' }
+    if (($peer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or !$peer.ContainsKey('gapInfo') -or
+        $peer.gapInfo.ContainsKey('openUntil') -or $peer.gapInfo.ranges.Count -ne 1 -or
+        [long]$peer.gapInfo.ranges[0][0] -ne $expectedSlots[0] -or [long]$peer.gapInfo.ranges[0][1] -ne $expectedSlots[2]) {
+        throw 'Peer lost the bounded five-minute gap or structured range'
+    }
     $coverage=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
     $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($peer,$coverage))
-    $missing=$sync.GetMethod('MissingUsage',$flags)
     if ($missing.Invoke($null,@($coverage,$origin.AddDays(-20).UtcTicks,$origin.AddDays(-20).AddMinutes(4).UtcTicks)) -or
         $missing.Invoke($null,@($coverage,$origin.UtcTicks,$origin.AddMinutes(4).UtcTicks)) -or
         !$missing.Invoke($null,@($coverage,$origin.AddMinutes(10).UtcTicks,$origin.AddMinutes(11).UtcTicks)) -or
@@ -125,7 +143,76 @@ function Test-WorkerGapRecovery([string]$tmp) {
         ($restored.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
         throw 'An old fault must not prevent exact recovery after a new anchor'
     }
-    Write-Host 'Worker open prefix, bounded v3 upload, receiver coverage, API isolation and overlap recovery passed'
+
+    # Verify real packaged worker exact token_usage_record prefix reconciliation and cross-file response_id clearing.
+    $recTmp=Join-Path $tmp 'rec-worker'
+    $null=New-Item -ItemType Directory -Path "$recTmp\home\sessions" -Force
+    $recExe=(Copy-Item -LiteralPath $exe -Destination $recTmp -PassThru).FullName
+    [IO.File]::WriteAllText("$recTmp\home\auth.json",'{"tokens":{"account_id":"gap-fixture","access_token":"fixture"}}')
+    $recHist=New-Item -ItemType Directory -Path "$recTmp\account-usage-history\$hash" -Force
+    [IO.File]::WriteAllLines("$recHist\2026-12-22.jsonl",[string[]]$observations)
+    function Invoke-RecWorker($req) {
+        $psi=[Diagnostics.ProcessStartInfo]::new($recExe,'--usage-worker')
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true
+        $psi.EnvironmentVariables['CODEX_HOME']="$recTmp\home"
+        $p=[Diagnostics.Process]::Start($psi)
+        try {
+            $p.StandardInput.WriteLine(($req|ConvertTo-Json -Depth 6 -Compress))
+            $p.StandardInput.WriteLine('-'); $p.StandardInput.WriteLine('-'); $p.StandardInput.Close()
+            $rd=$p.StandardOutput.ReadToEndAsync()
+            if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'rec worker timeout' }
+            $lines=$rd.Result -split '\r?\n'
+            if ($p.ExitCode -ne 0) { throw "rec worker exited $($p.ExitCode)" }
+            return $codec.DeserializeObject($lines[0])
+        } finally { $p.Dispose() }
+    }
+    $recLines=@(
+        (@{timestamp=$origin.AddMinutes(8).ToString('o');type='session_meta';payload=@{id='rec-t1';session_id='rec-s1';creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(8).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='rt1';turn_id='rt1'}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(8).AddSeconds(15).ToString('o');type='token_usage_record';payload=@{thread_id='rec-t1';root_turn_id='rt1';response_id='w-resp-1';model='gpt-6.3-astra';usage=@{input_tokens=100;cached_input_tokens=0;output_tokens=0;total_tokens=100}}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(12).ToString('o');type='token_usage_record';payload=@{thread_id='rec-t1';root_turn_id='rt1';response_id='w-resp-2';model='gpt-6.3-astra';usage=@{input_tokens=30;cached_input_tokens=0;output_tokens=0;total_tokens=30}}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(16).ToString('o');type='token_usage_record';payload=@{thread_id='rec-t1';root_turn_id='rt1';response_id='w-resp-3';model='gpt-6.3-astra';usage=@{input_tokens=20;cached_input_tokens=0;output_tokens=0;total_tokens=20}}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(16).AddMilliseconds(500).ToString('o');type='event_msg';payload=@{type='token_count';info=@{total_token_usage=@{input_tokens=150;cached_input_tokens=0;output_tokens=0;total_tokens=150};last_token_usage=@{input_tokens=20;cached_input_tokens=0;output_tokens=0;total_tokens=20}};rate_limits=@{limit_id='codex';plan_type='pro';secondary=@{used_percent=6;window_minutes=10080;resets_at=$deadline}}}} | ConvertTo-Json -Compress -Depth 6)
+    )
+    # A worker can exit between the response records and the cumulative event.
+    $tailFile="$recTmp\home\sessions\rec-tail.jsonl"
+    [IO.File]::WriteAllLines($tailFile,[string[]]$recLines[0..3])
+    $beforeCount=Invoke-RecWorker $request
+    if (!$beforeCount.ok -or $beforeCount.snapshot.buckets.Count) { throw 'Unconfirmed records entered totals before the first counter' }
+    [IO.File]::AppendAllLines($tailFile,[string[]]$recLines[4..5])
+    $recOut=Invoke-RecWorker $request
+    $recPeer=Receive-UsageSnapshot $recOut.snapshot
+    if ($recPeer.partialDays.Count -ne 1 -or ($recPeer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+        !$recPeer.ContainsKey('gapInfo') -or $recPeer.gapInfo.ContainsKey('openUntil') -or
+        ($recPeer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 20) {
+        throw 'Packaged worker did not narrow token_usage_record prefix to 3 slots with 20 confirmed tokens'
+    }
+    $recHead=@(
+        (@{timestamp=$origin.AddMinutes(8).ToString('o');type='session_meta';payload=@{id='rec-orig';session_id='rec-s0';creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(8).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='rt1';turn_id='rt1'}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(8).AddSeconds(15).ToString('o');type='token_usage_record';payload=@{thread_id='rec-orig';root_turn_id='rt1';response_id='w-resp-1';model='gpt-6.3-astra';usage=@{input_tokens=100;cached_input_tokens=0;output_tokens=0;total_tokens=100}}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(8).AddSeconds(16).ToString('o');type='event_msg';payload=@{type='token_count';info=@{total_token_usage=@{input_tokens=100;cached_input_tokens=0;output_tokens=0;total_tokens=100};last_token_usage=@{input_tokens=100;cached_input_tokens=0;output_tokens=0;total_tokens=100}};rate_limits=@{limit_id='codex';plan_type='pro';secondary=@{used_percent=6;window_minutes=10080;resets_at=$deadline}}}} | ConvertTo-Json -Compress -Depth 6),
+        (@{timestamp=$origin.AddMinutes(12).ToString('o');type='token_usage_record';payload=@{thread_id='rec-orig';root_turn_id='rt1';response_id='w-resp-2';model='gpt-6.3-astra';usage=@{input_tokens=30;cached_input_tokens=0;output_tokens=0;total_tokens=30}}} | ConvertTo-Json -Compress -Depth 5),
+        (@{timestamp=$origin.AddMinutes(12).AddSeconds(1).ToString('o');type='event_msg';payload=@{type='token_count';info=@{total_token_usage=@{input_tokens=130;cached_input_tokens=0;output_tokens=0;total_tokens=130};last_token_usage=@{input_tokens=30;cached_input_tokens=0;output_tokens=0;total_tokens=30}};rate_limits=@{limit_id='codex';plan_type='pro';secondary=@{used_percent=6;window_minutes=10080;resets_at=$deadline}}}} | ConvertTo-Json -Compress -Depth 6)
+    )
+    $headFile="$recTmp\home\sessions\rec-head.jsonl"
+    foreach ($badCopy in @(
+        (($recHead -join "`n").Replace('rt1','wrong-turn')),
+        (($recHead -join "`n").Replace($identity,'wrong-creator')),
+        (($recHead -join "`n").Replace($origin.AddMinutes(8).AddSeconds(15).ToString('o'),$origin.AddMinutes(8).AddSeconds(14).ToString('o')))
+    )) {
+        [IO.File]::WriteAllText($headFile,$badCopy+"`n")
+        $conflict=Receive-UsageSnapshot (Invoke-RecWorker $request).snapshot
+        if (!$conflict.partialDays.Count) { throw 'A conflicting response copy removed the original gap' }
+    }
+    [IO.File]::WriteAllLines($headFile,[string[]]$recHead)
+    $recCleared=Receive-UsageSnapshot (Invoke-RecWorker $request).snapshot
+    if ($recCleared.partialDays.Count -ne 0 -or $recCleared.ContainsKey('gapInfo') -or
+        ($recCleared.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
+        throw 'Packaged worker did not eliminate gap via cross-file response_id without double-counting'
+    }
+    Write-Host 'Worker open prefix, bounded v3 upload, token_usage_record reconciliation, receiver coverage, API isolation and overlap recovery passed'
 }
 try {
     foreach ($i in 1..129) {
@@ -240,6 +327,20 @@ try {
     if ($changes[1].At -ne $now.AddMinutes(1).UtcTicks) { throw 'Stale plan cache after calibration' }
     $preview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$source,$now.UtcTicks,$now.UtcTicks))
     if ($preview['apiModels']['test'] -ne 52.5) { throw 'Worker forecast unavailable before opening panel' }
+    # The owner can select a different quote while a forecast is being prepared.
+    $compute.SetValue($null,([scriptblock]{
+        $config.accounts[$account].estimateModes=@{'2020-01-01'='modeldial'}
+        [IO.File]::WriteAllText("$tmp\sync-config.json",($config | ConvertTo-Json -Depth 5))
+        return $reply
+    } -as $compute.FieldType))
+    $sync.GetMethod('WorkerCalibration').Invoke($null,@([string]$tmp,$key,$source,$now))
+    $offer=[IO.File]::ReadAllText($offerFile) | ConvertFrom-Json
+    $preview=$sync.GetMethod('PreviewReference').Invoke($null,@([string]$tmp,$key,$source,$now.UtcTicks,$now.UtcTicks))
+    if ($offer.days[-1].estimateMode -ne 'modeldial' -or $offer.days[-1].apiModels.test -ne 1 -or $preview['apiModels']['test'] -ne 1) {
+        throw 'Worker commit ignored the new owner selection'
+    }
+    $config.accounts[$account].Remove('estimateModes')
+    [IO.File]::WriteAllText("$tmp\sync-config.json",($config | ConvertTo-Json -Depth 5))
     # Verify RunWorkerCalibration race guard rejects stale writes after Compute finishes.
     $staleSource=$codec.DeserializeObject('{"selectedPlan":"pro200","apiModels":{"test":99}}')
     $staleReply=$codec.DeserializeObject(($reply | ConvertTo-Json -Depth 8))
@@ -438,6 +539,10 @@ try {
             throw 'Stale real worker committed plan-changes.json or pro200 weekly files after Pro tier switch'
         }
         # Now allow active commit for pro100 and verify real disk writes succeed.
+        $owner=@{role='admin';enabled=$true;memberId='owner';groupId='real-test-group';estimateModes=@{'2020-01-01'='modeldial'}}
+        [IO.File]::WriteAllText("$realTmp\sync-config.json",(@{version=1;accounts=@{$realHash=$owner}} | ConvertTo-Json -Depth 5))
+        $null=New-Item -ItemType Directory -Path "$realTmp\sync-cache" -Force
+        [IO.File]::WriteAllText("$realTmp\sync-cache\$realHash.json",(@{groupId=$owner.groupId;memberId=$owner.memberId;lastSyncAt=[DateTimeOffset]::UtcNow.ToString('o')} | ConvertTo-Json))
         $pro100Source=$codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro100","referenceKind":"current","status":"ok","apiModels":{"gpt-6-astra":500}}')
         $pro100Guard=[Func[bool]]{ return ($readRefPlan.Invoke($null,@([string]$realTmp,$realAcct)) -eq 'pro100') }
         $freshOk=$runGuarded.Invoke($null,@([string]$realTmp,$realAcct,$pro100Source,[DateTimeOffset]::UtcNow,$pro100Guard))
@@ -445,6 +550,11 @@ try {
         if (!(Test-Path "$realTmp\account-calibration\$realHash\plan-changes.json") -or
             !(Test-Path "$realTmp\account-calibration\$realHash\pro100\weekly-$reset.json")) {
             throw 'Active real worker did not commit plan-changes.json and weekly file to disk'
+        }
+        $teamRates=[IO.File]::ReadAllText("$realTmp\account-calibration\$realHash\team-rates.json") | ConvertFrom-Json
+        if ($teamRates.plan -ne 'pro100' -or $teamRates.days[-1].estimateMode -ne 'modeldial' -or
+            $teamRates.days[-1].basis -ne 'cycle' -or $teamRates.days[-1].apiModels.'gpt-6-astra' -ne 500) {
+            throw 'Packaged worker did not publish the selected ModelDial quote with the new tier'
         }
     } finally {
         if ((Test-Path -LiteralPath $realTmp) -and (Split-Path $realTmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and

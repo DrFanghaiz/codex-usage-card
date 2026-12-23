@@ -115,8 +115,11 @@ export function createSettings(ui) {
           ? words(`近期 ${m.Recent}% · 历史 ${m.History}% · ModelDial ${m.ModelDial}%`,
                   `Recent ${m.Recent}% · History ${m.History}% · ModelDial ${m.ModelDial}%`)
           : words("暂停估算","Paused");
-        calibration.push([label+" "+m.Model.slice(4),words(`有效 ${m.ValidDays} 天 · 参与 ${m.FitDays} 天`,
-          `${m.ValidDays} valid days · ${m.FitDays} fit days`) + " · " + weights]);
+        const sample = m.CarriedDays
+          ? words(`有效 ${m.ValidDays} 天 · 沿用 ${m.CarriedDays} 天前的校准值`,
+              `${m.ValidDays} valid days · Using calibration from ${m.CarriedDays}d ago`)
+          : words(`有效 ${m.ValidDays} 天 · 参与 ${m.FitDays} 天`, `${m.ValidDays} valid days · ${m.FitDays} fit days`);
+        calibration.push([label+" "+m.Model.slice(4),sample + " · " + weights]);
       }
       if (Number.isInteger(check.PairedRuns)) calibration.push([words("新旧算法对照 ","Comparison ")+check.Plan,
         check.PairedRuns ? words(check.PairedRuns+" 组",check.PairedRuns+" pairs") : words("收集样本中","Collecting samples")]);

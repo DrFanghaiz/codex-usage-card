@@ -17,7 +17,7 @@ internal static partial class CodexNativeQuotaPatch
             public int Day;
             public long Start, Reset, First, Last;
             public string Model;
-            public bool Recovered;
+            public bool Recovered, CoverageOnly;
             public double Points, Cost, LowerCost, UpperCost, EffectivePoints, EffectiveCost;
             public MeterDay Copy() { return (MeterDay)MemberwiseClone(); }
         }
@@ -30,6 +30,24 @@ internal static partial class CodexNativeQuotaPatch
             public double RecentWeight, HistoryWeight, DialWeight;
             // Local experiment only. RollingSelection never reads these rates.
             public Dictionary<string,double> FixedWeekly;
+        }
+        private sealed class AccuracySample
+        {
+            public int Day;
+            public long Start, Reset, First, Last, ForecastAt;
+            public string Model;
+            public double Points, Cost, Weekly, Dial;
+        }
+        private sealed class AccuracySnapshot
+        {
+            public int AsOfDay;
+            public string AsOf, GroupId, MemberId;
+            // Local evidence only. The owner UI receives only aggregate errors.
+            public Dictionary<string,long> Coverage = new Dictionary<string,long>();
+            public long ComputedAt, CycleStart, CycleReset, MembershipFrom, PlanChangeAt;
+            public int SampleCount;
+            public double RollingMaePp, ModelDialMaePp;
+            public List<AccuracySample> Samples = new List<AccuracySample>();
         }
         private sealed class RollingBook
         {
@@ -53,6 +71,7 @@ internal static partial class CodexNativeQuotaPatch
             // a reversible veto. Live intervals are rebuilt from source.
             public List<MeterDay> SuspendedDays = new List<MeterDay>();
             public List<MeterDay> SuspendedHoldouts = new List<MeterDay>();
+            public AccuracySnapshot LastAccuracy;
             public string ComparedOn;
             public Map Comparison = new Map();
             public Dictionary<string,int> Rejections = new Dictionary<string,int>();
@@ -178,8 +197,6 @@ internal static partial class CodexNativeQuotaPatch
             var billing=period.Billing;
             if (billing.OverlapsPaid(d.First+1,d.Last) || billing.ReportedPaid(d.First+1,d.Last) ||
                 InvalidSavedDay(d,billing,period.Samples,weeklyOnly,period.Trial.Official)) return true;
-            if (MissingUsage(period.Partial,d.First,d.Last)) return true;
-
             // A scan that spans the saved run must still prove its measured delta.
             // Log and peer readings can veto the run but cannot replace official endpoints.
             var official=period.Trial.Official;
@@ -590,6 +607,137 @@ internal static partial class CodexNativeQuotaPatch
             return comparison;
         }
 
+        // Score the two actual quotes known before the first reading, on exactly
+        // the same eligible work. A carried quote is never a new forecast.
+        private static AccuracySnapshot BuildAccuracySnapshot(List<MeterDay> holdouts, List<Forecast> forecasts, int today,
+            string date, long nowTicks, long cycleStart, long cycleReset, long membershipFrom, long planChangeAt, PeerView view)
+        {
+            var pairs=(from d in CombineDayParts(holdouts)
+                       where d.Day>=today-14 && d.Day<today
+                       join f in forecasts on new {d.Model,d.Day} equals new {f.Model,f.Day}
+                       where f.At>=membershipFrom && f.At>=planChangeAt &&
+                           f.Days>0 && f.Weekly>0 && f.Weekly<1e9 && f.Dial>0 && f.Dial<1e9 &&
+                           f.At<d.First && SameCycle(f,d.Start,d.Reset)
+                       group new {d,f} by new {d.Model,d.Day} into day
+                       select day.OrderByDescending(p=>p.d.Points).First())
+                       .OrderBy(p=>p.d.Day).ThenBy(p=>p.d.Model,StringComparer.Ordinal).ToList();
+            if (pairs.Count==0) return null;
+            return new AccuracySnapshot {
+                AsOfDay=today,
+                AsOf=date,
+                GroupId=Str(view?.ConfigData,"groupId"),
+                MemberId=Str(view?.ConfigData,"memberId"),
+                Coverage=(view?.Members ?? new Map[0]).ToDictionary(p=>Str(p,"memberId"),Coverage),
+                ComputedAt=nowTicks,
+                CycleStart=cycleStart,
+                CycleReset=cycleReset,
+                MembershipFrom=membershipFrom,
+                PlanChangeAt=planChangeAt,
+                SampleCount=pairs.Count,
+                RollingMaePp=pairs.Average(p=>Math.Abs(p.d.Cost*100/p.f.Weekly-p.d.Points)),
+                ModelDialMaePp=pairs.Average(p=>Math.Abs(p.d.Cost*100/p.f.Dial-p.d.Points)),
+                Samples=pairs.Select(p=>new AccuracySample {
+                    Day=p.d.Day, Start=p.d.Start, Reset=p.d.Reset, First=p.d.First, Last=p.d.Last,
+                    ForecastAt=p.f.At, Model=p.d.Model, Points=p.d.Points, Cost=p.d.Cost,
+                    Weekly=p.f.Weekly, Dial=p.f.Dial
+                }).ToList()
+            };
+        }
+
+        private static bool SameAccuracySnapshot(AccuracySnapshot a, AccuracySnapshot b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            if (a.AsOfDay != b.AsOfDay || a.AsOf != b.AsOf || a.GroupId != b.GroupId || a.MemberId != b.MemberId ||
+                Math.Abs(a.CycleStart-b.CycleStart)>1 || Math.Abs(a.CycleReset-b.CycleReset)>1 ||
+                a.Coverage==null || b.Coverage==null || !new HashSet<string>(a.Coverage.Keys).SetEquals(b.Coverage.Keys) ||
+                a.MembershipFrom != b.MembershipFrom || a.PlanChangeAt != b.PlanChangeAt ||
+                a.SampleCount != b.SampleCount ||
+                Math.Abs(a.RollingMaePp - b.RollingMaePp) > 1e-12 ||
+                Math.Abs(a.ModelDialMaePp - b.ModelDialMaePp) > 1e-12 ||
+                (a.Samples?.Count ?? 0) != (b.Samples?.Count ?? 0)) return false;
+            for (int i = 0; i < a.Samples.Count; i++)
+            {
+                var x = a.Samples[i]; var y = b.Samples[i];
+                if (x.Day != y.Day || x.Model != y.Model || x.First != y.First || x.Last != y.Last ||
+                    x.ForecastAt != y.ForecastAt || Math.Abs(x.Start - y.Start) > 1 || Math.Abs(x.Reset - y.Reset) > 1 ||
+                    Math.Abs(x.Points - y.Points) > 1e-9 || Math.Abs(x.Cost - y.Cost) > 1e-9 ||
+                    Math.Abs(x.Weekly - y.Weekly) > 1e-9 || Math.Abs(x.Dial - y.Dial) > 1e-9) return false;
+            }
+            return true;
+        }
+
+        private static bool AccuracyScopeMatches(AccuracySnapshot snap, Map cfg, IEnumerable<Map> peers,
+            DateTimeOffset now, long cycleStart, long reset, long membershipFrom, long planChangeAt)
+        {
+            if (snap==null || snap.Coverage==null || snap.Samples==null || snap.SampleCount<=0 ||
+                snap.SampleCount!=snap.Samples.Count || snap.ComputedAt<=0 || snap.ComputedAt>now.UtcTicks ||
+                snap.GroupId!=Str(cfg,"groupId") || snap.MemberId!=Str(cfg,"memberId") ||
+                Math.Abs(snap.CycleStart-cycleStart)>1 || Math.Abs(snap.CycleReset-reset)>1 ||
+                snap.MembershipFrom!=membershipFrom || snap.PlanChangeAt!=planChangeAt ||
+                !new HashSet<string>(snap.Coverage.Keys).SetEquals(peers.Select(p=>Str(p,"memberId")))) return false;
+            var at=new DateTime(snap.ComputedAt,DateTimeKind.Utc).ToLocalTime();
+            return snap.AsOfDay==at.Ticks/TimeSpan.TicksPerDay && snap.AsOf==at.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture) &&
+                snap.Samples.All(s=>s!=null && s.Day>=snap.AsOfDay-14 && s.Day<snap.AsOfDay &&
+                    s.Day>=CalendarDay(now.UtcTicks)-28 && s.ForecastAt<s.First && s.First<s.Last && s.Last<=snap.ComputedAt &&
+                    s.ForecastAt>=membershipFrom && s.ForecastAt>=planChangeAt && s.Points>0 && s.Cost>0 &&
+                    s.Weekly>0 && s.Weekly<1e9 && s.Dial>0 && s.Dial<1e9) &&
+                Math.Abs(snap.RollingMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Weekly-s.Points)))<1e-9 &&
+                Math.Abs(snap.ModelDialMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Dial-s.Points)))<1e-9;
+        }
+
+        private static bool CanRetainAccuracySnapshot(AccuracySnapshot snap, List<Forecast> forecasts,
+            List<MeterDay> holdouts, List<MeterDay> suspendedHoldouts, List<ClosedPeriod> periods, ClosedPeriod live,
+            HashSet<string> partialDays, Trial trial)
+        {
+            var allPeriods = (periods ?? new List<ClosedPeriod>()).Concat(new[] { live }).ToList();
+            foreach (var s in snap.Samples)
+            {
+                if (trial.Owns != null && (!trial.Owns(s.First) || !trial.Owns(s.Last) || !trial.Owns(s.ForecastAt)))
+                    return false;
+                bool hasForecast = forecasts.Any(f => f.Model == s.Model && f.Day == s.Day && f.At == s.ForecastAt &&
+                    f.Days > 0 && SameCycle(f, s.Start, s.Reset) &&
+                    Math.Abs(f.Weekly - s.Weekly) < 1e-9 && Math.Abs(f.Dial - s.Dial) < 1e-9);
+                if (!hasForecast) return false;
+                var scan = allPeriods.FirstOrDefault(p => Math.Abs(p.Reset - s.Reset) <= 1 &&
+                    p.Trial.Official.First().UtcTicks <= s.Last && p.Trial.Official.Last().UtcTicks >= s.First);
+                if (scan != null && (scan.Billing.OverlapsPaid(s.First + 1, s.Last) || scan.Billing.ReportedPaid(s.First + 1, s.Last)))
+                    return false;
+                var activeParts = holdouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
+                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
+                    d.First >= s.First && d.Last <= s.Last).ToList();
+                var suspParts = suspendedHoldouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
+                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
+                    d.First >= s.First && d.Last <= s.Last).ToList();
+                if (suspParts.Any(d => !d.CoverageOnly)) return false;
+                // Reused closed periods do not put local gaps into the live set.
+                // A confirmed correction still vetoes retention via CoverageOnly.
+                bool missing = (periods==null && scan==null && suspParts.Count>0) ||
+                    MissingUsage(partialDays, s.First, s.Last) ||
+                    (scan != null && scan != live && MissingUsage(scan.Partial, s.First, s.Last));
+                var combined = CombineDayParts(missing ? activeParts.Concat(suspParts) : activeParts)
+                    .FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
+                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9)
+                    return false;
+            }
+            return true;
+        }
+
+        private static Map EstimateAccuracy(RollingBook ledger, int today)
+        {
+            var snap = BuildAccuracySnapshot(ledger.Holdouts, ledger.Forecasts, today,
+                new DateTime(today * TimeSpan.TicksPerDay).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                0, 0, 0, ledger.LastAccuracy?.MembershipFrom ?? 0, ledger.LastAccuracy?.PlanChangeAt ?? 0, null);
+            if (snap == null) return null;
+            return new Map {
+                ["status"]="current",
+                ["asOf"]=snap.AsOf,
+                ["sampleCount"]=snap.SampleCount,
+                ["rollingMaePp"]=snap.RollingMaePp,
+                ["modelDialMaePp"]=snap.ModelDialMaePp
+            };
+        }
+
         private static void AddObservations(Trial trial,List<LocalUsage.WeeklyLogSample> samples,LocalUsage.Billing billing,
             List<Charge> rows,HashSet<string> partialDays,long reset,long cycleStart,bool plus,int today,bool recovered,
             List<Forecast> forecasts,List<MeterDay> retained,List<MeterDay> holdouts,
@@ -625,7 +773,8 @@ internal static partial class CodexNativeQuotaPatch
 
         private static Map RollingReference(string dir, Map original, HashSet<string> suspect, DateTimeOffset start,
             DateTimeOffset now, DateTimeOffset from, long reset, Trial trial, List<LocalUsage.WeeklyLogSample> samples,
-            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans)
+            LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans,
+            PeerView view = null, long planChangeAt = 0)
         {
             var legacyPath=Path.Combine(dir,"rolling-legacy-v1.json");
             var path=Str(original,"referenceKind")=="legacy20x" && Field(original,"provisional")==null ?
@@ -677,19 +826,28 @@ internal static partial class CodexNativeQuotaPatch
                             var d=veto ? blocked[i-accepted.Count] : accepted[i];
                             if (d.Day<today-28) continue;
                             long end=d.Last==0 ? d.First : d.Last;
-                            // A missing official file may leave us no matching scan.
-                            // The account-wide usage gap still vetoes this day.
-                            if (MissingUsage(partialDays,d.First,end))
+                            // An unchanged closed scan must preserve its veto too.
+                            // Local gaps in that period need not appear in the live scan.
+                            bool missing=MissingUsage(partialDays,d.First,end);
+                            if (periods==null && end<from.UtcTicks-TimeSpan.TicksPerSecond)
                             {
-                                suspended.Add(d);
-                                continue;
-                            }
-                            if (end>=trial.MembershipFrom)
-                            {
-                                if (periods==null && end<from.UtcTicks-TimeSpan.TicksPerSecond) active.Add(d);
+                                (veto || missing ? suspended : active).Add(d);
                                 continue;
                             }
                             var scan=scans.FirstOrDefault(p=>Math.Abs(p.Period.Reset-d.Reset)<=1 && p.First<=end && p.Last>=d.First);
+                            // Missing coverage disqualifies the interval for training.
+                            // Still check independent corrections before allowing the
+                            // last published estimate to survive a loss of coverage.
+                            if (missing || scan!=null && scan.Period!=live && MissingUsage(scan.Period.Partial,d.First,end))
+                            {
+                                bool coverageOnly=scan!=null && scan.First<=d.First && scan.Last>=end &&
+                                    scan.Period.Trial.Through>=end && !InvalidFrozenInterval(d,scan.Period,scan.WeeklyOnly,true);
+                                if (d.CoverageOnly!=coverageOnly) { d=d.Copy(); d.CoverageOnly=coverageOnly; }
+                                suspended.Add(d);
+                                continue;
+                            }
+                            if (end>=trial.MembershipFrom) continue;
+                            if (d.CoverageOnly) { d=d.Copy(); d.CoverageOnly=false; }
                             // Live history is read every time, even when an unchanged
                             // closed-cycle scan is skipped. Both must cover the saved run.
                             if ((end>=from.UtcTicks || periods!=null) && (scan==null || scan.First>d.First || scan.Last<end))
@@ -762,9 +920,9 @@ internal static partial class CodexNativeQuotaPatch
                         // A complete rescan can withdraw every sample for a model
                         // with no API quote. Supersede yesterday's fit with an empty
                         // forecast instead of silently carrying it into another day.
-                        var previousFits=book.Forecasts.Where(f=>SameCycle(f,cycleStart,reset))
-                            .GroupBy(f=>f.Model).Select(g=>g.Last()).Where(f=>f.Days>0).Select(f=>f.Model);
-                        foreach (var name in training.Select(d=>d.Model).Concat(rates.Keys).Concat(previousFits).Distinct())
+                        var previousFits=forecasts.Where(f=>f.Day<today && SameCycle(f,cycleStart,reset))
+                            .GroupBy(f=>f.Model).Select(g=>g.Last()).Where(f=>f.Days>0).ToDictionary(f=>f.Model);
+                        foreach (var name in training.Select(d=>d.Model).Concat(rates.Keys).Concat(previousFits.Keys).Distinct())
                         {
                             var existing=forecasts.FirstOrDefault(f=>f.Day==today && SameCycle(f,cycleStart,reset) && f.Model==name);
                             if (existing!=null && existing.Weekly>0 && existing.Days>0) continue;
@@ -773,6 +931,31 @@ internal static partial class CodexNativeQuotaPatch
                             double dial;
                             if (suspect.Contains(name) || !NumberValue(rates,name,out dial) || dial>=1e9) dial=0;
                             var candidate=Predict(name,days,validation,today,cycleStart,reset,now.UtcTicks,dial);
+                            // A blind rescan is not a new price. Leave the last actual
+                            // pin in place (including its date), never score a copy.
+                            // A real withdrawal, rejected fit or reset breaks the chain.
+                            Forecast prior;
+                            if (candidate.Recent==0 && candidate.History==0 && (dial==0 || candidate.Weekly>0) &&
+                                !suspect.Contains(name) && previousFits.TryGetValue(name,out prior) && prior.Weekly>0 &&
+                                prior.At>trial.MembershipFrom && (trial.Owns==null || trial.Owns(prior.At)) &&
+                                (existing==null || existing.Recent==0 && existing.History==0 && existing.Weekly>0))
+                            {
+                                var lost=suspendedDays.Where(d=>d.Model==name && eligible(d) && d.Day<prior.Day).ToList();
+                                // Partial recovery can restore a day before there is
+                                // enough evidence to fit. Never count a split day twice.
+                                if (lost.Count>0 && lost.All(d=>d.CoverageOnly) &&
+                                    lost.Concat(days.Where(d=>d.Day<prior.Day)).Select(d=>d.Day).Distinct().Count()>=prior.Days)
+                                {
+                                    // v3.7.2 may already have written today's external-only fallback.
+                                    if (existing!=null)
+                                    {
+                                        forecasts.Remove(existing);
+                                        holdouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                                        suspendedHoldouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                                    }
+                                    continue;
+                                }
+                            }
                             if (existing!=null)
                             {
                                 if (existing.Recent==0 && existing.History==0 && candidate.Recent==0 && candidate.History==0)
@@ -794,7 +977,14 @@ internal static partial class CodexNativeQuotaPatch
                     // Rebuild the active cycle from the latest complete snapshot.
                     // Late arrivals change future fits, never a saved forecast.
                     string date=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
-                    if (book.ComparedOn!=date || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
+                    var nextAccuracy=BuildAccuracySnapshot(holdouts,forecasts,today,date,now.UtcTicks,cycleStart,reset,
+                        trial.MembershipFrom,planChangeAt,view);
+                    if (AccuracyScopeMatches(book.LastAccuracy,view?.ConfigData,view?.Members ?? new Map[0],now,
+                        cycleStart,reset,trial.MembershipFrom,planChangeAt) &&
+                        (SameAccuracySnapshot(book.LastAccuracy,nextAccuracy) || nextAccuracy==null &&
+                        CanRetainAccuracySnapshot(book.LastAccuracy,forecasts,holdouts,suspendedHoldouts,periods,live,partialDays,trial)))
+                        nextAccuracy=book.LastAccuracy;
+                    if (book.ComparedOn!=date || book.LastAccuracy!=nextAccuracy || !book.Rejections.SequenceEqual(rejected) || !book.ClosedRejections.SequenceEqual(closed) || !book.MigratedDays.SequenceEqual(migratedDays) ||
                         !book.SuspendedDays.SequenceEqual(suspendedDays,MeterComparer.Instance) ||
                         !book.SuspendedHoldouts.SequenceEqual(suspendedHoldouts,MeterComparer.Instance) ||
                         !book.MigratedHoldouts.SequenceEqual(migratedHoldouts) || !book.Holdouts.SequenceEqual(holdouts,MeterComparer.Instance) ||
@@ -803,7 +993,7 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         revised=new RollingBook { Zone=zone,
                             Rejections=rejected, ClosedRejections=closed, MigratedDays=migratedDays, MigratedHoldouts=migratedHoldouts,
-                            SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts,
+                            SuspendedDays=suspendedDays, SuspendedHoldouts=suspendedHoldouts, LastAccuracy=nextAccuracy,
                             Days=retained, Forecasts=forecasts, Holdouts=holdouts, ComparedOn=date, Prior=book.Prior };
                         revised.Comparison=CompareWindows(revised,today);
                     }
@@ -826,6 +1016,8 @@ internal static partial class CodexNativeQuotaPatch
                 !book.QuoteOverrides.SequenceEqual(quotes)))
             {
                 if (revised==null) revised=book.CopyForDiagnosis();
+                if (revised.LastAccuracy!=null && (Math.Abs(revised.LastAccuracy.CycleStart-cycleStart)>1 ||
+                    Math.Abs(revised.LastAccuracy.CycleReset-reset)>1)) revised.LastAccuracy=null;
                 revised.CycleStart=cycleStart;
                 revised.CycleReset=reset;
                 revised.Suspect=suspect.ToArray();
@@ -850,7 +1042,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 // A later idle reading with unchanged points and cost does not
                 // invalidate the earlier measured endpoint or require a disk write.
-                return a.Recovered==b.Recovered && a.Day==b.Day && a.Model==b.Model && a.First==b.First && Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
+                return a.Recovered==b.Recovered && a.CoverageOnly==b.CoverageOnly && a.Day==b.Day && a.Model==b.Model && a.First==b.First && Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
                     a.Points==b.Points && Math.Abs(a.LowerCost-b.LowerCost)<1e-9 && Math.Abs(a.UpperCost-b.UpperCost)<1e-9 &&
                     Math.Abs(a.EffectivePoints-b.EffectivePoints)<1e-9 && Math.Abs(a.EffectiveCost-b.EffectiveCost)<1e-9;
             }
@@ -892,6 +1084,7 @@ internal static partial class CodexNativeQuotaPatch
                     ["asOf"]=new DateTime(f.Day*TimeSpan.TicksPerDay).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
                     ["weights"]=new Map { ["recent"]=f.RecentWeight, ["history"]=f.HistoryWeight, ["modeldial"]=f.DialWeight }
                 };
+                if (f.Day<day) ((Map)details[f.Model])["carried"]=true;
             }
             var result=new Map(original) {
                 ["apiModels"]=api, ["rollingEvidence"]=details, ["calibrated"]=details.Keys.ToArray(),

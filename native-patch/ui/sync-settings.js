@@ -53,6 +53,7 @@ export function createSyncSettings(ui) {
       case "SYNC_AUTH_FAILED": return words("密钥无效或已移出", "Invalid key or removed");
       case "SYNC_MEMBER_LIMIT": return words("成员数已达上限", "Member limit reached");
       case "SYNC_DISABLED": return words("同步已关闭", "Sync is off");
+      case "SYNC_ESTIMATE_INVALID": return words("估算方式无效", "Invalid estimate method");
       case "UPLOAD_PENDING": return words("本机用量待上传", "Local usage pending upload");
       case "HISTORY": return words("历史用量不匹配，已保留旧记录", "History mismatch. Previous usage retained.");
       case "CONFLICT": return words("远端用量已变化，等待重新核对", "Remote usage changed. Pending reconciliation.");
@@ -246,6 +247,50 @@ export function createSyncSettings(ui) {
         const isAdmin=data.role==="admin";
         const admin = add(controls, "section");
         admin.className = "cq-sync-admin";
+        if (data.enabled && ["rolling", "modeldial"].includes(data.estimateMode)) {
+          const box = add(admin, "div");
+          box.className = "cq-sync-estimate";
+          const label = words("全组周额度估算", "Group weekly estimate");
+          const methods = {rolling:words("滑动估计", "Rolling"), modeldial:"ModelDial"};
+          if (isAdmin) {
+            const scores = data.estimateAccuracy;
+            const count = scores?.sampleCount;
+            const errors = {rolling:scores?.rollingMaePp, modeldial:scores?.modelDialMaePp};
+            const historical = scores?.status === "historical";
+            const comparable = Number.isSafeInteger(count) && count > 0 &&
+              Object.values(errors).every(value => Number.isFinite(value) && value >= 0) &&
+              (historical ? typeof scores.asOf === "string" && /^\d{4}-\d{2}-\d{2}$/.test(scores.asOf)
+                : scores.status == null || scores.status === "current");
+            const accuracyState = !comparable ? "none" : historical ? "historical" : "current";
+            box.dataset.accuracyState = accuracyState;
+            add(box, "span", label);
+            const options = add(box, "div");
+            options.setAttribute("role", "group");
+            options.setAttribute("aria-label", label);
+            for (const [mode, name] of Object.entries(methods)) {
+              const selected = data.estimateMode === mode;
+              const option = button(options, name, () => {
+                if (!selected) send({action:"set_estimate_mode",groupId:data.groupId,memberId:data.memberId,estimateMode:mode});
+              });
+              option.dataset.estimate = mode;
+              option.setAttribute("aria-pressed", String(selected));
+              if (comparable) {
+                const value = errors[mode];
+                const error = value > 0 && value < 0.01 ? "<0.01" : value.toFixed(2);
+                add(option, "small", error + words(" 个百分点", " pp"));
+              }
+            }
+            add(box, "small", accuracyState === "current"
+              ? words(`近 14 天平均绝对误差 · ${count} 个样本`,
+                  `14-day mean absolute error · ${count} sample${count === 1 ? "" : "s"}`)
+              : accuracyState === "historical"
+                ? words(`上次可信误差（${scores.asOf}）· ${count} 个样本`,
+                    `Last valid error (${scores.asOf}) · ${count} sample${count === 1 ? "" : "s"}`)
+                : words("暂无可比样本", "No comparable samples"));
+            box.title = words("与官方周额度变化比较，每个模型每天最多一个样本，误差越小越准。切换从今天起生效，成员同步后采用。",
+              "Lower error against official weekly usage is better. At most one sample per model per day. Changes apply from today and reach members on sync.");
+          } else add(box, "span", label + " · " + methods[data.estimateMode]);
+        }
         const fold = add(admin, "details");
         fold.className = "cq-sync-admin-fold";
         fold.open = adminOpen;
@@ -372,7 +417,7 @@ export function createSyncSettings(ui) {
           if (document.querySelector("#cq-local-usage .cq-group-usage")) syncChanged = true;
           ui.usage.invalidateMembers();
         }
-        if (["create_group", "join_invite", "update_settings", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
+        if (["create_group", "join_invite", "update_settings", "set_estimate_mode", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
         if (data.action === "create_invite") inviteCode = data.inviteCode;
         else if (data.action === "revoke_member" || data.lastError === "SYNC_AUTH_FAILED") inviteCode = "";
         animateLocalLayout(panel, () => render(data));
