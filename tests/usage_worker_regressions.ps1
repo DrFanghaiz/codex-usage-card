@@ -1,5 +1,5 @@
 # Exercise the shipped process and its real stdin/stdout protocol with no user data.
-param([string]$PreviousHelper)
+param([string]$PreviousHelper, [string]$Rule15Helper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
@@ -48,9 +48,10 @@ function Test-WorkerGapRecovery([string]$tmp) {
         @{at=$t.ToString('o');used=6;reset=$deadline;segment='fixture'} | ConvertTo-Json -Compress
     }
     [IO.File]::WriteAllLines("$history\2026-12-22.jsonl",[string[]]$observations)
-    function Write-UsagePage([string]$Page,[int]$Minute,[int]$Total,[int]$Last,[string]$Source='pro') {
+    function Write-UsagePage([string]$Page,[int]$Minute,[int]$Total,[int]$Last,[string]$Source='pro',[string]$Stream) {
         $meta=@{timestamp=$origin.ToString('o');type='session_meta';payload=@{
             id='same-thread';session_id='same-session';creator_account_id=$identity;account_scoped=$true;model_provider='openai'}}
+        if ($Stream) { $meta.payload.id=$Stream; $meta.payload.session_id=$Stream }
         $usage=foreach ($n in @($Total,$Last)) {
             @{input_tokens=$n;cached_input_tokens=0;output_tokens=0;total_tokens=$n}
         }
@@ -121,6 +122,24 @@ function Test-WorkerGapRecovery([string]$tmp) {
         $missing.Invoke($null,@($coverage,$origin.AddMinutes(20).UtcTicks,$cut.UtcTicks))) {
         throw 'Peer must only veto samples intersecting the three transmitted slots'
     }
+    # Each format has one unique slot on the same day. Together the expanded
+    # arrays exceed the v3 attachment budget. Neither detail can be silently lost.
+    $mixed=$codec.DeserializeObject('{"models":[],"buckets":[],"gapInfo":{"v":1}}')
+    $mixed['partialDays']=[object[]](0..90 | ForEach-Object { $origin.AddDays($_-90).ToString('yyyy-MM-dd') })
+    $common=[long[]](24800..1 | ForEach-Object { $expectedSlots[0]-300L*$_ })
+    $mixed['gapSlots']=[long[]]($common+$expectedSlots[0])
+    $mixed.gapInfo['slots']=[long[]]($common+$expectedSlots[1])
+    $local=$sync.GetMethod('LocalGapSnapshot',$flags).Invoke($null,@($mixed))
+    $remote=Receive-UsageSnapshot $mixed
+    foreach ($view in $remote,$local) {
+        $mask=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+        $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($view,$mask))
+        foreach ($minute in 6,11) {
+            if (!$missing.Invoke($null,@($mask,$origin.AddMinutes($minute).UtcTicks,$origin.AddMinutes($minute+1).UtcTicks))) {
+                throw "Local coverage or oversized v3 attachment lost a unique slot at minute $minute"
+            }
+        }
+    }
     Write-UsagePage middle 12 130 30
     $fixed=Invoke-WorkerScan upload $true $request
     if ($fixed.snapshot.partialDays.Count -or $fixed.snapshot.gapSlots -or
@@ -189,6 +208,48 @@ function Test-WorkerGapRecovery([string]$tmp) {
         ($recPeer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 20) {
         throw 'Packaged worker did not narrow token_usage_record prefix to 3 slots with 20 confirmed tokens'
     }
+    # Persist more than 512 pending responses across a worker restart. The first
+    # repeated ID beyond that boundary invalidates the proof, even if sums match.
+    $longPrefix=foreach ($i in 1..513) {
+        $record=$recLines[2] | ConvertFrom-Json
+        $record.timestamp=$origin.AddMinutes(8).AddMilliseconds(500*$i).ToString('o')
+        $record.payload.response_id="prefix-$i"
+        $record | ConvertTo-Json -Compress -Depth 5
+    }
+    $count=$recLines[5] | ConvertFrom-Json
+    $count.payload.info.total_token_usage.input_tokens=51320
+    $count.payload.info.total_token_usage.total_tokens=51320
+    foreach ($repeat in $false,$true) {
+        & {
+            $tmp=Join-Path $tmp "long-$repeat"
+            $null=New-Item -ItemType Directory -Path "$tmp\home\sessions","$tmp\account-usage-history\$hash" -Force
+            Copy-Item -LiteralPath "$recTmp\home\auth.json" -Destination "$tmp\home\auth.json"
+            [IO.File]::WriteAllLines("$tmp\account-usage-history\$hash\2026-12-22.jsonl",[string[]]$observations)
+            $exe=(Copy-Item -LiteralPath $exe -Destination $tmp -PassThru).FullName
+            $file="$tmp\home\sessions\long.jsonl"
+            $lines=$recLines[0..1]+$longPrefix
+            if ($repeat) { $lines[-1]=$lines[-1].Replace('prefix-513','prefix-1') }
+            [IO.File]::WriteAllLines($file,[string[]]$lines)
+            if ($Rule15Helper) { Copy-Item -LiteralPath $Rule15Helper -Destination $exe -Force }
+            if ((Invoke-WorkerScan upload $true $request).snapshot.buckets.Count) { throw 'Billed pending responses' }
+            if ($Rule15Helper) {
+                Move-Item -LiteralPath $file -Destination "$tmp\detached"
+                Copy-Item -LiteralPath "$recTmp\CodexNativeQuotaPatch.next.exe" -Destination $exe -Force
+                if ((Invoke-WorkerScan upload $true $request).snapshot.buckets.Count) { throw 'Billed detached prefix' }
+                Move-Item -LiteralPath "$tmp\detached" -Destination $file
+            }
+            [IO.File]::AppendAllLines($file,[string[]]@($recLines[4],($count | ConvertTo-Json -Compress -Depth 6)))
+            foreach ($pass in 1,2) {
+                $peer=Receive-UsageSnapshot (Invoke-WorkerScan upload $true $request).snapshot
+                $sum=[long](($peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+                $slots=if ($repeat) { $prefix } else { $expectedSlots }
+                if ($sum -ne 20 -or $peer.gapInfo.ContainsKey('openUntil') -ne $repeat -or
+                    ($peer.gapSlots -join ',') -ne ($slots -join ',')) {
+                    throw "Long prefix pass $pass (duplicate=$repeat) got $($peer.partialDays.Count) dates, $($peer.gapSlots.Count) slots and $sum tokens."
+                }
+            }
+        }
+    }
     # Exact prefix, but authentication begins after the first response or after
     # all responses. Attribution changes, the independently proven times do not.
     foreach ($delay in 10,20) {
@@ -235,8 +296,7 @@ function Test-WorkerGapRecovery([string]$tmp) {
             }
         }
         if ($PreviousHelper) { Write-Output "v3.7.3 upgrade, first authentication at minute $delay. 91 dates to 3 slots, $known confirmed tokens, stable across two scans." }
-        # Discontinuous auth (history-only switch to another account inside [r1, r3]) revokes the time bound;
-        # archiving the rollout to .jsonl.zst and deleting the plaintext file retains the 3-slot proof.
+        # A history-only switch affects ownership, not independently proven response times.
         if ($delay -eq 10) {
             $otherKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@('other-fixture'))
             $otherHash=$otherKey.Replace('+','-').Replace('/','_').TrimEnd('=')
@@ -247,11 +307,30 @@ function Test-WorkerGapRecovery([string]$tmp) {
                 (@{at=$origin.AddMinutes(11).ToString('o');used=3;reset=$otherDeadline;segment='other'} | ConvertTo-Json -Compress),
                 (@{at=$origin.AddMinutes(12).ToString('o');used=3;reset=$otherDeadline;segment='other'} | ConvertTo-Json -Compress)
             ))
-            $revoked=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
-            $revokedPeer=Receive-UsageSnapshot $revoked.snapshot
-            if ($revokedPeer.partialDays.Count -ne 91 -or !$revokedPeer.gapInfo.ContainsKey('openUntil')) {
-                throw "Intervening other account did not revoke bounded prefix: got $($revokedPeer.partialDays.Count) dates"
+            $switched=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $request }
+            $peer=Receive-UsageSnapshot $switched.snapshot
+            if ($peer.partialDays.Count -ne 1 -or $peer.gapInfo.ContainsKey('openUntil') -or
+                ($peer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or $peer.buckets.Count) {
+                throw "Unconfirmed account switch must protect 3 slots without assigning usage. Got $($peer.partialDays.Count) dates, $($peer.buckets.Count) buckets."
             }
+            # Switch back before the last response. The last 20 tokens belong to A,
+            # but the earlier range must still be visible to B.
+            $back=@{at=$origin.AddMinutes(14).ToString('o');used=6;reset=$deadline;segment='fixture'} | ConvertTo-Json -Compress
+            [IO.File]::WriteAllLines("$late\account-usage-history\$hash\2026-12-22.jsonl",[string[]]@($lateHistory[0],$back,$lateHistory[1]))
+            foreach ($account in $identity,'other-fixture') {
+                $accountKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($account))
+                $accountRequest=@{kind='upload';key=$accountKey;at=$cut.UtcTicks;ledger=$true}
+                [IO.File]::WriteAllText("$late\home\auth.json",'{"tokens":{"account_id":"'+$account+'","access_token":"fixture"}}')
+                $reply=& { $tmp=$late; $exe=$lateExe; Invoke-WorkerScan upload $true $accountRequest }
+                $peer=& { $hash=$accountKey.Replace('+','-').Replace('/','_').TrimEnd('='); Receive-UsageSnapshot $reply.snapshot }
+                $expect=if ($account -eq $identity) { 20 } else { 0 }
+                $sum=[long](($peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+                if ($peer.partialDays.Count -ne 1 -or ($peer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+                    $peer.gapInfo.ContainsKey('openUntil') -or $sum -ne $expect) {
+                    throw "Switch-back lost shared gap or misattributed usage for $account. Got $($peer.partialDays.Count) dates, $($peer.gapSlots.Count) slots and $sum tokens."
+                }
+            }
+            Copy-Item -LiteralPath "$recTmp\home\auth.json" -Destination "$late\home\auth.json" -Force
             Remove-Item -LiteralPath $otherFile -Force
             $null=New-Item -ItemType Directory -Path "$late\home\archived_sessions" -Force
             $rawBytes=[Text.Encoding]::UTF8.GetBytes(($recLines -join "`n")+"`n")
@@ -311,6 +390,70 @@ function Test-WorkerGapRecovery([string]$tmp) {
     if ($recCleared.partialDays.Count -ne 0 -or $recCleared.ContainsKey('gapInfo') -or
         ($recCleared.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
         throw 'Packaged worker did not eliminate gap via cross-file response_id without double-counting'
+    }
+    # A verified page can be overwritten at the same path before the next worker starts.
+    # Keep its original time, do not bill it twice when it later returns under another name.
+    & {
+        $tmp=Join-Path $tmp 'rewrite'
+        $null=New-Item -ItemType Directory -Path "$tmp\home\sessions","$tmp\account-usage-history\$hash" -Force
+        Copy-Item -LiteralPath "$recTmp\home\auth.json" -Destination "$tmp\home\auth.json"
+        [IO.File]::WriteAllLines("$tmp\account-usage-history\$hash\2026-12-22.jsonl",[string[]]$observations)
+        $newWorker=$exe
+        $exe=(Copy-Item -LiteralPath $newWorker -Destination $tmp -PassThru).FullName
+        if ($Rule15Helper) { Copy-Item -LiteralPath $Rule15Helper -Destination $exe -Force }
+        Write-UsagePage rollout 8 100 100
+        $initial=Receive-UsageSnapshot (Invoke-WorkerScan upload $true $request).snapshot
+        if ($initial.partialDays.Count -or $initial.buckets[0][2] -ne 100) { throw 'Missing verified predecessor' }
+        if ($Rule15Helper) { Copy-Item -LiteralPath $newWorker -Destination $exe -Force }
+        Write-UsagePage rollout 16 150 20
+        foreach ($pass in 1,2,3) {
+            if ($pass -eq 3) { Write-UsagePage returned 8 100 100 }
+            $peer=Receive-UsageSnapshot (Invoke-WorkerScan upload $true $request).snapshot
+            $sum=[long](($peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+            if ($sum -ne 120 -or $peer.partialDays.Count -ne 1 -or ($peer.gapSlots -join ',') -ne ($expectedSlots -join ',') -or
+                $peer.gapInfo.ContainsKey('openUntil')) {
+                throw "Same-path rollover pass $pass lost evidence. Got $($peer.partialDays.Count) dates, $($peer.gapSlots.Count) slots and $sum tokens."
+            }
+        }
+        Write-UsagePage middle 12 130 30
+        $closed=Receive-UsageSnapshot (Invoke-WorkerScan upload $true $request).snapshot
+        if ($closed.partialDays.Count -or ($closed.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum -ne 150) {
+            throw 'A restored middle response did not close the remaining gap exactly once'
+        }
+    }
+    # Synthetic 22-stream replay. Resolving the newest gap must expose the
+    # previous open end, without relaxing protection just because an amount matches.
+    & {
+        $tmp=Join-Path $tmp 'many-streams'
+        $null=New-Item -ItemType Directory -Path "$tmp\home\sessions","$tmp\account-usage-history\$hash" -Force
+        Copy-Item -LiteralPath "$recTmp\home\auth.json" -Destination "$tmp\home\auth.json"
+        [IO.File]::WriteAllLines("$tmp\account-usage-history\$hash\2026-12-22.jsonl",[string[]]$observations)
+        $exe=(Copy-Item -LiteralPath $exe -Destination $tmp -PassThru).FullName
+        $older=[DateTimeOffset]::Parse('2026-12-03T08:10:00Z')
+        & {
+            $origin=$older.AddHours(-1)
+            $deadline=$older.AddDays(3).ToUnixTimeSeconds()
+            foreach ($i in 0..20) {
+                Write-UsagePage "page-$i" (60-$i) (200+$i) 10 -Stream "old-$i"
+            }
+        }
+        Write-UsagePage latest 16 494959217 20 -Stream 'current'
+        foreach ($stage in 'initial','unrelated','related','copy') {
+            if ($stage -eq 'unrelated') { Write-UsagePage other 4 494959197 494959197 -Stream 'other' }
+            if ($stage -eq 'related') { Write-UsagePage head 5 494959197 494959197 -Stream 'current' }
+            if ($stage -eq 'copy') { Copy-Item -LiteralPath "$tmp\home\sessions\head.jsonl" -Destination "$tmp\home\sessions\copy.jsonl" }
+            $peer=Receive-UsageSnapshot (Invoke-WorkerScan upload $true $request).snapshot
+            $gaps=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+            $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($peer,$gaps))
+            $blocked=$missing.Invoke($null,@($gaps,$origin.AddDays(-10).UtcTicks,$origin.AddDays(-10).AddMinutes(4).UtcTicks))
+            $unresolved=$stage -in 'initial','unrelated'
+            $end=if ($unresolved) { $origin.AddMinutes(15) } else { $older }
+            $sum=($peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum
+            $expected=@{initial=20;unrelated=494959217;related=989918414;copy=989918414}
+            if ($blocked -ne $unresolved -or [long]$peer.gapInfo.openUntil -ne $end.ToUnixTimeSeconds() -or $sum -ne $expected[$stage]) {
+                throw "22-stream replay ($stage) got end=$($peer.gapInfo.openUntil) blocked=$blocked tokens=$sum"
+            }
+        }
     }
     Write-Host 'Worker open prefix, bounded v3 upload, token_usage_record reconciliation, receiver coverage, API isolation and overlap recovery passed'
 }

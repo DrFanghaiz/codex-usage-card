@@ -976,7 +976,7 @@ internal static partial class CodexNativeQuotaPatch
         private static Map LocalGapSnapshot(Map snapshot)
         {
             var local=new Map();
-            foreach (var name in new[]{"partialDays","gapInfo","priorGaps","paidRanges","priorRanges"})
+            foreach (var name in new[]{"partialDays","gapSlots","gapInfo","priorGaps","paidRanges","priorRanges"})
                 if (snapshot.ContainsKey(name)) local[name]=snapshot[name];
             return (Map)Json.DeserializeObject(Json.Serialize(local));
         }
@@ -1640,17 +1640,42 @@ internal static partial class CodexNativeQuotaPatch
                     .Distinct().OrderBy(d=>d,StringComparer.Ordinal).ToArray();
                 var partial=(string[])Snapshot["partialDays"];
                 var precise=(long[])Field(Snapshot,"gapSlots") ?? new long[0];
-                var broad=new HashSet<string>(partial);
+                var broad=new HashSet<string>(partial,StringComparer.Ordinal);
                 foreach (var slot in precise) broad.Remove(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                var existingGapInfo = Field(Snapshot,"gapInfo") as Map;
+                var wholeDays = new SortedSet<string>(broad,StringComparer.Ordinal);
+                if (existingGapInfo != null)
+                {
+                    foreach (var s in LongsField(existingGapInfo,"slots"))
+                        wholeDays.Remove(Epoch.AddSeconds(s).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                    foreach (var item in ArrayField(existingGapInfo,"ranges"))
+                    {
+                        var pair = item as System.Collections.IList;
+                        if (pair == null || pair.Count != 2) continue;
+                        var firstDay = Epoch.AddSeconds(Count(pair[0])).UtcDateTime.Date;
+                        var lastDay = Epoch.AddSeconds(Count(pair[1])).UtcDateTime.Date;
+                        for (var d = firstDay; d <= lastDay; d = d.AddDays(1))
+                            wholeDays.Remove(d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                    }
+                    if (existingGapInfo.ContainsKey("openUntil"))
+                    {
+                        var untilDay = Epoch.AddSeconds(Count(existingGapInfo["openUntil"])).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                        foreach (var day in partial)
+                            if (String.CompareOrdinal(day,untilDay) <= 0) wholeDays.Remove(day);
+                    }
+                    foreach (var wd in StringsField(existingGapInfo,"wholeDays"))
+                        wholeDays.Add(wd);
+                }
                 var narrowed=precise.Union(gaps.Where(t=>!broad.Contains(Epoch.AddSeconds(t).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture))))
                     .OrderBy(t=>t).ToArray();
                 if (narrowed.Length>0) Snapshot["gapSlots"]=narrowed;
-                var gapInfo = Field(Snapshot,"gapInfo") is Map existingGapInfo ? new Map(existingGapInfo) : new Map { { "v", 1 } };
+                var gapInfo = existingGapInfo != null ? new Map(existingGapInfo) : new Map { { "v", 1 } };
                 // Every currently frozen component also has unresolved receipts.
                 // Keep the veto explicit even if the legacy slot list is omitted.
                 gapInfo["held"] = HeldSlots;
-                var unresolved = (long[])Field(gapInfo,"slots") ?? new long[0];
+                var unresolved = LongsField(gapInfo,"slots").ToArray();
                 gapInfo["slots"] = unresolved.Union(gaps).OrderBy(t=>t).ToArray();
+                if (wholeDays.Count > 0) gapInfo["wholeDays"] = wholeDays.ToArray();
                 Snapshot["gapInfo"] = gapInfo;
                 Snapshot["partialDays"]=partial.Union(HeldDays).ToArray();
                 Quality["partialDays"]=((string[])Snapshot["partialDays"]).Length;
@@ -1724,7 +1749,106 @@ internal static partial class CodexNativeQuotaPatch
                     .All(g=>g.Sum(p=>p.Value[0])>=0 && g.Sum(p=>p.Value[1])>=0 && g.Sum(p=>p.Value[2])>=0);
             }
         }
+        private static IEnumerable<long> LongsField(Map map, string name)
+        {
+            var raw = Field(map, name);
+            if (raw is long[]) return (long[])raw;
+            var arr = raw as System.Collections.IEnumerable;
+            if (arr == null || raw is string) return Enumerable.Empty<long>();
+            var list = new List<long>();
+            foreach (var item in arr) list.Add(Count(item));
+            return list;
+        }
+        private static IEnumerable<string> StringsField(Map map, string name)
+        {
+            var raw = Field(map, name);
+            if (raw is string[]) return (string[])raw;
+            var arr = raw as object[];
+            return arr != null ? arr.OfType<string>() : Enumerable.Empty<string>();
+        }
+        private static Map CompactGapInfo(Map snapshot)
+        {
+            var partialDays = new HashSet<string>(StringsField(snapshot,"partialDays"),StringComparer.Ordinal);
+            var narrowedDays = new HashSet<string>(StringComparer.Ordinal);
+            var wholeDays = new SortedSet<string>(StringComparer.Ordinal);
+            var held = new SortedSet<long>();
+            var intervals = new List<long[]>();
+            long? openUntil = null;
+            var existing = Field(snapshot,"gapInfo") as Map;
+            if (existing != null)
+            {
+                if (existing.ContainsKey("openUntil"))
+                {
+                    openUntil = Count(existing["openUntil"]);
+                    string untilDay = Epoch.AddSeconds(openUntil.Value).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                    foreach (var d in partialDays)
+                        if (String.CompareOrdinal(d,untilDay) <= 0) narrowedDays.Add(d);
+                }
+                foreach (var s in LongsField(existing,"slots"))
+                {
+                    intervals.Add(new[]{s,s});
+                    narrowedDays.Add(Epoch.AddSeconds(s).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                }
+                foreach (var item in ArrayField(existing,"ranges"))
+                {
+                    var pair = item as System.Collections.IList;
+                    if (pair == null || pair.Count != 2) continue;
+                    long a = Count(pair[0]), b = Count(pair[1]);
+                    if (a > b) continue;
+                    intervals.Add(new[]{a,b});
+                    for (var d = Epoch.AddSeconds(a).UtcDateTime.Date; d <= Epoch.AddSeconds(b).UtcDateTime.Date; d = d.AddDays(1))
+                        narrowedDays.Add(d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                }
+                foreach (var h in LongsField(existing,"held")) held.Add(h);
+                foreach (var d in StringsField(existing,"wholeDays")) wholeDays.Add(d);
+            }
+            foreach (var s in LongsField(snapshot,"gapSlots"))
+            {
+                intervals.Add(new[]{s,s});
+                narrowedDays.Add(Epoch.AddSeconds(s).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+            }
+            // Any partialDays date not localized by either gapInfo or gapSlots stays whole-day.
+            foreach (var d in partialDays)
+                if (!narrowedDays.Contains(d)) wholeDays.Add(d);
+
+            var merged = new List<long[]>();
+            if (intervals.Count > 0)
+            {
+                intervals.Sort((x,y) => x[0] != y[0] ? x[0].CompareTo(y[0]) : x[1].CompareTo(y[1]));
+                foreach (var r in intervals)
+                {
+                    long a = r[0], b = r[1];
+                    if (openUntil.HasValue)
+                    {
+                        if (b <= openUntil.Value) continue;
+                        if (a <= openUntil.Value) a = openUntil.Value + 300;
+                        if (a > b) continue;
+                    }
+                    var prev = merged.Count > 0 ? merged[merged.Count - 1] : null;
+                    if (prev != null && a <= prev[1] + 300) prev[1] = Math.Max(prev[1],b);
+                    else merged.Add(new[]{a,b});
+                }
+            }
+            var slots = new List<long>();
+            var ranges = new List<long[]>();
+            foreach (var r in merged)
+            {
+                if (r[0] == r[1]) slots.Add(r[0]);
+                else ranges.Add(r);
+            }
+            var compact = new Map { { "v", 1 } };
+            if (slots.Count > 0) compact["slots"] = slots.ToArray();
+            if (ranges.Count > 0) compact["ranges"] = ranges.ToArray();
+            if (openUntil.HasValue) compact["openUntil"] = openUntil.Value;
+            if (held.Count > 0) compact["held"] = held.ToArray();
+            if (wholeDays.Count > 0) compact["wholeDays"] = wholeDays.ToArray();
+            return compact;
+        }
         internal static Map UploadBody(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted)
+        {
+            return UploadBodyCore(snapshot, updated, key, group, member, previous, out omitted, false);
+        }
+        private static Map UploadBodyCore(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted, bool compacted)
         {
             // Compare content independently of upload time and random encryption IVs.
             omitted = false;
@@ -1753,45 +1877,46 @@ internal static partial class CodexNativeQuotaPatch
             foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","gapInfo","clockFrom","retireTag","retired","teamRates"})
                 if (snapshot.ContainsKey(field)) extra[field]=snapshot[field];
             var attachment = Json.Serialize(extra);
-            if (snapshot.ContainsKey("gapInfo") && Utf8.GetByteCount(attachment) > MaxPlaintext)
-            {
-                var fallback=new Map(snapshot);
-                fallback.Remove("gapInfo");
-                return UploadBody(fallback,updated,key,group,member,previous,out omitted);
-            }
-            var paidBlob = Encrypt(attachment, key, group, member);
+            bool plainOverflow = Utf8.GetByteCount(attachment) > MaxPlaintext;
+            string paidBlob = plainOverflow ? null : Encrypt(attachment, key, group, member);
+            bool sizeOverflow = plainOverflow || paidBlob.Length > 131072 || blob.Length + paidBlob.Length > 524288;
             // Optional rates never displace usage, identity or billing evidence.
-            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("teamRates"))
+            if (sizeOverflow && snapshot.ContainsKey("teamRates"))
             {
                 var usageOnly=new Map(snapshot);
                 usageOnly.Remove("teamRates");
-                return UploadBody(usageOnly,updated,key,group,member,previous,out omitted);
+                return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,compacted);
             }
-            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapSlots"))
+            if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo")))
             {
-                // Drop redundant expanded slots first; compact gapInfo still fits for v3+ peers.
+                // Merge both gap formats losslessly and coalesce contiguous slots into
+                // compact gapInfo ranges before ever dropping expanded gapSlots.
                 var coarse=new Map(snapshot);
                 coarse.Remove("gapSlots");
-                return UploadBody(coarse,updated,key,group,member,previous,out omitted);
+                var mergedGap=CompactGapInfo(snapshot);
+                if (mergedGap.Count > 1) coarse["gapInfo"]=mergedGap;
+                else coarse.Remove("gapInfo");
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
             }
-            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && snapshot.ContainsKey("gapInfo"))
+            if (sizeOverflow && snapshot.ContainsKey("gapInfo"))
             {
                 // Fall back to the same conservative day-level gaps legacy clients see.
                 var coarse=new Map(snapshot);
                 coarse.Remove("gapInfo");
-                return UploadBody(coarse,updated,key,group,member,previous,out omitted);
+                coarse.Remove("gapSlots");
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
             }
-            if ((paidBlob.Length>131072 || blob.Length+paidBlob.Length>524288) && extra.ContainsKey("priorRanges"))
+            if (sizeOverflow && extra.ContainsKey("priorRanges"))
             {
                 // Prioritize current billing and phases when the extension would exceed the relay limit.
                 var recentOnly=new Map(snapshot);
                 recentOnly.Remove("priorRanges");
                 recentOnly.Remove("priorGaps");
-                var reduced=UploadBody(recentOnly,updated,key,group,member,previous,out omitted);
+                var reduced=UploadBodyCore(recentOnly,updated,key,group,member,previous,out omitted,compacted);
                 omitted=true;
                 return reduced;
             }
-            if (paidBlob.Length <= 131072 && blob.Length + paidBlob.Length <= 524288)
+            if (!sizeOverflow)
                 body["paidBlob"] = paidBlob;
             else
             {
@@ -1803,7 +1928,7 @@ internal static partial class CodexNativeQuotaPatch
                     var minimal=new Map(snapshot);
                     minimal.Remove("phases"); minimal.Remove("paidRanges"); minimal.Remove("clockFrom");
                     if (minimal.Count==snapshot.Count) throw new InvalidDataException();
-                    var reduced=UploadBody(minimal,updated,key,group,member,previous,out omitted);
+                    var reduced=UploadBodyCore(minimal,updated,key,group,member,previous,out omitted,compacted);
                     omitted=true;
                     return reduced;
                 }

@@ -29,19 +29,19 @@ internal static partial class CodexNativeQuotaPatch
     public static string ReadAsV371(string path, bool readOnly) { return LocalUsage.ReadAsV371(path, readOnly); }
     public static string ReadAsRules(string path, int maxRules, bool readOnly) { return LocalUsage.ReadAsRules(path, maxRules, readOnly); }
     public static IDisposable OpenWriterLock(string path) { return LocalUsage.OpenWriterLock(path); }
-    public static void StageRule14Wal(string path) { LocalUsage.StageRule14Wal(path); }
+    public static void StagePreviousWal(string path, int rules) { LocalUsage.StagePreviousWal(path, rules); }
 
     private static partial class LocalUsage
     {
         // Retain the real worker's schema and evidence. Put the event itself,
         // not just a revision marker, exclusively in the committed WAL.
-        public static void StageRule14Wal(string path)
+        public static void StagePreviousWal(string path, int rules)
         {
             var stage=path+".seed";
             File.Copy(path,stage);
             using (var db=new LedgerDb(stage))
             {
-                db.Exec("PRAGMA wal_autocheckpoint=0; UPDATE meta SET rules=14; "+
+                db.Exec("PRAGMA wal_autocheckpoint=0; UPDATE meta SET rules="+rules+"; "+
                     "CREATE TEMP TABLE saved AS SELECT * FROM events; DELETE FROM events; "+
                     "PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO events SELECT * FROM saved;");
                 File.Copy(stage,path,true);
@@ -157,7 +157,7 @@ internal static partial class CodexNativeQuotaPatch
 
 public static class LedgerRollbackSqlite
 {
-    public static void StageRule14Wal(string path) { CodexNativeQuotaPatch.StageRule14Wal(path); }
+    public static void StagePreviousWal(string path, int rules) { CodexNativeQuotaPatch.StagePreviousWal(path, rules); }
     public static void SeedLedger(string path, int rev, int rules, string eventKey, long tokens) { CodexNativeQuotaPatch.SeedLedger(path, rev, rules, eventKey, tokens); }
     public static void SeedUncheckpointedWal(string path, int baseRev, int walRev, int rules, string baseKey, string walKey) { CodexNativeQuotaPatch.SeedUncheckpointedWal(path, baseRev, walRev, rules, baseKey, walKey); }
     public static void MigrateLedger(string path, int newRev, int newRules, string newEventKey, bool keepWal) { CodexNativeQuotaPatch.MigrateLedger(path, newRev, newRules, newEventKey, keepWal); }
@@ -877,7 +877,7 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
   $passed++
 
   & {
-    $case=New-IsolatedCase 'rules14-real-worker'
+    $case=New-IsolatedCase 'previous-real-worker'
     $worker=Join-Path $workspace 'skills\codex-usage-card\assets\native-patch\CodexNativeQuotaPatch.next.exe'
     $seed=if ($PreviousHelper) { $PreviousHelper } else { $worker }
     Copy-Item -LiteralPath $seed -Destination $case.Executable -Force
@@ -891,9 +891,17 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
     Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
     $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
-    $before=[LedgerRollbackSqlite]::ReadAsRules($db,15,$true)
-    if ($PreviousHelper) { Assert ($before -match ' rules=14 ') 'Expected an actual rule 14 helper' }
-    [LedgerRollbackSqlite]::StageRule14Wal($db)
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,16,$true)
+    if ($PreviousHelper) {
+      Assert ($before -match ' rules=(14|15) ') 'Expected a v3.7.3 or v3.7.4 worker'
+      $oldRules=[int]$Matches[1]
+    } else {
+      Assert ($before -match ' rules=16 ') 'Unexpected current ledger rules'
+      $oldRules=15
+    }
+    [LedgerRollbackSqlite]::StagePreviousWal($db,$oldRules)
+    $expected=$before.Replace('rules=16',"rules=$oldRules")
+    Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) 'Failed to stage previous WAL'
     $global:ledgerTest_ctx = [pscustomobject]@{
       HasTask=$true; Registered=$false; Running=$false; StartStamp=[DateTime]::UtcNow
       Executable=$case.Executable; Runtime=$case.Runtime; FixtureHome=$fixtureHome; Db=$db
@@ -906,7 +914,7 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
         $ctx=$global:ledgerTest_ctx
         if ($n -eq 1) {
           $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
-          $ctx.Migrated=$result.Events -eq 1 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,15,$true) -match ' rules=15 '
+          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,16,$true) -match ' rules=16 '
         }
       }
     }
@@ -915,13 +923,13 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     catch { $err=$_.Exception.Message }
     Assert ($err -like '*Injected post-startup doctor failure*' -and $global:ledgerTest_ctx.Migrated) "Expected worker migration before installation failure. $err"
     Assert ((Get-RealSha256 $case.Executable) -eq (Get-RealSha256 $seed)) 'Wrong worker restored'
-    Assert (([LedgerRollbackSqlite]::ReadAsRules($db,14,$true)) -ceq $before.Replace('rules=15','rules=14')) 'Rollback lost rule 14 WAL event'
+    Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) "Rollback lost rule $oldRules WAL event"
     [IO.File]::WriteAllText("$sessions\later.jsonl",$sample.Replace('fixture-one','fixture-two').Replace('11:02','11:04')+[char]10)
     $again=Invoke-RollbackScan $case.Executable $fixtureHome
     Assert ($again.Events -eq 2 -and $again.Tokens -eq 60) 'Restored worker failed to append the next log'
     if ($PreviousHelper) {
-      Assert (([LedgerRollbackSqlite]::ReadAsRules($db,14,$true)) -match ' rules=14 ') 'Restored worker changed rules'
-      Write-Output 'Verified with the previous rule 14 executable.'
+      Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -match " rules=$oldRules ") 'Restored worker changed rules'
+      Write-Output "Verified with the previous rule $oldRules executable."
     }
   }
   $passed++

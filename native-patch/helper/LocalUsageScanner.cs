@@ -133,8 +133,8 @@ internal static partial class CodexNativeQuotaPatch
                     (log.Created != default(DateTime) && log.Created != file.CreationTimeUtc) || !AnchorMatches(input, log, same) ||
                     !PrefixMatches(input, log, recent || file.Length > log.Length);
                 // An older frame can remember a pending response but not its predecessors.
-                if (!log.SeenCounts && log.TurnRecords.Count > 0 && log.PrefixRecords == null && !log.PrefixCorrupt &&
-                    file.Length > log.Length) reset = true;
+                if (!log.SeenCounts && file.Length>log.Length && (log.ReplayLegacyPrefix ||
+                    log.TurnRecords.Count>0 && log.PrefixRecords==null && !log.PrefixCorrupt)) reset=true;
                 // Persist a completed deferred pass even when no bytes were appended.
                 if (same && !reset && log.Anchor != null && log.Offset == file.Length)
                     return pendingVerification && log.VerifyAfter == 0;
@@ -158,7 +158,7 @@ internal static partial class CodexNativeQuotaPatch
                     log.VerifyAfter = 0;
                     log.Length = 0;
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                     log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                     log.WeeklySamples = null;
                     log.TierChanges = null;
@@ -167,8 +167,11 @@ internal static partial class CodexNativeQuotaPatch
                     log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
                     log.PrefixRecords = null;
+                    log.PrefixResponseSet = null;
                     log.BaselineRecords = null;
                     log.PrefixCorrupt = false;
+                    log.ReplayLegacyPrefix = false;
+                    log.HistoryEndOrdinal = log.HistoryEndOffset = null;
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
@@ -249,7 +252,7 @@ internal static partial class CodexNativeQuotaPatch
                                 if (IsTokenLine(oversizedPrefix)) log.Issues.Add(ParseIssue(oversizedPrefix, log, "INVALID_TOKEN_EVENT"));
                             }
                             else if (line.Length > 0)
-                                Consume(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimStart('\uFEFF'), log);
+                                Consume(Encoding.UTF8.GetString(line.GetBuffer(), 0, (int)line.Length).TrimStart('\uFEFF'), log, position);
                             // Reconstruct cumulative counters and pending compaction state,
                             // but only newly completed lines may wake an idle worker.
                             if (position <= activityBaseline)
@@ -283,7 +286,7 @@ internal static partial class CodexNativeQuotaPatch
                             else
                             {
                                 log.Line++;
-                                Consume(text, log, record);
+                                Consume(text, log, position, record);
                                 log.Offset = position;
                                 log.CompleteTokenTail = true;
                             }
@@ -541,7 +544,7 @@ internal static partial class CodexNativeQuotaPatch
                 changes.Add(change);
         }
         private static readonly Regex UsageMarker = new Regex(@"""(?:session_meta|compacted|turn_(?:context|started|complete|aborted)|token_(?:count|usage_record)|task_(?:started|complete)|thread_settings_applied)""", RegexOptions.Compiled | RegexOptions.CultureInvariant);
-        private static void Consume(string line, Log log, Dictionary<string, object> record = null)
+        private static void Consume(string line, Log log, long endOffset, Dictionary<string, object> record = null)
         {
             if (log.Compacted && log.Line != log.RecordLine + 1)
             {
@@ -586,7 +589,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (type == "session_meta")
                 {
                     // A later metadata record may change the source or parent.
-                    if (!log.SeenCounts && log.Line != 1) log.PrefixCorrupt = true;
+                    if (!log.SeenCounts && log.Line != 1) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                     log.BaseEntries=0;
                     // Replayed parent session_meta lines inside a subagent's declared history must not overwrite its own identity.
                     if (replayedHistory)
@@ -598,6 +601,9 @@ internal static partial class CodexNativeQuotaPatch
                         }
                         return;
                     }
+                    string prevThread = log.Thread, prevSession = log.Session, prevParent = log.Parent;
+                    string prevForked = log.ForkedFrom, prevBaseThread = log.HistoryBaseThread, prevBaseSession = log.HistoryBaseSession;
+                    bool prevSubagent = log.Subagent;
                     log.Provider = StringValue(data, "model_provider");
                     // Paginated rollouts can omit account_scoped while retaining the original creator.
                     var creator = data.TryGetValue("creator_account_id", out raw) ? raw as string : null;
@@ -615,10 +621,104 @@ internal static partial class CodexNativeQuotaPatch
                     log.Session = Regex.IsMatch(session, @"\A[A-Za-z0-9-]{1,80}\z") ? session : null;
                     var thread = StringValue(data, "id");
                     log.Thread = Regex.IsMatch(thread, @"\A[A-Za-z0-9-]{1,80}\z") ? thread : log.Session;
-                    var parent = StringValue(data, "parent_thread_id");
-                    log.Parent = Regex.IsMatch(parent, @"\A[A-Za-z0-9-]{1,80}\z") ? parent : null;
+                    object rawParent = null;
+                    bool parentPresent = data.TryGetValue("parent_thread_id", out rawParent) && rawParent != null;
+                    var parent = rawParent as string ?? "";
+                    var validParent = Regex.IsMatch(parent, @"\A[A-Za-z0-9-]{1,80}\z") ? parent : null;
                     var source = data.TryGetValue("source", out raw) ? raw as Dictionary<string, object> : null;
-                    log.Subagent = source != null && source.TryGetValue("subagent", out raw) && (raw is string || raw is Dictionary<string, object>);
+                    object subRaw = null;
+                    log.Subagent = source != null && source.TryGetValue("subagent", out subRaw) && (subRaw is string || subRaw is Dictionary<string, object>);
+                    string spawnParent = null;
+                    bool spawnParentPresent = false;
+                    var subDict = subRaw as Dictionary<string, object>;
+                    if (subDict != null && subDict.TryGetValue("thread_spawn", out raw) && raw is Dictionary<string, object>)
+                    {
+                        var spawnDict = (Dictionary<string, object>)raw;
+                        object rawSpawnParent;
+                        if (spawnDict.TryGetValue("parent_thread_id", out rawSpawnParent) && rawSpawnParent != null)
+                        {
+                            spawnParentPresent = true;
+                            var sp = rawSpawnParent as string ?? "";
+                            spawnParent = Regex.IsMatch(sp, @"\A[A-Za-z0-9-]{1,80}\z") ? sp : null;
+                        }
+                    }
+                    bool lineageConflict = log.LineageConflict;
+                    if (parentPresent && validParent == null) lineageConflict = true;
+                    if (spawnParentPresent && spawnParent == null) lineageConflict = true;
+                    bool parentMismatch = validParent != null && spawnParent != null && validParent != spawnParent;
+                    if (parentMismatch) lineageConflict = true;
+                    log.Parent = parentMismatch ? null : (validParent ?? spawnParent);
+                    if (log.Parent != null && log.Thread != null && log.Parent == log.Thread) lineageConflict = true;
+
+                    string forked = null;
+                    if (data.ContainsKey("forked_from_id"))
+                    {
+                        var rawFork = data["forked_from_id"];
+                        if (rawFork != null)
+                        {
+                            var fk = rawFork as string;
+                            if (fk == null || !Regex.IsMatch(fk, @"\A[A-Za-z0-9-]{1,80}\z") || (log.Thread != null && fk == log.Thread))
+                                lineageConflict = true;
+                            else forked = fk;
+                        }
+                    }
+                    string baseThread = null, baseSession = null;
+                    long? endOrdinal = null, endByte = null;
+                    if (data.ContainsKey("history_base") && data["history_base"] != null)
+                    {
+                        var hb = data["history_base"] as Dictionary<string, object>;
+                        if (hb == null) lineageConflict = true;
+                        else
+                        {
+                            var hbTh = StringValue(hb, "thread_id");
+                            if (!Regex.IsMatch(hbTh, @"\A[A-Za-z0-9-]{1,80}\z")) lineageConflict = true;
+                            else baseThread = hbTh;
+                            if (hb.ContainsKey("session_id") && hb["session_id"] != null)
+                            {
+                                var hbSe = StringValue(hb, "session_id");
+                                if (!Regex.IsMatch(hbSe, @"\A[A-Za-z0-9-]{1,80}\z")) lineageConflict = true;
+                                else baseSession = hbSe;
+                            }
+                            double hbNum;
+                            if (hb.ContainsKey("end_ordinal_exclusive") && hb["end_ordinal_exclusive"] != null)
+                            {
+                                if (!Number(hb,"end_ordinal_exclusive",out hbNum) || hbNum<=0 || hbNum>Int32.MaxValue ||
+                                    hbNum!=Math.Truncate(hbNum)) lineageConflict=true;
+                                else endOrdinal=(long)hbNum;
+                            }
+                            if (hb.ContainsKey("end_byte_offset") && hb["end_byte_offset"] != null)
+                            {
+                                if (!Number(hb,"end_byte_offset",out hbNum) || hbNum<=0 || hbNum>9007199254740991L ||
+                                    hbNum!=Math.Truncate(hbNum)) lineageConflict=true;
+                                else endByte=(long)hbNum;
+                            }
+                        }
+                    }
+                    if (log.Parent != null && forked != null && log.Parent != forked) lineageConflict = true;
+                    if (baseThread != null && log.Parent != null && baseThread != log.Parent) lineageConflict = true;
+                    if (baseThread != null && forked != null && baseThread != forked) lineageConflict = true;
+                    bool hadMeta = prevThread != null || prevSession != null || prevParent != null ||
+                        prevForked != null || prevBaseThread != null || prevSubagent;
+                    if (hadMeta && (prevThread != log.Thread || prevSession != log.Session ||
+                        prevParent != log.Parent || prevForked != forked || prevBaseThread != baseThread ||
+                        prevBaseSession != baseSession || prevSubagent != log.Subagent ||
+                        log.HistoryEndOrdinal!=endOrdinal || log.HistoryEndOffset!=endByte))
+                        lineageConflict = true;
+                    log.HistoryEndOrdinal=endOrdinal;
+                    log.HistoryEndOffset=endByte;
+                    log.LineageConflict = lineageConflict;
+                    if (lineageConflict)
+                    {
+                        log.ForkedFrom = null;
+                        log.HistoryBaseThread = null;
+                        log.HistoryBaseSession = null;
+                    }
+                    else
+                    {
+                        log.ForkedFrom = forked;
+                        log.HistoryBaseThread = baseThread;
+                        log.HistoryBaseSession = baseSession;
+                    }
                     double ordinal;
                     log.HistoryStart = Number(data, "subagent_history_start_ordinal", out ordinal) && ordinal >= 1 && ordinal <= Int32.MaxValue && ordinal == Math.Truncate(ordinal) ? (int)ordinal : 0;
                     var metaTier = StringValue(data, "service_tier");
@@ -730,19 +830,26 @@ internal static partial class CodexNativeQuotaPatch
                             if (!log.SeenCounts && !log.PrefixCorrupt)
                             {
                                 var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
-                                if (list.Count >= 512 || !log.InTurn || log.RootTurn != rootTurn || !log.OwnRoots.Contains(rootTurn) ||
+                                var seen = log.PrefixResponseSet;
+                                if (seen == null)
+                                {
+                                    seen = new HashSet<string>(StringComparer.Ordinal);
+                                    for (int i = 0; i < list.Count; i++) seen.Add(list[i].Response);
+                                    log.PrefixResponseSet = seen;
+                                }
+                                if (!log.InTurn || log.RootTurn != rootTurn || !log.OwnRoots.Contains(rootTurn) ||
                                     !Regex.IsMatch(recTimestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase) ||
-                                    list.Any(r => r.Response == digest) || list.Count > 0 && list[list.Count-1].At > at)
-                                { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                                    !seen.Add(digest) || list.Count > 0 && list[list.Count-1].At > at)
+                                { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                                 else list.Add(new PrefixRecord { At = at.ToUniversalTime(), RootTurn = rootTurn, Response = digest,
                                     Model = log.PendingRecord.Model, Usage = usage });
                             }
                         }
-                        else if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                        else if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                     }
                     else
                     {
-                        if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                        if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                         if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
                     }
                     return;
@@ -754,7 +861,7 @@ internal static partial class CodexNativeQuotaPatch
                 bool excluded = false;
                 bool confirmed = !log.Neutral && LocalOnly || OfficialEvent(log, data, out excluded);
                 if (excluded && !replayedHistory && log.InTurn && log.RootTurn != null) log.ExcludedRoots.Add(log.RootTurn);
-                if (excluded && !log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                if (excluded && !log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                 var resetAt = hasStamp && (log.Neutral || !LocalOnly) ? ObserveWeeklyLogQuota(log, data, timestamp, stamp) : 0;
                 var origin = excluded ? OtherOrigin : confirmed ? OfficialOrigin : UnknownOrigin;
                 var info = data.TryGetValue("info", out raw) ? raw as Dictionary<string, object> : null;
@@ -765,7 +872,7 @@ internal static partial class CodexNativeQuotaPatch
                 var previous = log.Previous;
                 if (total == null)
                 {
-                    if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; }
+                    if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
                     log.Issues.Add(ParseIssue(line, log, "INVALID_TOKEN_EVENT", excluded));
                     return;
                 }
@@ -779,13 +886,18 @@ internal static partial class CodexNativeQuotaPatch
                 var fingerprintTotal = Counts.Fingerprint(info.TryGetValue("total_token_usage", out raw) ? raw : null, total);
                 var fingerprintLast = Counts.Fingerprint(info.TryGetValue("last_token_usage", out raw) ? raw : null, current);
                 var snapshot = new Snapshot { Session = log.Session, Thread = log.Thread, Parent = log.Parent, Key = totalKey, At = stamp, EventKey = eventKey, HistoryKey = historyKey,
+                    Line = log.Line, EndOffset = endOffset,
+                    TotalWritten = total.WriteKnown ? (long?)total.Written : null,
+                    LastWritten = current != null && current.WriteKnown ? (long?)current.Written : null,
                     Fingerprint = fingerprintTotal != null && fingerprintLast != null ? fingerprintTotal + fingerprintLast : null,
                     Startup = !log.SeenCounts && !log.NewRequestSeen && log.MetadataAt.HasValue && log.Thread != null && log.Parent != null && log.Parent != log.Thread && log.Subagent && log.HistoryStart >= log.Line,
-                    ZeroOrigin = !replayedHistory && total.Total == 0 && current != null && current.Total == 0 &&
-                        !log.Subagent && log.Parent == null && log.Provider == "openai" ? origin : UnknownOrigin };
+                    ZeroOrigin = !replayedHistory && current != null && current.Total == 0 &&
+                        (total.Total == 0 ? !log.Subagent && log.Parent == null && log.Provider == "openai" : !String.IsNullOrEmpty(log.Provider))
+                        ? origin : UnknownOrigin };
                 bool firstCountInFile = !log.SeenCounts;
                 var candidatePrefix = firstCountInFile ? log.PrefixRecords : null;
                 log.PrefixRecords = null;
+                log.PrefixResponseSet = null;
                 log.SeenCounts = true;
                 if (hasStamp) log.Snapshots.Add(snapshot);
                 log.Previous = total;
@@ -843,6 +955,7 @@ internal static partial class CodexNativeQuotaPatch
                         origin == OfficialOrigin && log.Provider == "openai" &&
                         Regex.IsMatch(timestamp, @"(?:Z|[+-]\d{2}:\d{2})\z", RegexOptions.IgnoreCase) &&
                         baselineCounts != null && !replayedHistory && !log.Subagent && log.Parent == null &&
+                        log.ForkedFrom == null && !log.LineageConflict &&
                         log.Session != null && !log.PrefixCorrupt && log.TurnIssues.Count == 0 &&
                         responseUsage != null && responseUsage.Response == candidatePrefix.Last().Response &&
                         !candidatePrefix.Last().Compacted && responseUsage.At <= stamp && log.RootTurn == responseUsage.RootTurn &&

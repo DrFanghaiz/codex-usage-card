@@ -124,6 +124,12 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
                 if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
+                if (log.ForkedFrom == null && prefix.ForkedFrom != null) log.ForkedFrom = prefix.ForkedFrom;
+                if (log.HistoryBaseThread == null && prefix.HistoryBaseThread != null) log.HistoryBaseThread = prefix.HistoryBaseThread;
+                if (log.HistoryBaseSession == null && prefix.HistoryBaseSession != null) log.HistoryBaseSession = prefix.HistoryBaseSession;
+                log.HistoryEndOrdinal=prefix.HistoryEndOrdinal;
+                log.HistoryEndOffset=prefix.HistoryEndOffset;
+                if (!log.LineageConflict && prefix.LineageConflict) log.LineageConflict = true;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
             return log;
@@ -219,14 +225,17 @@ AND reason IN ('no-history','no-confirmation','login-mismatch','unseen-reset')")
         public static Dictionary<string,object> LedgerSummary(string root)
         {
             using (var db=new LedgerDb(LedgerPath(root),true))
-            using (var r=db.Prepare(@"SELECT rev,(SELECT count(*) FROM sources),(SELECT count(*) FROM archives),
+            using (var r=db.Prepare(@"SELECT rev,(SELECT count(*) FROM sources WHERE id NOT LIKE 'g:%'),(SELECT count(*) FROM archives),
 (SELECT count(*) FROM gaps WHERE scope IS NOT '?'),(SELECT count(*) FROM transfers),
 (SELECT count(*) FROM changes),count(*),coalesce(sum(input+output),0),
-coalesce(sum(owner IS NULL AND origin<>2),0),coalesce(sum(CASE WHEN owner IS NULL AND origin<>2 THEN input+output ELSE 0 END),0)
+coalesce(sum(owner IS NULL AND origin<>2),0),coalesce(sum(CASE WHEN owner IS NULL AND origin<>2 THEN input+output ELSE 0 END),0),
+(SELECT count(*) FROM sources WHERE id LIKE 'g:%'),
+(SELECT count(*) FROM gaps WHERE scope IS NOT '?' AND scope IS NOT '!' AND at=0 AND untilAt>0),
+(SELECT count(*) FROM gaps WHERE scope IS NOT '?' AND scope IS NOT '!' AND at>0 AND at<untilAt)
 FROM events CROSS JOIN meta"))
             {
                 if (!r.Step()) throw new IOException("Ledger summary unavailable");
-                string[] names={"Revision","Sources","Archives","Gaps","Transfers","ChangedSlots","Events","Tokens","PendingEvents","PendingTokens"};
+                string[] names={"Revision","Sources","Archives","Gaps","Transfers","ChangedSlots","Events","Tokens","PendingEvents","PendingTokens","ArchivedGenerations","OpenGaps","BoundedGaps"};
                 var result=new Dictionary<string,object>();
                 for (int i=0;i<names.Length;i++) result[names[i]]=r.Int(i);
                 return result;
@@ -258,10 +267,8 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Before rule 15, gaps with missing baselines or unrecorded zero-points
-                        // could lack prefix token_usage_record, zero-point origin or separated
-                        // time-bound evidence. Re-read those families once; missing files keep
-                        // their prior frames and protection.
+                        // Re-read affected families once for prefix and lineage evidence.
+                        // Missing pages keep their committed frames until they return.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
                             if (version.Step())
                             {
@@ -271,7 +278,7 @@ FROM events CROSS JOIN meta"))
     (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
         (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
-                                if (currentRules < 15)
+                                if (currentRules < 16)
                                     using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
                             }
@@ -342,11 +349,216 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             }
         }
 
+        private static bool PriorGenerationClean(Log prior)
+        {
+            if (prior.Thread == null || prior.Session == null || prior.Snapshots.Count == 0 || prior.Tail != null || prior.LineageConflict)
+                return false;
+            for (int i = 0; i < prior.Issues.Count; i++)
+            {
+                var code = prior.Issues[i].Code;
+                if (code == "INVALID_TIMESTAMP" || code == "INVALID_TOKEN_EVENT" || code == "COUNTER_RESET" || code == "MALFORMED_LINE")
+                    return false;
+            }
+            Snapshot prevS = null;
+            Counts prevC = null;
+            bool hasVerifiable = false;
+            for (int i = 0; i < prior.Snapshots.Count; i++)
+            {
+                var s = prior.Snapshots[i];
+                var c = Entry.Counter(s.Key);
+                if (c == null) return false;
+                if (s.ConfirmedConsumption || s.Key == "0/0/0" && s.ZeroOrigin != UnknownOrigin) hasVerifiable = true;
+                if (prevS != null)
+                {
+                    if (s.At < prevS.At) return false;
+                    if (s.At == prevS.At && s.Key != prevS.Key) return false;
+                    if (c.Minus(prevC) == null) return false;
+                }
+                prevS = s; prevC = c;
+            }
+            return hasVerifiable;
+        }
+        private static bool SameSnapshotDetail(Snapshot a, Entry ea, Snapshot b, Entry eb)
+        {
+            if (a.Key != b.Key || a.ConfirmedConsumption != b.ConfirmedConsumption || a.ZeroOrigin != b.ZeroOrigin)
+                return false;
+            long left,right;
+            if (SnapshotWritten(a,false,out left) && SnapshotWritten(b,false,out right) && left!=right ||
+                SnapshotWritten(a,true,out left) && SnapshotWritten(b,true,out right) && left!=right) return false;
+            if (ea == null && eb == null) return true;
+            if (ea == null || eb == null) return false;
+            return ea.Origin == eb.Origin && ea.Reset == eb.Reset && ea.LastKey == eb.LastKey &&
+                ea.RootTurn == eb.RootTurn && ea.Response == eb.Response && ea.ResponseAt == eb.ResponseAt &&
+                ea.Model == eb.Model && ea.Usage.SameTokens(eb.Usage) &&
+                (!ea.Usage.WriteKnown || !eb.Usage.WriteKnown || ea.Usage.Written==eb.Usage.Written);
+        }
+        // A truncation can be observed between two writes to the same file. Apply the
+        // same replacement rule whether or not a scan saw that intermediate page.
+        private static void RemoveReplacedReadings(Log prior, Dictionary<long,string> newer)
+        {
+            if (prior.Snapshots.Count==0 || newer.Count==0) return;
+            var replaced=new HashSet<string>();
+            var times=new HashSet<long>();
+            foreach (var s in prior.Snapshots)
+            {
+                string key;
+                if (newer.TryGetValue(s.At.UtcTicks,out key) && key!=s.EventKey)
+                {
+                    replaced.Add(s.EventKey);
+                    times.Add(s.At.UtcTicks);
+                }
+            }
+            if (replaced.Count==0) return;
+            if (replaced.Contains(prior.Snapshots[0].EventKey)) prior.BaselineRecords=null;
+            prior.Snapshots.RemoveAll(s=>replaced.Contains(s.EventKey));
+            prior.Entries.RemoveAll(e=>replaced.Contains(e.Key));
+            prior.Issues.RemoveAll(i=>replaced.Contains(i.Key));
+            if (prior.WeeklySamples!=null) prior.WeeklySamples.RemoveAll(s=>times.Contains(s.UtcTicks));
+        }
+
+        // Only the working copies are filtered. Keep archived evidence intact on disk.
+        private static void ResolveGenerations(Dictionary<string,long> revisions)
+        {
+            if (revisions.Count==0) return;
+            foreach (var pages in Logs.Values.GroupBy(l=>new {
+                Source=revisions.ContainsKey(l.FileId) ? l.FileId.Split(':')[1] : l.FileId,
+                l.Thread,l.Session,l.Provider,l.AccountKey,l.Parent,l.Subagent,l.LegacyOwner
+            }))
+            {
+                if (pages.Count()<2) continue;
+                var newest=new Dictionary<long,string>();
+                foreach (var page in pages.OrderByDescending(l=>revisions.ContainsKey(l.FileId) ? revisions[l.FileId] : long.MaxValue))
+                {
+                    RemoveReplacedReadings(page,newest);
+                    foreach (var s in page.Snapshots) newest[s.At.UtcTicks]=s.EventKey;
+                }
+            }
+        }
+
+        private static bool ShouldArchivePriorGeneration(Log prior, Log current)
+        {
+            if (!PriorGenerationClean(prior)) return false;
+            // Pure truncation to an empty file preserves the committed prior generation.
+            if (current.Length == 0 && current.Thread == null && current.Session == null &&
+                current.Snapshots.Count == 0 && current.Entries.Count == 0 && current.Issues.Count == 0)
+                return true;
+            if (current.Thread != prior.Thread || current.Session != prior.Session || current.Provider != prior.Provider ||
+                current.Subagent != prior.Subagent || current.Parent != prior.Parent ||
+                current.AccountKey != prior.AccountKey || current.LegacyOwner != prior.LegacyOwner ||
+                current.LineageConflict ||
+                (prior.ForkedFrom != null && current.ForkedFrom != null && prior.ForkedFrom != current.ForkedFrom) ||
+                (prior.HistoryBaseThread != null && current.HistoryBaseThread != null && prior.HistoryBaseThread != current.HistoryBaseThread) ||
+                (prior.HistoryBaseSession != null && current.HistoryBaseSession != null && prior.HistoryBaseSession != current.HistoryBaseSession))
+                return false;
+            for (int i = 0; i < current.Issues.Count; i++)
+            {
+                var code = current.Issues[i].Code;
+                if (code == "INVALID_TIMESTAMP" || code == "INVALID_TOKEN_EVENT" || code == "COUNTER_RESET")
+                    return false;
+            }
+            var curByTime = new Dictionary<long, List<Snapshot>>();
+            foreach (var s in current.Snapshots)
+            {
+                List<Snapshot> list;
+                if (!curByTime.TryGetValue(s.At.UtcTicks, out list)) curByTime[s.At.UtcTicks] = list = new List<Snapshot>();
+                list.Add(s);
+            }
+            RemoveReplacedReadings(prior,curByTime.ToDictionary(p=>p.Key,p=>p.Value[0].EventKey));
+            if (prior.Snapshots.Count==0) return false;
+            // A rewritten page can share thousands of readings with its previous version.
+            var oldEntries = prior.Entries.ToLookup(e=>e.Key);
+            var newEntries = current.Entries.ToLookup(e=>e.Key);
+            bool hasMissingSnapshot = false;
+            foreach (var ps in prior.Snapshots)
+            {
+                List<Snapshot> matches;
+                if (!curByTime.TryGetValue(ps.At.UtcTicks, out matches)) { hasMissingSnapshot = true; continue; }
+                foreach (var cs in matches)
+                    if (!SameSnapshotDetail(ps,oldEntries[ps.EventKey].FirstOrDefault(),cs,newEntries[cs.EventKey].FirstOrDefault())) return false;
+            }
+            bool hasMissingPrefix = prior.BaselineRecords != null && prior.BaselineRecords.Count > 0 &&
+                (current.BaselineRecords == null || current.BaselineRecords.Count == 0);
+            if (!hasMissingSnapshot && !hasMissingPrefix) return false;
+            if (prior.BaselineRecords != null && current.BaselineRecords != null &&
+                prior.Snapshots.Count > 0 && current.Snapshots.Count > 0 &&
+                prior.Snapshots[0].At == current.Snapshots[0].At)
+            {
+                if (prior.BaselineRecords.Count != current.BaselineRecords.Count) return false;
+                for (int i = 0; i < prior.BaselineRecords.Count; i++)
+                {
+                    var pr = prior.BaselineRecords[i];
+                    var cr = current.BaselineRecords[i];
+                    if (pr.Response != cr.Response || pr.At != cr.At || pr.RootTurn != cr.RootTurn ||
+                        pr.Model != cr.Model || !pr.Usage.SameTokens(cr.Usage))
+                        return false;
+                }
+            }
+            var combined = new List<Tuple<Snapshot, Counts>>();
+            foreach (var s in prior.Snapshots) combined.Add(Tuple.Create(s, Entry.Counter(s.Key)));
+            foreach (var s in current.Snapshots)
+            {
+                var c = Entry.Counter(s.Key);
+                if (c == null) return false;
+                combined.Add(Tuple.Create(s, c));
+            }
+            combined.Sort((a, b) => a.Item1.At.CompareTo(b.Item1.At));
+            for (int i = 1; i < combined.Count; i++)
+            {
+                if (combined[i].Item1.At == combined[i - 1].Item1.At)
+                {
+                    if (combined[i].Item1.Key != combined[i - 1].Item1.Key) return false;
+                    continue;
+                }
+                if (combined[i].Item2.Minus(combined[i - 1].Item2) == null) return false;
+            }
+            var priorResponses = new Dictionary<string, Entry>(StringComparer.Ordinal);
+            foreach (var e in prior.Entries)
+                if (!String.IsNullOrEmpty(e.Response) && !priorResponses.ContainsKey(e.Response))
+                    priorResponses[e.Response] = e;
+            foreach (var e in current.Entries)
+            {
+                Entry pe;
+                if (!String.IsNullOrEmpty(e.Response) && priorResponses.TryGetValue(e.Response, out pe))
+                {
+                    if (pe.Origin != e.Origin || pe.RootTurn != e.RootTurn || pe.Model != e.Model ||
+                        pe.ResponseAt != e.ResponseAt || !pe.Usage.SameTokens(e.Usage))
+                        return false;
+                }
+            }
+            return true;
+        }
+        private static void WriteSourceLinks(LedgerDb.Statement link, string id, Log log)
+        {
+            if (log.Thread != null) link.Run("t" + log.Thread, id);
+            if (log.Parent != null) link.Run("t" + log.Parent, id);
+            if (log.ForkedFrom != null) link.Run("t" + log.ForkedFrom, id);
+            if (log.HistoryBaseThread != null) link.Run("t" + log.HistoryBaseThread, id);
+            foreach (var response in log.Entries.Where(e => e.Response != null).Select(e => e.Response).Distinct())
+                link.Run("r" + response, id);
+            if (log.BaselineRecords != null)
+                foreach (var response in log.BaselineRecords.Where(r => r.Response != null).Select(r => r.Response).Distinct())
+                    link.Run("r" + response, id);
+            foreach (var root in log.StartedTurns) link.Run("u" + root, id);
+        }
+        private static void ComputeSourceSpan(Log log, out long firstAt, out long lastAt)
+        {
+            var ticks = log.Entries.Select(e => e.At.UtcTicks)
+                .Concat(log.Entries.Where(e => e.ObservedAt > 0).Select(e => e.ObservedAt))
+                .Concat(log.Entries.Where(e => e.ResponseAt > 0).Select(e => e.ResponseAt))
+                .Concat((log.BaselineRecords ?? new List<PrefixRecord>()).Select(r => r.At.UtcTicks))
+                .Concat((log.WeeklySamples ?? new List<WeeklyLogSample>()).Select(s => s.UtcTicks))
+                .Concat(log.Snapshots.Select(s => s.At.UtcTicks))
+                .Concat(log.Issues.Where(i => i.At != default(DateTimeOffset)).Select(i => i.At.UtcTicks))
+                .DefaultIfEmpty(0).ToArray();
+            firstAt = log.Issues.Any(i => i.At == default(DateTimeOffset)) ? 0 : ticks.Min();
+            lastAt = ticks.Max();
+        }
+
         // A source can be related by rollout page, subagent ancestry or response.
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=15;
+            const int RulesVersion=16;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -385,7 +597,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject) db.Exec("UPDATE sources SET verify=-1 WHERE family IN ("+PrefixFamilies+")");
+            if (reproject) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%' AND family IN ("+PrefixFamilies+")");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -467,6 +679,8 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                 }
             }
             using (var stage=db.Prepare("SELECT id,frame FROM staging"))
+            using (var loadExisting=db.Prepare("SELECT o.frame,t.frame FROM observations o LEFT JOIN tails t USING(id) WHERE id=?"))
+            using (var existsObs=db.Prepare("SELECT 1 FROM observations WHERE id=?"))
             using (var basePage=db.Prepare("INSERT OR REPLACE INTO observations VALUES(?,?)"))
             using (var tail=db.Prepare("INSERT OR REPLACE INTO tails VALUES(?,?)"))
             using (var dropTail=db.Prepare("DELETE FROM tails WHERE id=?"))
@@ -486,6 +700,33 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                         tail.Run(id,LedgerBytes(log,suffix:true));
                     else
                     {
+                        // Preserve committed verifiable prior-generation cumulative evidence on same-path
+                        // overwrite, head compaction, truncation or upgrade rescan in an isolated generation row.
+                        if (log.BaseEntries==0 && loadExisting.Bind(id).Step())
+                        {
+                            var oldLog=LedgerPage(id,loadExisting.Blob(0),loadExisting.Blob(1));
+                            if (ShouldArchivePriorGeneration(oldLog,log))
+                            {
+                                // Rewriting the same page changes filesystem metadata, not its evidence.
+                                oldLog.Created=oldLog.Written=default(DateTime);
+                                oldLog.VerifyAfter=0;
+                                var genId="g:"+id+":"+Convert.ToBase64String(Digest(LedgerBytes(oldLog)));
+                                if (!existsObs.Bind(genId).Step())
+                                {
+                                    oldLog.FileId=genId;
+                                    oldLog.FileKey=genId;
+                                    oldLog.BaseEntries=oldLog.BaseSnapshots=oldLog.BaseRecords=oldLog.BaseSamples=0;
+                                    basePage.Run(genId,LedgerBytes(oldLog));
+                                    WriteSourceLinks(link,genId,oldLog);
+                                }
+                                // Frozen sources use the publishing revision as their logical write time.
+                                // A returned page becomes the latest again without creating another copy.
+                                long genFirst,genLast;
+                                ComputeSourceSpan(oldLog,out genFirst,out genLast);
+                                save.Run(genId,oldLog.Length,0L,rev+1,0L,genId,genFirst,genLast);
+                                dirty.Add(genId);
+                            }
+                        }
                         dropTail.Run(id);
                         basePage.Run(id,live.ContainsKey(id) ? LedgerBytes(log) : stage.Blob(1));
                     }
@@ -495,22 +736,10 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     if (!reproject && !evidenceChanged && previousPages==1 && log.BaseEntries>0 && log.BaseSamples>0)
                         appendSamples[id]=log.PreviousSamples;
                     clear.Run(id);
-                    if (log.Thread!=null) link.Run("t"+log.Thread,id);
-                    if (log.Parent!=null) link.Run("t"+log.Parent,id);
-                    foreach (var response in log.Entries.Where(e=>e.Response!=null).Select(e=>e.Response).Distinct()) link.Run("r"+response,id);
-                    if (log.BaselineRecords!=null)
-                        foreach (var response in log.BaselineRecords.Where(r=>r.Response!=null).Select(r=>r.Response).Distinct()) link.Run("r"+response,id);
-                    foreach (var root in log.StartedTurns) link.Run("u"+root,id);
-                    var ticks=log.Entries.Select(e=>e.At.UtcTicks)
-                        .Concat(log.Entries.Where(e=>e.ObservedAt>0).Select(e=>e.ObservedAt))
-                        .Concat(log.Entries.Where(e=>e.ResponseAt>0).Select(e=>e.ResponseAt))
-                        .Concat((log.BaselineRecords??new List<PrefixRecord>()).Select(r=>r.At.UtcTicks))
-                        .Concat((log.WeeklySamples??new List<WeeklyLogSample>()).Select(s=>s.UtcTicks))
-                        .Concat(log.Snapshots.Select(s=>s.At.UtcTicks))
-                        .Concat(log.Issues.Where(i=>i.At!=default(DateTimeOffset)).Select(i=>i.At.UtcTicks))
-                        .DefaultIfEmpty(0);
-                    long firstAt=log.Issues.Any(i=>i.At==default(DateTimeOffset)) ? 0 : ticks.Min();
-                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,firstAt,ticks.Max());
+                    WriteSourceLinks(link,id,log);
+                    long firstAt,lastAt;
+                    ComputeSourceSpan(log,out firstAt,out lastAt);
+                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,firstAt,lastAt);
                 }
             }
             db.Exec("DELETE FROM staging");
@@ -539,7 +768,8 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                 if (group.Count!=1 || !appendSamples.ContainsKey(id)) continue;
                 var log=live[id];
                 int start=log.PreviousEntries;
-                if (log.Thread==null || log.Subagent || log.Parent!=null || log.Tail!=null || log.Issues.Count!=0 ||
+                if (log.Thread==null || log.Subagent || log.Parent!=null || log.ForkedFrom!=null ||
+                    log.HistoryBaseThread!=null || log.LineageConflict || log.Tail!=null || log.Issues.Count!=0 ||
                     log.Snapshots.Count!=log.Entries.Count || start==0 || start>=log.Entries.Count) continue;
                 if (!prior.Bind(id).Step() || prior.Int(0)!=start || prior.Int(2)!=0) continue;
                 long last=prior.Int(1);
@@ -570,12 +800,13 @@ CREATE TEMP TABLE affected(id TEXT PRIMARY KEY);");
 DELETE FROM gaps WHERE family IN (SELECT id FROM affected);
 CREATE TEMP TABLE kept_samples(rowid INTEGER PRIMARY KEY);
 DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
-            using (var get=db.Prepare("SELECT o.frame,t.frame FROM observations o LEFT JOIN tails t USING(id) WHERE id=?"))
+            using (var get=db.Prepare("SELECT o.frame,t.frame,written FROM observations o JOIN sources USING(id) LEFT JOIN tails t USING(id) WHERE id=?"))
             using (var set=db.Prepare("UPDATE sources SET family=? WHERE id=? AND family<>?"))
             using (var spanStart=db.Prepare("UPDATE sources SET firstAt=? WHERE id=? AND firstAt>?"))
             foreach (var group in groups)
             {
                 Logs.Clear(); ClearMerged();
+                var revisions=new Dictionary<string,long>();
                 foreach (var id in group)
                 {
                     Log log;
@@ -583,6 +814,7 @@ DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
                     {
                         if (!get.Bind(id).Step()) throw new InvalidDataException("Missing usage ledger observations");
                         log=LedgerPage(id,get.Blob(0),get.Blob(1));
+                        if (id.StartsWith("g:",StringComparison.Ordinal)) revisions.Add(id,get.Int(2));
                         if (reproject)
                         {
                             long earliest=long.MaxValue;
@@ -595,6 +827,7 @@ DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
                     Logs.Add(id,log);
                     set.Run(group[0],id,group[0]);
                 }
+                ResolveGenerations(revisions);
                 int kept;
                 if (group.Count!=1 || !appendSamples.TryGetValue(group[0],out kept)) kept=0;
                 ProjectFamily(db,group[0],kept);
@@ -895,9 +1128,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 foreach (var issue in Issues)
                 {
                     if (ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
-                    string owner;
-                    scoped.TryGetValue(issue.Key,out owner);
-                    if (owner==null && issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
+                    string owner=null;
+                    bool pureOther=false;
+                    if (issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
                     {
                         bool matched=false, pure=true;
                         foreach (var log in Logs.Values)
@@ -909,7 +1142,26 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                                 if (!pureOtherLogs.Contains(log)) { pure=false; break; }
                             }
                         }
-                        if (matched && pure) owner="!";
+                        if (matched && pure) { owner="!"; pureOther=true; }
+                    }
+                    if (!pureOther && scoped.TryGetValue(issue.Key,out owner) && owner!=null)
+                    {
+                        // Ownership of the final response alone does not prove the missing
+                        // baseline or range before issue.At belonged solely to that account.
+                        // Keep scope=NULL so all possible accounts stay protected unless
+                        // continuous uninterrupted authentication covers [Since, At].
+                        if (issue.NeedsBaseline || issue.Before)
+                        {
+                            Log issueLog;
+                            bool soleOwner = issue.Since.HasValue && issue.At != default(DateTimeOffset) &&
+                                facts.TryGetValue(issue.Key, out issueLog) && issueLog.AccountKey == owner &&
+                                !PageContradictsAccount(issueLog, owner, issue.At) &&
+                                ActiveLedgerOwner(issue.Since.Value.UtcTicks, true) == owner &&
+                                ActiveLedgerOwner(issue.At.UtcTicks, true) == owner &&
+                                ObservationRun(issue.Since.Value.UtcTicks, owner) == ObservationRun(issue.At.UtcTicks, owner) &&
+                                !HasObservationConflictBetween(issue.Since.Value.UtcTicks, issue.At.UtcTicks);
+                            if (!soleOwner) owner = null;
+                        }
                     }
                     gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : issue.At.UtcTicks,
                         issue.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : issue.At.UtcTicks,owner,LedgerBytes(issue:issue));
@@ -998,14 +1250,17 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     args=turns.Select(t=>(object)("u"+t)).Concat(turns.Cast<object>()).ToList();
                     issueFilter=filter;
                     issueArgs=new List<object>(args);
-                    using (var r=db.Prepare("SELECT id,o.frame,t.frame FROM observations o JOIN sources USING(id) LEFT JOIN tails t USING(id) WHERE "+filter).Bind(args.ToArray()))
+                    var revisions=new Dictionary<string,long>();
+                    using (var r=db.Prepare("SELECT id,o.frame,t.frame,written FROM observations o JOIN sources USING(id) LEFT JOIN tails t USING(id) WHERE "+filter).Bind(args.ToArray()))
                         while (r.Step())
                         {
                             var id=r.Text(0);
                             var log=LedgerPage(id,r.Blob(1),r.Blob(2));
                             log.WeeklySamples=null;
                             Logs.Add(id,log); present.Add(id);
+                            if (id.StartsWith("g:",StringComparison.Ordinal)) revisions.Add(id,r.Int(3));
                         }
+                    ResolveGenerations(revisions);
                 }
                 if (key!=null) { filter+=" AND owner=?"; args.Add(key); }
                 using (var r=db.Prepare("SELECT payload FROM events WHERE "+filter).Bind(args.ToArray()))

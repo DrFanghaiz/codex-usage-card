@@ -414,6 +414,12 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 }
             }
         }
+        public static void SimulateRules15Ledger(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+                db.Exec("UPDATE meta SET rules=15");
+        }
         public static void SimulateRules11UnboundedGap(string root)
         {
             CloseLedgerQuery();
@@ -553,7 +559,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),15,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),16,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -593,7 +599,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),15,"Ledger upgrades RulesVersion from 11 to 15");
+        Expect(LocalUsage.LedgerRulesVersion(home),16,"Ledger upgrades RulesVersion from 11 to 16");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -643,8 +649,9 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             "An inconsistent cached count cannot reintroduce overlapping usage");
         Expect(((string[])invalidSync["partialDays"]).Length,91,"An impossible prior counter cannot narrow the gap");
 
-        // Both endpoints authenticate to A. A short switch entirely between the
-        // two pages can still invalidate the link, even on a history-only refresh.
+        // Both endpoints authenticate to A. A short history-only switch entirely between
+        // the two pages keeps the independently proven cross-page time bound, protects
+        // BOTH A and B via scope=NULL, and still blocks overlap and gap clearing.
         var between=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"between-pages","sessions"));
         File.WriteAllText(Path.Combine(between.FullName,"a.jsonl"),Meta("between")+Point(600,Tokens(100),Tokens(100),A));
         File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(20),A));
@@ -663,9 +670,12 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var savedHistory=File.ReadAllText(priorHistory);
         Anchor(KeyB,720,B,"other");
         Anchor(KeyB,780,B,"other");
-        checkDates(91);
+        checkDates(1);
+        var betweenB=LocalUsage.ReadSyncBuckets(between.Parent.FullName,Now,KeyB);
+        Expect(((string[])betweenB["partialDays"]).Length,1,"Intervening account B sees bounded cross-page gap via scope=NULL");
+        Expect(((List<long[]>)betweenB["buckets"]).Sum(row=>row[2]+row[6]),0,"Intervening account B is not billed A's usage");
         File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(60),A));
-        checkDates(91);
+        checkDates(1);
         var untrusted=LocalUsage.ReadSyncBuckets(between.Parent.FullName,Now,KeyA);
         Expect(((List<long[]>)untrusted["buckets"]).Sum(row=>row[2]+row[6]),100,
             "An intervening login must not allow an overlapping last response");
@@ -761,7 +771,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),15,"Upgraded ledger to RulesVersion 15");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),16,"Upgraded ledger to RulesVersion 16");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -801,21 +811,31 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),15,"Upgraded ledger from RulesVersion 14 to 15");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),16,"Upgraded ledger from RulesVersion 14 to 16");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
-            Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->15 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
-            Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->15 preserves confirmed final response only");
-            // A later history-only account switch inside [600, 960] must invalidate sources.firstAt and revoke back to 91 days.
+            Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
+            Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
+            // A later history-only account switch inside [600, 960] triggers reprojection via refreshed sources.firstAt,
+            // revoking A's unconfirmed final attribution while keeping the independently proven 1-day bound for both A and B.
             string switchFile=Anchor(KeyB,720,B,"b-switch");
             Anchor(KeyB,740,B,"b-switch");
-            if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 history switch scan failed");
-            Expect(((string[])LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA)["partialDays"]).Length,91,
-                "History-only account switch after 14->15 upgrade revokes bounded gap ("+(keepFile?"present":"missing")+")");
+            if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->16 history switch scan failed");
+            var switchedA=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
+            var switchedB=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyB);
+            Expect(((string[])switchedA["partialDays"]).Length,1,
+                "History-only account switch keeps independently proven 1-day bound for A ("+(keepFile?"present":"missing")+")");
+            Expect(((string[])switchedB["partialDays"]).Length,1,
+                "History-only account switch protects B via scope=NULL ("+(keepFile?"present":"missing")+")");
+            Expect(((List<long[]>)switchedA["buckets"]).Sum(r=>r[2]+r[6]),0,
+                "History-only account switch revokes unconfirmed final attribution for A ("+(keepFile?"present":"missing")+")");
             File.Delete(switchFile);
             if (!keepFile) File.Move(detached,u14File);
-            if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 recovery scan failed");
-            Expect(((string[])LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA)["partialDays"]).Length,1,
-                "Removing switch and returning file restores 1-day bound ("+(keepFile?"present":"missing")+")");
+            if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->16 recovery scan failed");
+            var recoveredA=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
+            Expect(((string[])recoveredA["partialDays"]).Length,1,
+                "Removing switch and returning file keeps 1-day bound ("+(keepFile?"present":"missing")+")");
+            Expect(((List<long[]>)recoveredA["buckets"]).Sum(r=>r[2]+r[6]),110,
+                "Removing switch restores confirmed final attribution for A ("+(keepFile?"present":"missing")+")");
         }
 
         // 11. Separated time, attribution, and reconciliation across all four time-proof mechanisms.
@@ -1040,6 +1060,410 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 Expect(((long[])cSync["gapSlots"]).Length,1,"Same-timestamp prefix emits exactly 1 five-minute slot");
         }
     }
+    private static void HardeningRegressions()
+    {
+        Action clearHistory=()=>{
+            var dir=Path.Combine(TestIndexDirectory,"account-usage-history");
+            if (Directory.Exists(dir))
+                foreach (var d in Directory.GetDirectories(dir))
+                    foreach (var f in Directory.GetFiles(d)) File.Delete(f);
+        };
+        Func<int,string,string,string,object,string> recLine=(sec,th,rt,resp,usage)=>
+            Line("token_usage_record",sec,new {thread_id=th,root_turn_id=rt,response_id=resp,model="gpt-6.3-astra",usage=usage});
+        Func<int,int,int,int,object> cwTokens=(input,cached,written,output)=>
+            new {input_tokens=input,cached_input_tokens=cached,cache_write_input_tokens=written,output_tokens=output,
+                reasoning_output_tokens=0,total_tokens=input+output};
+        Func<int,object,object,long,string,string> pointCw=(second,total,last,reset,plan)=>{
+            var limits=new Map { {"limit_id","codex"}, {"plan_type",plan} };
+            if (reset>0) limits.Add("secondary",new {used_percent=6,window_minutes=10080,resets_at=reset});
+            return Line("event_msg",second,new {type="token_count",info=new {total_token_usage=total,last_token_usage=last},
+                rate_limits=plan==null ? null : limits});
+        };
+        var expected3Slots=new[]{
+            Start.AddSeconds(600).ToUnixTimeSeconds()/300*300,
+            Start.AddSeconds(900).ToUnixTimeSeconds()/300*300,
+            Start.AddSeconds(960).ToUnixTimeSeconds()/300*300
+        }.Distinct().OrderBy(x=>x).ToArray();
+
+        // 1. Same-path generation preservation: overwrite, compaction, truncation, empty truncation, Rule 15->16 upgrade overwrite, negative guards.
+        clearHistory();
+        Anchor(KeyA,0,A,"gen");
+        Anchor(KeyA,1200,A,"gen");
+        {
+            var gHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"gen-overwrite")).FullName;
+            var gSessions=Directory.CreateDirectory(Path.Combine(gHome,"sessions")).FullName;
+            var rollout=Path.Combine(gSessions,"rollout.jsonl");
+            File.WriteAllText(rollout,Meta("gen-th","fixture-a")+Point(600,Tokens(100),Tokens(100),A));
+            if (!LocalUsage.Prewarm(gHome,false)) throw new Exception("Gen seed scan failed");
+            var seedSync=LocalUsage.ReadSyncBuckets(gHome,Now,KeyA);
+            Expect(((List<long[]>)seedSync["buckets"]).Sum(r=>r[2]+r[6]),100,"Initial committed page totals 100");
+            LocalUsage.SimulateRules15Ledger(gHome);
+            File.WriteAllText(rollout,Meta("gen-th","fixture-a")+Point(960,Tokens(150),Tokens(20),A));
+            if (!LocalUsage.Prewarm(gHome,false)) throw new Exception("Gen overwrite upgrade scan failed");
+            var after=LocalUsage.ReadSyncBuckets(gHome,Now,KeyA);
+            Expect(((List<long[]>)after["buckets"]).Sum(r=>r[2]+r[6]),120,"Same-path overwrite preserves prior 100 + new 20 = 120");
+            Expect(((string[])after["partialDays"]).Length,1,"Same-path overwrite narrows gap to 1 affected day");
+            Expect(after.ContainsKey("gapSlots") && ((long[])after["gapSlots"]).SequenceEqual(expected3Slots) ? 1 : 0,1,
+                "Same-path overwrite emits exact 3 bounded slots");
+            var gSummary=LocalUsage.LedgerSummary(gHome);
+            Expect(Convert.ToInt64(gSummary["Sources"]),1,"Physical source count excludes archived generations");
+            Expect(Convert.ToInt64(gSummary["ArchivedGenerations"]),1,"Exactly one prior generation archived");
+            // Returning old page under a new filename must not double-count.
+            File.WriteAllText(Path.Combine(gSessions,"returned.jsonl"),Meta("gen-th","fixture-a")+Point(600,Tokens(100),Tokens(100),A));
+            if (!LocalUsage.Prewarm(gHome,false)) throw new Exception("Gen return scan failed");
+            var retSync=LocalUsage.ReadSyncBuckets(gHome,Now,KeyA);
+            Expect(((List<long[]>)retSync["buckets"]).Sum(r=>r[2]+r[6]),120,"Renamed return of prior page never double-counts");
+            // Adding missing middle clears gap cleanly to 150.
+            File.WriteAllText(Path.Combine(gSessions,"middle.jsonl"),Meta("gen-th","fixture-a")+Point(780,Tokens(130),Tokens(30),A));
+            if (!LocalUsage.Prewarm(gHome,false)) throw new Exception("Gen middle scan failed");
+            var closedSync=LocalUsage.ReadSyncBuckets(gHome,Now,KeyA);
+            Expect(((List<long[]>)closedSync["buckets"]).Sum(r=>r[2]+r[6]),150,"Restoring middle yields exact 150");
+            Expect(((string[])closedSync["partialDays"]).Length,0,"Restoring middle clears gap completely");
+        }
+        {
+            // Same-path compaction + tail/empty truncation preserve prior committed snapshots without double-counting.
+            var cHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"gen-compact")).FullName;
+            var cSessions=Directory.CreateDirectory(Path.Combine(cHome,"sessions")).FullName;
+            var f=Path.Combine(cSessions,"compact.jsonl");
+            File.WriteAllText(f,Meta("cmp-th","fixture-a")+Point(600,Tokens(100),Tokens(100),A)+Point(780,Tokens(130),Tokens(30),A));
+            if (!LocalUsage.Prewarm(cHome,false)) throw new Exception("Compact seed scan failed");
+            File.WriteAllText(f,Meta("cmp-th","fixture-a")+Point(780,Tokens(130),Tokens(30),A)+Point(960,Tokens(150),Tokens(20),A));
+            if (!LocalUsage.Prewarm(cHome,false)) throw new Exception("Compact rewrite scan failed");
+            var cSync=LocalUsage.ReadSyncBuckets(cHome,Now,KeyA);
+            Expect(((List<long[]>)cSync["buckets"]).Sum(r=>r[2]+r[6]),150,"Same-path head compaction preserves 100 and avoids double-counting 130");
+            Expect(((string[])cSync["partialDays"]).Length,0,"Same-path head compaction leaves zero gaps");
+            // Truncate to empty file: committed 150 must survive.
+            File.WriteAllText(f,"");
+            if (!LocalUsage.Prewarm(cHome,false)) throw new Exception("Empty truncation scan failed");
+            var eSync=LocalUsage.ReadSyncBuckets(cHome,Now,KeyA);
+            Expect(((List<long[]>)eSync["buckets"]).Sum(r=>r[2]+r[6]),150,"Truncating to 0 bytes preserves prior committed usage");
+            Expect(((string[])eSync["partialDays"]).Length,0,"Truncating to 0 bytes keeps chain intact");
+        }
+
+        // A scan in the middle of a correction must not turn the old value into a second debit.
+        foreach (var mode in new[]{"empty","header","direct"})
+        {
+            var folder=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"correct-"+mode)).FullName;
+            var f=Path.Combine(Directory.CreateDirectory(Path.Combine(folder,"sessions")).FullName,"same.jsonl");
+            var header=Meta("stable-id","fixture-a");
+            Action<string,long> check=(page,expected)=>{
+                File.WriteAllText(f,page);
+                if (!LocalUsage.Prewarm(folder,false)) throw new Exception("Correction scan failed");
+                var result=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
+                Expect(((List<long[]>)result["buckets"]).Sum(r=>r[2]+r[6]),expected,
+                    "Same-path correction counts the latest reading once ("+mode+")");
+                Expect(((string[])result["partialDays"]).Length,0,"Verified correction remains complete ("+mode+")");
+            };
+            var first=header+Point(600,Tokens(100),Tokens(100),A);
+            var interim=mode=="empty" ? "" : header;
+            check(first,100);
+            if (mode!="direct") check(interim,100);
+            check(header+Point(600,Tokens(130),Tokens(130),A),130);
+            if (mode!="direct") check(interim,130);
+            check(first,100);
+            if (mode!="direct") check(interim,100);
+            check(first+Point(960,Tokens(130),Tokens(30),A),130);
+            if (mode!="direct") check(interim,130);
+            check(header+Point(960,Tokens(140),Tokens(40),A),140);
+        }
+
+        // 2. Verified pagination (history_base), fork (forked_from_id with branching), parent-child (thread_spawn.parent_thread_id),
+        // inherited parent original gap preservation (never postponed), negative non-structural checks, and compaction zero-last.
+        {
+            var lHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-pagination")).FullName;
+            var lSessions=Directory.CreateDirectory(Path.Combine(lHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(lSessions,"p1.jsonl"),
+                Line("session_meta",0,new {id="pg-th",session_id="pg-s1",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                pointCw(600,cwTokens(500,100,40,20),cwTokens(500,100,40,20),A,"pro"));
+            var length=new FileInfo(Path.Combine(lSessions,"p1.jsonl")).Length;
+            Action<int,long> page=(ordinal,offset)=>File.WriteAllText(Path.Combine(lSessions,"p2.jsonl"),
+                Line("session_meta",705,new {id="pg-th",session_id="pg-s2",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id="pg-th",session_id="pg-s1",end_ordinal_exclusive=ordinal,end_byte_offset=offset}})+
+                pointCw(960,cwTokens(600,120,50,30),cwTokens(100,20,10,10),A,"pro"));
+            page(2,length);
+            if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Pagination scan failed");
+            var pgSync=LocalUsage.ReadSyncBuckets(lHome,Now,KeyA);
+            Expect(((string[])pgSync["partialDays"]).Length,0,"Verified history_base pagination resolves baseline across rotated session_id");
+            Expect(((List<long[]>)pgSync["buckets"]).Sum(r=>r[2]+r[6]),630,"Pagination counts parent 520 + new 110 = 630 once");
+            foreach (var ordinal in new[]{1,2})
+            {
+                page(ordinal,ordinal==1 ? length : length-5);
+                if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Pagination boundary rescan failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(lHome,Now,KeyA)["partialDays"]).Length,91,
+                    "A parent reading outside the declared page boundary cannot be inherited");
+            }
+        }
+        {
+            // Fork with branching: parent advances 500 -> 900 -> 1400; fork starts from 900 + new 100 AFTER parent reached 1400.
+            var fHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-fork")).FullName;
+            var fSessions=Directory.CreateDirectory(Path.Combine(fHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(fSessions,"parent.jsonl"),
+                Meta("fork-parent","fixture-a")+
+                pointCw(600,cwTokens(500,100,40,20),cwTokens(500,100,40,20),A,"pro")+
+                pointCw(700,cwTokens(900,180,70,40),cwTokens(400,80,30,20),A,"pro")+
+                pointCw(800,cwTokens(1400,280,100,70),cwTokens(500,100,30,30),A,"pro"));
+            File.WriteAllText(Path.Combine(fSessions,"fork.jsonl"),
+                Line("session_meta",710,new {id="fork-child",session_id="fork-child",parent_thread_id=(string)null,forked_from_id="fork-parent",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                pointCw(960,cwTokens(1000,200,80,50),cwTokens(100,20,10,10),A,"pro"));
+            if (!LocalUsage.Prewarm(fHome,false)) throw new Exception("Fork branching scan failed");
+            var fkSync=LocalUsage.ReadSyncBuckets(fHome,Now,KeyA);
+            Expect(((string[])fkSync["partialDays"]).Length,0,"Verified forked_from_id resolves branched fork baseline even after parent advanced");
+            Expect(((List<long[]>)fkSync["buckets"]).Sum(r=>r[2]+r[6]),1580,"Parent 1470 + fork 110 = 1580 with zero double-counting");
+
+            // Negative: cache_write dimension mismatch on fork MUST stay open 91 days!
+            var cwBadHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-fork-cw-bad")).FullName;
+            var cwBadSessions=Directory.CreateDirectory(Path.Combine(cwBadHome,"sessions")).FullName;
+            File.Copy(Path.Combine(fSessions,"parent.jsonl"),Path.Combine(cwBadSessions,"parent.jsonl"));
+            File.WriteAllText(Path.Combine(cwBadSessions,"fork.jsonl"),
+                Line("session_meta",710,new {id="fork-child",session_id="fork-child",forked_from_id="fork-parent",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                pointCw(960,cwTokens(1000,200,90,50),cwTokens(100,20,10,10),A,"pro"));
+            if (!LocalUsage.Prewarm(cwBadHome,false)) throw new Exception("Fork cw mismatch scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(cwBadHome,Now,KeyA)["partialDays"]).Length,91,
+                "Fork with mismatched cache_write_input_tokens dimension must remain open 91 days");
+
+            // Negative: identical counters/time/account WITHOUT explicit structural link MUST stay open 91 days!
+            var noLinkHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-no-link")).FullName;
+            var noLinkSessions=Directory.CreateDirectory(Path.Combine(noLinkHome,"sessions")).FullName;
+            File.Copy(Path.Combine(fSessions,"parent.jsonl"),Path.Combine(noLinkSessions,"parent.jsonl"));
+            File.WriteAllText(Path.Combine(noLinkSessions,"unrelated.jsonl"),
+                Line("session_meta",700,new {id="unrelated-th",session_id="unrelated-th",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                pointCw(960,cwTokens(1000,200,80,50),cwTokens(100,20,10,10),A,"pro"));
+            if (!LocalUsage.Prewarm(noLinkHome,false)) throw new Exception("No-link scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(noLinkHome,Now,KeyA)["partialDays"]).Length,91,
+                "Same tokens/time/account without explicit structural relation must NEVER pair");
+        }
+        {
+            // Subagent thread_spawn.parent_thread_id inherits parent cumulative + first new request; conflicting parent fields rejected.
+            var spHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-spawn")).FullName;
+            var spSessions=Directory.CreateDirectory(Path.Combine(spHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(spSessions,"parent.jsonl"),
+                Meta("sp-parent","fixture-a")+pointCw(600,cwTokens(900,180,70,40),cwTokens(900,180,70,40),A,"pro"));
+            File.WriteAllText(Path.Combine(spSessions,"child.jsonl"),
+                Line("session_meta",610,new {id="sp-child",session_id="sp-child",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    source=new {subagent=new {thread_spawn=new {parent_thread_id="sp-parent"}}}})+
+                pointCw(960,cwTokens(1000,200,80,50),cwTokens(100,20,10,10),A,"pro"));
+            if (!LocalUsage.Prewarm(spHome,false)) throw new Exception("Thread spawn scan failed");
+            var spSync=LocalUsage.ReadSyncBuckets(spHome,Now,KeyA);
+            Expect(((string[])spSync["partialDays"]).Length,0,"Verified thread_spawn.parent_thread_id resolves inherited baseline");
+            Expect(((List<long[]>)spSync["buckets"]).Sum(r=>r[2]+r[6]),1050,"Parent 940 + child 110 = 1050");
+
+            // Conflicting parent_thread_id vs thread_spawn.parent_thread_id must reject!
+            var cfHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-conflict")).FullName;
+            var cfSessions=Directory.CreateDirectory(Path.Combine(cfHome,"sessions")).FullName;
+            File.Copy(Path.Combine(spSessions,"parent.jsonl"),Path.Combine(cfSessions,"parent.jsonl"));
+            File.WriteAllText(Path.Combine(cfSessions,"child.jsonl"),
+                Line("session_meta",610,new {id="sp-child",session_id="sp-child",parent_thread_id="other-parent",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    source=new {subagent=new {thread_spawn=new {parent_thread_id="sp-parent"}}}})+
+                pointCw(960,cwTokens(1000,200,80,50),cwTokens(100,20,10,10),A,"pro"));
+            if (!LocalUsage.Prewarm(cfHome,false)) throw new Exception("Conflict spawn scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(cfHome,Now,KeyA)["partialDays"]).Length,91,
+                "Conflicting parent pointers must remain open 91 days");
+        }
+        {
+            // Inherited parent that still has an original gap on Day 1: preserve Day 1 openUntil, NEVER postpone to Day 5!
+            clearHistory();
+            var day1=Start.AddDays(-4);
+            var day5=Start;
+            long resetLong=day5.AddDays(2).ToUnixTimeSeconds();
+            var dDir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"account-usage-history",
+                KeyA.TrimEnd('=').Replace('+','-').Replace('/','_')));
+            foreach (var d in new[]{day1.AddMinutes(-5),day1.AddMinutes(20),day5.AddMinutes(-5),day5.AddMinutes(30)})
+                File.AppendAllText(Path.Combine(dDir.FullName,d.ToString("yyyy-MM-dd")+".jsonl"),
+                    Json.Serialize(new {at=d.ToString("o"),used=6,reset=resetLong,segment="multi-day"})+"\n");
+            var inhHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"lineage-inherited-gap")).FullName;
+            var inhSessions=Directory.CreateDirectory(Path.Combine(inhHome,"sessions")).FullName;
+            Func<DateTimeOffset,string,object,string> lineAt=(at,type,payload)=>
+                Json.Serialize(new {type=type,timestamp=at.ToString("o"),payload=payload})+"\n";
+            var lim=new Map { {"limit_id","codex"}, {"plan_type","pro"}, {"secondary",new {used_percent=6,window_minutes=10080,resets_at=resetLong}} };
+            File.WriteAllText(Path.Combine(inhSessions,"day1-parent.jsonl"),
+                lineAt(day1,"session_meta",new {id="inh-parent",session_id="inh-parent",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                lineAt(day1.AddMinutes(10),"event_msg",new {type="token_count",info=new {total_token_usage=Tokens(1000,200,50),last_token_usage=Tokens(100,20,10)},rate_limits=lim}));
+            File.WriteAllText(Path.Combine(inhSessions,"day5-fork.jsonl"),
+                lineAt(day5,"session_meta",new {id="inh-fork",session_id="inh-fork",forked_from_id="inh-parent",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                lineAt(day5.AddMinutes(10),"event_msg",new {type="token_count",info=new {total_token_usage=Tokens(1100,220,60),last_token_usage=Tokens(100,20,10)},rate_limits=lim}));
+            if (!LocalUsage.Prewarm(inhHome,false)) throw new Exception("Inherited gap scan failed");
+            var inhSync=LocalUsage.ReadSyncBuckets(inhHome,Now,KeyA);
+            var inhInfo=inhSync["gapInfo"] as Dictionary<string,object>;
+            long day1Slot=day1.AddMinutes(10).ToUnixTimeSeconds()/300*300;
+            Expect(inhInfo!=null && inhInfo.ContainsKey("openUntil") && Convert.ToInt64(inhInfo["openUntil"])==day1Slot ? 1 : 0,1,
+                "Parent original gap keeps Day 1 openUntil and is NEVER postponed to Day 5 fork");
+            var inhDays=(string[])inhSync["partialDays"];
+            Expect(inhDays.Contains(day5.ToString("yyyy-MM-dd")) ? 1 : 0,0,"Day 5 is not polluted by Day 1 parent gap");
+            Expect(((List<long[]>)inhSync["buckets"]).Sum(r=>r[2]+r[6]),220,"Both Day 1 last (110) and Day 5 fork new request (110) counted once");
+        }
+        {
+            // Non-monotonic predecessor (component regression) & compaction zero-last (API isolated, Pro exact resolves, open without predecessor).
+            clearHistory();
+            Anchor(KeyA,0,A,"cmp");
+            Anchor(KeyA,1200,A,"cmp");
+            var regHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"component-regression")).FullName;
+            var regSessions=Directory.CreateDirectory(Path.Combine(regHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(regSessions,"parent.jsonl"),
+                Meta("reg-parent","fixture-a")+
+                Point(600,Tokens(500,200,20),Tokens(500,200,20),A)+
+                Point(700,Tokens(900,150,40),Tokens(400,0,20),A)); // cached regressed 200 -> 150!
+            File.WriteAllText(Path.Combine(regSessions,"fork.jsonl"),
+                Line("session_meta",710,new {id="reg-fork",session_id="reg-fork",forked_from_id="reg-parent",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                Point(960,Tokens(1000,170,50),Tokens(100,20,10),A));
+            if (!LocalUsage.Prewarm(regHome,false)) throw new Exception("Regression scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(regHome,Now,KeyA)["partialDays"]).Length,91,
+                "Non-monotonic predecessor with component regression cannot resolve child gap");
+
+            var zLastHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"compaction-zero-last")).FullName;
+            var zLastSessions=Directory.CreateDirectory(Path.Combine(zLastHome,"sessions")).FullName;
+            // Pure API compaction zero-last must not pollute subscription gaps.
+            File.WriteAllText(Path.Combine(zLastSessions,"api-zlast.jsonl"),
+                Meta("api-zl","fixture-a")+Point(600,Tokens(1000,200,50),Tokens(0,0,0),0,"api"));
+            if (!LocalUsage.Prewarm(zLastHome,false)) throw new Exception("API zero-last scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(zLastHome,Now,KeyA)["partialDays"]).Length,0,
+                "Pure API compaction zero-last must not create subscription gap");
+            // Pro compaction zero-last without predecessor stays open 91 days; with verified predecessor clears cleanly.
+            File.WriteAllText(Path.Combine(zLastSessions,"pro-zlast.jsonl"),
+                Meta("pro-zl","fixture-a")+Point(960,Tokens(1000,200,50),Tokens(0,0,0),A,"pro"));
+            if (!LocalUsage.Prewarm(zLastHome,false)) throw new Exception("Pro zero-last open scan failed");
+            Expect(((string[])LocalUsage.ReadSyncBuckets(zLastHome,Now,KeyA)["partialDays"]).Length,91,
+                "Pro compaction zero-last without predecessor stays open 91 days");
+            File.WriteAllText(Path.Combine(zLastSessions,"pro-prev.jsonl"),
+                Meta("pro-zl","fixture-a")+Point(600,Tokens(1000,200,50),Tokens(1000,200,50),A,"pro"));
+            if (!LocalUsage.Prewarm(zLastHome,false)) throw new Exception("Pro zero-last resolved scan failed");
+            var zlSync=LocalUsage.ReadSyncBuckets(zLastHome,Now,KeyA);
+            Expect(((string[])zlSync["partialDays"]).Length,0,"Verified predecessor clears Pro compaction zero-last gap");
+            Expect(((List<long[]>)zlSync["buckets"]).Sum(r=>r[2]+r[6]),1050,"Compaction zero-last adds zero extra tokens");
+        }
+
+        // A parent may continue on an unrelated branch after the child was created.
+        // The relationship alone cannot place unobserved work on that branch.
+        foreach (var kind in new[]{"future-parent","smaller-parent","write-mismatch","break","rotation"})
+        {
+            clearHistory();
+            Anchor(KeyA,0,A,"first");
+            Anchor(KeyA,650,A,"first");
+            Anchor(KeyA,850,A,kind=="break" ? "second" : "first");
+            Anchor(KeyA,1200,A,kind=="break" ? "second" : "first");
+            var root=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"proof-"+kind)).FullName;
+            var dir=Directory.CreateDirectory(Path.Combine(root,"sessions")).FullName;
+            var file=Path.Combine(dir,"page.jsonl");
+            int n=kind=="smaller-parent" ? 90 : 100;
+            var prior=new {input_tokens=n,cached_input_tokens=0,cache_write_input_tokens=10,output_tokens=0,total_tokens=n};
+            var total=new {input_tokens=120,cached_input_tokens=0,cache_write_input_tokens=kind=="write-mismatch"?15:10,output_tokens=0,total_tokens=120};
+            var last=new {input_tokens=20,cached_input_tokens=0,cache_write_input_tokens=0,output_tokens=0,total_tokens=20};
+            var head=Meta("proof-parent")+Point(kind=="future-parent"?800:600,prior,prior,A);
+            File.WriteAllText(file,head);
+            if (kind=="rotation")
+            {
+                for (int i=0;i<2;i++)
+                {
+                    File.WriteAllText(file,head);
+                    File.SetLastWriteTimeUtc(file,DateTime.UtcNow.AddMinutes(-30-i));
+                    if (!LocalUsage.Prewarm(root,false)) throw new Exception("Rotation seed failed");
+                    File.WriteAllText(file,Meta("proof-parent")+Point(960,total,last,A));
+                    if (!LocalUsage.Prewarm(root,false)) throw new Exception("Rotation rescan failed");
+                }
+                Expect(Convert.ToInt64(LocalUsage.LedgerSummary(root)["ArchivedGenerations"]),2,
+                    "Replaying the same two generations does not grow the ledger");
+                continue;
+            }
+            var meta=kind=="break" ? Meta("proof-parent") :
+                Line("session_meta",710,new {id="child",forked_from_id="proof-parent",creator_account_id="fixture-a",model_provider="openai"});
+            File.WriteAllText(Path.Combine(dir,"next.jsonl"),meta+Point(960,total,last,A));
+            if (!LocalUsage.Prewarm(root,false)) throw new Exception("Proof scan failed");
+            var view=LocalUsage.ReadSyncBuckets(root,Now,KeyA);
+            Expect(((string[])view["partialDays"]).Length,kind=="break" ? 1 : 91,"Insufficient inheritance proof: "+kind);
+            if (kind=="break") Expect(((long[])view["gapSlots"]).SequenceEqual(expected3Slots)?1:0,1,
+                "An interrupted login can bound an exact cross-page counter without clearing the gap");
+        }
+
+        // 3. >512 pre-cumulative token_usage_record across restarts + cross-boundary duplicate invalidation.
+        clearHistory();
+        Anchor(KeyA,0,A,"long-512");
+        Anchor(KeyA,1200,A,"long-512");
+        foreach (bool dup in new[]{false,true})
+        {
+            var l512Home=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"prefix-600-"+dup)).FullName;
+            var l512Sessions=Directory.CreateDirectory(Path.Combine(l512Home,"sessions")).FullName;
+            var path=Path.Combine(l512Sessions,"long600.jsonl");
+            var head=new StringBuilder();
+            head.Append(Meta("th-600","fixture-a"));
+            head.Append(Line("event_msg",595,new {type="task_started",root_turn_id="rt-600",turn_id="rt-600"}));
+            for (int i=1;i<=300;i++)
+                head.Append(Line("token_usage_record",600,new {thread_id="th-600",root_turn_id="rt-600",response_id="p-"+i,model="gpt-6.3-astra",usage=Tokens(100)}));
+            File.WriteAllText(path,head.ToString());
+            if (!LocalUsage.Prewarm(l512Home,false)) throw new Exception("600-prefix batch 1 failed");
+            var tail=new StringBuilder();
+            for (int i=301;i<=600;i++)
+                tail.Append(Line("token_usage_record",780,new {thread_id="th-600",root_turn_id="rt-600",response_id=(dup && i==600 ? "p-1" : "p-"+i),model="gpt-6.3-astra",usage=Tokens(100)}));
+            tail.Append(Line("token_usage_record",959,new {thread_id="th-600",root_turn_id="rt-600",response_id="p-last",model="gpt-6.3-astra",usage=Tokens(20)}));
+            tail.Append(Point(960,Tokens(60020),Tokens(20),A));
+            File.AppendAllText(path,tail.ToString());
+            if (!LocalUsage.Prewarm(l512Home,false)) throw new Exception("600-prefix batch 2 failed");
+            var res=LocalUsage.ReadSyncBuckets(l512Home,Now,KeyA);
+            Expect(((List<long[]>)res["buckets"]).Sum(r=>r[2]+r[6]),20,"600-prefix bills only confirmed final 20 (dup="+dup+")");
+            Expect(((string[])res["partialDays"]).Length,dup ? 91 : 1,
+                dup ? "Duplicate response_id across 512 boundary invalidates prefix to 91 days" : "600+1 valid prefix narrows to 1 day");
+        }
+
+        // 4. Separate time lower bound from continuous auth + scope=NULL protecting all accounts (A -> B -> A).
+        clearHistory();
+        Anchor(KeyA,600,A,"aba-1");
+        Anchor(KeyB,720,B,"aba-b");
+        Anchor(KeyB,780,B,"aba-b");
+        Anchor(KeyA,840,A,"aba-2");
+        Anchor(KeyA,1200,A,"aba-2");
+        {
+            var abaHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"aba-shared-scope")).FullName;
+            var abaSessions=Directory.CreateDirectory(Path.Combine(abaHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(abaSessions,"aba.jsonl"),
+                Meta("aba-th","fixture-a")+
+                Line("event_msg",595,new {type="task_started",root_turn_id="rt-aba",turn_id="rt-aba"})+
+                recLine(600,"aba-th","rt-aba","aba-1",Tokens(100))+
+                recLine(780,"aba-th","rt-aba","aba-2",Tokens(30))+
+                recLine(959,"aba-th","rt-aba","aba-3",Tokens(20))+
+                Point(960,Tokens(150),Tokens(20),A));
+            if (!LocalUsage.Prewarm(abaHome,false)) throw new Exception("A->B->A scan failed");
+            var viewA=LocalUsage.ReadSyncBuckets(abaHome,Now,KeyA);
+            var viewB=LocalUsage.ReadSyncBuckets(abaHome,Now,KeyB);
+            Expect(((List<long[]>)viewA["buckets"]).Sum(r=>r[2]+r[6]),20,"A->B->A attributes final 20 tokens to A");
+            Expect(((List<long[]>)viewB["buckets"]).Sum(r=>r[2]+r[6]),0,"A->B->A attributes 0 tokens to B");
+            Expect(((string[])viewA["partialDays"]).Length,1,"A->B->A keeps 1-day bound for A");
+            Expect(((string[])viewB["partialDays"]).Length,1,"A->B->A protects B via scope=NULL with 1-day bound");
+            Expect(viewB.ContainsKey("gapSlots") && ((long[])viewB["gapSlots"]).SequenceEqual(expected3Slots) ? 1 : 0,1,
+                "A->B->A gives B exact 3 bounded slots");
+        }
+
+        // 6. Real-world unbacked 494,959,197 delta (18/22 last-only) never cleared or fabricated + sanitized diagnostics.
+        clearHistory();
+        Anchor(KeyA,0,A,"diag");
+        Anchor(KeyA,1200,A,"diag");
+        {
+            var dHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"unbacked-494m")).FullName;
+            var dSessions=Directory.CreateDirectory(Path.Combine(dHome,"sessions")).FullName;
+            // Exact real-world delta: total=494,960,197, last=1,000 => unbacked missing=494,959,197 with NO predecessor.
+            File.WriteAllText(Path.Combine(dSessions,"secret-path-thread.jsonl"),
+                Meta("secret-thread-999","fixture-a")+
+                Line("event_msg",960,new {type="token_count",
+                    info=new {total_token_usage=new {input_tokens=494960197L,cached_input_tokens=0L,output_tokens=0L,total_tokens=494960197L},
+                        last_token_usage=new {input_tokens=1000L,cached_input_tokens=0L,output_tokens=0L,total_tokens=1000L}},
+                    rate_limits=new {limit_id="codex",plan_type="pro",secondary=new {used_percent=6,window_minutes=10080,resets_at=A}}}));
+            if (!LocalUsage.Prewarm(dHome,false)) throw new Exception("Unbacked 494M scan failed");
+            var qA=new Dictionary<string,object>();
+            var syncA=LocalUsage.ReadSyncBuckets(dHome,Now,KeyA,quality:qA);
+            var syncB=LocalUsage.ReadSyncBuckets(dHome,Now,KeyB);
+            Expect(((List<long[]>)syncA["buckets"]).Sum(r=>r[2]+r[6]),1000,"Unbacked 494,959,197 delta is NEVER fabricated as usage");
+            Expect(((string[])syncA["partialDays"]).Length,91,"Unbacked 494,959,197 gap remains open 91 days for A");
+            Expect(((string[])syncB["partialDays"]).Length,91,"Unbacked 494,959,197 gap protects B via scope=NULL");
+            Expect(Convert.ToInt64(qA["openBaselineGaps"]),1,"Sanitized quality reports 1 open baseline gap");
+            Expect(Convert.ToInt64(qA["openBaselineTokens"]),494959197L,"Sanitized quality reports exact 494,959,197 missing baseline tokens");
+            var serializedQuality=Json.Serialize(qA)+Json.Serialize(LocalUsage.LedgerSummary(dHome));
+            if (serializedQuality.Contains("secret-thread") || serializedQuality.Contains("secret-path") || serializedQuality.Contains("fixture-a"))
+                throw new Exception("Sanitized diagnostics leaked private identifiers");
+            checks++;
+        }
+    }
     public static int Main(string[] args)
     {
         LocalUsage.UseLedger=true;
@@ -1055,6 +1479,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             else if (args[1]=="segments") GapEvidence();
             else if (args[1]=="guardian") GuardianEvidence();
             else if (args[1]=="baseline") CrossPageBaseline();
+            else if (args[1]=="hardening") HardeningRegressions();
             else Switch(args[2]);
         }
         catch (Exception error)
@@ -1077,7 +1502,7 @@ try {
     & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
     foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
-            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger') {
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger','hardening ledger') {
         $argv = $phase.Split(' ')
         & $exe $stage @argv
         if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }

@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.5 历史账本与多人校准修复（必更）
+
+日志被改写时保留可核验的历史用量，避免同一笔更正重复计入。补充长会话、分页和父子会话的累计用量核对，分开判断缺口时间与账号归属，并修复多人同步附件过大时可能遗漏缺口的问题。详见 [v3.7.5 发布记录](docs/releases/v3.7.5.md)。
+
 ## v3.7.4 缩小历史缺口影响范围（必更）
 
 修复首次登录验证较晚时，一笔累计用量可能阻断整段历史校准的问题。成员更正缺口后自动复核样本，组主可查看各成员的缺口影响和沿用的校准日期。详见 [v3.7.4 发布记录](docs/releases/v3.7.4.md)。

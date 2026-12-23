@@ -256,6 +256,8 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 // Optional suffix for old indexes. Unchanged files can still use
                 // their previous summaries; the first growth rebuilds the proof.
+                // Rule 15 could have discarded an unfinished prefix at 512 records.
+                if (reader != null) log.ReplayLegacyPrefix = !log.SeenCounts;
                 if (reader == null)
                 {
                     writer.Write(log.VerifyAfter);
@@ -263,7 +265,7 @@ internal static partial class CodexNativeQuotaPatch
                     int snapStart = suffix ? log.BaseSnapshots : 0;
                     var zeroOrigins = new List<Tuple<int, byte>>();
                     for (int i = snapStart; i < log.Snapshots.Count; i++)
-                        if (log.Snapshots[i].Key == "0/0/0" && log.Snapshots[i].ZeroOrigin != UnknownOrigin)
+                        if (log.Snapshots[i].ZeroOrigin != UnknownOrigin)
                             zeroOrigins.Add(Tuple.Create(i - snapStart, log.Snapshots[i].ZeroOrigin));
                     // The worker may restart between the per-response events and the
                     // first cumulative counter. Persist pending evidence and vetoes, too.
@@ -272,16 +274,35 @@ internal static partial class CodexNativeQuotaPatch
                     bool responseTimes = false;
                     for (int i = entryStart; i < log.Entries.Count; i++)
                         if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
-                    if (records != null || !log.SeenCounts && log.PrefixCorrupt || zeroOrigins.Count > 0 || responseTimes)
+                    bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
+                        log.HistoryBaseSession != null || log.LineageConflict);
+                    if (records != null || !log.SeenCounts && log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
-                        writer.Write((byte)2);
+                        writer.Write((byte)3);
                         writer.Write(!log.SeenCounts && log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
                         foreach (var z in zeroOrigins) { writer.Write(z.Item1); writer.Write(z.Item2); }
                         for (int i = entryStart; i < log.Entries.Count; i++)
                             if (log.Entries[i].Response != null) writer.Write(log.Entries[i].ResponseAt);
+                        string forked = suffix ? null : log.ForkedFrom;
+                        string baseTh = suffix ? null : log.HistoryBaseThread;
+                        string baseSe = suffix ? null : log.HistoryBaseSession;
+                        bool conflict = !suffix && log.LineageConflict;
+                        Field(ref forked);
+                        Field(ref baseTh);
+                        Field(ref baseSe);
+                        Field(ref conflict);
+                        Field(ref log.HistoryEndOrdinal);
+                        Field(ref log.HistoryEndOffset);
+                        for (int i = snapStart; i < log.Snapshots.Count; i++)
+                        {
+                            Field(ref log.Snapshots[i].Line);
+                            Field(ref log.Snapshots[i].EndOffset);
+                            Field(ref log.Snapshots[i].TotalWritten);
+                            Field(ref log.Snapshots[i].LastWritten);
+                        }
                     }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -294,11 +315,12 @@ internal static partial class CodexNativeQuotaPatch
                         if (end == -1L)
                         {
                             byte extVersion = reader.ReadByte();
-                            if (extVersion != 2) throw new InvalidDataException();
+                            if (extVersion != 2 && extVersion != 3) throw new InvalidDataException();
                             log.PrefixCorrupt = reader.ReadBoolean();
                             var records = new List<PrefixRecord>();
                             Items(records, Field);
-                            if (records.Count > 512) throw new InvalidDataException();
+                            // Every prefix record must have a corresponding turn record on this page.
+                            if (records.Count > log.TurnRecords.Count) throw new InvalidDataException();
                             if (records.Count > 0)
                             {
                                 if (log.SeenCounts) log.BaselineRecords = records;
@@ -315,6 +337,23 @@ internal static partial class CodexNativeQuotaPatch
                             }
                             foreach (var e in log.Entries)
                                 if (e.Response != null) e.ResponseAt = reader.ReadInt64();
+                            if (extVersion >= 3)
+                            {
+                                log.ReplayLegacyPrefix = false;
+                                Field(ref log.ForkedFrom);
+                                Field(ref log.HistoryBaseThread);
+                                Field(ref log.HistoryBaseSession);
+                                Field(ref log.LineageConflict);
+                                Field(ref log.HistoryEndOrdinal);
+                                Field(ref log.HistoryEndOffset);
+                                foreach (var snapshot in log.Snapshots)
+                                {
+                                    Field(ref snapshot.Line);
+                                    Field(ref snapshot.EndOffset);
+                                    Field(ref snapshot.TotalWritten);
+                                    Field(ref snapshot.LastWritten);
+                                }
+                            }
                             break;
                         }
                         var range = new ReadRange { End = end, Hash = reader.ReadBytes(32) };

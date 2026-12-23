@@ -4609,6 +4609,7 @@ $code += @'
         // 2. Persistent LastAccuracy snapshot across temporary coverage loss, real paid revocation, and recovery.
         UsageSync.PersistentAccuracyChecks(Path.Combine(root,"persistent-accuracy"));
         UsageSync.PersistentAccuracyChecks(Path.Combine(root,"peer-coverage"),true);
+        UsageSync.GapUnionOverflowChecks();
     }
 }
 '@
@@ -4847,6 +4848,90 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
             fit(now.AddMinutes(5),gapPeer,false);
             var afterMember=Json.Deserialize<RollingBook>(File.ReadAllText(bookFile));
             Check(afterMember.LastAccuracy==null,"Membership boundary change revokes persisted LastAccuracy on disk");
+        }
+        public static void GapUnionOverflowChecks()
+        {
+            var wireKey=new byte[32];
+            for (int i=0;i<wireKey.Length;i++) wireKey[i]=(byte)(i+7);
+            var origin=new DateTimeOffset(2026,12,22,12,0,0,TimeSpan.Zero);
+            var updated=origin.AddMinutes(30).ToUnixTimeSeconds();
+            var slotA=origin.AddMinutes(5).ToUnixTimeSeconds();
+            var slotB=origin.AddMinutes(10).ToUnixTimeSeconds();
+            var days=Enumerable.Range(0,91).Select(i=>origin.AddDays(i-90).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)).Cast<object>().ToArray();
+            var common=Enumerable.Range(1,24800).Reverse().Select(i=>slotA-300L*i).ToArray();
+            var mixed=new Map {
+                ["format"]="codex-bar-sync", ["v"]=3, ["accountHash"]=account, ["memberId"]="m1", ["nickname"]="m1",
+                ["bucketSeconds"]=300, ["retentionDays"]=90, ["models"]=new object[0], ["buckets"]=new object[0],
+                ["partialDays"]=days,
+                ["gapSlots"]=common.Concat(new[]{slotA}).ToArray(),
+                ["gapInfo"]=new Map { ["v"]=1, ["slots"]=common.Concat(new[]{slotB}).ToArray() }
+            };
+            var local=LocalGapSnapshot(mixed);
+            bool omitted;
+            var body=UploadBody(mixed,updated,wireKey,"G","m1",null,out omitted);
+            Check(body!=null && body.ContainsKey("paidBlob"),"Oversized mixed gapSlots+gapInfo must compact into v3 attachment");
+            body["memberId"]="m1";
+            var remote=OpenSnapshot(body,wireKey,"G",account);
+            foreach (var view in new[]{local,remote})
+            {
+                var mask=CalibrationGaps(new Map());
+                AddPeerGaps(view,mask);
+                Check(MissingUsage(mask,origin.AddMinutes(6).UtcTicks,origin.AddMinutes(7).UtcTicks),
+                    "Union lost unique gapSlots slot at minute 6");
+                Check(MissingUsage(mask,origin.AddMinutes(11).UtcTicks,origin.AddMinutes(12).UtcTicks),
+                    "Union lost unique gapInfo slot at minute 11");
+                Check(!MissingUsage(mask,origin.AddMinutes(16).UtcTicks,origin.AddMinutes(17).UtcTicks),
+                    "Union must not reverse-widen unaffected minute 16 on the same day");
+            }
+            // Non-contiguous slots exceeding v3 budget even after range compaction fall back safely to partialDays without losing protection,
+            // while preserving paidRanges/priorRanges evidence!
+            var sparse=Enumerable.Range(0,12800).Reverse().Select(i=>slotA-600L*i).ToArray();
+            var rng=new Random(12345);
+            const string alpha="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            Func<int,string> randModel=idx=>{
+                var chars=new char[70];
+                for (int k=0;k<chars.Length;k++) chars[k]=alpha[rng.Next(alpha.Length)];
+                return "m"+idx.ToString(CultureInfo.InvariantCulture)+"."+new string(chars);
+            };
+            var padModels=Enumerable.Range(0,6650).Select(randModel).Cast<object>().ToArray();
+            var huge=new Map {
+                ["format"]="codex-bar-sync", ["v"]=3, ["accountHash"]=account, ["memberId"]="m2", ["nickname"]="m2",
+                ["bucketSeconds"]=300, ["retentionDays"]=90, ["models"]=padModels, ["buckets"]=new object[0],
+                ["partialDays"]=days,
+                ["gapSlots"]=sparse,
+                ["gapInfo"]=new Map { ["v"]=1, ["slots"]=sparse },
+                ["paidRanges"]=new[]{new[]{origin.AddHours(-2).ToUnixTimeSeconds(),origin.AddHours(-1).ToUnixTimeSeconds()}},
+                ["priorRanges"]=new long[0][]
+            };
+            var hugeBody=UploadBody(huge,updated,wireKey,"G","m2",null,out omitted);
+            Check(hugeBody!=null && hugeBody.ContainsKey("paidBlob"),"Post-compaction fallback retains paidBlob within relay budget");
+            hugeBody["memberId"]="m2";
+            var hugePeer=OpenSnapshot(hugeBody,wireKey,"G",account);
+            Check(!hugePeer.ContainsKey("gapInfo") && !hugePeer.ContainsKey("gapSlots"),
+                "Uncompactable overflow fell back past gapInfo/gapSlots to partialDays");
+            var hugeMask=CalibrationGaps(new Map());
+            AddPeerGaps(hugePeer,hugeMask);
+            Check(MissingUsage(hugeMask,origin.AddMinutes(6).UtcTicks,origin.AddMinutes(7).UtcTicks),
+                "Uncompactable overflow fallback preserves conservative day-level protection");
+            Check(ArrayField(hugePeer,"paidRanges").Length==1,
+                "Overflow gap fallback preserves paidRanges evidence");
+            // Held slots alone never narrow an independent whole-day gap or create false veto without gap evidence.
+            var wholePlusHeld=new Map {
+                ["partialDays"]=new object[]{"2026-12-22"},
+                ["gapInfo"]=new Map { ["v"]=1, ["held"]=new object[]{slotA} }
+            };
+            var whMask=CalibrationGaps(new Map());
+            AddPeerGaps(wholePlusHeld,whMask);
+            Check(MissingUsage(whMask,origin.AddMinutes(16).UtcTicks,origin.AddMinutes(17).UtcTicks),
+                "Held marker alone must not narrow a whole-day partialDays gap");
+            var heldOnly=new Map {
+                ["partialDays"]=new object[0],
+                ["gapInfo"]=new Map { ["v"]=1, ["held"]=new object[]{slotA} }
+            };
+            var hoMask=CalibrationGaps(new Map());
+            AddPeerGaps(heldOnly,hoMask);
+            Check(!MissingUsage(hoMask,origin.AddMinutes(6).UtcTicks,origin.AddMinutes(7).UtcTicks),
+                "Held marker alone must not invent a gap veto");
         }
         public static void EstimateChoices(string root,string plan)
 '@)
