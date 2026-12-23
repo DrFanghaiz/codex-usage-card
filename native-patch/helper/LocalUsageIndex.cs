@@ -181,12 +181,13 @@ internal static partial class CodexNativeQuotaPatch
                 if (reader != null) v = new Issue();
                 // A malformed or cumulative-only API record has no Entry to carry
                 // its origin. Tag its code so older frames keep their layout.
-                var code = LedgerFrame && v.Excluded ? "other:" + v.Code : v.Code;
+                var code = LedgerFrame ? (v.Excluded ? "other:" + v.Code : v.InitialBalance ? "initial:" + v.Code : v.Code) : v.Code;
                 Field(ref v.Day); Field(ref v.At); Field(ref code); Field(ref v.Key); Field(ref v.Session);
                 if (reader != null)
                 {
                     v.Excluded = LedgerFrame && code != null && code.StartsWith("other:", StringComparison.Ordinal);
-                    v.Code = v.Excluded ? code.Substring(6) : code;
+                    v.InitialBalance = LedgerFrame && !v.Excluded && code != null && code.StartsWith("initial:", StringComparison.Ordinal);
+                    v.Code = v.Excluded ? code.Substring(6) : v.InitialBalance ? code.Substring(8) : code;
                 }
                 Field(ref v.BaselineKey); Field(ref v.RootTurn); Field(ref v.Missing); Field(ref v.Line);
                 Field(ref v.Before); Field(ref v.AffectsTotals); Field(ref v.NeedsBaseline);
@@ -276,11 +277,11 @@ internal static partial class CodexNativeQuotaPatch
                         if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
                     bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
                         log.HistoryBaseSession != null || log.LineageConflict);
-                    if (records != null || !log.SeenCounts && log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
+                    if (records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
                         writer.Write((byte)3);
-                        writer.Write(!log.SeenCounts && log.PrefixCorrupt);
+                        writer.Write(log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
                         foreach (var z in zeroOrigins) { writer.Write(z.Item1); writer.Write(z.Item2); }

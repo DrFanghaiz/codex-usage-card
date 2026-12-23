@@ -212,6 +212,9 @@ internal static partial class CodexNativeQuotaPatch
             }
             if (extra.ContainsKey("gapInfo"))
                 peer["gapInfo"]=ValidateGapInfo(extra["gapInfo"],updated,new HashSet<string>(ArrayField(peer,"partialDays").Cast<string>()));
+            if (extra.ContainsKey("gapEvidence"))
+                peer["gapEvidence"]=ValidateGapEvidence(extra["gapEvidence"],Field(peer,"gapInfo") as Map,updated,
+                    new HashSet<string>(ArrayField(peer,"partialDays").Cast<string>()));
             if (Object.Equals(Field(extra,"identityOnly"),true)) return;
             var recent=ReadRanges(extra["ranges"],Math.Max(clock,cutoff),updated);
             long covered=recent.Length==2000 ? Count(((object[])recent[0])[0]) : Math.Max(0,cutoff);
@@ -314,6 +317,93 @@ internal static partial class CodexNativeQuotaPatch
                 normalized["wholeDays"] = whole;
             }
             return normalized;
+        }
+
+        private static Map ValidateGapEvidence(object raw, Map gapInfo, long updated, HashSet<string> days)
+        {
+            var ev = raw as Map;
+            if (gapInfo == null || !gapInfo.ContainsKey("openUntil") || ev == null ||
+                Count(Field(ev, "v")) != 1 ||
+                ev.Keys.Except(new[] { "v", "initialSlots", "hardOpenUntil" }).Any() ||
+                !ev.ContainsKey("initialSlots"))
+                throw new InvalidDataException();
+            long openUntil = Count(gapInfo["openUntil"]);
+            var slots = ev["initialSlots"] as object[];
+            if (slots == null || slots.Length == 0 || slots.Length > 512) throw new InvalidDataException();
+            long prev = updated - 91 * 86400L;
+            long firstInit = -1;
+            foreach (var item in slots)
+            {
+                long slot = Count(item);
+                if (slot <= prev || slot % 300 != 0 || slot > updated + 300 || slot > 253402300799L ||
+                    !days.Contains(Epoch.AddSeconds(slot).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                    throw new InvalidDataException();
+                if (firstInit < 0) firstInit = slot;
+                prev = slot;
+            }
+            if (prev != openUntil) throw new InvalidDataException();
+            var normalized = new Map { { "v", 1 }, { "initialSlots", slots } };
+            if (ev.ContainsKey("hardOpenUntil"))
+            {
+                long hard = Count(ev["hardOpenUntil"]);
+                if (hard % 300 != 0 || hard <= updated - 91 * 86400L || hard >= firstInit ||
+                    hard > updated + 300 || hard > 253402300799L)
+                    throw new InvalidDataException();
+                var startDay = Epoch.AddSeconds(Math.Max(0, updated - 90 * 86400L)).UtcDateTime.Date;
+                var endDay = Epoch.AddSeconds(hard).UtcDateTime.Date;
+                for (var d = startDay; d <= endDay; d = d.AddDays(1))
+                    if (!days.Contains(d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)))
+                        throw new InvalidDataException();
+                normalized["hardOpenUntil"] = hard;
+            }
+            return normalized;
+        }
+
+        private static bool TryReadGapEvidence(Map peer, Map gapInfo, out long[] initialSlots, out long? hardOpenUntil)
+        {
+            initialSlots = null;
+            hardOpenUntil = null;
+            if (peer == null || gapInfo == null || !gapInfo.ContainsKey("openUntil")) return false;
+            var ev = Field(peer, "gapEvidence") as Map;
+            if (ev == null) return false;
+            try
+            {
+                if (Count(Field(ev, "v")) != 1 ||
+                    ev.Keys.Except(new[] { "v", "initialSlots", "hardOpenUntil" }).Any() ||
+                    !ev.ContainsKey("initialSlots")) return false;
+                long openUntil = Count(gapInfo["openUntil"]);
+                if (openUntil % 300 != 0) return false;
+                var list = LongsField(ev, "initialSlots").ToArray();
+                if (list.Length == 0 || list.Length > 512) return false;
+                long prev = -1;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    if (list[i] % 300 != 0 || list[i] <= prev || list[i] > 253402300799L) return false;
+                    prev = list[i];
+                }
+                if (prev != openUntil) return false;
+                if (ev.ContainsKey("hardOpenUntil"))
+                {
+                    long hard = Count(ev["hardOpenUntil"]);
+                    if (hard % 300 != 0 || hard >= list[0] || hard > 253402300799L) return false;
+                    hardOpenUntil = hard;
+                }
+                initialSlots = list;
+                return true;
+            }
+            catch (InvalidDataException) { return false; }
+        }
+
+        private static bool HasFullOpenPrefix(ICollection<long> gapSlots, long openUntil)
+        {
+            if (gapSlots == null || gapSlots.Count == 0 || openUntil % 300 != 0) return false;
+            long dayStart = openUntil - ((openUntil % 86400L + 86400L) % 86400L);
+            long expected = (openUntil - dayStart) / 300L + 1;
+            if (gapSlots.Count < expected) return false;
+            var seen = new HashSet<long>();
+            foreach (var s in gapSlots)
+                if (s >= dayStart && s <= openUntil && s % 300 == 0) seen.Add(s);
+            return seen.Count == expected;
         }
 
         private static object[] ReadRanges(object raw,long previous,long through)
@@ -976,7 +1066,7 @@ internal static partial class CodexNativeQuotaPatch
         private static Map LocalGapSnapshot(Map snapshot)
         {
             var local=new Map();
-            foreach (var name in new[]{"partialDays","gapSlots","gapInfo","priorGaps","paidRanges","priorRanges"})
+            foreach (var name in new[]{"partialDays","gapSlots","gapInfo","gapEvidence","priorGaps","paidRanges","priorRanges"})
                 if (snapshot.ContainsKey(name)) local[name]=snapshot[name];
             return (Map)Json.DeserializeObject(Json.Serialize(local));
         }
@@ -1775,6 +1865,9 @@ internal static partial class CodexNativeQuotaPatch
             var intervals = new List<long[]>();
             long? openUntil = null;
             var existing = Field(snapshot,"gapInfo") as Map;
+            long[] initialSlots;
+            long? hardOpenUntil;
+            bool hasEvidence = TryReadGapEvidence(snapshot, existing, out initialSlots, out hardOpenUntil);
             if (existing != null)
             {
                 if (existing.ContainsKey("openUntil"))
@@ -1802,15 +1895,21 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var h in LongsField(existing,"held")) held.Add(h);
                 foreach (var d in StringsField(existing,"wholeDays")) wholeDays.Add(d);
             }
-            foreach (var s in LongsField(snapshot,"gapSlots"))
+            var rawGapSlots = LongsField(snapshot,"gapSlots").ToArray();
+            bool skipOpenPrefix = hasEvidence && openUntil.HasValue && HasFullOpenPrefix(rawGapSlots, openUntil.Value);
+            long prefixDayStart = openUntil.HasValue ? openUntil.Value - ((openUntil.Value % 86400L + 86400L) % 86400L) : 0;
+            foreach (var s in rawGapSlots)
             {
-                intervals.Add(new[]{s,s});
                 narrowedDays.Add(Epoch.AddSeconds(s).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                if (skipOpenPrefix && s >= prefixDayStart && s <= openUntil.Value) continue;
+                intervals.Add(new[]{s,s});
             }
             // Any partialDays date not localized by either gapInfo or gapSlots stays whole-day.
             foreach (var d in partialDays)
                 if (!narrowedDays.Contains(d)) wholeDays.Add(d);
 
+            // Coalesce overlapping/adjacent explicit intervals without folding them
+            // away under openUntil so real gaps beneath an initial balance survive.
             var merged = new List<long[]>();
             if (intervals.Count > 0)
             {
@@ -1818,12 +1917,7 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var r in intervals)
                 {
                     long a = r[0], b = r[1];
-                    if (openUntil.HasValue)
-                    {
-                        if (b <= openUntil.Value) continue;
-                        if (a <= openUntil.Value) a = openUntil.Value + 300;
-                        if (a > b) continue;
-                    }
+                    if (a > b) continue;
                     var prev = merged.Count > 0 ? merged[merged.Count - 1] : null;
                     if (prev != null && a <= prev[1] + 300) prev[1] = Math.Max(prev[1],b);
                     else merged.Add(new[]{a,b});
@@ -1864,17 +1958,18 @@ internal static partial class CodexNativeQuotaPatch
             core.Remove("priorGaps");
             core.Remove("gapSlots");
             core.Remove("gapInfo");
+            core.Remove("gapEvidence");
             core.Remove("clockFrom");
             core.Remove("retireTag");
             core.Remove("retired");
             core["updatedAt"] = updated;
             var blob = Encrypt(Json.Serialize(core), key, group, member);
             var body = new Map { { "contentHash", hash }, { "blob", blob } };
-            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots") && !snapshot.ContainsKey("gapInfo")) return body;
+            if (!snapshot.ContainsKey("teamRates") && phases == null && paid == null && !snapshot.ContainsKey("priorRanges") && !snapshot.ContainsKey("retireTag") && !snapshot.ContainsKey("gapSlots") && !snapshot.ContainsKey("gapInfo") && !snapshot.ContainsKey("gapEvidence")) return body;
             var extra = new Map { { "snapshot", B64(DigestBlob(blob)) }, { "ranges", paid ?? new long[0][] } };
             if (phases != null) extra["phases"] = phases;
-            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo"))) extra["identityOnly"]=true;
-            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","gapInfo","clockFrom","retireTag","retired","teamRates"})
+            if (paid==null && phases==null && (snapshot.ContainsKey("retireTag") || snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo") || snapshot.ContainsKey("gapEvidence"))) extra["identityOnly"]=true;
+            foreach (var field in new[]{"priorRanges","priorGaps","gapSlots","gapInfo","gapEvidence","clockFrom","retireTag","retired","teamRates"})
                 if (snapshot.ContainsKey(field)) extra[field]=snapshot[field];
             var attachment = Json.Serialize(extra);
             bool plainOverflow = Utf8.GetByteCount(attachment) > MaxPlaintext;
@@ -1887,7 +1982,7 @@ internal static partial class CodexNativeQuotaPatch
                 usageOnly.Remove("teamRates");
                 return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,compacted);
             }
-            if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo")))
+            if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo") || snapshot.ContainsKey("gapEvidence")))
             {
                 // Merge both gap formats losslessly and coalesce contiguous slots into
                 // compact gapInfo ranges before ever dropping expanded gapSlots.
@@ -1896,7 +1991,15 @@ internal static partial class CodexNativeQuotaPatch
                 var mergedGap=CompactGapInfo(snapshot);
                 if (mergedGap.Count > 1) coarse["gapInfo"]=mergedGap;
                 else coarse.Remove("gapInfo");
+                if (!mergedGap.ContainsKey("openUntil")) coarse.Remove("gapEvidence");
                 return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
+            }
+            if (sizeOverflow && snapshot.ContainsKey("gapEvidence"))
+            {
+                // Conservatively degrade openUntil to a hard open gap before dropping gapInfo.
+                var conservative=new Map(snapshot);
+                conservative.Remove("gapEvidence");
+                return UploadBodyCore(conservative,updated,key,group,member,previous,out omitted,true);
             }
             if (sizeOverflow && snapshot.ContainsKey("gapInfo"))
             {
@@ -1904,6 +2007,7 @@ internal static partial class CodexNativeQuotaPatch
                 var coarse=new Map(snapshot);
                 coarse.Remove("gapInfo");
                 coarse.Remove("gapSlots");
+                coarse.Remove("gapEvidence");
                 return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
             }
             if (sizeOverflow && extra.ContainsKey("priorRanges"))

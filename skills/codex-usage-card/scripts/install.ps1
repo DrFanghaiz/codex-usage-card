@@ -233,6 +233,32 @@ $getOwnedLedgerEntries = {
   return @($entries.ToArray() | Sort-Object Name)
 }
 
+# The first scan after a rules upgrade can rewrite the sample book, cycle
+# references and group offer before startup verification finishes.
+$calibrationRoot = Join-Path $installDirectory 'account-calibration'
+$calibrationBackup = Join-Path $backupDirectory 'account-calibration'
+$calibrationHashes = @{}
+$getCalibrationFiles = {
+  if (-not [IO.Directory]::Exists($calibrationRoot)) { return }
+  if (& $testReparsePath $calibrationRoot) { throw 'Calibration directory is linked.' }
+  foreach ($account in [IO.DirectoryInfo]::new($calibrationRoot).EnumerateDirectories()) {
+    if ($account.Name -cnotmatch '^[A-Za-z0-9_-]{43}$') { continue }
+    if (& $testReparsePath $account.FullName) { throw 'Calibration account is linked.' }
+    foreach ($plan in @('', 'plus', 'pro100', 'pro200', 'pro500')) {
+      $dir = [IO.Path]::Combine($account.FullName, $plan)
+      if (-not [IO.Directory]::Exists($dir)) { continue }
+      if (& $testReparsePath $dir) { throw 'Calibration plan is linked.' }
+      foreach ($item in [IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json')) {
+        if ($plan) {
+          if ($item.Name -cnotmatch '^(?:rolling(?:-legacy)?-v1|(?:weekly|early|in_cycle)-[0-9]+)\.json$') { continue }
+        } elseif ($item.Name -cne 'team-rates.json') { continue }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Calibration file is linked.' }
+        $item.FullName.Substring($calibrationRoot.Length + 1)
+      }
+    }
+  }
+}
+
 $backupLedgers = {
   param([string]$RuntimeDirectory, [string]$BackupRoot)
   $openLocks = [Collections.Generic.List[object]]::new()
@@ -407,6 +433,15 @@ try {
     & $stopExactProcesses $executable
   }
   $ledgerBackupEntries = @(& $backupLedgers $installDirectory $backupDirectory)
+  foreach ($relative in (& $getCalibrationFiles)) {
+    $original = Join-Path $calibrationRoot $relative
+    $saved = Join-Path $calibrationBackup $relative
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved))
+    $hash = & $computeFileHash $original
+    [IO.File]::Copy($original, $saved)
+    if ((& $computeFileHash $saved) -cne $hash) { throw 'Calibration backup verification failed.' }
+    $calibrationHashes[$relative] = $hash
+  }
   $ledgerBackedUp = $true
   New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
   $filesChanged = $true
@@ -575,6 +610,22 @@ try {
     }
     if ($ledgerBackedUp -and ($filesChanged -or $taskChanged)) {
       & $restoreLedgers $installDirectory $ledgerBackupEntries
+      foreach ($relative in $calibrationHashes.Keys) {
+        $saved = Join-Path $calibrationBackup $relative
+        $original = Join-Path $calibrationRoot $relative
+        if ((& $testReparsePath $saved) -or (& $testReparsePath $original) -or
+            (& $computeFileHash $saved) -cne $calibrationHashes[$relative]) { throw 'Calibration backup integrity check failed.' }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($original))
+        [IO.File]::Copy($saved, $original, $true)
+      }
+      # Quarantine only files first created by this failed startup.
+      foreach ($relative in (& $getCalibrationFiles)) {
+        if ($calibrationHashes.ContainsKey($relative)) { continue }
+        $failed = Join-Path $backupDirectory ('failed-calibration\' + $relative)
+        if (& $testReparsePath $failed) { throw 'Calibration rollback directory is linked.' }
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($failed))
+        [IO.File]::Move((Join-Path $calibrationRoot $relative), $failed)
+      }
     }
     if ($taskChanged) {
       if ($previousTaskXml) {

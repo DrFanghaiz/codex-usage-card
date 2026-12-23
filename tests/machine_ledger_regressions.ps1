@@ -559,7 +559,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),16,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),17,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -599,7 +599,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),16,"Ledger upgrades RulesVersion from 11 to 16");
+        Expect(LocalUsage.LedgerRulesVersion(home),17,"Ledger upgrades RulesVersion from 11 to 17");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -771,7 +771,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),16,"Upgraded ledger to RulesVersion 16");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),17,"Upgraded ledger to RulesVersion 17");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -811,7 +811,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),16,"Upgraded ledger from RulesVersion 14 to 16");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),17,"Upgraded ledger from RulesVersion 14 to 17");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");

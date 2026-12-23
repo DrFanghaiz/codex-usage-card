@@ -1,5 +1,5 @@
 # Exercise the shipped process and its real stdin/stdout protocol with no user data.
-param([string]$PreviousHelper, [string]$Rule15Helper)
+param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
@@ -244,8 +244,9 @@ function Test-WorkerGapRecovery([string]$tmp) {
                 $sum=[long](($peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
                 $slots=if ($repeat) { $prefix } else { $expectedSlots }
                 if ($sum -ne 20 -or $peer.gapInfo.ContainsKey('openUntil') -ne $repeat -or
-                    ($peer.gapSlots -join ',') -ne ($slots -join ',')) {
-                    throw "Long prefix pass $pass (duplicate=$repeat) got $($peer.partialDays.Count) dates, $($peer.gapSlots.Count) slots and $sum tokens."
+                    ($peer.gapSlots -join ',') -ne ($slots -join ',') -or
+                    $peer.ContainsKey('gapEvidence')) {
+                    throw "Long prefix pass $pass (duplicate=$repeat) got $($peer.partialDays.Count) dates, $($peer.gapSlots.Count) slots, evidence=$($peer.ContainsKey('gapEvidence')) and $sum tokens."
                 }
             }
         }
@@ -456,6 +457,441 @@ function Test-WorkerGapRecovery([string]$tmp) {
         }
     }
     Write-Host 'Worker open prefix, bounded v3 upload, token_usage_record reconciliation, receiver coverage, API isolation and overlap recovery passed'
+}
+function Test-WorkerInitialBalanceCalibration([string]$tmp,[string]$previousExe) {
+    # End-to-end real packaged --usage-worker + v3 envelope + RollingBook proof regressions.
+    $null=New-Item -ItemType Directory -Path "$tmp\peer\home\sessions","$tmp\owner\logs\sessions" -Force
+    $peerExe=(Copy-Item -LiteralPath $exe -Destination "$tmp\peer" -PassThru).FullName
+    $model='gpt-6-astra'
+    $now=[DateTimeOffset]::Now
+    $todayStart=New-Object DateTimeOffset($now.Date)
+    $first=$todayStart.AddDays(-4).ToUniversalTime()
+    $reset=$first.AddDays(7).ToUnixTimeSeconds()
+    $identity='peer-a-worker-fixture'
+    $acctKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identity))
+    $acctHash=$acctKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $null=New-Item -ItemType Directory -Path "$tmp\owner\account-usage-history\$acctHash" -Force
+    $wireKey=[byte[]](10..41)
+    [IO.File]::WriteAllText("$tmp\peer\home\auth.json",'{"tokens":{"account_id":"peer-a-worker-fixture","access_token":"fixture"}}')
+    $peerHist=New-Item -ItemType Directory -Path "$tmp\peer\account-usage-history\$acctHash" -Force
+    for ($d=0; $d -le 5; $d++) {
+        $dayAt=$first.AddDays($d)
+        for ($h=0; $h -le 6; $h++) {
+            $t=$dayAt.AddHours($h)
+            $line=@{at=$t.ToString('o');used=(10*$d);reset=$reset;segment='peer-a-seg'} | ConvertTo-Json -Compress
+            [IO.File]::AppendAllText("$peerHist\$($t.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",$line+[char]10)
+        }
+    }
+    function Invoke-PeerUpload([string]$workerPath,[string]$homeDir,[DateTimeOffset]$at) {
+        $psi=[Diagnostics.ProcessStartInfo]::new($workerPath,'--usage-worker')
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true
+        $psi.EnvironmentVariables['CODEX_HOME']=$homeDir
+        $p=[Diagnostics.Process]::Start($psi)
+        try {
+            $req=@{kind='upload';key=$acctKey;at=$at.UtcTicks;ledger=$true}
+            $p.StandardInput.WriteLine(($req | ConvertTo-Json -Depth 6 -Compress))
+            $p.StandardInput.WriteLine('-'); $p.StandardInput.WriteLine('-'); $p.StandardInput.Close()
+            $rd=$p.StandardOutput.ReadToEndAsync()
+            if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'peer worker timeout' }
+            $lines=$rd.Result -split '\r?\n'
+            if ($p.ExitCode -ne 0) { throw "peer worker exited $($p.ExitCode)" }
+            return $codec.DeserializeObject($lines[0])
+        } finally { $p.Dispose() }
+    }
+    $script:lastWrapWire=$null
+    function Wrap-PeerV3($snap,[DateTimeOffset]$at) {
+        $copy=$codec.DeserializeObject($codec.Serialize($snap))
+        $copy['format']='codex-bar-sync'; $copy['v']=3; $copy['accountHash']=$acctHash
+        $copy['memberId']='peer-a'; $copy['nickname']='Peer A'; $copy['bucketSeconds']=300; $copy['retentionDays']=90
+        $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($copy,$at.ToUnixTimeSeconds(),$wireKey,'grp','peer-a',$null,$false))
+        $script:lastWrapWire=$wire
+        $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'grp','peer-a',$acctHash))
+        [void]$sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'grp','peer-a'))
+        $peer['relayUpdatedAt']=$at.ToUniversalTime().ToString('o')
+        $peer['scanBinding']=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($wire.blob+'|'+$wire.paidBlob))).Replace('+','-').Replace('/','_').TrimEnd('=')
+        return $peer
+    }
+    function Write-SessionFile([string]$dirPath,[string]$name,[string]$sid,[DateTimeOffset]$metaAt,[object[]]$events,[string]$provider='openai') {
+        $meta=@{timestamp=$metaAt.ToString('o');type='session_meta';payload=@{id=$sid;session_id=$sid;creator_account_id=$identity;account_scoped=$true;model_provider=$provider}}
+        $out=@(($meta | ConvertTo-Json -Compress -Depth 6))
+        foreach ($ev in $events) {
+            if ($ev -is [string]) { $out += $ev }
+            else { $out += ($ev | ConvertTo-Json -Compress -Depth 8) }
+        }
+        [IO.File]::WriteAllLines("$dirPath\$name.jsonl",[string[]]$out)
+    }
+    function New-TokenEvent([DateTimeOffset]$at,[long]$total,[long]$last,[int]$usedPct,[bool]$withRateLimits=$true,[string]$plan='pro') {
+        $info=@{total_token_usage=@{input_tokens=$total;cached_input_tokens=0;output_tokens=0;total_tokens=$total}}
+        if ($last -ge 0) { $info['last_token_usage']=@{input_tokens=$last;cached_input_tokens=0;output_tokens=0;total_tokens=$last} }
+        $payload=@{type='token_count';info=$info}
+        if ($withRateLimits) {
+            $payload['rate_limits']=@{limit_id='codex';plan_type=$plan;secondary=@{used_percent=$usedPct;window_minutes=10080;resets_at=$reset}}
+        }
+        return @{timestamp=$at.ToString('o');type='event_msg';payload=$payload}
+    }
+    # Use a fresh assembly load (not PanelReader) so Owner ApplyCycle writes rolling-v1.json to disk.
+    $calParent=[Reflection.Assembly]::Load($assembly).GetType('CodexNativeQuotaPatch')
+    $calSync=$calParent.GetNestedType('UsageSync','NonPublic')
+    $localUsage=$calParent.GetNestedType('LocalUsage','NonPublic')
+    $billingType=$localUsage.GetNestedType('Billing','Public')
+    $chargeType=$calSync.GetNestedType('Charge','Public')
+    $gapDaysType=$calSync.GetNestedType('GapDays','Public')
+    $peerViewType=$calSync.GetNestedType('PeerView','Public')
+    $sampleType=$localUsage.GetNestedType('WeeklyLogSample','Public')
+    $missingFn=$calSync.GetMethod('MissingUsage',$flags)
+    $compactFn=$calSync.GetMethod('CompactGapInfo',$flags)
+    $source=$codec.DeserializeObject(('{"selectedPlan":"pro200","apiModels":{"'+$model+'":1800},"models":{"'+$model+'":5000000},"status":"ok","referenceKind":"current"}'))
+    $cycle=$codec.DeserializeObject(('{"startAt":"'+$first.ToString('o')+'","resetAt":'+$reset+',"kind":"weekly"}'))
+    $ownerRoot="$tmp\owner"
+    [void]$calParent.GetNestedType('ReferencePlans','NonPublic').GetMethod('Write').Invoke($null,@([string]$ownerRoot,$acctKey,'pro200'))
+    $cfg=$codec.DeserializeObject('{"groupId":"grp","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
+    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$cfg))
+    $cachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@([string]$ownerRoot,$acctHash))
+
+    function Run-OwnerCycle([string]$rootDir,[DateTimeOffset]$when,$peerSnap,[int]$workDays,[double]$extraDay3Pts=0.0) {
+        $cache=$codec.DeserializeObject(('{"groupId":"grp","memberId":"owner","etag":"'+[Guid]::NewGuid().ToString('N')+'","lastSyncAt":"'+$when.ToString('o')+'"}'))
+        $pArr=[object[]]::new(1); $pArr[0]=$peerSnap
+        $cache['peers']=$pArr
+        [void]$calSync.GetMethod('SaveCache',$flags).Invoke($null,@($cachePath,$cache))
+        $b=[Activator]::CreateInstance($billingType)
+        $rows=[Activator]::CreateInstance([Collections.Generic.List``1].MakeGenericType($chargeType))
+        $used=0.0
+        for ($i=0; $i -lt $workDays; $i++) {
+            $at=$first.AddDays($i).AddHours(2)
+            if ($at.AddMinutes(5) -gt $when) { break }
+            $b.Observe($at,$used,[double]$reset,0.0)
+            $rows.Add([Activator]::CreateInstance($chargeType,@($at.AddMinutes(2).UtcTicks,$model,[long]25000000,[long]0,[long]0,[long]0,[long]0,$false,$true)))
+            $used += 10.0
+            $b.Observe($at.AddMinutes(5),$used,[double]$reset,0.0)
+        }
+        if ($extraDay3Pts -gt 0 -and $first.AddDays(3).AddHours(3).AddMinutes(5) -le $when) {
+            $d3At=$first.AddDays(3).AddHours(3)
+            $b.Observe($d3At,$used,[double]$reset,0.0)
+            $rows.Add([Activator]::CreateInstance($chargeType,@($d3At.AddMinutes(2).UtcTicks,$model,[long]25000000,[long]0,[long]0,[long]0,[long]0,$false,$true)))
+            $used += $extraDay3Pts
+            $b.Observe($d3At.AddMinutes(5),$used,[double]$reset,0.0)
+        }
+        $b.Observe($when,$used,[double]$reset,0.0)
+        $official=[Activator]::CreateInstance([Collections.Generic.List``1].MakeGenericType($sampleType),@(,$b.Points))
+        $samples=$b.Points
+        $b.Resolve($first,$when)
+        $view=[Activator]::CreateInstance($peerViewType,@([string]$rootDir,$acctKey))
+        $peersTyped=[Collections.Generic.Dictionary[string,object][]]::new(1); $peersTyped[0]=$peerSnap
+        $gapDays=[Activator]::CreateInstance($gapDaysType)
+        $null=$calSync.GetMethod('ApplyCycle',$flags).Invoke($null,@([string]$rootDir,$acctKey,$source,$cycle,$when,$when,$when,$samples,$b,$rows,$peersTyped,$true,$gapDays,$official,"$rootDir\logs",$view,$null))
+        $loadedCache=$calSync.GetMethod('Cache',$flags).Invoke($null,@($cachePath,$cfg))
+        $st=$calSync.GetMethod('Status',$flags).Invoke($null,@([string]$rootDir,'status',$cfg,$loadedCache,"$rootDir\logs",$acctKey))
+        $bookPath="$rootDir\account-calibration\$acctHash\pro200\rolling-v1.json"
+        $bookObj=if (Test-Path -LiteralPath $bookPath) { $codec.DeserializeObject([IO.File]::ReadAllText($bookPath)) } else { $null }
+        return @{ Status=$st; Book=$bookObj; BookPath=$bookPath }
+    }
+
+    # W1: Fresh unproven Peer A (total=500123456, last=123456) stays conservative: no fabricated training/validation.
+    $w1Dir=Join-Path $tmp 'w1'
+    $null=New-Item -ItemType Directory -Path "$w1Dir\home\sessions","$w1Dir\owner\logs\sessions","$w1Dir\account-usage-history\$acctHash","$w1Dir\owner\account-usage-history\$acctHash" -Force
+    Copy-Item -LiteralPath "$tmp\peer\home\auth.json" -Destination "$w1Dir\home\auth.json"
+    Copy-Item -Path "$peerHist\*" -Destination "$w1Dir\account-usage-history\$acctHash"
+    $w1Exe=(Copy-Item -LiteralPath $exe -Destination $w1Dir -PassThru).FullName
+    $openingAt=$first.AddDays(3).AddHours(1).AddMinutes(16)
+    Write-SessionFile "$w1Dir\home\sessions" 'peer-a-open' 'sid-peer-a-1' $first.AddDays(3) @(
+        (New-TokenEvent $openingAt 500123456 123456 30)
+    )
+    $w1Up=Invoke-PeerUpload $w1Exe "$w1Dir\home" $first.AddDays(3).AddHours(2)
+    $w1Peer=Wrap-PeerV3 $w1Up.snapshot $first.AddDays(3).AddHours(2)
+    $w1Tokens=[long](($w1Peer.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+    $openingSlot=[long]([Math]::Floor($openingAt.ToUnixTimeSeconds()/300)*300)
+    if ($w1Tokens -ne 123456 -or $w1Peer.partialDays.Count -ne 91 -or
+        !$w1Peer.ContainsKey('gapInfo') -or [long]$w1Peer.gapInfo.openUntil -ne $openingSlot -or
+        !$w1Peer.ContainsKey('gapEvidence') -or $w1Peer.gapEvidence.initialSlots.Count -ne 1 -or
+        [long]$w1Peer.gapEvidence.initialSlots[0] -ne $openingSlot) {
+        throw "W1 unexpected Peer A initial balance upload: tokens=$w1Tokens partial=$($w1Peer.partialDays.Count) evidence=$($w1Peer.ContainsKey('gapEvidence'))"
+    }
+    $w1Gaps=$calSync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+    $calSync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($w1Peer,$w1Gaps))
+    if (!$missingFn.Invoke($null,@($w1Gaps,$first.AddDays(1).UtcTicks,$first.AddDays(1).AddMinutes(10).UtcTicks)) -or
+        $missingFn.Invoke($null,@($w1Gaps,$openingAt.AddMinutes(5).UtcTicks,$openingAt.AddMinutes(10).UtcTicks))) {
+        throw 'W1 strict MissingUsage must still protect prior range and allow post-anchor range'
+    }
+    # Owner has NO prior proven samples -> fresh Peer A initial balance must NOT produce Days or Holdouts on Days 0..2.
+    $w1OwnerCfg=$codec.DeserializeObject('{"groupId":"grp","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
+    $calSync.GetMethod('SaveConfig',$flags).Invoke($null,@("$w1Dir\owner",$acctHash,$w1OwnerCfg))
+    $w1CachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@("$w1Dir\owner",$acctHash))
+    $w1Cache=$codec.DeserializeObject(('{"groupId":"grp","memberId":"owner","etag":"w1","lastSyncAt":"'+$first.AddDays(3).AddHours(2).ToString('o')+'"}'))
+    $w1Cache['peers']=[object[]]@($w1Peer)
+    $calSync.GetMethod('SaveCache',$flags).Invoke($null,@($w1CachePath,$w1Cache))
+    $b1=[Activator]::CreateInstance($billingType)
+    $r1=[Activator]::CreateInstance([Collections.Generic.List``1].MakeGenericType($chargeType))
+    for ($i=0; $i -lt 3; $i++) {
+        $t=$first.AddDays($i).AddHours(2)
+        $b1.Observe($t,[double](10*$i),[double]$reset,0.0)
+        $r1.Add([Activator]::CreateInstance($chargeType,@($t.AddMinutes(2).UtcTicks,$model,[long]25000000,[long]0,[long]0,[long]0,[long]0,$false,$true)))
+        $b1.Observe($t.AddMinutes(5),[double](10*$i+10),[double]$reset,0.0)
+    }
+    $b1.Observe($first.AddDays(3).AddHours(2),30.0,[double]$reset,0.0)
+    $off1=[Activator]::CreateInstance([Collections.Generic.List``1].MakeGenericType($sampleType),@(,$b1.Points))
+    $s1=$b1.Points; $b1.Resolve($first,$first.AddDays(3).AddHours(2))
+    $v1=[Activator]::CreateInstance($peerViewType,@("$w1Dir\owner",$acctKey))
+    $pt1=[Collections.Generic.Dictionary[string,object][]]::new(1); $pt1[0]=$w1Peer
+    $gd1=[Activator]::CreateInstance($gapDaysType)
+    $null=$calSync.GetMethod('ApplyCycle',$flags).Invoke($null,@("$w1Dir\owner",$acctKey,$source,$cycle,$first.AddDays(3).AddHours(2),$first.AddDays(3).AddHours(2),$first.AddDays(3).AddHours(2),$s1,$b1,$r1,$pt1,$true,$gd1,$off1,"$w1Dir\owner\logs",$v1,$null))
+    $w1Book=$codec.DeserializeObject([IO.File]::ReadAllText("$w1Dir\owner\account-calibration\$acctHash\pro200\rolling-v1.json"))
+    if ($w1Book.Days.Count -ne 0 -or $w1Book.Holdouts.Count -ne 0) {
+        throw "W1 unproven initial intervals must stay blocked (Days=$($w1Book.Days.Count) Holdouts=$($w1Book.Holdouts.Count))"
+    }
+
+    # W2: Proven samples survive unrelated Peer A 500123456/123456 + post-anchor increment + a SECOND initial balance.
+    $pDay2=Wrap-PeerV3 (Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(2)).snapshot $first.AddDays(2)
+    $null=Run-OwnerCycle $ownerRoot $first.AddDays(2) $pDay2 3
+    $pDay3Clean=Wrap-PeerV3 (Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(3)).snapshot $first.AddDays(3)
+    $null=Run-OwnerCycle $ownerRoot $first.AddDays(3) $pDay3Clean 3
+    $pDay4Clean=Wrap-PeerV3 (Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(4)).snapshot $first.AddDays(4)
+    $beforeOpening=Run-OwnerCycle $ownerRoot $first.AddDays(4) $pDay4Clean 4
+    if ($beforeOpening.Book.Days.Count -ne 4 -or $beforeOpening.Book.Holdouts.Count -ne 2 -or
+        $beforeOpening.Status.estimateAccuracy.status -ne 'current' -or
+        @($beforeOpening.Book.Days | Where-Object { $_.Proof -eq $null }).Count -ne 0) {
+        throw "W2 expected 4 proven Days and 2 Holdouts before Peer A (Days=$($beforeOpening.Book.Days.Count) Holdouts=$($beforeOpening.Book.Holdouts.Count) Acc=$($beforeOpening.Status.estimateAccuracy.status))"
+    }
+    # Day 4 (after all 4 proven days & cov=Day 4): Peer A opens 500123456/123456 + post-anchor 120000 increment.
+    $opening1At=$first.AddDays(4).AddMinutes(16)
+    $opening1Next=$opening1At.AddMinutes(10)
+    Write-SessionFile "$tmp\peer\home\sessions" 'peer-a-1' 'sid-peer-a-a' $first.AddDays(4).AddMinutes(10) @(
+        (New-TokenEvent $opening1At 500123456 123456 40),
+        (New-TokenEvent $opening1Next 500243456 120000 40)
+    )
+    $upOpening1=Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(4).AddMinutes(35)
+    $peerOpening1=Wrap-PeerV3 $upOpening1.snapshot $first.AddDays(4).AddMinutes(35)
+    $wireOpening1=$script:lastWrapWire
+    $tokOpening1=[long](($peerOpening1.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+    if ($tokOpening1 -ne 243456 -or !$peerOpening1.ContainsKey('gapEvidence')) {
+        throw "W2 post-anchor increment mismatch: tokens=$tokOpening1 evidence=$($peerOpening1.ContainsKey('gapEvidence'))"
+    }
+    $afterOpening1=Run-OwnerCycle $ownerRoot $first.AddDays(4).AddMinutes(35) $peerOpening1 4
+    $openingMember=$afterOpening1.Status.members | Where-Object { $_.memberId -eq 'peer-a' }
+    if ($afterOpening1.Book.Days.Count -ne 4 -or $afterOpening1.Book.SuspendedDays.Count -ne 0 -or
+        $afterOpening1.Book.Holdouts.Count -ne 2 -or $afterOpening1.Book.SuspendedHoldouts.Count -ne 0 -or
+        $afterOpening1.Status.estimateAccuracy.status -ne 'current' -or
+        !$openingMember.gapBefore -or $openingMember.ContainsKey('gapTraining') -or $openingMember.ContainsKey('gapValidation')) {
+        throw "W2 Peer A first initial balance broke proven samples or strict gapBefore"
+    }
+    # Second unrelated initial balance on Day 4 +46m: previously proven samples MUST still survive.
+    $opening2At=$first.AddDays(4).AddMinutes(46)
+    Write-SessionFile "$tmp\peer\home\sessions" 'peer-a-2' 'sid-peer-a-b' $first.AddDays(4).AddMinutes(40) @(
+        (New-TokenEvent $opening2At 880000000 50000 40)
+    )
+    $upOpening2=Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(4).AddMinutes(55)
+    $peerOpening2=Wrap-PeerV3 $upOpening2.snapshot $first.AddDays(4).AddMinutes(55)
+    if (!$peerOpening2.ContainsKey('gapEvidence') -or $peerOpening2.gapEvidence.initialSlots.Count -ne 2 -or
+        [long]$peerOpening2.gapEvidence.initialSlots[1] -ne [long]$peerOpening2.gapInfo.openUntil) {
+        throw 'W2 second initial balance did not preserve both ascending initialSlots'
+    }
+    $afterOpening2=Run-OwnerCycle $ownerRoot $first.AddDays(4).AddMinutes(55) $peerOpening2 4
+    if ($afterOpening2.Book.Days.Count -ne 4 -or $afterOpening2.Book.SuspendedDays.Count -ne 0 -or
+        $afterOpening2.Book.Holdouts.Count -ne 2 -or $afterOpening2.Status.estimateAccuracy.status -ne 'current') {
+        throw 'W2 second unrelated initial balance wiped proven samples'
+    }
+    # Cross-version check: unmodified v3.7.5 receiver accepts our new v3 envelope without throwing,
+    # and our receiver treats a legacy v3.7.5 snapshot (openUntil without gapEvidence) conservatively.
+    if ($previousExe -and (Test-Path -LiteralPath $previousExe)) {
+        $prevAsm=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($previousExe))
+        $prevSync=$prevAsm.GetType('CodexNativeQuotaPatch').GetNestedType('UsageSync','NonPublic')
+        $prevPeer=$prevSync.GetMethod('Decrypt',$flags).Invoke($null,@($wireOpening1.blob,$wireKey,'grp','peer-a',$acctHash))
+        [void]$prevSync.GetMethod('AttachPaid',$flags).Invoke($null,@($prevPeer,$wireOpening1.blob,$wireOpening1.paidBlob,$wireKey,'grp','peer-a'))
+        if (!$prevPeer.ContainsKey('gapInfo') -or [long]$prevPeer.gapInfo.openUntil -ne [long]$peerOpening1.gapInfo.openUntil) {
+            throw 'Previous v3.7.5 receiver failed to validate new envelope with gapEvidence'
+        }
+    }
+    $legacyNoEv=$codec.DeserializeObject($codec.Serialize($peerOpening1))
+    [void]$legacyNoEv.Remove('gapEvidence')
+    $legacyNoEv['scanBinding']='legacy-no-ev'
+    $legacyRun=Run-OwnerCycle $ownerRoot $first.AddDays(4).AddMinutes(56) $legacyNoEv 4
+    if ($legacyRun.Book.Days.Count -ne 0 -or $legacyRun.Book.SuspendedDays.Count -ne 4 -or
+        $legacyRun.Book.Holdouts.Count -ne 0 -or $legacyRun.Status.estimateAccuracy.status -ne 'historical') {
+        throw "W2 legacy snapshot without gapEvidence must conservatively suspend all 4 Days and 2 Holdouts"
+    }
+    # Restore peerOpening2 -> proven samples reinstate cleanly!
+    $reinstated=Run-OwnerCycle $ownerRoot $first.AddDays(4).AddMinutes(57) $peerOpening2 4
+    if ($reinstated.Book.Days.Count -ne 4 -or $reinstated.Book.Holdouts.Count -ne 2 -or
+        $reinstated.Status.estimateAccuracy.status -ne 'current') {
+        throw 'W2 proven samples did not reinstate after restoring valid gapEvidence'
+    }
+
+    # W3: Explicit hard gaps beneath openUntil (Day 1 bounded range + Day 2 SOURCE_UNCONFIRMED slot)
+    # MUST NOT fold in LocalUsage.cs or CompactGapInfo and MUST suspend Days 1 & 2 while keeping Day 0 & Day 3!
+    $d1At=$first.AddDays(1).AddHours(2)
+    Write-SessionFile "$tmp\peer\home\sessions" 'd1-early' 'sid-d1-bnd' $d1At @(
+        (New-TokenEvent $d1At.AddMinutes(1) 100 100 10)
+    )
+    Write-SessionFile "$tmp\peer\home\sessions" 'd1-late' 'sid-d1-bnd' $d1At @(
+        (New-TokenEvent $d1At.AddMinutes(11) 250 50 10)
+    )
+    $d2At=$first.AddDays(2).AddHours(2).AddMinutes(2)
+    Write-SessionFile "$tmp\peer\home\sessions" 'd2-src' 'sid-d2-src' $d2At @(
+        (New-TokenEvent $d2At 40 40 20 $false)
+    )
+    $upMixed=Invoke-PeerUpload $peerExe "$tmp\peer\home" $first.AddDays(4).AddMinutes(58)
+    $peerMixed=Wrap-PeerV3 $upMixed.snapshot $first.AddDays(4).AddMinutes(58)
+    if (!$peerMixed.gapInfo.ContainsKey('openUntil') -or !$peerMixed.gapInfo.ContainsKey('ranges') -or
+        !$peerMixed.gapInfo.ContainsKey('slots') -or !$peerMixed.ContainsKey('gapEvidence')) {
+        throw "W3 Worker dropped ranges or slots under openUntil: keys=$($peerMixed.gapInfo.Keys -join ',')"
+    }
+    $compMixed=$compactFn.Invoke($null,@($peerMixed))
+    if (!$compMixed.ContainsKey('openUntil') -or !$compMixed.ContainsKey('ranges') -or !$compMixed.ContainsKey('slots')) {
+        throw "W3 CompactGapInfo folded ranges or slots under openUntil: keys=$($compMixed.Keys -join ',')"
+    }
+    $mixedRun=Run-OwnerCycle $ownerRoot $first.AddDays(4).AddMinutes(58) $peerMixed 4
+    $mixedOpening=$mixedRun.Status.members | Where-Object { $_.memberId -eq 'peer-a' }
+    if ($mixedRun.Book.Days.Count -ne 2 -or $mixedRun.Book.SuspendedDays.Count -ne 2 -or
+        [int]$mixedOpening.gapTraining -lt 2) {
+        throw "W3 hard gaps under openUntil must suspend Days 1 & 2 while keeping Days 0 & 3 (active=$($mixedRun.Book.Days.Count) susp=$($mixedRun.Book.SuspendedDays.Count))"
+    }
+
+    # W4: Disqualifying open gaps MUST NOT emit gapEvidence, and hash/binding MUST change when evidence drops.
+    $w4Cases=@('missing-last','counter-reset','unconfirmed-src','mixed-api','malformed-prefix')
+    $w4HashClean=$null; $w4BindClean=$null
+    foreach ($caseName in @('clean')+$w4Cases) {
+        $cDir=Join-Path $tmp ("w4-$caseName")
+        $null=New-Item -ItemType Directory -Path "$cDir\home\sessions","$cDir\account-usage-history\$acctHash" -Force
+        Copy-Item -LiteralPath "$tmp\peer\home\auth.json" -Destination "$cDir\home\auth.json"
+        Copy-Item -Path "$peerHist\*" -Destination "$cDir\account-usage-history\$acctHash"
+        $cExe=(Copy-Item -LiteralPath $exe -Destination $cDir -PassThru).FullName
+        $t0=$first.AddDays(3).AddHours(1).AddMinutes(16)
+        switch ($caseName) {
+            'clean' {
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @((New-TokenEvent $t0 500123456 123456 30))
+            }
+            'missing-last' {
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @((New-TokenEvent $t0 500123456 -1 30))
+            }
+            'counter-reset' {
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @(
+                    (New-TokenEvent $t0.AddMinutes(-5) 500 500 30),
+                    (New-TokenEvent $t0 200 100 30)
+                )
+            }
+            'unconfirmed-src' {
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @((New-TokenEvent $t0 500123456 123456 30 $false))
+            }
+            'mixed-api' {
+                Write-SessionFile "$cDir\home\sessions" 'ev-api' 'sid-c' $first.AddDays(3) @((New-TokenEvent $t0.AddMinutes(-2) 50 50 30 $true 'api'))
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @((New-TokenEvent $t0 500123456 123456 30 $true 'pro'))
+            }
+            'malformed-prefix' {
+                Write-SessionFile "$cDir\home\sessions" 'ev' 'sid-c' $first.AddDays(3) @(
+                    ('{"timestamp":"'+$t0.AddMinutes(-1).ToString('o')+'","type":"event_msg","payload":{"type":"token_count",BROKEN'),
+                    (New-TokenEvent $t0 500123456 123456 30)
+                )
+            }
+        }
+        $up=Invoke-PeerUpload $cExe "$cDir\home" $first.AddDays(3).AddHours(2)
+        $p=Wrap-PeerV3 $up.snapshot $first.AddDays(3).AddHours(2)
+        if ($caseName -eq 'clean') {
+            if (!$p.ContainsKey('gapEvidence')) { throw 'W4 clean control missing gapEvidence' }
+            $w4HashClean=$up.hash
+            $w4BindClean=$p.scanBinding
+        } else {
+            if ($p.ContainsKey('gapEvidence') -or !$p.ContainsKey('gapInfo') -or !$p.gapInfo.ContainsKey('openUntil')) {
+                throw "W4 case $caseName must stay hard openUntil without gapEvidence (hasEv=$($p.ContainsKey('gapEvidence')))"
+            }
+            if ($up.hash -eq $w4HashClean -or $p.scanBinding -eq $w4BindClean) {
+                throw "W4 case $caseName did not change hash or scanBinding when gapEvidence disappeared"
+            }
+        }
+    }
+
+    # W5: Later proof arrival clears gap + overflow compaction/degradation + tampered gapEvidence rejection.
+    $w5Dir=Join-Path $tmp 'w5'
+    $null=New-Item -ItemType Directory -Path "$w5Dir\home\sessions","$w5Dir\account-usage-history\$acctHash" -Force
+    Copy-Item -LiteralPath "$tmp\peer\home\auth.json" -Destination "$w5Dir\home\auth.json"
+    Copy-Item -Path "$peerHist\*" -Destination "$w5Dir\account-usage-history\$acctHash"
+    $w5Exe=(Copy-Item -LiteralPath $exe -Destination $w5Dir -PassThru).FullName
+    Write-SessionFile "$w5Dir\home\sessions" 'peer-a-tail' 'sid-peer-a-rec' $first.AddDays(3) @((New-TokenEvent $openingAt 500123456 123456 30))
+    $w5Before=Wrap-PeerV3 (Invoke-PeerUpload $w5Exe "$w5Dir\home" $first.AddDays(3).AddHours(2)).snapshot $first.AddDays(3).AddHours(2)
+    if (!$w5Before.ContainsKey('gapEvidence')) { throw 'W5 initial state missing gapEvidence' }
+    Write-SessionFile "$w5Dir\home\sessions" 'peer-a-head' 'sid-peer-a-rec' $first.AddDays(3) @((New-TokenEvent $openingAt.AddMinutes(-5) 500000000 500000000 30))
+    $w5After=Wrap-PeerV3 (Invoke-PeerUpload $w5Exe "$w5Dir\home" $first.AddDays(3).AddHours(2)).snapshot $first.AddDays(3).AddHours(2)
+    $w5Tok=[long](($w5After.buckets | ForEach-Object { $_[2] } | Measure-Object -Sum).Sum)
+    if ($w5After.partialDays.Count -ne 0 -or $w5After.ContainsKey('gapInfo') -or $w5After.ContainsKey('gapEvidence') -or $w5Tok -ne 500123456) {
+        throw "W5 later predecessor arrival did not clear gap cleanly (partial=$($w5After.partialDays.Count) tok=$w5Tok)"
+    }
+    # Compaction & overflow degradation:
+    # (5a) Compactable overflow with gapSlots + gapInfo + gapEvidence keeps unique slot/range under openUntil AND gapEvidence.
+    $baseSlot=[long]([Math]::Floor($first.AddDays(4).AddMinutes(30).ToUnixTimeSeconds()/300)*300)
+    $dayStartSlot=$baseSlot - (($baseSlot % 86400L + 86400L) % 86400L)
+    $allDays=[object[]](0..90 | ForEach-Object { $first.AddDays(4).AddDays($_-90).UtcDateTime.ToString('yyyy-MM-dd') })
+    $rng=New-Object Random(12345)
+    $alpha='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    $padList=New-Object System.Collections.Generic.List[object]
+    for ($mi=0; $mi -lt 6950; $mi++) {
+        $ch=New-Object char[] 70
+        for ($mk=0; $mk -lt 70; $mk++) { $ch[$mk]=$alpha[$rng.Next($alpha.Length)] }
+        $padList.Add('m' + $mi + '.' + (-join $ch))
+    }
+    $ovCompact=$codec.DeserializeObject('{"buckets":[]}')
+    $ovCompact['models']=$padList.GetRange(0,6200).ToArray()
+    $ovCompact['partialDays']=$allDays
+    $bulkSlots=New-Object System.Collections.Generic.List[long]
+    for ($s=$baseSlot - 25000*300L; $s -lt $dayStartSlot; $s += 300L) { $bulkSlots.Add($s) }
+    for ($s=$dayStartSlot; $s -le $baseSlot; $s += 300L) { $bulkSlots.Add($s) }
+    $ovCompact['gapSlots']=$bulkSlots.ToArray()
+    $ovGapInfo=$codec.DeserializeObject('{"v":1}')
+    $ovGapInfo['openUntil']=$baseSlot
+    $ovGapInfo['slots']=[long[]]@($baseSlot - 86400L*2)
+    $ovCompact['gapInfo']=$ovGapInfo
+    $ovGapEv=$codec.DeserializeObject('{"v":1}')
+    $ovGapEv['initialSlots']=[long[]]@($baseSlot)
+    $ovCompact['gapEvidence']=$ovGapEv
+    $ovRecv=Wrap-PeerV3 $ovCompact $first.AddDays(4).AddMinutes(45)
+    if (!$ovRecv.ContainsKey('gapInfo') -or !$ovRecv.ContainsKey('gapEvidence') -or
+        $ovRecv.ContainsKey('gapSlots') -or !$ovRecv.gapInfo.ContainsKey('ranges') -or
+        [long]$ovRecv.gapInfo.openUntil -ne $baseSlot) {
+        throw "W5a compactable overflow did not compact gapSlots while preserving ranges and gapEvidence (keys=$($ovRecv.gapInfo.Keys -join ','))"
+    }
+    # (5b) Uncompactable overflow: drops gapEvidence FIRST while preserving hard gapInfo!
+    $initPad=New-Object System.Collections.Generic.List[long]
+    for ($k=511; $k -ge 0; $k--) { $initPad.Add($baseSlot - $k*3*300L) }
+    $ovDegrade=$codec.DeserializeObject('{"buckets":[]}')
+    $ovDegrade['models']=$padList.GetRange(0,6902).ToArray()
+    $ovDegrade['partialDays']=$allDays
+    $ovDegInfo=$codec.DeserializeObject('{"v":1}')
+    $ovDegInfo['openUntil']=$baseSlot
+    $ovDegrade['gapInfo']=$ovDegInfo
+    $ovDegEv=$codec.DeserializeObject('{"v":1}')
+    $ovDegEv['initialSlots']=$initPad.ToArray()
+    $ovDegrade['gapEvidence']=$ovDegEv
+    $ovDegRecv=Wrap-PeerV3 $ovDegrade $first.AddDays(4).AddMinutes(45)
+    if ($ovDegRecv.ContainsKey('gapEvidence') -or !$ovDegRecv.ContainsKey('gapInfo') -or
+        [long]$ovDegRecv.gapInfo.openUntil -ne $baseSlot) {
+        throw "W5b uncompactable overflow must drop gapEvidence first while preserving conservative gapInfo (hasEv=$($ovDegRecv.ContainsKey('gapEvidence')) hasInfo=$($ovDegRecv.ContainsKey('gapInfo')))"
+    }
+    # (5c) Tampered gapEvidence rejected by AttachPaid with InvalidDataException.
+    $encFn=$sync.GetMethod('Encrypt',$flags)
+    $attachFn=$sync.GetMethod('AttachPaid',$flags)
+    $coreGood=$codec.DeserializeObject('{"format":"codex-bar-sync","v":3,"accountHash":"'+$acctHash+'","memberId":"peer-a","nickname":"Peer A","bucketSeconds":300,"updatedAt":'+$first.AddDays(4).AddMinutes(45).ToUnixTimeSeconds()+',"retentionDays":90,"models":[],"buckets":[],"partialDays":[]}')
+    $coreGood['partialDays']=$allDays
+    $coreBlob=$encFn.Invoke($null,@($codec.Serialize($coreGood),$wireKey,'grp','peer-a'))
+    $snapHash=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($coreBlob))).Replace('+','-').Replace('/','_').TrimEnd('=')
+    $badEvidences=@(
+        @{v=2;initialSlots=@($baseSlot)},
+        @{v=1;initialSlots=@($baseSlot);extra=1},
+        @{v=1;initialSlots=@(($baseSlot - 300L))},
+        @{v=1;initialSlots=@($baseSlot);hardOpenUntil=$baseSlot},
+        @{v=1;initialSlots=@($baseSlot,$baseSlot)},
+        @{v=1;initialSlots=@(($baseSlot + 300L),$baseSlot)},
+        @{v=1;initialSlots=@()}
+    )
+    foreach ($badEv in $badEvidences) {
+        $extraBad=@{snapshot=$snapHash;ranges=@();identityOnly=$true;gapInfo=@{v=1;openUntil=$baseSlot};gapEvidence=$badEv}
+        $badPaidBlob=$encFn.Invoke($null,@([string]($extraBad | ConvertTo-Json -Depth 6 -Compress),$wireKey,'grp','peer-a'))
+        $peerObj=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($coreBlob,$wireKey,'grp','peer-a',$acctHash))
+        $threw=$false
+        try { [void]$attachFn.Invoke($null,@($peerObj,$coreBlob,$badPaidBlob,$wireKey,'grp','peer-a')) }
+        catch [System.Management.Automation.MethodInvocationException] {
+            if ($_.Exception.GetBaseException() -is [IO.InvalidDataException]) { $threw=$true } else { throw }
+        }
+        if (!$threw) { throw "W5c tampered gapEvidence was not rejected: $($badEv | ConvertTo-Json -Compress)" }
+    }
+    Write-Host 'Worker initial-balance evidence, hard-gap preservation, compaction degradation and tampered rejection passed'
 }
 try {
     foreach ($i in 1..129) {
@@ -806,6 +1242,7 @@ try {
     Write-Host 'Plan persistence, refresh, preload validation, real deferred writes, revision and preview passed'
 
     Test-WorkerGapRecovery (Join-Path $tmp 'gap')
+    Test-WorkerInitialBalanceCalibration (Join-Path $tmp 'init-cal') $Rule16Helper
 } finally {
     if ((Resolve-Path -LiteralPath $tmp).Path -eq $tmp -and (Split-Path $tmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         (Split-Path $tmp -Leaf) -like 'card-worker-*') { Remove-Item -LiteralPath $tmp -Recurse -Force }

@@ -197,12 +197,20 @@ internal static partial class CodexNativeQuotaPatch
             public DateTimeOffset At;
             public long? Missing;
             public DateTimeOffset? Since;
-            public bool Before, AffectsTotals = true, NeedsBaseline, Excluded;
+            public bool Before, AffectsTotals = true, NeedsBaseline, Excluded, InitialBalance;
             public int Line;
             public Issue WithSince(DateTimeOffset since)
             {
                 var copy = (Issue)MemberwiseClone();
                 copy.Since = since;
+                copy.InitialBalance = false;
+                return copy;
+            }
+            public Issue WithInitialBalance(bool initial)
+            {
+                if (InitialBalance == initial) return this;
+                var copy = (Issue)MemberwiseClone();
+                copy.InitialBalance = initial;
                 return copy;
             }
         }
@@ -1603,7 +1611,9 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     if (!issue.NeedsBaseline) continue;
                     Issue prior;
-                    if (!baselines.TryGetValue(issue.Key, out prior) || Nullable.Compare(issue.Since, prior.Since) < 0)
+                    if (!baselines.TryGetValue(issue.Key, out prior) ||
+                        Nullable.Compare(issue.Since, prior.Since) < 0 ||
+                        (Nullable.Compare(issue.Since, prior.Since) == 0 && !issue.InitialBalance && prior.InitialBalance))
                         baselines[issue.Key] = issue;
                 }
                 var issueKeys = new HashSet<string>();
@@ -1612,14 +1622,19 @@ internal static partial class CodexNativeQuotaPatch
                 var gapSlots = syncBuckets ? new SortedSet<long>() : null;
                 var exactGapSlots = syncBuckets ? new SortedSet<long>() : null;
                 var boundedGapRanges = syncBuckets ? new List<long[]>() : null;
-                long? openGapUntil = null;
+                var initialGapSlots = syncBuckets ? new SortedSet<long>() : null;
+                long? hardOpenGapUntil = null;
                 Action<DateTime> blockDay=day=>wholeDays.Add(day);
                 Action<long> blockSlot=slot=>gapSlots.Add(new DateTimeOffset(slot*5*TimeSpan.TicksPerMinute,TimeSpan.Zero).ToUnixTimeSeconds());
-                Action<long,long,bool,bool> recordRange=(firstSlot,lastSlot,isPrefix,open)=>{
+                Action<long,long,bool,bool,bool> recordRange=(firstSlot,lastSlot,isPrefix,open,initial)=>{
                     const long width=5*TimeSpan.TicksPerMinute;
                     long to=new DateTimeOffset(lastSlot*width,TimeSpan.Zero).ToUnixTimeSeconds();
                     if (!isPrefix) exactGapSlots.Add(to);
-                    else if (open) openGapUntil=openGapUntil.HasValue ? Math.Max(openGapUntil.Value,to) : to;
+                    else if (open)
+                    {
+                        if (initial) initialGapSlots.Add(to);
+                        else hardOpenGapUntil=hardOpenGapUntil.HasValue ? Math.Max(hardOpenGapUntil.Value,to) : to;
+                    }
                     else boundedGapRanges.Add(new[]{new DateTimeOffset(firstSlot*width,TimeSpan.Zero).ToUnixTimeSeconds(),to});
                 };
                 long accountTokens=0, sourceTokens=0, openBaselineTokens=0, boundedBaselineTokens=0;
@@ -1684,7 +1699,8 @@ internal static partial class CodexNativeQuotaPatch
                                 else if (issue.Code=="MALFORMED_LINE") bumpGapReason("malformed-line");
                                 else bumpGapReason("other");
                             }
-                            if (ProjectGap(issue,syncStart,now,blockDay,blockSlot,recordRange)) continue;
+                            if (ProjectGap(issue,syncStart,now,blockDay,blockSlot,
+                                (a,b,isPrefix,open)=>recordRange(a,b,isPrefix,open,issue.InitialBalance))) continue;
                             for (var day = lower < issueFirstDay ? issueFirstDay : lower; day <= upper; day = day.AddDays(1))
                             {
                                 wholeDays.Add(day);
@@ -1723,6 +1739,16 @@ internal static partial class CodexNativeQuotaPatch
                     foreach (var slot in gapSlots) syncPartial.Add(DateTimeOffset.FromUnixTimeSeconds(slot).UtcDateTime.Date);
                     result["partialDays"] = syncPartial.Select(day => day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)).ToArray();
                     if (gapSlots.Count>0) result["gapSlots"]=gapSlots.ToArray();
+                    long? initialOpenUntil = initialGapSlots.Count > 0 ? (long?)initialGapSlots.Max : null;
+                    if (initialGapSlots.Count > 512)
+                    {
+                        hardOpenGapUntil = hardOpenGapUntil.HasValue ? Math.Max(hardOpenGapUntil.Value, initialOpenUntil.Value) : initialOpenUntil.Value;
+                        initialGapSlots.Clear();
+                        initialOpenUntil = null;
+                    }
+                    long? openGapUntil = hardOpenGapUntil.HasValue && initialOpenUntil.HasValue
+                        ? Math.Max(hardOpenGapUntil.Value, initialOpenUntil.Value)
+                        : (hardOpenGapUntil ?? initialOpenUntil);
                     var mergedRanges=new List<long[]>();
                     if (boundedGapRanges.Count>0)
                     {
@@ -1730,16 +1756,14 @@ internal static partial class CodexNativeQuotaPatch
                         foreach (var r in boundedGapRanges)
                         {
                             long a=r[0], b=r[1];
-                            if (openGapUntil.HasValue && b<=openGapUntil.Value) continue;
-                            if (openGapUntil.HasValue && a<=openGapUntil.Value) a=openGapUntil.Value+300;
                             if (a>b) continue;
                             var prev=mergedRanges.Count>0 ? mergedRanges[mergedRanges.Count-1] : null;
                             if (prev!=null && a<=prev[1]+300) prev[1]=Math.Max(prev[1],b);
                             else mergedRanges.Add(new[]{a,b});
                         }
                     }
-                    // Slots already covered by a range are redundant on the wire.
-                    if (openGapUntil.HasValue) exactGapSlots.RemoveWhere(s=>s<=openGapUntil.Value);
+                    // Keep explicit localized gaps even under openUntil so receivers never
+                    // lose real missing/unconfirmed intervals inside an initial-balance prefix.
                     foreach (var range in mergedRanges)
                         if (exactGapSlots.Count>0) exactGapSlots.GetViewBetween(range[0],range[1]).Clear();
                     if (exactGapSlots.Count>0 || mergedRanges.Count>0 || openGapUntil.HasValue || explicitWholeDays.Count>0)
@@ -1750,6 +1774,21 @@ internal static partial class CodexNativeQuotaPatch
                         if (openGapUntil.HasValue) gapInfo["openUntil"]=openGapUntil.Value;
                         if (explicitWholeDays.Count>0) gapInfo["wholeDays"]=explicitWholeDays.Select(d=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)).ToArray();
                         result["gapInfo"]=gapInfo;
+                    }
+                    if (initialOpenUntil.HasValue && (!hardOpenGapUntil.HasValue || initialOpenUntil.Value > hardOpenGapUntil.Value))
+                    {
+                        var initialAboveHard = hardOpenGapUntil.HasValue
+                            ? initialGapSlots.Where(s => s > hardOpenGapUntil.Value).ToArray()
+                            : initialGapSlots.ToArray();
+                        if (initialAboveHard.Length > 0)
+                        {
+                            var gapEvidence = new Dictionary<string, object> {
+                                { "v", 1 },
+                                { "initialSlots", initialAboveHard }
+                            };
+                            if (hardOpenGapUntil.HasValue) gapEvidence["hardOpenUntil"] = hardOpenGapUntil.Value;
+                            result["gapEvidence"] = gapEvidence;
+                        }
                     }
                     if (quality!=null)
                     {
@@ -2712,6 +2751,7 @@ internal static partial class CodexNativeQuotaPatch
             var threadTiers = new Dictionary<string, List<TierChange>>(StringComparer.Ordinal);
             var threadParents = new Dictionary<string, string>(StringComparer.Ordinal);
             var transfers=new HashSet<string>(StringComparer.Ordinal);
+            var splitPages=new HashSet<Log>();
             var available = present.Where(Logs.ContainsKey).Select(file => Logs[file]).ToList();
             var owners = accountKey == null ? null : TurnOwners(available);
             foreach (var original in available)
@@ -2725,7 +2765,9 @@ internal static partial class CodexNativeQuotaPatch
                         Parent = log.Parent, Subagent = log.Subagent, ForkedFrom = log.ForkedFrom,
                         HistoryBaseThread = log.HistoryBaseThread, HistoryBaseSession = log.HistoryBaseSession,
                         HistoryEndOrdinal = log.HistoryEndOrdinal, HistoryEndOffset = log.HistoryEndOffset,
-                        LineageConflict = log.LineageConflict, MetadataAt = log.MetadataAt };
+                        LineageConflict = log.LineageConflict, PrefixCorrupt = log.PrefixCorrupt,
+                        BaselineRecords = log.BaselineRecords, Tail = log.Tail, MetadataAt = log.MetadataAt };
+                    if (split!=null) splitPages.Add(scoped);
                     int snapshotIndex = 0;
                     foreach (var entry in log.Entries)
                     {
@@ -3131,6 +3173,46 @@ internal static partial class CodexNativeQuotaPatch
                         }
                         if (since.HasValue && !pending.Since.HasValue) pending = pending.WithSince(since.Value);
                     }
+                    if (!pending.Since.HasValue)
+                    {
+                        bool hasBadOnLog = log.Tail != null && (log.Tail.At == default(DateTimeOffset) || log.Tail.At <= issue.At);
+                        if (!hasBadOnLog)
+                            foreach (var bad in log.Issues)
+                                if ((bad.Code == "INVALID_TIMESTAMP" || bad.Code == "INVALID_TOKEN_EVENT" ||
+                                     bad.Code == "COUNTER_RESET" || bad.Code == "MALFORMED_LINE") &&
+                                    (bad.Line > 0 && bad.Line < issue.Line || bad.At == default(DateTimeOffset) || bad.At <= issue.At))
+                                { hasBadOnLog = true; break; }
+                        bool pureInitial = pending.Code == "BASELINE_MISSING" && pending.Before && pending.NeedsBaseline &&
+                            !pending.Excluded && !pending.Since.HasValue &&
+                            firstCounts != null && baseline != null && baseline.Total > 0 && baseline.Cached <= baseline.Input &&
+                            pending.Missing.HasValue && pending.Missing.Value == baseline.Total &&
+                            !first.Startup && first.HistoryKey == null &&
+                            log.Provider == "openai" && (log.AccountKey != null || log.LegacyOwner) &&
+                            !log.LineageConflict && !log.PrefixCorrupt && log.BaselineRecords == null &&
+                            !splitPages.Contains(log) && !hasBadOnLog && !hasUntimedBad && !lastBadAt.HasValue &&
+                            sessionMonotonic && sessionPrior == null &&
+                            !PageHasNonOfficialBefore(log, issue.At) &&
+                            (allSessionPages == null || !allSessionPages.Any(p => p.LineageConflict || p.PrefixCorrupt || PageHasNonOfficialBefore(p, issue.At) ||
+                                p.Snapshots.Any(s => s.At >= issue.At && (Entry.Counter(s.Key) == null || Entry.Counter(s.Key).Minus(firstCounts) == null))));
+                        if (pureInitial)
+                        {
+                            if (entry != null)
+                            {
+                                var diff = firstCounts.Minus(entry.Usage);
+                                pureInitial = first.ConfirmedConsumption && verifiedEntry != null && !overlaps.Contains(entry) &&
+                                    entry.Origin == OfficialOrigin && entry.LastKey != null && entry.LastKey == entry.Usage.Key &&
+                                    diff != null && diff.Total > 0 && diff.Total == pending.Missing.Value &&
+                                    (machine || accountKey == null || log.AccountKey == accountKey);
+                            }
+                            else
+                            {
+                                pureInitial = first.ZeroOrigin == OfficialOrigin && pending.BaselineKey == first.Key &&
+                                    firstCounts.Total == pending.Missing.Value &&
+                                    (machine || accountKey == null || log.AccountKey == accountKey);
+                            }
+                        }
+                        if (pureInitial) pending = pending.WithInitialBalance(true);
+                    }
                     // Track sparse copies even if all other pages belong to different sessions.
                     if (log.Thread!=null && shared.ContainsKey(log.Thread)) pageOwners[pending]=log;
                     queryIssues.Add(pending);
@@ -3282,7 +3364,12 @@ internal static partial class CodexNativeQuotaPatch
                     if (!seen.TryGetValue(e.Response, out key)) { seen.Add(e.Response, pair.Key); continue; }
                     var prior = selected[key];
                     if (!prior.Usage.SameTokens(e.Usage))
+                    {
                         queryIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = e.Key, Day = e.At.UtcDateTime.Date, At = e.At });
+                        for (int qi = 0; qi < queryIssues.Count; qi++)
+                            if (queryIssues[qi].InitialBalance && (queryIssues[qi].Key == e.Key || queryIssues[qi].Key == prior.Key))
+                                queryIssues[qi] = queryIssues[qi].WithInitialBalance(false);
+                    }
                     else priorEntries.Add(e.At < prior.At ? prior : e);
                     if (e.At < prior.At) { selected.Remove(key); seen[e.Response] = pair.Key; }
                     else selected.Remove(pair.Key);

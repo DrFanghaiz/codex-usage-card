@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.HistoryEndOrdinal=prefix.HistoryEndOrdinal;
                 log.HistoryEndOffset=prefix.HistoryEndOffset;
                 if (!log.LineageConflict && prefix.LineageConflict) log.LineageConflict = true;
+                if (!log.PrefixCorrupt && prefix.PrefixCorrupt) log.PrefixCorrupt = true;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
             return log;
@@ -278,7 +279,7 @@ FROM events CROSS JOIN meta"))
     (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
         (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
-                                if (currentRules < 16)
+                                if (currentRules < 17)
                                     using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
                                         while (rows.Step()) cursors.Remove(rows.Text(0));
                             }
@@ -558,7 +559,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=16;
+            const int RulesVersion=17;
             bool reproject=false;
             long rev=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -1163,8 +1164,39 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             if (!soleOwner) owner = null;
                         }
                     }
-                    gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : issue.At.UtcTicks,
-                        issue.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : issue.At.UtcTicks,owner,LedgerBytes(issue:issue));
+                    var projected = issue;
+                    if (projected.InitialBalance)
+                    {
+                        bool ok = !pureOther && !conflict.Contains(projected.Key) &&
+                            !observationConflicts.Contains(projected.At.UtcTicks);
+                        string verifiedOwner = null;
+                        Log issueLog;
+                        if (ok && scoped.TryGetValue(projected.Key, out verifiedOwner))
+                        {
+                            ok = verifiedOwner != null && facts.TryGetValue(projected.Key, out issueLog) &&
+                                !PageContradictsAccount(issueLog, verifiedOwner, projected.At);
+                        }
+                        else if (ok)
+                        {
+                            bool matchedZero = false;
+                            string firstZeroOwner = null;
+                            foreach (var candidate in Logs.Values)
+                            {
+                                if (candidate.Snapshots.Count == 0 || candidate.Snapshots[0].EventKey != projected.Key) continue;
+                                matchedZero = true;
+                                var candidateOwner = VerifiedSnapshotOwner(candidate, candidate.Snapshots[0]);
+                                if (candidateOwner == null || (firstZeroOwner != null && firstZeroOwner != candidateOwner) ||
+                                    PageContradictsAccount(candidate, candidateOwner, projected.At) ||
+                                    SnapshotContradictsAccount(candidate, candidate.Snapshots[0], candidateOwner))
+                                { ok = false; break; }
+                                firstZeroOwner = candidateOwner;
+                            }
+                            if (!matchedZero) ok = false;
+                        }
+                        if (!ok) projected = projected.WithInitialBalance(false);
+                    }
+                    gap.Run(family,projected.Since.HasValue ? projected.Since.Value.UtcTicks : projected.Before ? 0 : projected.At.UtcTicks,
+                        projected.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : projected.At.UtcTicks,owner,LedgerBytes(issue:projected));
                 }
             }
             using (var save=db.Prepare("INSERT INTO corrections VALUES(?,?,?,?,?,?)"))

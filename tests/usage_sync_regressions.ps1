@@ -1,4 +1,4 @@
-# Windows PowerShell 5.1. Only synthetic logs, group credentials and quota samples.
+﻿# Windows PowerShell 5.1. Only synthetic logs, group credentials and quota samples.
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
@@ -4015,6 +4015,7 @@ $code += @'
         PlanSwitchChecks(baseRoot);
         SuspectChecks(baseRoot);
         RollingChecks(baseRoot);
+        UsageSync.RollingEvidenceChecks(Path.Combine(baseRoot,"rolling-evidence"));
         // Round-trip worker DTOs through the production serializer, including history repairs.
         if(Environment.GetEnvironmentVariable("CARD_WORKER_TEST")=="1")
             UsageSync.Compute=(root,logs,request,open)=>{
@@ -4932,6 +4933,351 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
             AddPeerGaps(heldOnly,hoMask);
             Check(!MissingUsage(hoMask,origin.AddMinutes(6).UtcTicks,origin.AddMinutes(7).UtcTicks),
                 "Held marker alone must not invent a gap veto");
+        }
+        public static void RollingEvidenceChecks(string root)
+        {
+            const string model="gpt-6-astra";
+            var nowLocal=DateTimeOffset.Now;
+            var todayStart=new DateTimeOffset(nowLocal.Date,TimeZoneInfo.Local.GetUtcOffset(nowLocal.Date));
+            var first=todayStart.AddDays(-4).ToUniversalTime();
+            long reset=first.AddDays(7).ToUnixTimeSeconds();
+            var cycle=new Map{{"startAt",first.ToString("o")},{"resetAt",reset},{"kind","weekly"}};
+            var wireKey=Enumerable.Range(20,32).Select(i=>(byte)i).ToArray();
+
+            // S1: Solo Plus & Solo local Pro200 (no sync peers) mint SampleProof,
+            // survive unrelated later local initial balances, and reject in-interval / backdated ones.
+            foreach (string plan in new[]{"plus","pro200"})
+            {
+                var soloRoot=Path.Combine(root,"solo-"+plan);
+                var soloKey=AccountFingerprint("solo-proof-"+plan);
+                var soloHash=AccountHash(soloKey);
+                var soloSource=new Map{{"selectedPlan",plan},{"apiModels",new Map{{model,plan=="plus"?200d:1800d}}},
+                    {"models",new Map{{model,5000000L}}},{"status","ok"},{"referenceKind","current"}};
+                var logsDir=Directory.CreateDirectory(Path.Combine(soloRoot,"logs")).FullName;
+                Directory.CreateDirectory(Path.Combine(soloRoot,"account-usage-history",soloHash));
+                double shortState = plan=="plus" ? -1d : 0d;
+                Action<DateTimeOffset,GapDays> soloFit=(when,gaps)=>{
+                    var b=new LocalUsage.Billing();
+                    var rows=new List<Charge>();
+                    double used=0;
+                    for (int i=0;i<4;i++)
+                    {
+                        var at=first.AddDays(i).AddHours(2);
+                        if (at.AddMinutes(5)>when) break;
+                        b.Observe(at,used,reset,shortState);
+                        rows.Add(new Charge(at.AddMinutes(2).UtcTicks,model,plan=="plus"?2500000L:25000000L,0,0,0,0));
+                        used+=10;
+                        b.Observe(at.AddMinutes(5),used,reset,shortState);
+                    }
+                    b.Observe(when,used,reset,shortState);
+                    var official=new List<LocalUsage.WeeklyLogSample>(b.Points);
+                    var samples=b.Points;
+                    b.Resolve(first,when);
+                    ApplyCycle(soloRoot,soloKey,soloSource,cycle,when,when,when,samples,b,rows,new Map[0],true,gaps,official,logsDir,new PeerView(soloRoot,soloKey),null);
+                };
+                soloFit(first.AddDays(2),new GapDays());
+                soloFit(first.AddDays(3),new GapDays());
+                soloFit(first.AddDays(4).AddMinutes(3),new GapDays());
+                var bookPath=Path.Combine(soloRoot,"account-calibration",soloHash,plan,"rolling-v1.json");
+                var cleanBook=Json.Deserialize<RollingBook>(File.ReadAllText(bookPath,Utf8));
+                Check(cleanBook.Days.Count==4 && cleanBook.Holdouts.Count==2 &&
+                    cleanBook.Days.All(d=>d.Proof!=null && d.Proof.Plan==plan && d.Proof.MemberHashes.ContainsKey("self:")),
+                    "S1 solo "+plan+" mints SampleProof on all Days and Holdouts");
+
+                // Unrelated local pure initial balance on Day 4 +2h (after all proven Days and cov=Day 4).
+                var laterGap=new GapDays();
+                laterGap.AddInitialSlot("self:",first.AddDays(4).AddHours(2).UtcTicks/(5*TimeSpan.TicksPerMinute));
+                soloFit(first.AddDays(4).AddHours(3),laterGap);
+                var afterLater=Json.Deserialize<RollingBook>(File.ReadAllText(bookPath,Utf8));
+                Check(afterLater.Days.Count==4 && afterLater.SuspendedDays.Count==0 &&
+                    afterLater.Holdouts.Count==2 && afterLater.SuspendedHoldouts.Count==0,
+                    "S1 solo "+plan+" preserves all proven Days and Holdouts across unrelated local initial balance");
+
+                // In-interval local initial balance inside Day 2 MUST suspend Day 2!
+                var insideGap=new GapDays();
+                insideGap.AddInitialSlot("self:",first.AddDays(2).AddHours(2).AddMinutes(2).UtcTicks/(5*TimeSpan.TicksPerMinute));
+                soloFit(first.AddDays(4).AddHours(3).AddMinutes(1),insideGap);
+                var afterInside=Json.Deserialize<RollingBook>(File.ReadAllText(bookPath,Utf8));
+                Check(afterInside.Days.Count==3 && afterInside.SuspendedDays.Count==1,
+                    "S1 solo "+plan+" suspends sample when initial balance intersects [First, Last]");
+
+                // Backdated local initial balance (after Day 2 Last, but <= MemberCoverage=Day 4 10:00 local) MUST suspend!
+                var backdatedGap=new GapDays();
+                backdatedGap.AddInitialSlot("self:",first.AddDays(3).AddHours(10).UtcTicks/(5*TimeSpan.TicksPerMinute));
+                soloFit(first.AddDays(4).AddHours(3).AddMinutes(2),backdatedGap);
+                var afterBackdated=Json.Deserialize<RollingBook>(File.ReadAllText(bookPath,Utf8));
+                Check(afterBackdated.Days.Count<4 && afterBackdated.SuspendedDays.Count>=1,
+                    "S1 solo "+plan+" rejects backdated initial balance <= MemberCoverage");
+
+                // A 00:00-00:05 slot could have been recorded before the 00:03 scan.
+                var straddling=new GapDays();
+                straddling.AddInitialSlot("self:",first.AddDays(4).UtcTicks/(5*TimeSpan.TicksPerMinute));
+                soloFit(first.AddDays(4).AddHours(3).AddMinutes(3),straddling);
+                var boundary=Json.Deserialize<RollingBook>(File.ReadAllText(bookPath,Utf8));
+                Check(boundary.Days.Count==3 && boundary.Holdouts.Count==1 &&
+                    boundary.SuspendedDays.Single().Day==CalendarDay(first.AddDays(3).UtcTicks),
+                    "S1b "+plan+" cannot prove a balance arrived later within the same five-minute slot");
+            }
+
+            // Shared multi-device helper (Owner + Peer A + Peer B) for S2..S6.
+            var syncRoot=Path.Combine(root,"multi");
+            var syncKey=AccountFingerprint("multi-proof-pro200");
+            var syncHash=AccountHash(syncKey);
+            var syncLogs=Directory.CreateDirectory(Path.Combine(syncRoot,"logs")).FullName;
+            Directory.CreateDirectory(Path.Combine(syncRoot,"account-usage-history",syncHash));
+            var syncCfg=new Map{{"groupId","g-multi"},{"memberId","owner"},{"role","admin"},{"enabled",true},{"shareSamples",true},{"estimateMode","rolling"}};
+            SaveConfig(syncRoot,syncHash,syncCfg);
+            var syncCachePath=CachePath(syncRoot,syncHash);
+            var syncSource=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{model,1800d}}},{"models",new Map{{model,5000000L}}},{"status","ok"},{"referenceKind","current"}};
+            var syncBookPath=Path.Combine(syncRoot,"account-calibration",syncHash,"pro200","rolling-v1.json");
+            ReferencePlans.Write(syncRoot,syncKey,"pro200");
+
+            Func<string,DateTimeOffset,long[],long[],long?,bool,long?,bool,Map> makePeer=(id,when,dayTokens,dayTiers,openUntilSec,withEvidence,hardDayIdx,dropDay2)=>{
+                var buckets=new List<object>();
+                for (int i=0;i<4;i++)
+                {
+                    if (first.AddDays(i).AddHours(2).AddMinutes(5)>when) break;
+                    if (dropDay2 && i==2) continue;
+                    long tok=dayTokens[i];
+                    if (tok<=0) continue;
+                    long tier=dayTiers!=null ? dayTiers[i] : 0;
+                    long slot=(first.AddDays(i).AddHours(2).ToUnixTimeSeconds()/300)*300;
+                    buckets.Add(new object[]{slot,0,tok,0L,0L,1L,0L,1L,tier});
+                }
+                var partial=new HashSet<string>(StringComparer.Ordinal);
+                var snap=new Map{
+                    {"format","codex-bar-sync"},{"v",3},{"accountHash",syncHash},{"memberId",id},{"nickname",id},
+                    {"bucketSeconds",300},{"retentionDays",90},{"models",new object[]{model}},{"buckets",buckets.ToArray()},
+                    {"phases",new string('0',buckets.Count)}
+                };
+                if (openUntilSec.HasValue)
+                {
+                    long slot=openUntilSec.Value;
+                    var endDay=Epoch.AddSeconds(slot).UtcDateTime.Date;
+                    for (int k=0;k<=90;k++)
+                    {
+                        var dd=when.UtcDateTime.Date.AddDays(k-90);
+                        if (dd<=endDay) partial.Add(dd.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                    }
+                    snap["gapInfo"]=new Map{{"v",1},{"openUntil",slot}};
+                    long dayStart=slot-((slot%86400L+86400L)%86400L);
+                    snap["gapSlots"]=Enumerable.Range(0,(int)((slot-dayStart)/300)+1).Select(k=>dayStart+k*300L).ToArray();
+                    if (withEvidence)
+                        snap["gapEvidence"]=new Map{{"v",1},{"initialSlots",new[]{slot}}};
+                }
+                if (hardDayIdx.HasValue)
+                {
+                    for (int d=0;d<=hardDayIdx.Value;d++)
+                        partial.Add(first.AddDays(d).UtcDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture));
+                }
+                snap["partialDays"]=partial.OrderBy(x=>x,StringComparer.Ordinal).Cast<object>().ToArray();
+                bool omitted;
+                var body=UploadBody(snap,when.ToUnixTimeSeconds(),wireKey,"g-multi",id,null,out omitted);
+                body["memberId"]=id;
+                var peer=OpenSnapshot(body,wireKey,"g-multi",syncHash);
+                peer["relayUpdatedAt"]=when.ToUniversalTime().ToString("o");
+                peer["scanBinding"]=B64(DigestBlob(Str(body,"blob")+"|"+Str(body,"paidBlob")));
+                return peer;
+            };
+
+            Func<DateTimeOffset,Map[],long[],bool,bool,Map> runMulti=(when,peers,ownerTokens,paidOnDay2,tweakOfficialDay2)=>{
+                var cache=new Map{{"groupId","g-multi"},{"memberId","owner"},{"etag",Guid.NewGuid().ToString("N")},
+                    {"lastSyncAt",when.ToString("o")},{"peers",peers.Cast<object>().ToArray()}};
+                SaveCache(syncCachePath,cache);
+                var b=new LocalUsage.Billing();
+                var rows=new List<Charge>();
+                double used=0;
+                for (int i=0;i<4;i++)
+                {
+                    var at=first.AddDays(i).AddHours(2);
+                    if (at.AddMinutes(6)>when) break;
+                    b.Observe(at.AddMinutes(-1),used,reset,0);
+                    if (tweakOfficialDay2 && i==2) b.Observe(at.AddMinutes(3),used+5,reset,0);
+                    if (paidOnDay2 && i==2) b.ObservePaid(at.AddMinutes(1).ToUnixTimeSeconds(),at.AddMinutes(4).ToUnixTimeSeconds());
+                    rows.Add(new Charge(at.AddMinutes(2).UtcTicks,model,ownerTokens[i],0,0,0,0));
+                    used+=10;
+                    b.Observe(at.AddMinutes(6),used,reset,0);
+                }
+                b.Observe(when,used,reset,0);
+                var official=new List<LocalUsage.WeeklyLogSample>(b.Points);
+                var samples=b.Points;
+                b.Resolve(first,when);
+                var view=new PeerView(syncRoot,syncKey);
+                var gaps=new GapDays();
+                return ApplyCycle(syncRoot,syncKey,syncSource,cycle,when,when,when,samples,b,rows,peers,true,gaps,official,syncLogs,view,null);
+            };
+
+            long[] ownBase=new[]{10000000L,10000000L,10000000L,10000000L};
+            long[] pABase=new[]{10000000L,10000000L,10000000L,10000000L};
+            long[] pBBase=new[]{5000000L,5000000L,5000000L,5000000L};
+            long day4InitSlot=(first.AddDays(4).AddHours(2).ToUnixTimeSeconds()/300)*300;
+
+            // Establish clean proven baseline on Days 0..3 (Owner + Peer A + Peer B).
+            foreach (int d in new[]{2,3,4})
+            {
+                var at=first.AddDays(d);
+                runMulti(at,new[]{makePeer("peerA",at,pABase,null,null,false,null,false),makePeer("peerB",at,pBBase,null,null,false,null,false)},ownBase,false,false);
+            }
+            var baseBook=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            var baseCache=Cache(syncCachePath,syncCfg);
+            var baseStatus=Status(syncRoot,"status",syncCfg,baseCache,syncLogs,syncKey);
+            Check(baseBook.Days.Count==4 && baseBook.Holdouts.Count==2 &&
+                Str(baseStatus["estimateAccuracy"] as Map,"status")=="current",
+                "Multi-device baseline establishes 4 proven Days, 2 Holdouts and current accuracy");
+
+            // S2: Legacy rolling-v1.json (Proof == null, CoverageOnly == true) is NEVER blindly trusted under initialSlot,
+            // and automatically upgrades with SampleProof on the next clean scan.
+            var legacyBook=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            foreach (var d in legacyBook.Days.Concat(legacyBook.Holdouts)) { d.Proof=null; d.CoverageOnly=true; }
+            Write(syncBookPath,legacyBook);
+            bookPath=null; book=null;
+            var t2=first.AddDays(4).AddHours(3);
+            var peersInitA=new[]{makePeer("peerA",t2,pABase,null,day4InitSlot,true,null,false),makePeer("peerB",t2,pBBase,null,null,false,null,false)};
+            runMulti(t2,peersInitA,ownBase,false,false);
+            var afterLegacy=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(afterLegacy.Days.Count==0 && afterLegacy.SuspendedDays.Count==4 && afterLegacy.Holdouts.Count==0,
+                "S2 legacy Proof==null samples must never bypass verification under pure initialSlot");
+            // Clean scan upgrades legacy samples with SampleProof on disk.
+            var t2Clean=t2.AddMinutes(1);
+            var peersClean=new[]{makePeer("peerA",t2Clean,pABase,null,null,false,null,false),makePeer("peerB",t2Clean,pBBase,null,null,false,null,false)};
+            runMulti(t2Clean,peersClean,ownBase,false,false);
+            var upgraded=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(upgraded.Days.Count==4 && upgraded.Holdouts.Count==2 &&
+                upgraded.Days.All(d=>d.Proof!=null) && upgraded.Holdouts.All(d=>d.Proof!=null),
+                "S2 clean scan upgrades legacy samples with persistent SampleProof");
+
+            // S5a & S6: Multi-device pure initialSlot on Peer A preserves all Days/Holdouts, current accuracy, team offer & preview!
+            var t3=t2Clean.AddHours(2);
+            long t3InitSlot=(t3.AddMinutes(-10).ToUnixTimeSeconds()/300)*300;
+            var peersS5=new[]{makePeer("peerA",t3,pABase,null,t3InitSlot,true,null,false),makePeer("peerB",t3,pBBase,null,null,false,null,false)};
+            var resS5=runMulti(t3,peersS5,ownBase,false,false);
+            var bookS5=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            var statusS5=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
+            var offerS5=BuildTeamRates(syncKey,"g-multi",syncSource,t3,syncCfg);
+            SaveOffer(syncRoot,syncKey,syncCfg,offerS5);
+            var previewS5=PreviewReference(syncRoot,syncKey,syncSource,t3.AddMinutes(-5).UtcTicks,t3.UtcTicks);
+            Check(bookS5.Days.Count==4 && bookS5.SuspendedDays.Count==0 && bookS5.Holdouts.Count==2 &&
+                Str(statusS5["estimateAccuracy"] as Map,"status")=="current" &&
+                Str(resS5,"basis")=="account" && Str(previewS5,"basis")=="account" &&
+                LocalOffer(syncRoot,syncHash,syncKey,syncCfg,t3)!=null,
+                "S5/S6 multi-device pure initialSlot preserves training, holdouts, accuracy, team offer and preview");
+
+            // S5b: Peer B sends legacy openUntil WITHOUT gapEvidence -> conservatively suspends all prior samples!
+            var t3Leg=t3.AddMinutes(1);
+            var peersLegB=new[]{makePeer("peerA",t3Leg,pABase,null,t3InitSlot,true,null,false),makePeer("peerB",t3Leg,pBBase,null,t3InitSlot,false,null,false)};
+            runMulti(t3Leg,peersLegB,ownBase,false,false);
+            var bookLegB=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookLegB.Days.Count==0 && bookLegB.SuspendedDays.Count==4,
+                "S5b peer B legacy openUntil without gapEvidence conservatively suspends samples");
+            // Restore clean Peer B -> proven samples survive again!
+            runMulti(t3Leg.AddMinutes(1),peersS5,ownBase,false,false);
+            Check(Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8)).Days.Count==4,
+                "S5b clearing peer B legacy gap restores proven samples under peer A initialSlot");
+
+            // Same token total and same cost, but a corrected input/cache/output mix.
+            var mixPeer=makePeer("peerA",t3.AddMinutes(2),pABase,null,t3InitSlot,true,null,false);
+            var mixRow=(object[])ArrayField(mixPeer,"buckets")[2];
+            mixRow[2]=9999991L; mixRow[3]=40L; mixRow[6]=9L;
+            runMulti(t3.AddMinutes(2),new[]{mixPeer,peersS5[1]},ownBase,false,false);
+            var mixBook=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(mixBook.Days.Count==3 && mixBook.Holdouts.Count==1 &&
+                !mixBook.SuspendedDays.Single().CoverageOnly && !mixBook.SuspendedHoldouts.Single().CoverageOnly,
+                "S3mix correcting token categories revokes the sample even with identical totals and cost");
+            runMulti(t3.AddMinutes(2),peersS5,ownBase,false,false);
+
+            // S3a: Same-total-cost attribution/member swap on Day 2 (Owner +5M, Peer A -5M -> total 25M UNCHANGED!)
+            // MUST immediately revoke OwnerAccuracy BEFORE next worker pass AND revoke Day 2 with CoverageOnly=false!
+            long[] ownSwap=new[]{10000000L,10000000L,15000000L,10000000L};
+            long[] pASwap=new[]{10000000L,10000000L,5000000L,10000000L};
+            var peersSwap=new[]{makePeer("peerA",t3.AddMinutes(3),pASwap,null,t3InitSlot,true,null,false),makePeer("peerB",t3.AddMinutes(3),pBBase,null,null,false,null,false)};
+            SaveCache(syncCachePath,new Map{{"groupId","g-multi"},{"memberId","owner"},{"etag","swap-pre"},{"lastSyncAt",t3.AddMinutes(3).ToString("o")},{"peers",peersSwap.Cast<object>().ToArray()}});
+            var preWorkerStatus=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
+            Check(Field(preWorkerStatus,"estimateAccuracy")==null,
+                "S3a peer bucket attribution change immediately revokes OwnerAccuracy before next worker scan");
+            runMulti(t3.AddMinutes(3),peersSwap,ownSwap,false,false);
+            long day2First=first.AddDays(2).AddHours(2).AddMinutes(-1).UtcTicks;
+            var bookSwap=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookSwap.Days.Count==3 && bookSwap.SuspendedDays.Count==1 && !bookSwap.SuspendedDays[0].CoverageOnly &&
+                bookSwap.Holdouts.Count==1 && bookSwap.SuspendedHoldouts.Count==1 && !bookSwap.SuspendedHoldouts[0].CoverageOnly &&
+                (bookSwap.LastAccuracy==null || (bookSwap.LastAccuracy.SampleCount==1 && bookSwap.LastAccuracy.Samples.All(s=>s.First!=day2First))),
+                "S3a same-total-cost attribution swap revokes proven Day 2 with CoverageOnly=false and excises it from LastAccuracy");
+
+            // Restore clean baseline for S3b..S4 checks.
+            runMulti(t3.AddMinutes(4),peersClean,ownBase,false,false);
+            Check(Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8)).Days.Count==4,
+                "Restored baseline before S3b");
+
+            // S3b: Same-total-cost tier change on Peer A (tier 0 -> tier 1 with 4M tokens = same $10 cost as 10M @ tier 0)
+            // under Day 4 initialSlot MUST revoke Day 2 with CoverageOnly=false!
+            long[] pATierTok=new[]{10000000L,10000000L,4000000L,10000000L};
+            long[] pATier=new[]{0L,0L,1L,0L};
+            var peersTier=new[]{makePeer("peerA",t3.AddMinutes(5),pATierTok,pATier,t3InitSlot,true,null,false),makePeer("peerB",t3.AddMinutes(5),pBBase,null,null,false,null,false)};
+            runMulti(t3.AddMinutes(5),peersTier,ownBase,false,false);
+            var bookTier=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookTier.Days.Count==3 && bookTier.SuspendedDays.Count==1 && !bookTier.SuspendedDays[0].CoverageOnly &&
+                bookTier.Holdouts.Count==1 && bookTier.SuspendedHoldouts.Count==1 && !bookTier.SuspendedHoldouts[0].CoverageOnly,
+                "S3b same-total-cost tier change revokes proven Day 2 with CoverageOnly=false");
+
+            // Restore baseline, then test S3c (Paid debit) & S3d (Official reading tweak with same Points delta).
+            runMulti(t3.AddMinutes(6),peersClean,ownBase,false,false);
+            runMulti(t3.AddMinutes(7),peersS5,ownBase,true,false);
+            var bookPaid=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookPaid.Days.Count==3 && bookPaid.SuspendedDays.Count==1 && !bookPaid.SuspendedDays[0].CoverageOnly &&
+                bookPaid.Holdouts.Count==1 && bookPaid.SuspendedHoldouts.Count==1 && !bookPaid.SuspendedHoldouts[0].CoverageOnly &&
+                (bookPaid.LastAccuracy==null || (bookPaid.LastAccuracy.SampleCount==1 && bookPaid.LastAccuracy.Samples.All(s=>s.First!=day2First))),
+                "S3c paid debit revokes proven Day 2 with CoverageOnly=false and excises it from LastAccuracy");
+
+            runMulti(t3.AddMinutes(8),peersClean,ownBase,false,false);
+            runMulti(t3.AddMinutes(9),peersS5,ownBase,false,true);
+            var bookOff=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookOff.Days.Count==3 && bookOff.SuspendedDays.Count==1 && !bookOff.SuspendedDays[0].CoverageOnly &&
+                bookOff.Holdouts.Count==1 && bookOff.SuspendedHoldouts.Count==1 && !bookOff.SuspendedHoldouts[0].CoverageOnly &&
+                (bookOff.LastAccuracy==null || (bookOff.LastAccuracy.SampleCount==1 && bookOff.LastAccuracy.Samples.All(s=>s.First!=day2First))),
+                "S3d official intermediate reading change revokes proven Day 2 with CoverageOnly=false");
+
+            // S4: Temporary coverage loss (Peer A hard gap on Days 0..3 with dropped Day 2 bucket -> CoverageOnly=true, carry preserved!)
+            // vs Hard gap on Peer A + silent Day 2 modification on CLEAN Peer B -> CoverageOnly=false (carry BLOCKED!).
+            runMulti(t3.AddMinutes(10),peersClean,ownBase,false,false);
+            var peersTempLoss=new[]{makePeer("peerA",t3.AddMinutes(11),pABase,null,null,false,3,true),makePeer("peerB",t3.AddMinutes(11),pBBase,null,null,false,null,false)};
+            runMulti(t3.AddMinutes(11),peersTempLoss,ownBase,false,false);
+            var bookTempLoss=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookTempLoss.Days.Count==0 && bookTempLoss.SuspendedDays.Count==4 &&
+                bookTempLoss.SuspendedDays.All(d=>d.CoverageOnly),
+                "S4 temporary coverage loss with missing bucket from gapped peer preserves CoverageOnly=true for carry");
+
+            long[] pBAltered=new[]{5000000L,5000000L,2000000L,5000000L};
+            long[] pBTier=new[]{0L,0L,1L,0L};
+            var peersCleanBEdit=new[]{makePeer("peerA",t3.AddMinutes(12),pABase,null,null,false,3,true),makePeer("peerB",t3.AddMinutes(12),pBAltered,pBTier,null,false,null,false)};
+            var beforeEdit=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
+            SaveCache(syncCachePath,new Map{{"groupId","g-multi"},{"memberId","owner"},{"etag","suspended-edit"},
+                {"lastSyncAt",t3.AddMinutes(12).ToString("o")},{"peers",peersCleanBEdit.Cast<object>().ToArray()}});
+            var editPending=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
+            Check(Str(Field(beforeEdit,"estimateAccuracy") as Map,"status")=="historical" &&
+                Field(editPending,"estimateAccuracy")==null,
+                "S4pending a peer correction revokes historical accuracy before suspended holdouts are rescanned");
+            runMulti(t3.AddMinutes(12),peersCleanBEdit,ownBase,false,false);
+            var bookCleanBEdit=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookCleanBEdit.Days.Count==0 && bookCleanBEdit.SuspendedDays.Count==4 &&
+                bookCleanBEdit.SuspendedDays.Any(d=>!d.CoverageOnly),
+                "S4 silent modification by non-gapped peer B during peer A gap sets CoverageOnly=false to block carry");
+
+            // A gap cannot explain a replacement of an otherwise fully visible bucket.
+            var samePeerEdit=new[]{makePeer("peerA",t3.AddMinutes(12),pATierTok,pATier,null,false,3,false),peersClean[1]};
+            runMulti(t3.AddMinutes(12),samePeerEdit,ownBase,false,false);
+            var editedGap=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(editedGap.SuspendedDays.Count(d=>!d.CoverageOnly)==1 &&
+                editedGap.SuspendedHoldouts.Count(d=>!d.CoverageOnly)==1,
+                "S4replacement a gap on the correcting member cannot hide a same-price tier change");
+
+            // S3e: Membership change & Plan tier switch isolate/revoke proven samples!
+            runMulti(t3.AddMinutes(13),peersClean,ownBase,false,false);
+            Write(Path.Combine(syncRoot,"account-calibration",syncHash,"membership.json"),new Map{{"changedAt",t3.AddMinutes(14).UtcTicks}});
+            runMulti(t3.AddMinutes(15),peersS5,ownBase,false,false);
+            var bookMember=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
+            Check(bookMember.Days.Count==0 && bookMember.LastAccuracy==null,
+                "S3e membership boundary change revokes prior proven samples");
+
+            Console.WriteLine("PASS rolling sample proofs, solo/multi isolation, legacy revalidation, corrections and carry gating");
         }
         public static void EstimateChoices(string root,string plan)
 '@)

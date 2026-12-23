@@ -891,20 +891,29 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
     Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
     $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
-    $before=[LedgerRollbackSqlite]::ReadAsRules($db,16,$true)
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,17,$true)
     if ($PreviousHelper) {
-      Assert ($before -match ' rules=(14|15) ') 'Expected a v3.7.3 or v3.7.4 worker'
+      Assert ($before -match ' rules=(14|15|16) ') 'Expected a v3.7.3, v3.7.4 or v3.7.5 worker'
       $oldRules=[int]$Matches[1]
     } else {
-      Assert ($before -match ' rules=16 ') 'Unexpected current ledger rules'
-      $oldRules=15
+      Assert ($before -match ' rules=17 ') 'Unexpected current ledger rules'
+      $oldRules=16
     }
     [LedgerRollbackSqlite]::StagePreviousWal($db,$oldRules)
-    $expected=$before.Replace('rules=16',"rules=$oldRules")
+    $expected=$before.Replace('rules=17',"rules=$oldRules")
     Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) 'Failed to stage previous WAL'
+    $calRoot=Join-Path $case.Runtime ('account-calibration\' + ('B' * 43))
+    $calFiles=@('team-rates.json','pro200\rolling-v1.json','pro200\weekly-1800000000.json','plus\rolling-legacy-v1.json')
+    foreach($name in $calFiles) {
+      $target=Join-Path $calRoot $name
+      [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+      [IO.File]::WriteAllText($target,'{"snapshot":"previous"}')
+    }
+    [IO.File]::WriteAllText((Join-Path $calRoot 'pro200\notes.json'),'keep')
     $global:ledgerTest_ctx = [pscustomobject]@{
       HasTask=$true; Registered=$false; Running=$false; StartStamp=[DateTime]::UtcNow
       Executable=$case.Executable; Runtime=$case.Runtime; FixtureHome=$fixtureHome; Db=$db
+      Calibration=$calRoot; CalibrationFiles=$calFiles
       StopTaskCount=0; StartTaskCount=0; UnregisteredCount=0; RestoredXml=$null
       Events=(New-Object 'System.Collections.Generic.List[string]')
       KilledPids=(New-Object 'System.Collections.Generic.List[int]')
@@ -914,7 +923,11 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
         $ctx=$global:ledgerTest_ctx
         if ($n -eq 1) {
           $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
-          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,16,$true) -match ' rules=16 '
+          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,17,$true) -match ' rules=17 '
+          foreach($name in $ctx.CalibrationFiles) {
+            [IO.File]::WriteAllText((Join-Path $ctx.Calibration $name),'{"snapshot":"updated"}')
+          }
+          [IO.File]::WriteAllText((Join-Path $ctx.Calibration 'pro200\early-1800000001.json'),'{}')
         }
       }
     }
@@ -924,6 +937,11 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     Assert ($err -like '*Injected post-startup doctor failure*' -and $global:ledgerTest_ctx.Migrated) "Expected worker migration before installation failure. $err"
     Assert ((Get-RealSha256 $case.Executable) -eq (Get-RealSha256 $seed)) 'Wrong worker restored'
     Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) "Rollback lost rule $oldRules WAL event"
+    foreach($name in $calFiles) {
+      Assert ([IO.File]::ReadAllText((Join-Path $calRoot $name)) -ceq '{"snapshot":"previous"}') "Rollback lost calibration state $name"
+    }
+    Assert (-not [IO.File]::Exists((Join-Path $calRoot 'pro200\early-1800000001.json'))) 'Rollback left a new cycle quote in the previous version'
+    Assert ([IO.File]::ReadAllText((Join-Path $calRoot 'pro200\notes.json')) -ceq 'keep') 'Rollback changed an unrelated file'
     [IO.File]::WriteAllText("$sessions\later.jsonl",$sample.Replace('fixture-one','fixture-two').Replace('11:02','11:04')+[char]10)
     $again=Invoke-RollbackScan $case.Executable $fixtureHome
     Assert ($again.Events -eq 2 -and $again.Tokens -eq 60) 'Restored worker failed to append the next log'
