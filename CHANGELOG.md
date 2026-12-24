@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.8 跨页会话与滑动校准样本恢复（必更）
+
+修复后台助手重启后，同一会话的分页日志可能让校准样本持续暂停的问题。账号一致、前后累计用量完全衔接时，助手会解除该处缺口并同步结果。其余未核实的时段继续保留。详见 [v3.7.8 发布记录](docs/releases/v3.7.8.md)。
+
 ## v3.7.7 分叉会话用量与历史样本恢复（必更）
 
 核对分叉会话继承的累计用量，避免父会话的局部缺口影响无关时段。成员上传更新后的缺口证据后，组主会重新核对暂停的训练和验证样本。详见 [v3.7.7 发布记录](docs/releases/v3.7.7.md)。

@@ -891,16 +891,16 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
     Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
     $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
-    $before=[LedgerRollbackSqlite]::ReadAsRules($db,18,$true)
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,19,$true)
     if ($PreviousHelper) {
-      Assert ($before -match ' rules=(14|15|16|17) ') 'Expected a v3.7.3, v3.7.4, v3.7.5 or v3.7.6 worker'
+      Assert ($before -match ' rules=(14|15|16|17|18) ') 'Expected a v3.7.3, v3.7.4, v3.7.5, v3.7.6 or v3.7.7 worker'
       $oldRules=[int]$Matches[1]
     } else {
-      Assert ($before -match ' rules=18 ') 'Unexpected current ledger rules'
-      $oldRules=17
+      Assert ($before -match ' rules=19 ') 'Unexpected current ledger rules'
+      $oldRules=18
     }
     [LedgerRollbackSqlite]::StagePreviousWal($db,$oldRules)
-    $expected=$before.Replace('rules=18',"rules=$oldRules")
+    $expected=$before.Replace('rules=19',"rules=$oldRules")
     Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) 'Failed to stage previous WAL'
     $calRoot=Join-Path $case.Runtime ('account-calibration\' + ('B' * 43))
     $calFiles=@('team-rates.json','pro200\rolling-v1.json','pro200\weekly-1800000000.json','plus\rolling-legacy-v1.json')
@@ -923,7 +923,7 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
         $ctx=$global:ledgerTest_ctx
         if ($n -eq 1) {
           $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
-          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,18,$true) -match ' rules=18 '
+          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,19,$true) -match ' rules=19 '
           foreach($name in $ctx.CalibrationFiles) {
             [IO.File]::WriteAllText((Join-Path $ctx.Calibration $name),'{"snapshot":"updated"}')
           }
@@ -935,8 +935,10 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     try { & (Join-Path $case.Scripts 'install.ps1') -InstallRoot $case.InstallRoot -ShortcutPath $case.ShortcutPath | Out-Null }
     catch { $err=$_.Exception.Message }
     Assert ($err -like '*Injected post-startup doctor failure*' -and $global:ledgerTest_ctx.Migrated) "Expected worker migration before installation failure. $err"
+    Assert ($err -like 'Installation failed; previous files and task restored:*') "Installer did not complete rollback. $err"
     Assert ((Get-RealSha256 $case.Executable) -eq (Get-RealSha256 $seed)) 'Wrong worker restored'
-    Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) "Rollback lost rule $oldRules WAL event"
+    $restored=[LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)
+    Assert ($restored -ceq $expected) "Rule $oldRules ledger differs after rollback. Expected [$expected], got [$restored]. $err"
     foreach($name in $calFiles) {
       Assert ([IO.File]::ReadAllText((Join-Path $calRoot $name)) -ceq '{"snapshot":"previous"}') "Rollback lost calibration state $name"
     }

@@ -1010,6 +1010,11 @@ internal static partial class CodexNativeQuotaPatch
                     (log.RootTurn == null || log.RootTurn == responseUsage.RootTurn) &&
                     current != null && current.SameTokens(delta) && responseUsage.Usage.SameTokens(delta) &&
                     !(responseUsage.Usage.WriteKnown && current.WriteKnown && responseUsage.Usage.Written != current.Written);
+                // The response may be the only source of the opening cache-write
+                // count. Keep it on the snapshot for reconciliation, not on the bill.
+                if (firstCountInFile && paired && log.HistoryBaseThread != null && log.HistoryBaseThread == log.Thread &&
+                    !snapshot.LastWritten.HasValue && responseUsage.Usage.WriteKnown)
+                    snapshot.LastWritten = responseUsage.Usage.Written;
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
                 log.Entries.Add(new Entry { At = stamp.ToUniversalTime(), Model = paired ? responseUsage.Model : log.Model,
                     Usage = delta, Key = key, Origin = origin, Reset = resetAt, ObservedAt = stamp.UtcTicks, HasBaseline = hasBaseline || (current != null && total.SameTokens(current)),

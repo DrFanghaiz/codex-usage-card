@@ -1343,7 +1343,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 18) { throw 'F4 ledger did not upgrade from rules 17 to 18' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 19) { throw 'F4 ledger did not upgrade from rules 17 to 19' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
@@ -1517,7 +1517,294 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
         $reinstatedForecasts -ne $savedForecastRates) {
         throw "F4 Step 4b same-plan pre-membership recovery failed or fabricated Proof (Days=$($planMatchF4.Book.Days.Count) Pre=$($reinstatedPre.Count) Susp=$($planMatchF4.Book.SuspendedDays.Count))"
     }
-    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->18 upgrade and closed-period recovery passed'
+    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->19 upgrade and closed-period recovery passed'
+}
+function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
+    # End-to-end real packaged --usage-worker + v3 envelope + Rule 18->19 upgrade + restart + auth/correction revocation regressions.
+    $null=New-Item -ItemType Directory -Path $tmp -Force
+    $utf8NoBom=[Text.UTF8Encoding]::new($false)
+    $identity='r19-worker-acct-a'
+    $identityB='r19-worker-acct-b'
+    $acctKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identity))
+    $acctHash=$acctKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $acctKeyB=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identityB))
+    $acctHashB=$acctKeyB.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $wireKey=[byte[]](31..62)
+    $tz=[TimeSpan]::FromHours(8)
+    $reset=1798327834L
+    $resetB=1798331434L
+    $missingFn=$sync.GetMethod('MissingUsage',$flags)
+    $localUsageType=$parent.GetNestedType('LocalUsage','NonPublic')
+    $ledgerDbType=$localUsageType.GetNestedType('LedgerDb','NonPublic')
+    $ledgerEntryFn=$localUsageType.GetMethod('LedgerEntry',$flags)
+
+    function New-R19Bjt([int]$h,[int]$m,[int]$s,[int]$ms=0) { return [DateTimeOffset]::new(2026,12,22,$h,$m,$s,$ms,$tz) }
+    function New-R19Tok([long]$inTok,[long]$cacTok,[long]$outTok,[long]$cw=-1) {
+        $m=@{input_tokens=$inTok;cached_input_tokens=$cacTok;output_tokens=$outTok;total_tokens=($inTok+$outTok);reasoning_output_tokens=0}
+        if ($cw -ge 0) { $m['cache_write_input_tokens']=$cw }
+        return $m
+    }
+    function New-R19Cnt([DateTimeOffset]$at,$tot,$lst,[int]$used,[long]$resAt=0,[string]$plan='pro') {
+        if ($resAt -le 0) { $resAt=$reset }
+        $info=@{total_token_usage=$tot}
+        if ($null -ne $lst) { $info['last_token_usage']=$lst }
+        $payload=@{type='token_count';info=$info}
+        if ($plan) { $payload['rate_limits']=@{limit_id='codex';plan_type=$plan;primary=@{used_percent=$used;window_minutes=10080;resets_at=$resAt}} }
+        return (@{timestamp=$at.ToString('o');type='event_msg';payload=$payload} | ConvertTo-Json -Depth 8 -Compress)
+    }
+    function Seed-R19Case([string]$name) {
+        $cDir=Join-Path $tmp $name
+        $null=New-Item -ItemType Directory -Path "$cDir\home\sessions","$cDir\account-usage-history\$acctHash" -Force
+        [void](Copy-Item -LiteralPath $exe -Destination $cDir -PassThru)
+        [IO.File]::WriteAllText("$cDir\home\auth.json",('{"tokens":{"account_id":"'+$identity+'","access_token":"r19-tok"}}'),$utf8NoBom)
+        $histFile="$cDir\account-usage-history\$acctHash\2026-12-22.jsonl"
+        $rows=@(
+            @((New-R19Bjt 10 31 8),28,'segA'),
+            @((New-R19Bjt 10 33 44),28,'segA'),
+            @((New-R19Bjt 10 38 27),28,'segB'),
+            @((New-R19Bjt 11 55 53),31,'segB'),
+            @((New-R19Bjt 13 15 56),32,'segB'),
+            @((New-R19Bjt 13 20 3),32,'segC'),
+            @((New-R19Bjt 13 29 20),33,'segC')
+        )
+        foreach ($r in $rows) {
+            [IO.File]::AppendAllText($histFile,((@{at=$r[0].ToString('o');used=$r[1];reset=$reset;segment=$r[2]} | ConvertTo-Json -Compress)+[char]10),$utf8NoBom)
+        }
+        return $cDir
+    }
+    function Run-R19Upload([string]$tmp,[string]$key,[DateTimeOffset]$at) {
+        $exe=Join-Path $tmp (Split-Path -Leaf $exe)
+        Invoke-WorkerScan upload $true @{kind='upload';key=$key;at=$at.UtcTicks;ledger=$true}
+    }
+    function Wrap-R19V3($snap,[DateTimeOffset]$at,[string]$prevHash=$null) {
+        $copy=$codec.DeserializeObject($codec.Serialize($snap))
+        $copy['format']='codex-bar-sync'; $copy['v']=3; $copy['accountHash']=$acctHash
+        $copy['memberId']='peer-r19'; $copy['nickname']='Peer R19'; $copy['bucketSeconds']=300; $copy['retentionDays']=90
+        $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($copy,$at.ToUnixTimeSeconds(),$wireKey,'grp-r19','peer-r19',$prevHash,$false))
+        if ($null -eq $wire) { return @{ Wire=$null; Peer=$null } }
+        $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'grp-r19','peer-r19',$acctHash))
+        [void]$sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'grp-r19','peer-r19'))
+        $peer['relayUpdatedAt']=$at.ToUniversalTime().ToString('o')
+        $peer['scanBinding']=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($wire.blob+'|'+$wire.paidBlob))).Replace('+','-').Replace('/','_').TrimEnd('=')
+        return @{ Wire=$wire; Peer=$peer }
+    }
+    function Sum-R19Tokens($snap) {
+        if (!$snap.buckets -or $snap.buckets.Count -eq 0) { return 0L }
+        return [long](($snap.buckets | ForEach-Object { [long]$_[2] + [long]$_[6] } | Measure-Object -Sum).Sum)
+    }
+    function Test-R19SampleBlocked($snap) {
+        $g=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+        [void]$sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($snap,$g))
+        return [bool]$missingFn.Invoke($null,@($g,(New-R19Bjt 10 38 27).UtcTicks,(New-R19Bjt 11 55 53).UtcTicks))
+    }
+
+    $scanAt=New-R19Bjt 13 35 0
+    $p1At=New-R19Bjt 10 35 27 187
+    $p2At=New-R19Bjt 13 17 29 721
+    $p2NextAt=New-R19Bjt 13 25 0 0
+
+    # P1: Exact minimal repro — Rule 19 reconciles cross-segment paginated BASELINE_MISSING, unblocks 10:38:27-11:55:53 locally & on v3 receiver, keeps total 750596 and HasBaseline=false!
+    $c1=Seed-R19Case 'repro-pos'
+    $p1Lines=@(
+        (@{timestamp=(New-R19Bjt 10 30 0).ToString('o');type='session_meta';payload=@{id='th-r19';session_id='th-r19';creator_account_id=$identity;account_scoped=$true;model_provider='openai';timestamp=(New-R19Bjt 10 30 0).ToString('o')}} | ConvertTo-Json -Depth 8 -Compress),
+        (New-R19Cnt $p1At (New-R19Tok 678622 634467 2291) (New-R19Tok 678622 634467 2291) 28)
+    )
+    $p1Text=($p1Lines -join "`n") + "`n"
+    $p1Bytes=[Text.Encoding]::UTF8.GetByteCount($p1Text)
+    [IO.File]::WriteAllText("$c1\home\sessions\p1.jsonl",$p1Text,$utf8NoBom)
+    $p2Lines=@(
+        (@{timestamp=(New-R19Bjt 13 17 0).ToString('o');type='session_meta';payload=@{
+            id='th-r19';session_id='th-r19';creator_account_id=$identity;account_scoped=$true;model_provider='openai';
+            history_mode='paginated';history_base=@{thread_id='th-r19';end_ordinal_exclusive=$p1Lines.Count;end_byte_offset=$p1Bytes};
+            timestamp=(New-R19Bjt 10 30 0).ToString('o')
+        }} | ConvertTo-Json -Depth 8 -Compress),
+        (New-R19Cnt $p2At (New-R19Tok 738137 646883 2359) (New-R19Tok 59515 12416 68) 32),
+        (New-R19Cnt $p2NextAt (New-R19Tok 748137 650883 2459) (New-R19Tok 10000 4000 100) 33)
+    )
+    [IO.File]::WriteAllText("$c1\home\sessions\p2.jsonl",($p2Lines -join "`n")+"`n",$utf8NoBom)
+
+    $up1=Run-R19Upload $c1 $acctKey $scanAt
+    $recv1=(Wrap-R19V3 $up1.snapshot $scanAt).Peer
+    if ((Sum-R19Tokens $up1.snapshot) -ne 750596 -or (Sum-R19Tokens $recv1) -ne 750596 -or
+        $up1.snapshot.partialDays.Count -ne 0 -or $recv1.partialDays.Count -ne 0 -or
+        $up1.snapshot.ContainsKey('gapSlots') -or $recv1.ContainsKey('gapInfo') -or
+        (Test-R19SampleBlocked $up1.snapshot) -or (Test-R19SampleBlocked $recv1)) {
+        throw "R19 P1 repro failed: localTok=$(Sum-R19Tokens $up1.snapshot) recvTok=$(Sum-R19Tokens $recv1) partial=$($recv1.partialDays.Count)"
+    }
+    # Verify HasBaseline stays false on page-2 first reading in SQLite ledger (never mutated to true).
+    $db1=(Get-ChildItem -LiteralPath $c1 -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+    $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
+    try {
+        $st=$dbCheck.Prepare('SELECT rules FROM meta')
+        try { if (!$st.Step() -or $st.Int(0) -ne 19) { throw 'R19 P1 expected rules=19' } } finally { $st.Dispose() }
+        $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
+        $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
+        try {
+            if (!$evSt.Step()) { throw 'R19 P1 missing page-2 first event' }
+            $ent=$ledgerEntryFn.Invoke($null,@(,[byte[]]$evSt.Blob(0)))
+            if ($ent.HasBaseline) { throw 'R19 P1 must NOT set HasBaseline=true on reconciled event' }
+        } finally { $evSt.Dispose() }
+    } finally { $dbCheck.Dispose() }
+
+    # P2: Worker restart + incremental tail append to p2 preserves 0 gaps and exact totals.
+    $p2Extra=New-R19Cnt (New-R19Bjt 13 27 0) (New-R19Tok 753137 652883 2509) (New-R19Tok 5000 2000 50) 33
+    [IO.File]::AppendAllText("$c1\home\sessions\p2.jsonl",$p2Extra+"`n",$utf8NoBom)
+    $up2=Run-R19Upload $c1 $acctKey $scanAt
+    $recv2=(Wrap-R19V3 $up2.snapshot $scanAt).Peer
+    if ((Sum-R19Tokens $recv2) -ne 755646 -or $recv2.partialDays.Count -ne 0 -or (Test-R19SampleBlocked $recv2)) {
+        throw "R19 P2 restart+append failed: tok=$(Sum-R19Tokens $recv2) partial=$($recv2.partialDays.Count)"
+    }
+
+    # P3: Incremental auth switch between pages (Account B at 11:30) restores 33-slot gap for BOTH A and B; removing it clears again!
+    $histBDir=New-Item -ItemType Directory -Path "$c1\account-usage-history\$acctHashB" -Force
+    $histBFile="$histBDir\2026-12-22.jsonl"
+    [IO.File]::WriteAllText($histBFile,((@{at=(New-R19Bjt 11 30 0).ToString('o');used=10;reset=$resetB;segment='seg-b'} | ConvertTo-Json -Compress)+[char]10+
+        (@{at=(New-R19Bjt 11 31 0).ToString('o');used=10;reset=$resetB;segment='seg-b'} | ConvertTo-Json -Compress)+[char]10),$utf8NoBom)
+    $upSwA=Run-R19Upload $c1 $acctKey $scanAt
+    [IO.File]::WriteAllText("$c1\home\auth.json",('{"tokens":{"account_id":"'+$identityB+'","access_token":"r19-tok-b"}}'),$utf8NoBom)
+    $upSwB=Run-R19Upload $c1 $acctKeyB $scanAt
+    [IO.File]::WriteAllText("$c1\home\auth.json",('{"tokens":{"account_id":"'+$identity+'","access_token":"r19-tok"}}'),$utf8NoBom)
+    $recvSwA=(Wrap-R19V3 $upSwA.snapshot $scanAt).Peer
+    if ($recvSwA.partialDays.Count -ne 1 -or $upSwA.snapshot.gapSlots.Count -ne 33 -or
+        !(Test-R19SampleBlocked $recvSwA) -or $upSwB.snapshot.partialDays.Count -ne 1 -or
+        $upSwB.snapshot.gapSlots.Count -ne 33 -or (Sum-R19Tokens $upSwB.snapshot) -ne 0) {
+        throw "R19 P3 intervening Account B must restore 33-slot gap protecting both A and B"
+    }
+    Remove-Item -LiteralPath $histBFile -Force
+    $upClear=Run-R19Upload $c1 $acctKey $scanAt
+    if ($upClear.snapshot.partialDays.Count -ne 0 -or (Test-R19SampleBlocked $upClear.snapshot)) {
+        throw 'R19 P3 removing Account B did not clear gap again'
+    }
+
+    # P4: Log correction on p1 revokes reconciliation; restoring exact p1 re-reconciles.
+    $p1CorrLines=@($p1Lines[0],(New-R19Cnt $p1At (New-R19Tok 678620 634467 2291) (New-R19Tok 678620 634467 2291) 28))
+    [IO.File]::WriteAllText("$c1\home\sessions\p1.jsonl",($p1CorrLines -join "`n")+"`n",$utf8NoBom)
+    $upCorr=(Wrap-R19V3 (Run-R19Upload $c1 $acctKey $scanAt).snapshot $scanAt).Peer
+    if ($upCorr.partialDays.Count -ne 1 -or !(Test-R19SampleBlocked $upCorr)) {
+        throw 'R19 P4 p1 log correction must revoke reconciliation'
+    }
+    [IO.File]::WriteAllText("$c1\home\sessions\p1.jsonl",$p1Text,$utf8NoBom)
+    $upRestRun=Run-R19Upload $c1 $acctKey $scanAt
+    $upRest=(Wrap-R19V3 $upRestRun.snapshot $scanAt).Peer
+    if ($upRest.partialDays.Count -ne 0 -or (Test-R19SampleBlocked $upRest) -or (Sum-R19Tokens $upRest) -ne 755646) {
+        throw 'R19 P4 restoring exact p1 did not clear gap with preserved total'
+    }
+
+    # P5: Rule 18 -> 19 upgrade + v3 re-sync trigger (both with files present AND with raw logs absent!).
+    $r18Snap=$codec.DeserializeObject($codec.Serialize($upRestRun.snapshot))
+    $slotStart=[long]([Math]::Floor($p1At.ToUnixTimeSeconds()/300)*300)
+    $slotEnd=[long]([Math]::Floor($p2At.ToUnixTimeSeconds()/300)*300)
+    $r18Snap['partialDays']=[string[]]@('2026-12-22')
+    $r18Snap['gapInfo']=@{v=1;ranges=@(,[long[]]@($slotStart,$slotEnd))}
+    $r18Snap['gapSlots']=[long[]](0..32 | ForEach-Object { $slotStart + $_ * 300 })
+    $r18Wrap=Wrap-R19V3 $r18Snap $scanAt
+    if (!(Test-R19SampleBlocked $r18Wrap.Peer)) { throw 'R19 P5 simulated Rule 18 peer snapshot did not block sample' }
+    $dbDowngrade=[Activator]::CreateInstance($ledgerDbType,@($db1,$false))
+    try { $dbDowngrade.Exec('UPDATE meta SET rules=18;') } finally { $dbDowngrade.Dispose() }
+    Remove-Item -LiteralPath "$c1\home\sessions\p1.jsonl","$c1\home\sessions\p2.jsonl" -Force
+    $upUpg=Run-R19Upload $c1 $acctKey $scanAt
+    $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
+    try {
+        $st=$dbVerify.Prepare('SELECT rules FROM meta')
+        try { if (!$st.Step() -or $st.Int(0) -ne 19) { throw 'R19 P5 ledger did not upgrade from rules 18 to 19' } } finally { $st.Dispose() }
+    } finally { $dbVerify.Dispose() }
+    $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
+    if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
+        $r19Wrap.Peer.scanBinding -eq $r18Wrap.Peer.scanBinding -or
+        $r19Wrap.Peer.partialDays.Count -ne 0 -or (Test-R19SampleBlocked $r19Wrap.Peer) -or
+        (Sum-R19Tokens $r19Wrap.Peer) -ne 755646) {
+        throw 'R19 P5 18->19 upgrade without raw logs did not clear gap, keep totals, or trigger v3 re-sync'
+    }
+
+    # P6: Real worker negative controls through v3 envelope (cached off-by-1, missing position, out-of-bounds, fork, subagent, cache_write mismatch).
+    foreach ($neg in @('cached-off1','no-base','ord-oob','cw-mismatch','fork','subagent')) {
+        $nDir=Seed-R19Case ("neg-$neg")
+        $np1Lines=@(
+            (@{timestamp=(New-R19Bjt 10 30 0).ToString('o');type='session_meta';payload=@{id="th-$neg";session_id="th-$neg";creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Depth 8 -Compress),
+            (New-R19Cnt $p1At (New-R19Tok 678622 634467 2291 $(if ($neg -eq 'cw-mismatch') { 5000 } else { -1 })) (New-R19Tok 678622 634467 2291 $(if ($neg -eq 'cw-mismatch') { 5000 } else { -1 })) 28)
+        )
+        $np1Text=($np1Lines -join "`n") + "`n"
+        $np1Bytes=[Text.Encoding]::UTF8.GetByteCount($np1Text)
+        [IO.File]::WriteAllText("$nDir\home\sessions\p1.jsonl",$np1Text,$utf8NoBom)
+        $p2Id=if ($neg -in @('fork','subagent')) { "th-$neg-c" } else { "th-$neg" }
+        $p2Meta=@{id=$p2Id;session_id=$p2Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai';timestamp=(New-R19Bjt 13 17 0).ToString('o')}
+        if ($neg -eq 'fork') { $p2Meta['forked_from_id']="th-$neg" }
+        if ($neg -eq 'subagent') { $p2Meta['parent_thread_id']="th-$neg"; $p2Meta['source']=@{subagent='review'} }
+        if ($neg -ne 'no-base') {
+            $p2Meta['history_mode']='paginated'
+            $p2Meta['history_base']=@{thread_id="th-$neg";end_ordinal_exclusive=$(if ($neg -eq 'ord-oob') { $np1Lines.Count + 1 } else { $np1Lines.Count });end_byte_offset=$np1Bytes}
+        }
+        $nTot=if ($neg -eq 'cached-off1') { New-R19Tok 738137 646884 2359 }
+              elseif ($neg -eq 'cw-mismatch') { New-R19Tok 738137 646883 2359 6201 }
+              else { New-R19Tok 738137 646883 2359 }
+        $nLst=New-R19Tok 59515 12416 68 $(if ($neg -eq 'cw-mismatch') { 1200 } else { -1 })
+        $np2Lines=@(
+            (@{timestamp=(New-R19Bjt 13 17 0).ToString('o');type='session_meta';payload=$p2Meta} | ConvertTo-Json -Depth 8 -Compress),
+            (New-R19Cnt $p2At $nTot $nLst 32)
+        )
+        [IO.File]::WriteAllText("$nDir\home\sessions\p2.jsonl",($np2Lines -join "`n")+"`n",$utf8NoBom)
+        $nRecv=(Wrap-R19V3 (Run-R19Upload $nDir $acctKey $scanAt).snapshot $scanAt).Peer
+        if ($nRecv.partialDays.Count -eq 0 -or !(Test-R19SampleBlocked $nRecv)) {
+            throw "R19 P6 worker negative case '$neg' failed to retain gap protection"
+        }
+    }
+    # P7: An unrelated session in the interval must be scored again using its original forecast.
+    $cal=Seed-R19Case 'calibration'
+    $hist="$cal\account-usage-history\$acctHash"
+    $sessions="$cal\home\sessions"
+    $null=New-Item -ItemType Directory -Path "$cal\account-reference-plans"
+    [IO.File]::WriteAllText("$cal\account-reference-plans\$acctHash.txt",'pro200',$utf8NoBom)
+    [IO.File]::WriteAllText("$sessions\p1.jsonl",$p1Text,$utf8NoBom)
+    [IO.File]::WriteAllLines("$sessions\p2.jsonl",$p2Lines,$utf8NoBom)
+    function Add-R19Sample([DateTimeOffset]$at,[int]$used,[string]$segment) {
+        $line=@{at=$at.ToString('o');used=$used;reset=$reset;segment=$segment} | ConvertTo-Json -Compress
+        [IO.File]::AppendAllText("$hist\$($at.ToString('yyyy-MM-dd')).jsonl",$line+[char]10,$utf8NoBom)
+    }
+    foreach ($row in @(@(-2,10,0,10,25000000),@(-1,10,10,18,20000000),@(0,11,28,31,7900000),@(0,17,33,37,10000000),@(1,10,37,44,17500000))) {
+        $start=(New-R19Bjt $row[1] 0 0).AddDays($row[0])
+        $id='work-'+$start.ToString('ddHH')
+        if ($start.Hour -eq 11) {
+            for ($m=-16;$m -le 54;$m+=6) { Add-R19Sample $start.AddMinutes($m) $(if ($m -le 2) {28} else {31}) 'segB' }
+        } else {
+            Add-R19Sample $start $row[2] $id
+            Add-R19Sample $start.AddMinutes(5) $row[3] $id
+        }
+        $usage=New-R19Tok $row[4] 0 0 0
+        [IO.File]::WriteAllLines("$sessions\$id.jsonl",@(
+            (@{timestamp=$start.AddSeconds(5).ToString('o');type='session_meta';payload=@{id=$id;creator_account_id=$identity;model_provider='openai'}} | ConvertTo-Json -Compress),
+            (@{timestamp=$start.AddSeconds(28).ToString('o');type='turn_context';payload=@{model='gpt-6.3-astra';service_tier='default';turn_id=$id;root_turn_id=$id}} | ConvertTo-Json -Compress),
+            (New-R19Cnt $start.AddSeconds(131) $usage $usage ($row[2]+1))
+        ),$utf8NoBom)
+    }
+    $at24=(New-R19Bjt 9 0 0).AddDays(2)
+    Add-R19Sample $at24 44 'last'
+    $dayFile="$hist\2026-12-22.jsonl"
+    [IO.File]::WriteAllLines($dayFile,[string[]]([IO.File]::ReadAllLines($dayFile) | Sort-Object { ($_ | ConvertFrom-Json).at }),$utf8NoBom)
+    function Read-R19Book([string]$tmp,[DateTimeOffset]$at) {
+        $exe=Join-Path $tmp (Split-Path -Leaf $exe)
+        $source=@{planName='pro';selectedPlan='pro200';apiModels=@{'gpt-6.3-astra'=1800};models=@{'gpt-6.3-astra'=5000000};status='ok';referenceKind='current'}
+        $null=Invoke-WorkerScan calibrate $true @{kind='calibrate';key=$acctKey;source=$source;at=$at.UtcTicks;ledger=$true}
+        $codec.DeserializeObject([IO.File]::ReadAllText("$tmp\account-calibration\$acctHash\pro200\rolling-v1.json"))
+    }
+    $null=Read-R19Book $cal (New-R19Bjt 0 14 0)
+    $null=Read-R19Book $cal (New-R19Bjt 0 14 0).AddDays(1)
+    $clean=Read-R19Book $cal $at24
+    [IO.File]::WriteAllText("$sessions\p1.jsonl",($p1CorrLines -join "`n")+"`n",$utf8NoBom)
+    $held=Read-R19Book $cal $at24.AddMinutes(3)
+    [IO.File]::WriteAllText("$sessions\p1.jsonl",$p1Text,$utf8NoBom)
+    $restored=Read-R19Book $cal $at24.AddMinutes(6)
+    $first=(New-R19Bjt 10 38 27).UtcTicks
+    if ($clean.Days.Count -ne 5 -or $clean.Holdouts.Count -ne 3 -or
+        $held.Days.Count -ne 4 -or $held.Holdouts.Count -ne 2 -or
+        $held.SuspendedDays.Count -ne 1 -or $held.SuspendedHoldouts.Count -ne 1 -or
+        $held.SuspendedDays[0].First -ne $first -or $held.SuspendedHoldouts[0].First -ne $first -or
+        $restored.SuspendedDays.Count -or $restored.SuspendedHoldouts.Count -or
+        ($clean.Days.First -join ',') -ne ($restored.Days.First -join ',') -or
+        ($clean.Holdouts.First -join ',') -ne ($restored.Holdouts.First -join ',') -or
+        $clean.Forecasts.Count -eq 0 -or $codec.Serialize($clean.Forecasts) -cne $codec.Serialize($restored.Forecasts)) {
+        throw 'Rule 19 must suspend and restore only the 10:38 sample without rewriting historical forecasts'
+    }
+    Write-Host 'Worker Rule 19 paginated segment reconciliation, v3 sync, restart, auth/correction revocation, 18->19 upgrade, negative controls and calibration recovery passed'
 }
 try {
     foreach ($i in 1..129) {
@@ -1870,6 +2157,7 @@ try {
     Test-WorkerGapRecovery (Join-Path $tmp 'gap')
     Test-WorkerInitialBalanceCalibration (Join-Path $tmp 'init-cal') $Rule16Helper
     Test-WorkerForkInheritanceAndRecovery (Join-Path $tmp 'fork-rec')
+    Test-WorkerPaginatedSegmentReconciliation (Join-Path $tmp 'r19-paginated')
 } finally {
     if ((Resolve-Path -LiteralPath $tmp).Path -eq $tmp -and (Split-Path $tmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         (Split-Path $tmp -Leaf) -like 'card-worker-*') { Remove-Item -LiteralPath $tmp -Recurse -Force }

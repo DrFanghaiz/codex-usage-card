@@ -32,4 +32,4 @@ Codex Usage Card 是面向 Windows 的第三方 Codex 桌面增强工具。用�
 
 视觉和交互规范见 [DESIGN.md](DESIGN.md)，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)，早期历史设计/审计归档位于 [docs/archive/](docs/archive/)。
 
-当前发布版本为 v3.7.7。安装方式见 [发布记录](docs/releases/v3.7.7.md)。
+当前发布版本为 v3.7.8。安装方式见 [发布记录](docs/releases/v3.7.8.md)。

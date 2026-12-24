@@ -426,6 +426,43 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             using (var db=new LedgerDb(LedgerPath(root)))
                 db.Exec("UPDATE meta SET rules=17");
         }
+        public static void SimulateRules18PaginatedGap(string root, string priorFilePath, DateTimeOffset priorAt, DateTimeOffset issueAt, string eventKey, string session, long missing, string baselineKey, bool stripPriorPositions=false)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                string family=null;
+                using (var r=db.Prepare("SELECT family FROM sources LIMIT 1"))
+                    if (r.Step()) family=r.Text(0);
+                if (stripPriorPositions && priorFilePath!=null)
+                {
+                    string priorId=PathId(priorFilePath);
+                    Log page=null;
+                    using (var row=db.Prepare("SELECT frame FROM observations WHERE id=?").Bind(priorId))
+                        if (row.Step()) page=ReadFrame(priorId,row.Blob(0));
+                    if (page==null) throw new Exception("Missing prior page frame");
+                    foreach (var s in page.Snapshots) { s.Line=0; s.EndOffset=0; }
+                    using (var upd=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
+                        upd.Run(LedgerBytes(page),priorId);
+                }
+                var issue=new Issue { Code="BASELINE_MISSING", Key=eventKey, Day=issueAt.UtcDateTime.Date,
+                    At=issueAt, Since=priorAt, Before=true, NeedsBaseline=true, Missing=missing,
+                    Session=session, BaselineKey=baselineKey };
+                using (var ins=db.Prepare("INSERT INTO gaps VALUES(?,?,?,?,?)"))
+                    ins.Run(family,priorAt.UtcTicks,issueAt.UtcTicks,null,LedgerBytes(issue:issue));
+                db.Exec("UPDATE meta SET rules=18");
+            }
+        }
+        public static bool EventHasBaseline(string root, string eventKey)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT payload FROM events WHERE k=?").Bind(eventKey))
+            {
+                if (!r.Step()) throw new Exception("Missing ledger event: "+eventKey);
+                return LedgerEntry(r.Blob(0)).HasBaseline;
+            }
+        }
         public static void SimulateRules11UnboundedGap(string root)
         {
             CloseLedgerQuery();
@@ -565,7 +602,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),18,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),19,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -605,7 +642,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),18,"Ledger upgrades RulesVersion from 11 to 18");
+        Expect(LocalUsage.LedgerRulesVersion(home),19,"Ledger upgrades RulesVersion from 11 to 19");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -777,7 +814,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),18,"Upgraded ledger to RulesVersion 18");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),19,"Upgraded ledger to RulesVersion 19");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -817,7 +854,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),18,"Upgraded ledger from RulesVersion 14 to 18");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),19,"Upgraded ledger from RulesVersion 14 to 19");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1494,13 +1531,325 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),18,"Upgraded ledger from RulesVersion 17 to 18 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),19,"Upgraded ledger from RulesVersion 17 to 19 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
-            Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->18 resolves fork baseline from stored extVersion=3 frames");
+            Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
             Expect(g18!=null && !g18.ContainsKey("openUntil") && g18.ContainsKey("slots") ? 1 : 0,1,
-                "Rule 17->18 preserves ancestor UnknownOrigin 5-min slot without openUntil");
-            Expect(((List<long[]>)s18["buckets"]).Sum(r=>r[2]+r[6]),1680,"Rule 17->18 preserves parent official (1050+520) + child (110) = 1680");
+                "Rule 17->19 preserves ancestor UnknownOrigin 5-min slot without openUntil");
+            Expect(((List<long[]>)s18["buckets"]).Sum(r=>r[2]+r[6]),1680,"Rule 17->19 preserves parent official (1050+520) + child (110) = 1680");
+        }
+
+        // 8. Rule 19: Ordinary paginated continuation across same-account segment breaks
+        //    (positive, negative, cache_write, rotated session, historical gap, auth-between-pages,
+        //     log correction revocation, pre-17 frame rescan, and Rule 18->19 upgrade).
+        {
+            var tz8=TimeSpan.FromHours(8);
+            const long r19Reset=1798327834L;
+            const long r19ResetB=1798331434L;
+            Func<int,int,int,int,DateTimeOffset> bjt=(h,m,s,ms)=>new DateTimeOffset(2026,12,22,h,m,s,ms,tz8);
+            var r19Now=bjt(13,35,0,0);
+            Func<string,DateTimeOffset,double,long,string,string> writeHist=(acctKey,at,used,reset,seg)=>{
+                var dir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"account-usage-history",
+                    acctKey.TrimEnd('=').Replace('+','-').Replace('/','_'))).FullName;
+                var file=Path.Combine(dir,at.UtcDateTime.ToString("yyyy-MM-dd")+".jsonl");
+                File.AppendAllText(file,Json.Serialize(new {at=at.ToString("o"),used=used,reset=reset,segment=seg})+"\n");
+                return file;
+            };
+            Action seedReproHistory=()=>{
+                clearHistory();
+                writeHist(KeyA,bjt(10,31,8,0),28,r19Reset,"segA");
+                writeHist(KeyA,bjt(10,33,44,0),28,r19Reset,"segA");
+                writeHist(KeyA,bjt(10,38,27,0),28,r19Reset,"segB");
+                writeHist(KeyA,bjt(11,55,53,0),31,r19Reset,"segB");
+                writeHist(KeyA,bjt(13,15,56,0),32,r19Reset,"segB");
+                writeHist(KeyA,bjt(13,20,3,0),32,r19Reset,"segC");
+                writeHist(KeyA,bjt(13,29,20,0),33,r19Reset,"segC");
+            };
+            Func<DateTimeOffset,string,object,string> jLine=(at,type,payload)=>
+                Json.Serialize(new {timestamp=at.ToString("o"),type=type,payload=payload})+"\n";
+            Func<long,long,long,long,object> r19Tok=(inp,cac,cw,outp)=>cw>=0
+                ? (object)new {input_tokens=inp,cached_input_tokens=cac,cache_write_input_tokens=cw,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp}
+                : (object)new {input_tokens=inp,cached_input_tokens=cac,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp};
+            Func<DateTimeOffset,object,object,double,long,string,string> proPrimary=(at,tot,lst,used,res,plan)=>{
+                var info=new Map { {"total_token_usage",tot} };
+                if (lst!=null) info["last_token_usage"]=lst;
+                object lim=plan==null ? null : (object)new Map {
+                    {"limit_id","codex"}, {"plan_type",plan},
+                    {"primary",new {used_percent=used,window_minutes=10080,resets_at=res}}
+                };
+                return jLine(at,"event_msg",new {type="token_count",info=info,rate_limits=lim});
+            };
+            var p1At=bjt(10,35,27,187);
+            var p2At=bjt(13,17,29,721);
+            var p2NextAt=bjt(13,25,0,0);
+            var p2EventKey="pg19-th/"+p2At.ToString("o")+"/738137/646883/2359";
+
+            // 8a. Minimal repro positive + HasBaseline stays false + rotated session_id + trailing non-token line (full & partial cut) + cache_write match.
+            seedReproHistory();
+            {
+                var rHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r19-repro")).FullName;
+                var rSessions=Directory.CreateDirectory(Path.Combine(rHome,"sessions")).FullName;
+                var p1Path=Path.Combine(rSessions,"p1.jsonl");
+                var p2Path=Path.Combine(rSessions,"p2.jsonl");
+                string p1Text=jLine(bjt(10,30,0,0),"session_meta",new {id="pg19-th",session_id="pg19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",timestamp=bjt(10,30,0,0).ToString("o")})+
+                    proPrimary(p1At,r19Tok(678622,634467,-1,2291),r19Tok(678622,634467,-1,2291),28,r19Reset,"pro");
+                long p1Bytes=Encoding.UTF8.GetByteCount(p1Text);
+                string p2Text=jLine(bjt(13,17,0,0),"session_meta",new {id="pg19-th",session_id="pg19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id="pg19-th",end_ordinal_exclusive=2,end_byte_offset=p1Bytes},timestamp=bjt(10,30,0,0).ToString("o")})+
+                    proPrimary(p2At,r19Tok(738137,646883,-1,2359),r19Tok(59515,12416,-1,68),32,r19Reset,"pro")+
+                    proPrimary(p2NextAt,r19Tok(748137,650883,-1,2459),r19Tok(10000,4000,-1,100),33,r19Reset,"pro");
+                File.WriteAllText(p1Path,p1Text);
+                File.WriteAllText(p2Path,p2Text);
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 repro scan failed");
+                var view=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
+                Expect(((string[])view["partialDays"]).Length,0,"Rule 19 reconciles same-session paginated BASELINE_MISSING across segment breaks");
+                Expect(view.ContainsKey("gapSlots") ? ((long[])view["gapSlots"]).Length : 0,0,"Rule 19 eliminates the 33 false 5-min gapSlots");
+                Expect(((List<long[]>)view["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 19 preserves exact total 680913+59583+10100=750596");
+                Expect(LocalUsage.EventHasBaseline(rHome,p2EventKey) ? 1 : 0,0,"Rule 19 never flips HasBaseline=true on reconciled first page-2 event");
+
+                // Incremental history-only auth switch strictly between p1 and p2 (11:30 KeyB) revokes reconciliation for BOTH A and B!
+                string bFile=writeHist(KeyB,bjt(11,30,0,0),10,r19ResetB,"segB-other");
+                writeHist(KeyB,bjt(11,31,0,0),10,r19ResetB,"segB-other");
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 switch-between scan failed");
+                var swA=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
+                var swB=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyB);
+                Expect(((string[])swA["partialDays"]).Length,1,"Intervening Account B sample restores bounded gap for A");
+                Expect(((long[])swA["gapSlots"]).Length,33,"Intervening Account B restores exact 33 bounded slots for A");
+                Expect(((string[])swB["partialDays"]).Length,1,"Intervening Account B protects B via scope=NULL");
+                Expect(((long[])swB["gapSlots"]).Length,33,"Intervening Account B exposes exact 33 bounded slots for B");
+                Expect(((List<long[]>)swA["buckets"]).Sum(r=>r[2]+r[6]),750596,"Intervening Account B keeps A totals unchanged");
+                Expect(((List<long[]>)swB["buckets"]).Sum(r=>r[2]+r[6]),0,"Intervening Account B does not bill A usage to B");
+
+                // Removing Account B restores clean Rule 19 reconciliation; same-second conflict at 11:55:53 escalates to 91 days.
+                File.Delete(bFile);
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 restore scan failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA)["partialDays"]).Length,0,"Removing intervening Account B clears gap again");
+                string conflictFile=writeHist(KeyB,bjt(11,55,53,0),10,r19ResetB,"segB-conflict");
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 conflict scan failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA)["partialDays"]).Length,91,"Same-second auth conflict between pages stays 91-day open");
+                File.Delete(conflictFile);
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 post-conflict restore failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA)["partialDays"]).Length,0,"Removing same-second conflict clears gap again");
+
+                // Log correction revocation on p1 (direct, empty-first, header-first) withdraws reconciliation immediately.
+                string p1Header=jLine(bjt(10,30,0,0),"session_meta",new {id="pg19-th",session_id="pg19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",timestamp=bjt(10,30,0,0).ToString("o")});
+                string p1Corrected=p1Header+proPrimary(p1At,r19Tok(678620,634467,-1,2291),r19Tok(678620,634467,-1,2291),28,r19Reset,"pro");
+                foreach (var mode in new[]{"direct","empty","header"})
+                {
+                    if (mode=="empty") { File.WriteAllText(p1Path,""); LocalUsage.Prewarm(rHome,false); }
+                    else if (mode=="header") { File.WriteAllText(p1Path,p1Header); LocalUsage.Prewarm(rHome,false); }
+                    File.WriteAllText(p1Path,p1Corrected);
+                    if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 correction scan failed: "+mode);
+                    var corr=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
+                    Expect(((string[])corr["partialDays"]).Length,1,"Log correction on p1 revokes Rule 19 reconciliation ("+mode+")");
+                    Expect(((long[])corr["gapSlots"]).Length,33,"Log correction restores 33 bounded slots ("+mode+")");
+                    File.WriteAllText(p1Path,p1Text);
+                    if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 19 correction restore failed: "+mode);
+                    Expect(((string[])LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA)["partialDays"]).Length,0,"Restoring exact p1 reading re-reconciles ("+mode+")");
+                }
+
+                // Rule 18 -> 19 upgrade without raw logs on disk (committed extVersion=3 frames).
+                LocalUsage.SimulateRules18PaginatedGap(rHome,p1Path,p1At,p2At,p2EventKey,"pg19-th",680913,"678622/634467/2291",false);
+                File.Delete(p1Path);
+                File.Delete(p2Path);
+                if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),19,"Upgraded Rule 18 ledger to Rule 19 without raw logs");
+                var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
+                Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
+                Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
+            }
+
+            // 8b. Pre-Rule-17 p1 frame (s.Line==0, s.EndOffset==0) with partial cut: absent at upgrade stays protected (verify=-1), returning file rescans & clears.
+            {
+                var preHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r19-pre17-return")).FullName;
+                var preSessions=Directory.CreateDirectory(Path.Combine(preHome,"sessions")).FullName;
+                var p1Path=Path.Combine(preSessions,"p1.jsonl");
+                var p2Path=Path.Combine(preSessions,"p2.jsonl");
+                string p1Head=jLine(bjt(10,30,0,0),"session_meta",new {id="pre19-th",session_id="pre19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    proPrimary(p1At,r19Tok(678622,634467,-1,2291),r19Tok(678622,634467,-1,2291),28,r19Reset,"pro");
+                long p1HeadBytes=Encoding.UTF8.GetByteCount(p1Head);
+                string p1Full=p1Head+jLine(bjt(10,36,0,0),"event_msg",new {type="task_complete",root_turn_id="rt-1",turn_id="rt-1"});
+                File.WriteAllText(p1Path,p1Full);
+                File.WriteAllText(p2Path,jLine(bjt(13,17,0,0),"session_meta",new {id="pre19-th",session_id="pre19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id="pre19-th",end_ordinal_exclusive=2,end_byte_offset=p1HeadBytes}})+
+                    proPrimary(p2At,r19Tok(738137,646883,-1,2359),r19Tok(59515,12416,-1,68),32,r19Reset,"pro"));
+                File.SetLastWriteTimeUtc(p1Path,DateTime.UtcNow.AddMinutes(-2));
+                File.SetLastWriteTimeUtc(p2Path,DateTime.UtcNow.AddMinutes(-2));
+                if (!LocalUsage.Prewarm(preHome,false)) throw new Exception("Pre-17 seed failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(preHome,r19Now,KeyA)["partialDays"]).Length,0,"Partial-cut boundary on extVersion=3 frame clears cleanly");
+                LocalUsage.SimulateRules18PaginatedGap(preHome,p1Path,p1At,p2At,"pre19-th/"+p2At.ToString("o")+"/738137/646883/2359","pre19-th",680913,"678622/634467/2291",true);
+                string detached=Path.Combine(preHome,"p1-detached");
+                File.Move(p1Path,detached);
+                if (!LocalUsage.Prewarm(preHome,false)) throw new Exception("Pre-17 absent upgrade failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(preHome,r19Now,KeyA)["partialDays"]).Length,1,"Pre-17 absent p1 lacking per-snapshot positions keeps partial-cut gap protected");
+                File.Move(detached,p1Path);
+                if (!LocalUsage.Prewarm(preHome,false)) throw new Exception("Pre-17 return scan failed");
+                Expect(((string[])LocalUsage.ReadSyncBuckets(preHome,r19Now,KeyA)["partialDays"]).Length,0,"Returning p1 with identical timestamps rescans positions via verify=-1 and clears gap");
+            }
+
+            // 8c. Positive variants: rotated session_id, trailing non-token full cut, matching cache_write, historical gap on p1 preserved.
+            {
+                // Rotated session_id + cache_write match
+                var rotHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r19-rot-cw")).FullName;
+                var rotSessions=Directory.CreateDirectory(Path.Combine(rotHome,"sessions")).FullName;
+                string p1=jLine(bjt(10,30,0,0),"session_meta",new {id="rot19-th",session_id="rot-s1",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    proPrimary(p1At,r19Tok(678622,634467,5000,2291),r19Tok(678622,634467,5000,2291),28,r19Reset,"pro")+
+                    jLine(bjt(10,36,0,0),"event_msg",new {type="task_complete",root_turn_id="rt-1",turn_id="rt-1"});
+                File.WriteAllText(Path.Combine(rotSessions,"p1.jsonl"),p1);
+                File.WriteAllText(Path.Combine(rotSessions,"p2.jsonl"),
+                    jLine(bjt(13,17,0,0),"session_meta",new {id="rot19-th",session_id="rot-s2",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id="rot19-th",session_id="rot-s1",end_ordinal_exclusive=3,end_byte_offset=Encoding.UTF8.GetByteCount(p1)}})+
+                    proPrimary(p2At,r19Tok(738137,646883,6200,2359),r19Tok(59515,12416,1200,68),32,r19Reset,"pro"));
+                if (!LocalUsage.Prewarm(rotHome,false)) throw new Exception("Rotated cw scan failed");
+                var rotSync=LocalUsage.ReadSyncBuckets(rotHome,r19Now,KeyA);
+                Expect(((string[])rotSync["partialDays"]).Length,0,"Rotated session_id + matching cache_write + trailing non-token line reconciles across segment break");
+                Expect(((List<long[]>)rotSync["buckets"]).Sum(r=>r[2]+r[6]),740496,"Rotated cw total 680913+59583=740496");
+
+                // Historical gap on p1 at 10:31:30 stays protected (openUntil=10:30 slot), while 10:35..13:15 pagination seam clears!
+                var histHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r19-hist-gap")).FullName;
+                var histSessions=Directory.CreateDirectory(Path.Combine(histHome,"sessions")).FullName;
+                string hp1=jLine(bjt(10,30,0,0),"session_meta",new {id="hist19-th",session_id="hist19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    proPrimary(bjt(10,31,30,0),r19Tok(500000,480000,-1,1500),r19Tok(50000,40000,-1,150),28,r19Reset,"pro")+
+                    proPrimary(p1At,r19Tok(678622,634467,-1,2291),r19Tok(178622,154467,-1,791),28,r19Reset,"pro");
+                File.WriteAllText(Path.Combine(histSessions,"p1.jsonl"),hp1);
+                File.WriteAllText(Path.Combine(histSessions,"p2.jsonl"),
+                    jLine(bjt(13,17,0,0),"session_meta",new {id="hist19-th",session_id="hist19-th",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id="hist19-th",end_ordinal_exclusive=3,end_byte_offset=Encoding.UTF8.GetByteCount(hp1)}})+
+                    proPrimary(p2At,r19Tok(738137,646883,-1,2359),r19Tok(59515,12416,-1,68),32,r19Reset,"pro"));
+                if (!LocalUsage.Prewarm(histHome,false)) throw new Exception("Historical gap scan failed");
+                var histSync=LocalUsage.ReadSyncBuckets(histHome,r19Now,KeyA);
+                var histInfo=histSync["gapInfo"] as Dictionary<string,object>;
+                long slot1030=bjt(10,31,30,0).ToUnixTimeSeconds()/300*300;
+                Expect(histInfo!=null && histInfo.ContainsKey("openUntil") && Convert.ToInt64(histInfo["openUntil"])==slot1030 ? 1 : 0,1,
+                    "p1 historical BASELINE_MISSING keeps openUntil at 10:30 slot and is never cleared or postponed");
+                Expect(histInfo!=null && histInfo.ContainsKey("ranges") ? 1 : 0,0,
+                    "p2 zero-delta pagination seam does not add 10:35..13:15 bounded range after historical gap");
+            }
+
+            // 8d. Compare invalid evidence with a matching, independently recorded response.
+            var cases19=new[]{
+                "no-base","ord-small","ord-large","byte-small","byte-large","ord-byte-conflict","wrong-base-thread","wrong-base-session",
+                "cached-off1","cw-mismatch","nonzero-gap","overlap","missing-last","zero-last",
+                "diff-account","unscoped","p1-no-auth","p2-no-auth","fork","subagent",
+                "p1-api","p1-unknown","p1-reset","non-unique-prior","dup-response","conflict-p2-copy","unsegmented-break",
+                "damaged-token","copy-time","copy-tier","future-meta",
+                "record-mismatch","record-write","record-unavailable","record-orphan","prior-record-mismatch","record-match"
+            };
+            foreach (var nk in cases19)
+            {
+                seedReproHistory();
+                if (nk=="p1-no-auth" || nk=="p2-no-auth" || nk=="unsegmented-break")
+                {
+                    clearHistory();
+                    if (nk!="p1-no-auth") { writeHist(KeyA,bjt(10,31,8,0),28,r19Reset,"segA"); writeHist(KeyA,bjt(10,33,44,0),28,r19Reset,"segA"); }
+                    writeHist(KeyA,bjt(10,38,27,0),28,r19Reset,nk=="unsegmented-break" ? "" : "segB");
+                    writeHist(KeyA,bjt(11,55,53,0),31,r19Reset,"segB");
+                    writeHist(KeyA,bjt(13,15,56,0),32,r19Reset,"segB");
+                    if (nk!="p2-no-auth") { writeHist(KeyA,bjt(13,20,3,0),32,r19Reset,"segC"); writeHist(KeyA,bjt(13,29,20,0),33,r19Reset,"segC"); }
+                }
+                if (nk=="diff-account")
+                {
+                    writeHist(KeyB,bjt(10,31,8,0),28,r19ResetB,"segA-b");
+                    writeHist(KeyB,bjt(10,33,44,0),28,r19ResetB,"segA-b");
+                    writeHist(KeyB,bjt(10,38,27,0),28,r19ResetB,"segB-b");
+                }
+                var nHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r19-neg-"+nk)).FullName;
+                var nSessions=Directory.CreateDirectory(Path.Combine(nHome,"sessions")).FullName;
+                string th="neg-"+nk;
+                string p1Creator=nk=="diff-account" ? "fixture-b" : nk=="unscoped" ? null : "fixture-a";
+                bool p1Scoped=nk!="unscoped";
+                long p1Res=nk=="diff-account" ? r19ResetB : r19Reset;
+                long cw1=nk=="cw-mismatch" ? 5000 : -1;
+                long cw2Tot=nk=="cw-mismatch" ? 6201 : nk=="record-write" ? 599 : nk=="record-match" || nk=="record-unavailable" ? 600 : -1;
+                long cw2Lst=nk=="cw-mismatch" ? 1200 : -1;
+                var p1Sb=new StringBuilder();
+                p1Sb.Append(jLine(bjt(10,30,0,0),"session_meta",new {id=th,session_id=th,creator_account_id=p1Creator,account_scoped=p1Scoped,model_provider="openai"}));
+                if (nk=="p1-api") p1Sb.Append(proPrimary(bjt(10,32,0,0),r19Tok(100000,90000,-1,500),r19Tok(100000,90000,-1,500),28,r19Reset,"api"));
+                else if (nk=="p1-unknown") p1Sb.Append(proPrimary(bjt(10,32,0,0),r19Tok(100000,90000,-1,500),r19Tok(100000,90000,-1,500),28,0,null));
+                else if (nk=="p1-reset")
+                {
+                    p1Sb.Append(proPrimary(bjt(10,32,0,0),r19Tok(700000,640000,-1,2500),r19Tok(700000,640000,-1,2500),28,r19Reset,"pro"));
+                    p1Sb.Append(proPrimary(bjt(10,33,0,0),r19Tok(200000,180000,-1,500),r19Tok(200000,180000,-1,500),28,r19Reset,"pro"));
+                }
+                else if (nk=="dup-response" || nk=="prior-record-mismatch")
+                {
+                    p1Sb.Append(jLine(bjt(10,35,0,0),"event_msg",new {type="task_started",root_turn_id="rt-d",turn_id="rt-d"}));
+                    p1Sb.Append(jLine(bjt(10,35,20,0),"token_usage_record",new {thread_id=th,root_turn_id="rt-d",response_id="resp-dup-19",model="gpt-6.3-astra",usage=r19Tok(nk=="prior-record-mismatch" ? 678623 : 678622,634467,-1,2291)}));
+                }
+                p1Sb.Append(proPrimary(p1At,r19Tok(678622,634467,cw1,2291),
+                    nk=="p1-api" || nk=="p1-unknown" ? r19Tok(578622,544467,-1,1791) : nk=="p1-reset" ? r19Tok(478622,454467,-1,1791) : r19Tok(678622,634467,cw1,2291),
+                    28,p1Res,"pro"));
+                string p1Body=p1Sb.ToString();
+                int p1LineCount=p1Body.Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries).Length;
+                long p1Len=Encoding.UTF8.GetByteCount(p1Body);
+                File.WriteAllText(Path.Combine(nSessions,"p1.jsonl"),p1Body);
+                if (nk=="damaged-token")
+                    File.AppendAllText(Path.Combine(nSessions,"p1.jsonl"),"{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":\n");
+                if (nk=="non-unique-prior") File.WriteAllText(Path.Combine(nSessions,"p1-dup.jsonl"),p1Body);
+
+                string p2Th=nk=="fork" || nk=="subagent" ? th+"-child" : th;
+                var p2Meta=new Map {
+                    {"id",p2Th}, {"session_id",p2Th}, {"model_provider","openai"}, {"timestamp",bjt(13,17,0,0).ToString("o")}
+                };
+                if (nk!="unscoped") { p2Meta["creator_account_id"]="fixture-a"; p2Meta["account_scoped"]=true; }
+                else p2Meta["account_scoped"]=false;
+                if (nk=="fork") p2Meta["forked_from_id"]=th;
+                if (nk=="subagent") { p2Meta["parent_thread_id"]=th; p2Meta["source"]=new Map { {"subagent","review"} }; }
+                if (nk!="no-base")
+                {
+                    long ord=nk=="ord-small" ? p1LineCount-1 : nk=="ord-large" || nk=="ord-byte-conflict" ? p1LineCount+1 : p1LineCount;
+                    long byt=nk=="byte-small" ? p1Len-5 : nk=="byte-large" ? p1Len+1 : p1Len;
+                    var hb=new Map {
+                        {"thread_id",nk=="wrong-base-thread" ? "other-th" : th},
+                        {"end_ordinal_exclusive",ord}, {"end_byte_offset",byt}
+                    };
+                    if (nk=="wrong-base-session") hb["session_id"]="wrong-sess";
+                    p2Meta["history_mode"]="paginated";
+                    p2Meta["history_base"]=hb;
+                }
+                var p2Sb=new StringBuilder();
+                if (nk=="future-meta") p2Meta["timestamp"]=p2At.AddMinutes(1).ToString("o");
+                if (nk=="copy-tier") p2Meta["service_tier"]="default";
+                p2Sb.Append(jLine(bjt(13,17,0,0),"session_meta",p2Meta));
+                if (nk=="dup-response" || nk.StartsWith("record-"))
+                {
+                    p2Sb.Append(jLine(bjt(13,17,10,0),"event_msg",new {type="task_started",root_turn_id="rt-d2",turn_id="rt-d2"}));
+                    if (nk=="record-orphan")
+                        p2Sb.Append(jLine(bjt(13,17,12,0),"token_usage_record",new {thread_id=p2Th,root_turn_id="rt-d2",response_id="extra",model="gpt-6.3-astra",usage=r19Tok(100,0,-1,1)}));
+                    p2Sb.Append(jLine(bjt(13,17,20,0),"token_usage_record",new {thread_id=p2Th,root_turn_id="rt-d2",response_id="resp-dup-19",model="gpt-6.3-astra",
+                        usage=r19Tok(nk=="record-mismatch" ? 59516 : 59515,12416,nk=="record-write" || nk=="record-match" ? 600 : -1,68)}));
+                }
+                object p2Tot=nk=="cached-off1" ? r19Tok(738137,646884,-1,2359) :
+                    nk=="nonzero-gap" ? r19Tok(738147,646883,-1,2359) :
+                    nk=="overlap" ? r19Tok(738137,646883,-1,2359) :
+                    nk=="zero-last" ? r19Tok(678622,634467,-1,2291) :
+                    r19Tok(738137,646883,cw2Tot,2359);
+                object p2Lst=nk=="missing-last" ? null :
+                    nk=="zero-last" ? r19Tok(0,0,-1,0) :
+                    nk=="overlap" ? r19Tok(69515,12416,-1,68) :
+                    r19Tok(59515,12416,cw2Lst,68);
+                p2Sb.Append(proPrimary(p2At,p2Tot,p2Lst,32,r19Reset,"pro"));
+                File.WriteAllText(Path.Combine(nSessions,"p2.jsonl"),p2Sb.ToString());
+                if (nk=="copy-time" || nk=="copy-tier")
+                {
+                    if (nk=="copy-time") p2Meta["timestamp"]=p2At.AddMinutes(-10).ToString("o");
+                    else p2Meta["service_tier"]="priority";
+                    File.WriteAllText(Path.Combine(nSessions,"p2-copy.jsonl"),
+                        jLine(bjt(13,17,0,0),"session_meta",p2Meta)+proPrimary(p2At,p2Tot,p2Lst,32,r19Reset,"pro"));
+                }
+                if (nk=="conflict-p2-copy")
+                {
+                    File.WriteAllText(Path.Combine(nSessions,"p2-conflict.jsonl"),
+                        jLine(bjt(13,17,0,0),"session_meta",new {id=p2Th,session_id=p2Th,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                        proPrimary(p2At,p2Tot,p2Lst,32,r19Reset,"pro"));
+                }
+                if (!LocalUsage.Prewarm(nHome,false)) throw new Exception("Rule 19 scan failed: "+nk);
+                var nSync=LocalUsage.ReadSyncBuckets(nHome,r19Now,KeyA);
+                Expect(((string[])nSync["partialDays"]).Length>0 ? 1 : 0,nk=="record-match" ? 0 : 1,"Rule 19 protection: "+nk);
+                if (nk=="overlap")
+                    Expect(((List<long[]>)nSync["buckets"]).Sum(r=>r[2]+r[6]),680913,"Overlapping last_token_usage stays withheld (only p1 680913 billed)");
+            }
         }
     }
     public static int Main(string[] args)
