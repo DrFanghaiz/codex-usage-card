@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.7 分叉会话用量与历史样本恢复（必更）
+
+核对分叉会话继承的累计用量，避免父会话的局部缺口影响无关时段。成员上传更新后的缺口证据后，组主会重新核对暂停的训练和验证样本。详见 [v3.7.7 发布记录](docs/releases/v3.7.7.md)。
+
 ## v3.7.6 滑动校准与历史余额分开核对（必更）
 
 遇到新会话带来的未知历史余额时，继续使用证据完整的校准样本。多人同步保留重叠的真实缺口，按更正后的用量重新核对样本和误差。安装失败时一并恢复校准样本、周期参考和团队报价。详见 [v3.7.6 发布记录](docs/releases/v3.7.6.md)。

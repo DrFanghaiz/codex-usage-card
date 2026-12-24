@@ -1067,6 +1067,19 @@ internal static partial class CodexNativeQuotaPatch
             return true;
         }
 
+        private static bool HasSameMeterInterval(List<MeterDay> list, MeterDay candidate)
+        {
+            for (int i = 0; i < list.Count; i++)
+            {
+                var item = list[i];
+                if (item.Day == candidate.Day && item.Model == candidate.Model &&
+                    item.First == candidate.First && item.Last == candidate.Last &&
+                    Math.Abs(item.Reset - candidate.Reset) <= 1)
+                    return true;
+            }
+            return false;
+        }
+
         private static void AddObservations(Trial trial,List<LocalUsage.WeeklyLogSample> samples,LocalUsage.Billing billing,
             List<Charge> rows,HashSet<string> partialDays,long reset,long cycleStart,bool plus,int today,bool recovered,
             List<Forecast> forecasts,List<MeterDay> retained,List<MeterDay> holdouts,
@@ -1078,11 +1091,12 @@ internal static partial class CodexNativeQuotaPatch
             var fresh=DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedDays,rejected:rejected);
             foreach (var d in fresh)
             {
+                if (HasSameMeterInterval(retained, d)) continue;
                 d.Start=cycleStart; d.Recovered=recovered;
                 if (proofCtx!=null && trial.Complete)
                     d.Proof=MintOrReuseProof(d,proofCtx,trial.Official,rows,weeklyOnly,priorDays);
+                retained.Add(d);
             }
-            retained.AddRange(fresh);
             // A closed period may start at its first surviving reading, after the
             // original pin. Never score across a mid-cycle reset with the same deadline.
             var paired=forecasts.Where(f=>f.Day<=today && (recovered ?
@@ -1099,7 +1113,7 @@ internal static partial class CodexNativeQuotaPatch
                 foreach (var d in DailyWork(trial,samples,billing,rows,partialDays,reset,weeklyOnly,today,cut,migratedHoldouts,after))
                 {
                     var pin=pins[d.Day].FirstOrDefault(f=>f.Model==d.Model);
-                    if (pin==null) continue;
+                    if (pin==null || HasSameMeterInterval(holdouts, d)) continue;
                     d.Start=pin.Start==0 ? cycleStart : pin.Start;
                     if (proofCtx!=null && trial.Complete)
                         d.Proof=MintOrReuseProof(d,proofCtx,trial.Official,rows,weeklyOnly,priorHoldouts);
@@ -1111,7 +1125,7 @@ internal static partial class CodexNativeQuotaPatch
         private static Map RollingReference(string dir, Map original, HashSet<string> suspect, DateTimeOffset start,
             DateTimeOffset now, DateTimeOffset from, long reset, Trial trial, List<LocalUsage.WeeklyLogSample> samples,
             LocalUsage.Billing billing, List<Charge> rows, HashSet<string> partialDays, List<ClosedPeriod> periods, bool multiplePlans,
-            PeerView view = null, long planChangeAt = 0, Map[] peers = null)
+            PeerView view = null, long planChangeAt = 0, Map[] peers = null, Predicate<long> planOwns = null)
         {
             var legacyPath=Path.Combine(dir,"rolling-legacy-v1.json");
             var path=Str(original,"referenceKind")=="legacy20x" && Field(original,"provisional")==null ?
@@ -1250,7 +1264,8 @@ internal static partial class CodexNativeQuotaPatch
                             else if (scan!=null)
                             {
                                 var p=scan.Period;
-                                if (InvalidFrozenInterval(d,p,scan.WeeklyOnly,veto)) veto=true;
+                                var ownsPlan = scan.Period == live ? planOwns : p.Trial.Owns;
+                                if ((ownsPlan != null && (!ownsPlan(d.First) || !ownsPlan(end))) || InvalidFrozenInterval(d,p,scan.WeeklyOnly,veto)) veto=true;
                                 else if (scan.First<=d.First && scan.Last>=end && p.Trial.Through>=end) veto=false;
                             }
                             else if (billing.OverlapsPaid(d.First+1,end) || billing.ReportedPaid(d.First+1,end)) veto=true;
@@ -1263,8 +1278,8 @@ internal static partial class CodexNativeQuotaPatch
                     Func<List<MeterDay>,List<MeterDay>,List<MeterDay>> migrate=(archive,current)=>
                         (archive.Count>0 ? archive : current).Where(d=>multiplePlans && d.Day>=today-28 &&
                             d.Last>d.First && d.Last<trial.KnownFrom).ToList();
-                    var migratedDays=migrate(book.MigratedDays,book.Days);
-                    var migratedHoldouts=migrate(book.MigratedHoldouts,book.Holdouts);
+                    var migratedDays=migrate(book.MigratedDays,book.Days.Concat(book.SuspendedDays).ToList());
+                    var migratedHoldouts=migrate(book.MigratedHoldouts,book.Holdouts.Concat(book.SuspendedHoldouts).ToList());
                     var closed=periods==null ? book.ClosedRejections : new Dictionary<string,int>();
                     if (periods!=null) foreach (var p in periods)
                     {

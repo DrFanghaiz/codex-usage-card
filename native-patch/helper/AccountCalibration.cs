@@ -38,7 +38,8 @@ internal static partial class CodexNativeQuotaPatch
                                 add(BitConverter.DoubleToInt64Bits(p.Balance)); add(p.NoCredits?1:0);
                             }
                 foreach (var issue in Issues)
-                    if (issue.AffectsTotals && (issue.Before || issue.At.UtcDateTime.Date<=new DateTime(until).Date) &&
+                    if (issue.AffectsTotals && (issue.Before || issue.At.UtcDateTime.Date<=new DateTime(until).Date ||
+                        (issue.Since.HasValue && issue.Since.Value.UtcDateTime.Date<=new DateTime(until).Date)) &&
                         !ResolvedIssue(issue,OriginalEventKey(History,issue.Key)))
                     { add(issue.At.UtcTicks); add(issue.Before?1:0); add(issue.Since.HasValue ? issue.Since.Value.UtcTicks : -1L);
                       add(issue.Code=="BASELINE_MISSING" ? (issue.InitialBalance ? 3 : 2) : issue.Code=="SOURCE_UNCONFIRMED" || issue.Code=="ACCOUNT_UNCONFIRMED" ? 1 : 0); }
@@ -329,12 +330,36 @@ internal static partial class CodexNativeQuotaPatch
             return false;
         }
 
+        private static string PartialDaysDigest(HashSet<string> partialDays)
+        {
+            if (partialDays == null) return "-";
+            var sb = new System.Text.StringBuilder();
+            var gaps = partialDays as GapDays;
+            if (gaps != null)
+            {
+                sb.Append("o:").Append(gaps.OpenUntilSlot.HasValue ? gaps.OpenUntilSlot.Value.ToString(CultureInfo.InvariantCulture) : "-")
+                  .Append("|h:").Append(gaps.HardOpenUntilSlot.HasValue ? gaps.HardOpenUntilSlot.Value.ToString(CultureInfo.InvariantCulture) : "-");
+                if (gaps.InitialSlotsByMember.Count > 0)
+                    foreach (var kv in gaps.InitialSlotsByMember.OrderBy(k => k.Key, StringComparer.Ordinal))
+                        sb.Append("|i:").Append(kv.Key).Append('=').Append(String.Join(",", kv.Value.OrderBy(v => v)));
+                if (gaps.Slots.Count > 0)
+                    sb.Append("|s:").Append(String.Join(",", gaps.Slots.OrderBy(v => v)));
+                if (gaps.Ranges.Count > 0)
+                    sb.Append("|r:").Append(String.Join(",", gaps.Ranges.OrderBy(v => v.Item1).ThenBy(v => v.Item2).Select(v => v.Item1 + "-" + v.Item2)));
+            }
+            if (partialDays.Count > 0)
+                sb.Append("|d:").Append(String.Join(",", partialDays.OrderBy(d => d, StringComparer.Ordinal)));
+            return sb.Length == 0 ? "-" : B64(DigestBlob(sb.ToString()));
+        }
+
         private static string CoverageRevision(Map cache,Map[] peers)
         {
             // The binding includes the optional v3 attachment, even on a
             // same-second correction with unchanged usage and membership.
+            var localGaps = Field(cache, "localGaps") as Map;
             return String.Join(",",ArrayField(cache,"heldDays").Cast<string>()) + "/" +
-                String.Join(",",ArrayField(cache,"heldSlots")) + "/" + String.Join(",",peers.Select(p=>Str(p,"scanBinding")));
+                String.Join(",",ArrayField(cache,"heldSlots")) + "/" + String.Join(",",peers.Select(p=>Str(p,"scanBinding"))) +
+                "/" + (localGaps == null ? "-" : ContentHash(localGaps));
         }
 
         // Use the same API-equivalent units as pricing.js. Never substitute a proxy model or a cache-write price range.
@@ -739,11 +764,13 @@ internal static partial class CodexNativeQuotaPatch
             var trial = official == null ? null : new Trial { Official = official };
             var accountDir=Path.GetDirectoryName(dir);
             List<PlanChange> changes=null;
+            Predicate<long> planOwns=null;
             if (trial!=null && view!=null && now.ToUnixTimeSeconds()<reset)
             {
                 changes=PlanHistory(accountDir,plan,now);
                 if (changes==null) return fallback;
                 ScopePlan(trial,billing,changes,plan);
+                planOwns=trial.Owns;
             }
             if (trial!=null)
             {
@@ -772,7 +799,7 @@ internal static partial class CodexNativeQuotaPatch
                     RecentUsage.ClosedRevision(root,key,since,from,now)+"/"+LocalUsage.ClosedRevision(key,since.UtcTicks,from.UtcTicks)+"/"+
                     Str(view.ConfigData,"groupId")+"/"+Str(view.ConfigData,"memberId")+"/"+CalendarDay(now.UtcTicks)+"/"+from.ToUnixTimeSeconds()+"/"+reset+"/"+
                     Str(view.CacheData,"etag")+"/"+String.Join(",",view.Members.Select(p=>Count(p["updatedAt"])))+"/"+
-                    CoverageRevision(view.CacheData,view.Members);
+                    CoverageRevision(view.CacheData,view.Members)+"/"+PartialDaysDigest(partialDays);
                 if (scanKey!=lastHistoryScan)
                 {
                     if (!TryReadClosedPeriods(root,logs,key,view,since,from,now,changes,plan,out periods))
@@ -889,7 +916,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     result = RollingReference(dir, original, suspect, start, now, from, reset, trial,
                         samples, billing, rows, partialDays, periods, multiplePlans,
-                        view, changes == null || changes.Count == 0 ? 0L : changes.Last().At, peers);
+                        view, changes == null || changes.Count == 0 ? 0L : changes.Last().At, peers, planOwns);
                     if (periods!=null && !book.Forecasts.Any(p=>p.At>now.UtcTicks)) lastHistoryScan=scanKey;
                 }
                 if (active)

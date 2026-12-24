@@ -420,6 +420,12 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             using (var db=new LedgerDb(LedgerPath(root)))
                 db.Exec("UPDATE meta SET rules=15");
         }
+        public static void SimulateRules17Ledger(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+                db.Exec("UPDATE meta SET rules=17");
+        }
         public static void SimulateRules11UnboundedGap(string root)
         {
             CloseLedgerQuery();
@@ -559,7 +565,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),17,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),18,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -599,7 +605,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),17,"Ledger upgrades RulesVersion from 11 to 17");
+        Expect(LocalUsage.LedgerRulesVersion(home),18,"Ledger upgrades RulesVersion from 11 to 18");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -771,7 +777,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),17,"Upgraded ledger to RulesVersion 17");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),18,"Upgraded ledger to RulesVersion 18");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -811,7 +817,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),17,"Upgraded ledger from RulesVersion 14 to 17");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),18,"Upgraded ledger from RulesVersion 14 to 18");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1462,6 +1468,39 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             if (serializedQuality.Contains("secret-thread") || serializedQuality.Contains("secret-path") || serializedQuality.Contains("fixture-a"))
                 throw new Exception("Sanitized diagnostics leaked private identifiers");
             checks++;
+        }
+        // 7. Rule 17 -> 18 upgrade reprojects committed fork + ancestor UnknownOrigin frames even when raw logs are absent.
+        {
+            clearHistory();
+            Anchor(KeyA,0,A,"r17-18");
+            Anchor(KeyA,1200,A,"r17-18");
+            var u17Home=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"upg17-to-18")).FullName;
+            var u17Sessions=Directory.CreateDirectory(Path.Combine(u17Home,"sessions")).FullName;
+            var pFile=Path.Combine(u17Sessions,"p17.jsonl");
+            var cFile=Path.Combine(u17Sessions,"c17.jsonl");
+            string pHead=Meta("p17-th","fixture-a")+
+                Point(300,Tokens(1000,200,50),Tokens(1000,200,50),0,null)+
+                Point(600,Tokens(2000,400,100),Tokens(1000,200,50),A);
+            long pHeadBytes=Encoding.UTF8.GetByteCount(pHead);
+            File.WriteAllText(pFile,pHead+Point(800,Tokens(2500,500,120),Tokens(500,100,20),A));
+            File.WriteAllText(cFile,
+                Line("session_meta",700,new {id="c17-th",session_id="c17-th",forked_from_id="p17-th",
+                    creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_base=new {thread_id="p17-th",end_ordinal_exclusive=3,end_byte_offset=pHeadBytes}})+
+                Point(960,Tokens(2100,420,110),Tokens(100,20,10),A));
+            if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 seed failed");
+            // Simulate Rule 17 ledger with raw logs temporarily removed from disk.
+            LocalUsage.SimulateRules17Ledger(u17Home);
+            File.Delete(pFile);
+            File.Delete(cFile);
+            if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),18,"Upgraded ledger from RulesVersion 17 to 18 without raw logs");
+            var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
+            var g18=s18["gapInfo"] as Dictionary<string,object>;
+            Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->18 resolves fork baseline from stored extVersion=3 frames");
+            Expect(g18!=null && !g18.ContainsKey("openUntil") && g18.ContainsKey("slots") ? 1 : 0,1,
+                "Rule 17->18 preserves ancestor UnknownOrigin 5-min slot without openUntil");
+            Expect(((List<long[]>)s18["buckets"]).Sum(r=>r[2]+r[6]),1680,"Rule 17->18 preserves parent official (1050+520) + child (110) = 1680");
         }
     }
     public static int Main(string[] args)

@@ -1,4 +1,4 @@
-# Exercise the shipped process and its real stdin/stdout protocol with no user data.
+﻿# Exercise the shipped process and its real stdin/stdout protocol with no user data.
 param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
@@ -893,6 +893,632 @@ function Test-WorkerInitialBalanceCalibration([string]$tmp,[string]$previousExe)
     }
     Write-Host 'Worker initial-balance evidence, hard-gap preservation, compaction degradation and tampered rejection passed'
 }
+function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
+    # End-to-end real packaged --usage-worker + v3 envelope + Rule 17->18 + RollingCalibration recovery regressions.
+    $null=New-Item -ItemType Directory -Path "$tmp\base" -Force
+    $model='gpt-6-astra'
+    $now=[DateTimeOffset]::Now
+    $todayStart=New-Object DateTimeOffset($now.Date)
+    $cycleStart=$todayStart.AddDays(-4).ToUniversalTime()
+    $cycleReset=$cycleStart.AddDays(7).ToUnixTimeSeconds()
+    $closedStart=$cycleStart.AddDays(-7)
+    $closedReset=$cycleStart.ToUnixTimeSeconds()
+    $identity='anon-fork-acct-a'
+    $identityB='anon-fork-acct-b'
+    $acctKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identity))
+    $acctHash=$acctKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $acctKeyB=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identityB))
+    $acctHashB=$acctKeyB.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $wireKey=[byte[]](21..52)
+    $utf8NoBom=[Text.UTF8Encoding]::new($false)
+
+    function New-AnonTok([long]$inTok,[long]$cacheTok,[long]$outTok,[long]$cw=-1) {
+        $m=@{input_tokens=$inTok;cached_input_tokens=$cacheTok;output_tokens=$outTok;total_tokens=($inTok+$outTok);reasoning_output_tokens=0}
+        if ($cw -ge 0) { $m['cache_write_input_tokens']=$cw }
+        return $m
+    }
+    function New-AnonCount([DateTimeOffset]$at,$tot,$lst,[bool]$official=$true,[string]$plan='pro',[long]$resAt=0,[int]$usedPct=12) {
+        if ($resAt -le 0) { $resAt=$cycleReset }
+        $info=@{total_token_usage=$tot}
+        if ($null -ne $lst) { $info['last_token_usage']=$lst }
+        $payload=@{type='token_count';info=$info}
+        if ($official -or $plan -eq 'api') {
+            $payload['rate_limits']=@{limit_id='codex';plan_type=$plan;secondary=@{used_percent=$usedPct;window_minutes=10080;resets_at=$resAt}}
+        }
+        return (@{timestamp=$at.ToString('o');type='event_msg';payload=$payload} | ConvertTo-Json -Depth 8 -Compress)
+    }
+    function New-AnonMeta([DateTimeOffset]$at,[string]$tid,[string]$sid,[string]$acctId,[string]$provider='openai',[string]$forkedFrom=$null,$historyBase=$null) {
+        $p=@{id=$tid;session_id=$sid;model_provider=$provider;timestamp=$at.ToString('o')}
+        if ($acctId) { $p['creator_account_id']=$acctId; $p['account_scoped']=$true }
+        if ($forkedFrom) { $p['forked_from_id']=$forkedFrom }
+        if ($null -ne $historyBase) { $p['history_base']=$historyBase }
+        return (@{timestamp=$at.ToString('o');type='session_meta';payload=$p} | ConvertTo-Json -Depth 8 -Compress)
+    }
+    function New-AnonRec([DateTimeOffset]$at,[string]$tid,[string]$sid,[string]$rt,[string]$resp,$usage) {
+        return (@{timestamp=$at.ToString('o');type='token_usage_record';payload=@{thread_id=$tid;session_id=$sid;root_turn_id=$rt;turn_id=$rt;response_id=$resp;model=$model;usage=$usage}} | ConvertTo-Json -Depth 8 -Compress)
+    }
+    function Seed-CaseDir([string]$name,[switch]$WithBreak,[switch]$WithAccountB) {
+        $cDir=Join-Path $tmp $name
+        $null=New-Item -ItemType Directory -Path "$cDir\home\sessions","$cDir\account-usage-history\$acctHash" -Force
+        [void](Copy-Item -LiteralPath $exe -Destination $cDir -PassThru)
+        [IO.File]::WriteAllText("$cDir\home\auth.json",('{"tokens":{"account_id":"'+$identity+'","access_token":"anon-tok"}}'),$utf8NoBom)
+        $hist="$cDir\account-usage-history\$acctHash"
+        for ($d=-1; $d -le 5; $d++) {
+            $dayAt=$cycleStart.AddDays($d)
+            for ($h=0; $h -le 20; $h += 4) {
+                $t=$dayAt.AddHours($h)
+                $seg=if ($WithBreak -and $t -ge $cycleStart.AddDays(3).AddHours(2)) { 'anon-seg-2' } else { 'anon-seg-1' }
+                $line=(@{at=$t.ToString('o');used=12;reset=$cycleReset;segment=$seg} | ConvertTo-Json -Compress)
+                [IO.File]::AppendAllText("$hist\$($t.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",$line+[char]10,$utf8NoBom)
+            }
+        }
+        if ($WithBreak -or $WithAccountB) {
+            # Bracket day3Anchor (h=1) before h=2 and day3Child (h=3:10) after h=2 so the break / account B sits strictly between them.
+            foreach ($pair in @(@($cycleStart.AddDays(3).AddHours(1).AddMinutes(30),'anon-seg-1'),@($cycleStart.AddDays(3).AddHours(2).AddMinutes(30),$(if ($WithBreak) { 'anon-seg-2' } else { 'anon-seg-1' })))) {
+                $t=$pair[0]
+                $line=(@{at=$t.ToString('o');used=12;reset=$cycleReset;segment=$pair[1]} | ConvertTo-Json -Compress)
+                [IO.File]::AppendAllText("$hist\$($t.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",$line+[char]10,$utf8NoBom)
+            }
+        }
+        if ($WithAccountB) {
+            $histB=New-Item -ItemType Directory -Path "$cDir\account-usage-history\$acctHashB" -Force
+            $tb=$cycleStart.AddDays(3).AddHours(2)
+            $resB=$cycleReset + 3600
+            $lineB=(@{at=$tb.ToString('o');used=15;reset=$resB;segment='anon-seg-b'} | ConvertTo-Json -Compress)
+            [IO.File]::AppendAllText("$histB\$($tb.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",$lineB+[char]10,$utf8NoBom)
+        }
+        return $cDir
+    }
+    function Run-CaseUpload([string]$cDir,[DateTimeOffset]$at) {
+        $cExe=Join-Path $cDir (Split-Path -Leaf $exe)
+        $psi=[Diagnostics.ProcessStartInfo]::new($cExe,'--usage-worker')
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true
+        $psi.EnvironmentVariables['CODEX_HOME']="$cDir\home"
+        $p=[Diagnostics.Process]::Start($psi)
+        try {
+            $req=@{kind='upload';key=$acctKey;at=$at.UtcTicks;ledger=$true}
+            $p.StandardInput.WriteLine(($req | ConvertTo-Json -Depth 6 -Compress))
+            $p.StandardInput.WriteLine('-'); $p.StandardInput.WriteLine('-'); $p.StandardInput.Close()
+            $rd=$p.StandardOutput.ReadToEndAsync()
+            if (!$p.WaitForExit(15000)) { $p.Kill(); throw "worker timeout in $cDir" }
+            $lines=$rd.Result -split '\r?\n'
+            if ($p.ExitCode -ne 0) { throw "worker exited $($p.ExitCode) in $cDir" }
+            return $codec.DeserializeObject($lines[0])
+        } finally { $p.Dispose() }
+    }
+    function Wrap-ForkV3($snap,[DateTimeOffset]$at,[string]$prevHash=$null) {
+        $copy=$codec.DeserializeObject($codec.Serialize($snap))
+        $copy['format']='codex-bar-sync'; $copy['v']=3; $copy['accountHash']=$acctHash
+        $copy['memberId']='peer-f'; $copy['nickname']='Peer F'; $copy['bucketSeconds']=300; $copy['retentionDays']=90
+        $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($copy,$at.ToUnixTimeSeconds(),$wireKey,'grp-f','peer-f',$prevHash,$false))
+        if ($null -eq $wire) { return @{ Wire=$null; Peer=$null } }
+        $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'grp-f','peer-f',$acctHash))
+        [void]$sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'grp-f','peer-f'))
+        $peer['relayUpdatedAt']=$at.ToUniversalTime().ToString('o')
+        $peer['scanBinding']=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($wire.blob+'|'+$wire.paidBlob))).Replace('+','-').Replace('/','_').TrimEnd('=')
+        return @{ Wire=$wire; Peer=$peer }
+    }
+    function Sum-BucketTokens($peer) {
+        if (!$peer.buckets -or $peer.buckets.Count -eq 0) { return 0L }
+        return [long](($peer.buckets | ForEach-Object { [long]$_[2] + [long]$_[6] } | Measure-Object -Sum).Sum)
+    }
+
+    $day1=$cycleStart.AddDays(1).AddHours(2).AddMinutes(2)
+    $day2Check=$cycleStart.AddDays(2).AddHours(2)
+    $day3Anchor=$cycleStart.AddDays(3).AddHours(1)
+    $day3Fork=$cycleStart.AddDays(3).AddHours(3)
+    $day3Child=$cycleStart.AddDays(3).AddHours(3).AddMinutes(10)
+    $day3Post1=$cycleStart.AddDays(3).AddHours(3).AddMinutes(30)
+    $day3Post2=$cycleStart.AddDays(3).AddHours(4)
+    $scanAt=$cycleStart.AddDays(3).AddHours(6)
+    $day1Slot=[long]([Math]::Floor($day1.ToUnixTimeSeconds()/300)*300)
+    $childSlot=[long]([Math]::Floor($day3Child.ToUnixTimeSeconds()/300)*300)
+    $missingFn=$sync.GetMethod('MissingUsage',$flags)
+
+    # F1a: Real structure — ancestor pre-fork UnknownOrigin + compacted + official anchor P + post-fork parent independent activity + child fork C=P+L.
+    $f1a=Seed-CaseDir 'f1a'
+    $pLines=@(
+        (New-AnonMeta $day1.AddMinutes(-10) 'th-parent-a' 'th-parent-a' $identity),
+        (New-AnonCount $day1.AddMinutes(-5) (New-AnonTok 100000 40000 2000) (New-AnonTok 100000 40000 2000) $true),
+        (New-AnonRec $day1 'th-parent-a' 'th-parent-a' 'pt-u1' 'pr-u1' (New-AnonTok 25000 6000 500)),
+        (@{timestamp=$day1.AddMilliseconds(5).ToString('o');type='compacted';payload=@{}} | ConvertTo-Json -Depth 4 -Compress),
+        (New-AnonCount $day1.AddMilliseconds(25) (New-AnonTok 100000 40000 2000) (New-AnonTok 0 0 0) $false),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 100000 80000 2000) $true)
+    )
+    $pPrefix=($pLines -join "`n") + "`n"
+    $pPrefixBytes=[Text.Encoding]::UTF8.GetByteCount($pPrefix)
+    $pPost=@(
+        (New-AnonCount $day3Post1 (New-AnonTok 204000 121000 4100) (New-AnonTok 4000 1000 100) $true),
+        (New-AnonCount $day3Post2 (New-AnonTok 208000 122000 4200) (New-AnonTok 4000 1000 100) $true)
+    )
+    [IO.File]::WriteAllText("$f1a\home\sessions\parent.jsonl",$pPrefix+($pPost -join "`n")+"`n",$utf8NoBom)
+    $cLines=@(
+        (New-AnonMeta $day3Fork 'th-child-a' 'th-child-a' $identity 'openai' 'th-parent-a' @{thread_id='th-parent-a';end_ordinal_exclusive=$pLines.Count;end_byte_offset=$pPrefixBytes}),
+        (@{timestamp=$day3Child.AddSeconds(-30).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='ct-1';turn_id='ct-1'}} | ConvertTo-Json -Depth 6 -Compress),
+        (@{timestamp=$day3Child.AddSeconds(-25).ToString('o');type='turn_context';payload=@{root_turn_id='ct-1';turn_id='ct-1';model=$model}} | ConvertTo-Json -Depth 6 -Compress),
+        (New-AnonRec $day3Child.AddMilliseconds(-10) 'th-child-a' 'th-child-a' 'ct-1' 'cr-1' (New-AnonTok 12000 3000 500)),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true),
+        (@{timestamp=$day3Child.AddMilliseconds(20).ToString('o');type='event_msg';payload=@{type='task_complete';root_turn_id='ct-1';turn_id='ct-1'}} | ConvertTo-Json -Depth 6 -Compress)
+    )
+    [IO.File]::WriteAllText("$f1a\home\sessions\child.jsonl",($cLines -join "`n")+"`n",$utf8NoBom)
+    $up1a=Run-CaseUpload $f1a $scanAt
+    $recv1a=(Wrap-ForkV3 $up1a.snapshot $scanAt).Peer
+    $tok1a=Sum-BucketTokens $recv1a
+    # Parent official: 102000 + 102000 + 4100 + 4100 = 212200; Child L: 12500 -> total 224700 (UnknownOrigin 25500 NOT attributed, P NOT double-counted!)
+    if ($tok1a -ne 224700 -or $recv1a.partialDays.Count -ne 1 -or !$recv1a.ContainsKey('gapInfo') -or
+        $recv1a.gapInfo.ContainsKey('openUntil') -or $recv1a.ContainsKey('gapEvidence') -or
+        $recv1a.gapInfo.slots.Count -ne 1 -or [long]$recv1a.gapInfo.slots[0] -ne $day1Slot) {
+        throw "F1a unexpected result: tokens=$tok1a partial=$($recv1a.partialDays.Count) open=$($recv1a.gapInfo.ContainsKey('openUntil')) slots=$($recv1a.gapInfo.slots -join ',')"
+    }
+    $g1a=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+    $sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($recv1a,$g1a))
+    if (!$missingFn.Invoke($null,@($g1a,$day1.AddSeconds(-5).UtcTicks,$day1.AddSeconds(5).UtcTicks)) -or
+        $missingFn.Invoke($null,@($g1a,$day2Check.UtcTicks,$day2Check.AddMinutes(5).UtcTicks))) {
+        throw 'F1a must protect Day 1 UnknownOrigin 5-min slot while leaving Day 2 unblocked'
+    }
+
+    # A copy of the child's first reading is not its predecessor. Conflicting
+    # copies cannot be downgraded to an ordinary initial balance.
+    $otherChild="$f1a\home\sessions\child-copy.jsonl"
+    Copy-Item -LiteralPath "$f1a\home\sessions\child.jsonl" -Destination $otherChild
+    $matching=(Wrap-ForkV3 (Run-CaseUpload $f1a $scanAt).snapshot $scanAt).Peer
+    if ((Sum-BucketTokens $matching) -ne $tok1a -or $matching.gapInfo.ContainsKey('openUntil') -or
+        $matching.ContainsKey('gapEvidence') -or $matching.gapInfo.slots.Count -ne 1 -or [long]$matching.gapInfo.slots[0] -ne $day1Slot) {
+        throw 'F1a duplicate child changed the inherited counter or the protected slots'
+    }
+    $badCopy=$cLines.Clone()
+    $badCopy[0]=New-AnonMeta $day3Fork 'th-child-a' 'th-child-a' $identity 'openai' 'th-parent-a' @{
+        thread_id='th-parent-a';end_ordinal_exclusive=$pLines.Count;end_byte_offset=$pPrefixBytes+1
+    }
+    [IO.File]::WriteAllText($otherChild,($badCopy -join "`n")+"`n",$utf8NoBom)
+    $conflicting=(Wrap-ForkV3 (Run-CaseUpload $f1a $scanAt).snapshot $scanAt).Peer
+    if ([long]$conflicting.gapInfo.openUntil -ne $childSlot -or $conflicting.ContainsKey('gapEvidence') -or
+        (Sum-BucketTokens $conflicting) -ne $tok1a) {
+        throw 'F1a conflicting child copies did not retain hard protection and exactly one charge'
+    }
+    $differentId=Seed-CaseDir 'f1a-response'
+    Copy-Item -LiteralPath "$f1a\home\sessions\parent.jsonl","$f1a\home\sessions\child.jsonl" -Destination "$differentId\home\sessions"
+    [IO.File]::WriteAllText("$differentId\home\sessions\other.jsonl",(($cLines -join "`n").Replace('cr-1','cr-2')+"`n"),$utf8NoBom)
+    $differentResponse=(Wrap-ForkV3 (Run-CaseUpload $differentId $scanAt).snapshot $scanAt).Peer
+    if ([long]$differentResponse.gapInfo.openUntil -ne $childSlot -or $differentResponse.ContainsKey('gapEvidence')) {
+        throw 'F1a equal child counters with different response IDs were treated as the same request'
+    }
+
+    # F1b: Turn-bracketed compaction UnknownOrigin on ancestor follows existing turn-authentication rule (no Day 1 gap, no Day 3 open gap).
+    $f1b=Seed-CaseDir 'f1b'
+    $pbLines=@(
+        (New-AnonMeta $day1.AddMinutes(-10) 'th-parent-b' 'th-parent-b' $identity),
+        (@{timestamp=$day1.AddMinutes(-6).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='pt-b';turn_id='pt-b'}} | ConvertTo-Json -Depth 6 -Compress),
+        (New-AnonCount $day1.AddMinutes(-5) (New-AnonTok 100000 40000 2000) (New-AnonTok 100000 40000 2000) $true),
+        (New-AnonRec $day1 'th-parent-b' 'th-parent-b' 'pt-b' 'pr-b-comp' (New-AnonTok 25000 6000 500)),
+        (@{timestamp=$day1.AddMilliseconds(5).ToString('o');type='compacted';payload=@{}} | ConvertTo-Json -Depth 4 -Compress),
+        (New-AnonCount $day1.AddMilliseconds(25) (New-AnonTok 100000 40000 2000) (New-AnonTok 0 0 0) $false),
+        (New-AnonCount $day1.AddMinutes(2) (New-AnonTok 150000 80000 3000) (New-AnonTok 50000 40000 1000) $true),
+        (@{timestamp=$day1.AddMinutes(3).ToString('o');type='event_msg';payload=@{type='task_complete';root_turn_id='pt-b';turn_id='pt-b'}} | ConvertTo-Json -Depth 6 -Compress),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 50000 40000 1000) $true)
+    )
+    $pbPrefix=($pbLines -join "`n") + "`n"
+    [IO.File]::WriteAllText("$f1b\home\sessions\parent.jsonl",$pbPrefix+$pPost[0]+"`n",$utf8NoBom)
+    $cbLines=@(
+        (New-AnonMeta $day3Fork 'th-child-b' 'th-child-b' $identity 'openai' 'th-parent-b' @{thread_id='th-parent-b';end_ordinal_exclusive=$pbLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($pbPrefix)}),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f1b\home\sessions\child.jsonl",($cbLines -join "`n")+"`n",$utf8NoBom)
+    $recv1b=(Wrap-ForkV3 (Run-CaseUpload $f1b $scanAt).snapshot $scanAt).Peer
+    if ($recv1b.partialDays.Count -ne 0 -or (Sum-BucketTokens $recv1b) -ne 246100) {
+        throw "F1b bracketed compaction expected 0 partialDays and 246100 tokens, got partial=$($recv1b.partialDays.Count) tok=$(Sum-BucketTokens $recv1b)"
+    }
+
+    # F1c: Ancestor UnknownOrigin catch-up range preserves bounded range; unlocatable Day 1 open stays at Day 1 (never postponed to Day 3).
+    $f1cRange=Seed-CaseDir 'f1c-range'
+    $prLines=@(
+        (New-AnonMeta $day1.AddMinutes(-15) 'th-pr' 'th-pr' $identity),
+        (New-AnonCount $day1.AddMinutes(-10) (New-AnonTok 50000 10000 1000) (New-AnonTok 50000 10000 1000) $true),
+        (New-AnonCount $day1 (New-AnonTok 120000 50000 2500) (New-AnonTok 10000 2000 200) $false),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 80000 70000 1500) $true)
+    )
+    $prPrefix=($prLines -join "`n") + "`n"
+    [IO.File]::WriteAllText("$f1cRange\home\sessions\parent.jsonl",$prPrefix+$pPost[0]+"`n",$utf8NoBom)
+    $crLines=@(
+        (New-AnonMeta $day3Fork 'th-cr' 'th-cr' $identity 'openai' 'th-pr' @{thread_id='th-pr';end_ordinal_exclusive=$prLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($prPrefix)}),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f1cRange\home\sessions\child.jsonl",($crLines -join "`n")+"`n",$utf8NoBom)
+    $recv1cR=(Wrap-ForkV3 (Run-CaseUpload $f1cRange $scanAt).snapshot $scanAt).Peer
+    if ($recv1cR.partialDays.Count -ne 1 -or $recv1cR.gapInfo.ContainsKey('openUntil') -or !$recv1cR.gapInfo.ContainsKey('ranges') -or
+        [long]$recv1cR.gapInfo.ranges[0][1] -ne $day1Slot) {
+        throw "F1c catch-up UnknownOrigin must preserve bounded range on Day 1 without openUntil"
+    }
+    $f1cOpen=Seed-CaseDir 'f1c-open'
+    $poLines=@(
+        (New-AnonMeta $day1.AddMinutes(-15) 'th-po' 'th-po' $identity),
+        (New-AnonCount $day1 (New-AnonTok 120000 50000 2500) (New-AnonTok 10000 2000 200) $false),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 80000 70000 1500) $true)
+    )
+    $poPrefix=($poLines -join "`n") + "`n"
+    [IO.File]::WriteAllText("$f1cOpen\home\sessions\parent.jsonl",$poPrefix+$pPost[0]+"`n",$utf8NoBom)
+    $coLines=@(
+        (New-AnonMeta $day3Fork 'th-co' 'th-co' $identity 'openai' 'th-po' @{thread_id='th-po';end_ordinal_exclusive=$poLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($poPrefix)}),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f1cOpen\home\sessions\child.jsonl",($coLines -join "`n")+"`n",$utf8NoBom)
+    $recv1cO=(Wrap-ForkV3 (Run-CaseUpload $f1cOpen $scanAt).snapshot $scanAt).Peer
+    if (!$recv1cO.gapInfo.ContainsKey('openUntil') -or [long]$recv1cO.gapInfo.openUntil -ne $day1Slot) {
+        throw "F1c unlocatable Day 1 UnknownOrigin must remain open at Day 1 ($day1Slot), got $($recv1cO.gapInfo.openUntil)"
+    }
+
+    # F1d: Same-slot protection (ancestor UnknownOrigin in child's 5-min slot; and independent hard gap in child's 5-min slot).
+    $f1dSame=Seed-CaseDir 'f1d-same'
+    $sameStart=[DateTimeOffset]::FromUnixTimeSeconds($childSlot)
+    $psLines=@(
+        (New-AnonMeta $sameStart.AddMinutes(-10) 'th-ps' 'th-ps' $identity),
+        (New-AnonCount $sameStart.AddSeconds(10) (New-AnonTok 100000 40000 2000) (New-AnonTok 100000 40000 2000) $false),
+        (New-AnonCount $sameStart.AddSeconds(30) (New-AnonTok 200000 120000 4000) (New-AnonTok 100000 80000 2000) $true)
+    )
+    $psPrefix=($psLines -join "`n") + "`n"
+    [IO.File]::WriteAllText("$f1dSame\home\sessions\parent.jsonl",$psPrefix,$utf8NoBom)
+    $csLines=@(
+        (New-AnonMeta $sameStart.AddSeconds(40) 'th-cs' 'th-cs' $identity 'openai' 'th-ps' @{thread_id='th-ps';end_ordinal_exclusive=$psLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($psPrefix)}),
+        (New-AnonCount $sameStart.AddSeconds(90) (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f1dSame\home\sessions\child.jsonl",($csLines -join "`n")+"`n",$utf8NoBom)
+    $recv1dS=(Wrap-ForkV3 (Run-CaseUpload $f1dSame $scanAt).snapshot $scanAt).Peer
+    if ($recv1dS.partialDays.Count -ne 1 -or $recv1dS.gapInfo.ContainsKey('openUntil') -or
+        $recv1dS.gapInfo.slots.Count -ne 1 -or [long]$recv1dS.gapInfo.slots[0] -ne $childSlot) {
+        throw "F1d same-slot ancestor UnknownOrigin must keep 5-min slot $childSlot without 91-day openUntil"
+    }
+    # Add an independent hard open gap in the exact same 5-min slot -> hard openUntil MUST stay at $childSlot!
+    $indLines=@(
+        (New-AnonMeta $sameStart.AddSeconds(5) 'th-ind-hard' 'th-ind-hard' $identity),
+        (New-AnonCount $sameStart.AddSeconds(100) (New-AnonTok 90000 10000 1000) $null $true)
+    )
+    [IO.File]::WriteAllText("$f1dSame\home\sessions\ind-hard.jsonl",($indLines -join "`n")+"`n",$utf8NoBom)
+    $recv1dH=(Wrap-ForkV3 (Run-CaseUpload $f1dSame $scanAt).snapshot $scanAt).Peer
+    if (!$recv1dH.gapInfo.ContainsKey('openUntil') -or [long]$recv1dH.gapInfo.openUntil -ne $childSlot -or $recv1dH.ContainsKey('gapEvidence')) {
+        throw "F1d independent same-slot hard gap must keep hard openUntil at $childSlot without gapEvidence"
+    }
+
+    # F1e: Post-fork parent independent non-official / malformed activity before child.At MUST NOT pollute child inheritance.
+    $f1e=Seed-CaseDir 'f1e'
+    $peLines=@(
+        (New-AnonMeta $day1 'th-pe' 'th-pe' $identity),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 200000 120000 4000) $true)
+    )
+    $pePrefix=($peLines -join "`n") + "`n"
+    $pePost=New-AnonCount $day3Fork.AddMinutes(2) (New-AnonTok 205000 121000 4100) (New-AnonTok 5000 1000 100) $false
+    [IO.File]::WriteAllText("$f1e\home\sessions\parent.jsonl",$pePrefix+$pePost+"`n",$utf8NoBom)
+    $ceLines=@(
+        (New-AnonMeta $day3Fork 'th-ce' 'th-ce' $identity 'openai' 'th-pe' @{thread_id='th-pe';end_ordinal_exclusive=$peLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($pePrefix)}),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f1e\home\sessions\child.jsonl",($ceLines -join "`n")+"`n",$utf8NoBom)
+    $recv1e=(Wrap-ForkV3 (Run-CaseUpload $f1e $scanAt).snapshot $scanAt).Peer
+    if ($recv1e.partialDays.Count -ne 1 -or $recv1e.gapInfo.ContainsKey('openUntil')) {
+        throw "F1e post-fork parent UnknownOrigin must not create openUntil on child"
+    }
+
+    # F2: Negative controls — every disqualifying condition MUST stay hard open gap without gapEvidence!
+    $negCases=@('ord-too-small','ord-too-large','byte-too-small','byte-too-large','ord-offset-conflict','no-position',
+                'parent-session','parent-api','parent-third','cross-account',
+                'counter-mismatch','cw-mismatch','auth-break','intervening-acct-b','dup-response','prefix-corrupt','linear-continuation')
+    foreach ($nc in $negCases) {
+        $nDir=Seed-CaseDir ("f2-$nc") -WithBreak:($nc -eq 'auth-break') -WithAccountB:($nc -in @('intervening-acct-b','cross-account'))
+        $pAcct=if ($nc -eq 'cross-account') { $identityB } else { $identity }
+        $pProv=if ($nc -eq 'parent-third') { 'third' } else { 'openai' }
+        $pRes=if ($nc -eq 'cross-account') { $cycleReset + 3600 } else { $cycleReset }
+        $npLines=@(
+            (New-AnonMeta $day1.AddMinutes(-10) 'th-np' 'th-np' $pAcct $pProv),
+            (New-AnonCount $day1 (New-AnonTok 100000 40000 2000 500) (New-AnonTok 100000 40000 2000 500) ($nc -eq 'parent-api') $(if ($nc -eq 'parent-api') { 'api' } else { 'pro' }) $pRes),
+            (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000 1000) (New-AnonTok 100000 80000 2000 500) ($nc -ne 'parent-third') 'pro' $pRes)
+        )
+        $npPrefix=($npLines -join "`n") + "`n"
+        $npBytes=[Text.Encoding]::UTF8.GetByteCount($npPrefix)
+        $npPost=New-AnonCount $day3Fork.AddMinutes(-1) (New-AnonTok 204000 121000 4100 1100) (New-AnonTok 4000 1000 100 100) $true 'pro' $pRes
+        $npFull=if ($nc -eq 'ord-too-large') { $npPrefix + $npPost + "`n" } else { $npPrefix + $pPost[0] + "`n" }
+        [IO.File]::WriteAllText("$nDir\home\sessions\parent.jsonl",$npFull,$utf8NoBom)
+
+        $useOrd=if ($nc -eq 'ord-too-small') { $npLines.Count - 1 } elseif ($nc -in @('ord-too-large','ord-offset-conflict')) { $npLines.Count + 1 } else { $npLines.Count }
+        $useBytes=if ($nc -eq 'byte-too-small') { $npBytes - 5 } elseif ($nc -eq 'byte-too-large') { $npBytes + 1 } elseif ($nc -eq 'ord-too-large') { [Text.Encoding]::UTF8.GetByteCount($npFull) } else { $npBytes }
+        $cTot=if ($nc -eq 'counter-mismatch') { New-AnonTok 212000 123001 4500 1200 }
+              elseif ($nc -eq 'cw-mismatch') { New-AnonTok 212000 123000 4500 5000 }
+              else { New-AnonTok 212000 123000 4500 1200 }
+        $cLst=New-AnonTok 12000 3000 500 200
+        if ($nc -eq 'linear-continuation') {
+            # Same thread/session continuation (NOT a fork) with earlier UnknownOrigin -> MUST NOT use fork path!
+            $ncLines=@(
+                (New-AnonMeta $day3Fork 'th-np' 'th-np' $identity),
+                (New-AnonCount $day3Child $cTot $cLst $true)
+            )
+            [IO.File]::WriteAllText("$nDir\home\sessions\child.jsonl",($ncLines -join "`n")+"`n",$utf8NoBom)
+        } elseif ($nc -eq 'dup-response') {
+            # Put cr-dup on parent AND child!
+            $npDupLines=@(
+                (New-AnonMeta $day1.AddMinutes(-10) 'th-np' 'th-np' $identity),
+                (@{timestamp=$day1.AddMinutes(-5).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='pt-d';turn_id='pt-d'}} | ConvertTo-Json -Depth 6 -Compress),
+                (New-AnonRec $day1 'th-np' 'th-np' 'pt-d' 'cr-dup' (New-AnonTok 12000 3000 500)),
+                (New-AnonCount $day1.AddMilliseconds(20) (New-AnonTok 100000 40000 2000) (New-AnonTok 100000 40000 2000) $false),
+                (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 100000 80000 2000) $true)
+            )
+            $npDupPrefix=($npDupLines -join "`n") + "`n"
+            [IO.File]::WriteAllText("$nDir\home\sessions\parent.jsonl",$npDupPrefix,$utf8NoBom)
+            $ncLines=@(
+                (New-AnonMeta $day3Fork 'th-nc' 'th-nc' $identity 'openai' 'th-np' @{thread_id='th-np';end_ordinal_exclusive=$npDupLines.Count;end_byte_offset=[Text.Encoding]::UTF8.GetByteCount($npDupPrefix)}),
+                (@{timestamp=$day3Child.AddSeconds(-30).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id='ct-d';turn_id='ct-d'}} | ConvertTo-Json -Depth 6 -Compress),
+                (New-AnonRec $day3Child.AddMilliseconds(-10) 'th-nc' 'th-nc' 'ct-d' 'cr-dup' (New-AnonTok 12000 3000 500)),
+                (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+            )
+            [IO.File]::WriteAllText("$nDir\home\sessions\child.jsonl",($ncLines -join "`n")+"`n",$utf8NoBom)
+        } else {
+            $nBase=@{thread_id='th-np'}
+            if ($nc -eq 'parent-session') { $nBase.session_id='other-stream' }
+            if ($nc -ne 'no-position') {
+                $nBase.end_ordinal_exclusive=$useOrd
+                $nBase.end_byte_offset=$useBytes
+            }
+            $ncLines=@((New-AnonMeta $day3Fork 'th-nc' 'th-nc' $identity 'openai' 'th-np' $nBase))
+            if ($nc -eq 'prefix-corrupt') {
+                # Missing task_started before token_usage_record triggers PrefixCorrupt=true
+                $ncLines += (New-AnonRec $day3Child.AddMilliseconds(-10) 'th-nc' 'th-nc' 'ct-bad' 'cr-bad' $cLst)
+            }
+            $ncLines += (New-AnonCount $day3Child $cTot $cLst $true)
+            [IO.File]::WriteAllText("$nDir\home\sessions\child.jsonl",($ncLines -join "`n")+"`n",$utf8NoBom)
+        }
+        $nRecv=(Wrap-ForkV3 (Run-CaseUpload $nDir $scanAt).snapshot $scanAt).Peer
+        if (!$nRecv.ContainsKey('gapInfo') -or !$nRecv.gapInfo.ContainsKey('openUntil') -or
+            [long]$nRecv.gapInfo.openUntil -ne $childSlot -or $nRecv.ContainsKey('gapEvidence')) {
+            throw "F2 negative case '$nc' failed to stay hard openUntil=$childSlot without gapEvidence (open=$($nRecv.gapInfo.openUntil) hasEv=$($nRecv.ContainsKey('gapEvidence')))"
+        }
+    }
+
+    # F3: Multi-fork (2 children forked at different parent anchors) + Missing parent returning later.
+    $f3=Seed-CaseDir 'f3-multi'
+    $m1Lines=@(
+        (New-AnonMeta $day1.AddMinutes(-10) 'th-mp' 'th-mp' $identity),
+        (New-AnonCount $day1 (New-AnonTok 100000 40000 2000) (New-AnonTok 100000 40000 2000) $false),
+        (New-AnonCount $day3Anchor (New-AnonTok 200000 120000 4000) (New-AnonTok 100000 80000 2000) $true)
+    )
+    $m1Text=($m1Lines -join "`n") + "`n"
+    $m1Bytes=[Text.Encoding]::UTF8.GetByteCount($m1Text)
+    $m2Line=New-AnonCount $day3Post1 (New-AnonTok 250000 140000 5000) (New-AnonTok 50000 20000 1000) $true
+    $m2Text=$m1Text + $m2Line + "`n"
+    $m2Bytes=[Text.Encoding]::UTF8.GetByteCount($m2Text)
+    $m3Line=New-AnonCount $day3Post2 (New-AnonTok 260000 145000 5200) (New-AnonTok 10000 5000 200) $true
+    # First write ONLY child1 (parent missing!) -> should emit gapEvidence (initialSlots=[childSlot]).
+    $mc1Lines=@(
+        (New-AnonMeta $day3Fork 'th-mc1' 'th-mc1' $identity 'openai' 'th-mp' @{thread_id='th-mp';end_ordinal_exclusive=$m1Lines.Count;end_byte_offset=$m1Bytes}),
+        (New-AnonCount $day3Child (New-AnonTok 212000 123000 4500) (New-AnonTok 12000 3000 500) $true)
+    )
+    [IO.File]::WriteAllText("$f3\home\sessions\child1.jsonl",($mc1Lines -join "`n")+"`n",$utf8NoBom)
+    $f3Before=(Wrap-ForkV3 (Run-CaseUpload $f3 $scanAt).snapshot $scanAt).Peer
+    if (!$f3Before.ContainsKey('gapEvidence') -or [long]$f3Before.gapEvidence.initialSlots[0] -ne $childSlot -or (Sum-BucketTokens $f3Before) -ne 12500) {
+        throw "F3 child alone (missing parent) should emit initialSlots=[$childSlot] and 12500 tokens"
+    }
+    # Now parent + child2 arrive!
+    [IO.File]::WriteAllText("$f3\home\sessions\parent.jsonl",$m2Text+$m3Line+"`n",$utf8NoBom)
+    $mc2Lines=@(
+        (New-AnonMeta $day3Post1.AddMinutes(5) 'th-mc2' 'th-mc2' $identity 'openai' 'th-mp' @{thread_id='th-mp';end_ordinal_exclusive=($m1Lines.Count+1);end_byte_offset=$m2Bytes}),
+        (New-AnonCount $day3Post1.AddMinutes(10) (New-AnonTok 258000 142000 5400) (New-AnonTok 8000 2000 400) $true)
+    )
+    [IO.File]::WriteAllText("$f3\home\sessions\child2.jsonl",($mc2Lines -join "`n")+"`n",$utf8NoBom)
+    $f3After=(Wrap-ForkV3 (Run-CaseUpload $f3 $scanAt).snapshot $scanAt).Peer
+    # Parent official: 102000 + 51000 + 10200 = 163200; child1: 12500; child2: 8400 -> total 184100; only Day 1 slot protected!
+    if ($f3After.partialDays.Count -ne 1 -or $f3After.gapInfo.ContainsKey('openUntil') -or $f3After.ContainsKey('gapEvidence') -or
+        [long]$f3After.gapInfo.slots[0] -ne $day1Slot -or (Sum-BucketTokens $f3After) -ne 184100) {
+        throw "F3 parent return + multi-fork mismatch: partial=$($f3After.partialDays.Count) open=$($f3After.gapInfo.ContainsKey('openUntil')) tok=$(Sum-BucketTokens $f3After)"
+    }
+
+    # The grandchild inherits child1's counter and contributes only 3,100 tokens.
+    $grandBase=@{thread_id='th-mc1';end_ordinal_exclusive=$mc1Lines.Count;end_byte_offset=(Get-Item -LiteralPath "$f3\home\sessions\child1.jsonl").Length}
+    $grandLines=@(
+        (New-AnonMeta $day3Post1 'th-gc' 'th-gc' $identity 'openai' 'th-mc1' $grandBase),
+        (New-AnonCount $day3Post2.AddMinutes(5) (New-AnonTok 215000 124000 4600) (New-AnonTok 3000 1000 100) $true)
+    )
+    [IO.File]::WriteAllText("$f3\home\sessions\grand.jsonl",($grandLines -join "`n")+"`n",$utf8NoBom)
+    $nested=(Wrap-ForkV3 (Run-CaseUpload $f3 $scanAt).snapshot $scanAt).Peer
+    if ($nested.gapInfo.ContainsKey('openUntil') -or $nested.ContainsKey('gapEvidence') -or $nested.gapInfo.slots.Count -ne 1 -or
+        [long]$nested.gapInfo.slots[0] -ne $day1Slot -or (Sum-BucketTokens $nested) -ne 187200) {
+        throw 'F3 nested fork changed the ancestor gap or counted an inherited balance twice'
+    }
+
+    # F4: Rule 17 -> 18 upgrade + re-sync trigger + RollingCalibration closed-period & live legacy Proof==null recovery!
+    $f4Dir=Seed-CaseDir 'f4-upgrade'
+    Copy-Item -LiteralPath "$f1a\home\sessions\parent.jsonl" -Destination "$f4Dir\home\sessions\parent.jsonl"
+    Copy-Item -LiteralPath "$f1a\home\sessions\child.jsonl" -Destination "$f4Dir\home\sessions\child.jsonl"
+    $f4Run1=Run-CaseUpload $f4Dir $scanAt
+    $f4Db=(Get-ChildItem -LiteralPath $f4Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+    if (!$f4Db) { throw 'F4 missing SQLite ledger' }
+    # Simulate a Rule 17 database state where E01 had not been resolved (meta.rules=17 + open BASELINE_MISSING gap at childSlot).
+    $f4PeerR17=$codec.DeserializeObject($codec.Serialize($f4Run1.snapshot))
+    $f4PeerR17['gapInfo']=@{v=1;openUntil=$childSlot;slots=@($day1Slot)}
+    $f4PeerR17['partialDays']=[string[]](0..90 | ForEach-Object { $scanAt.AddDays($_-90).UtcDateTime.ToString('yyyy-MM-dd') })
+    $r17Wrap=Wrap-ForkV3 $f4PeerR17 $scanAt
+    # Downgrade meta.rules to 17 on disk via LedgerSqlite helper from loaded assembly.
+    $ledgerDbType=$parent.GetNestedType('LocalUsage','NonPublic').GetNestedType('LedgerDb','NonPublic')
+    $dbInst=[Activator]::CreateInstance($ledgerDbType,@($f4Db,$false))
+    try { $dbInst.Exec('UPDATE meta SET rules=17;') } finally { $dbInst.Dispose() }
+    # Re-run real Rule 18 worker -> upgrades rules 17->18, preserves events, and produces a DIFFERENT hash/binding (triggers re-sync!).
+    $f4Run2=Run-CaseUpload $f4Dir $scanAt
+    $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($f4Db,$true))
+    try {
+        $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
+        try {
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 18) { throw 'F4 ledger did not upgrade from rules 17 to 18' }
+        } finally { $stmt.Dispose() }
+    } finally { $dbCheck.Dispose() }
+    $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
+    if ($null -eq $r18Wrap.Wire -or $r18Wrap.Wire.contentHash -eq $r17Wrap.Wire.contentHash -or
+        $r18Wrap.Peer.scanBinding -eq $r17Wrap.Peer.scanBinding) {
+        throw 'F4 gap change after 17->18 upgrade did not produce a new UploadBody / scanBinding for re-sync'
+    }
+
+    # Verify real packaged --usage-worker closed-period + live-cycle RollingCalibration recovery of legacy Proof==null samples after gap clears!
+    $ownerRoot=Join-Path $tmp 'f4-owner'
+    $null=New-Item -ItemType Directory -Path "$ownerRoot\logs\sessions","$ownerRoot\account-usage-history\$acctHash","$ownerRoot\sync-cache" -Force
+    $ownerExe=(Copy-Item -LiteralPath $exe -Destination $ownerRoot -PassThru).FullName
+    [IO.File]::WriteAllText("$ownerRoot\logs\auth.json",('{"tokens":{"account_id":"'+$identity+'","access_token":"anon-tok"}}'),$utf8NoBom)
+    $calAsm=[Reflection.Assembly]::Load($assembly)
+    $calParent=$calAsm.GetType('CodexNativeQuotaPatch')
+    $calSync=$calParent.GetNestedType('UsageSync','NonPublic')
+    [void]$calParent.GetNestedType('ReferencePlans','NonPublic').GetMethod('Write').Invoke($null,@([string]$ownerRoot,$acctKey,'pro200'))
+    $ownerCfg=$codec.DeserializeObject('{"groupId":"grp-f","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
+    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$ownerCfg))
+    $ownerCachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@([string]$ownerRoot,$acctHash))
+    # Seed owner official history and local logs for closed period (days -11..-8) AND live period (days -4..-1).
+    $ownerHist="$ownerRoot\account-usage-history\$acctHash"
+    $closedUsed=0.0
+    $ownClosedLines=@((New-AnonMeta $closedStart 'th-own-c' 'th-own-c' $identity))
+    $cumC=0L
+    for ($i=0; $i -lt 3; $i++) {
+        $t=$closedStart.AddDays($i).AddHours(3)
+        [IO.File]::AppendAllText("$ownerHist\$($t.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$t.ToString('o');used=$closedUsed;reset=$closedReset;segment='own-c'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+        $cumC += 25000000L
+        $ownClosedLines += (@{timestamp=$t.AddMinutes(1).ToString('o');type='turn_context';payload=@{model=$model;service_tier='default';root_turn_id="oc-$i";turn_id="oc-$i"}} | ConvertTo-Json -Depth 6 -Compress)
+        $ownClosedLines += (New-AnonCount $t.AddMinutes(2) (New-AnonTok $cumC 0 0 0) (New-AnonTok 25000000 0 0 0) $true 'pro' $closedReset ([int]$closedUsed + 5))
+        $closedUsed += 10.0
+        [IO.File]::AppendAllText("$ownerHist\$($t.AddMinutes(5).UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$t.AddMinutes(5).ToString('o');used=$closedUsed;reset=$closedReset;segment='own-c'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+    }
+    [IO.File]::WriteAllText("$ownerRoot\logs\sessions\own-closed.jsonl",($ownClosedLines -join "`n")+"`n",$utf8NoBom)
+    $liveUsed=0.0
+    $ownLiveLines=@((New-AnonMeta $cycleStart 'th-own-l' 'th-own-l' $identity))
+    $cumL=0L
+    for ($i=0; $i -lt 3; $i++) {
+        $t=$cycleStart.AddDays($i).AddHours(4)
+        [IO.File]::AppendAllText("$ownerHist\$($t.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$t.ToString('o');used=$liveUsed;reset=$cycleReset;segment='own-l'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+        $cumL += 25000000L
+        $ownLiveLines += (@{timestamp=$t.AddMinutes(1).ToString('o');type='turn_context';payload=@{model=$model;service_tier='default';root_turn_id="ol-$i";turn_id="ol-$i"}} | ConvertTo-Json -Depth 6 -Compress)
+        $ownLiveLines += (New-AnonCount $t.AddMinutes(2) (New-AnonTok $cumL 0 0 0) (New-AnonTok 25000000 0 0 0) $true 'pro' $cycleReset ([int]$liveUsed + 5))
+        $liveUsed += 10.0
+        [IO.File]::AppendAllText("$ownerHist\$($t.AddMinutes(5).UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$t.AddMinutes(5).ToString('o');used=$liveUsed;reset=$cycleReset;segment='own-l'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+    }
+    $runWhen=$cycleStart.AddDays(4)
+    [IO.File]::AppendAllText("$ownerHist\$($runWhen.UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$runWhen.ToString('o');used=$liveUsed;reset=$cycleReset;segment='own-l'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+    [IO.File]::AppendAllText("$ownerHist\$($runWhen.AddMinutes(5).UtcDateTime.ToString('yyyy-MM-dd')).jsonl",(@{at=$runWhen.AddMinutes(5).ToString('o');used=$liveUsed;reset=$cycleReset;segment='own-l'} | ConvertTo-Json -Compress)+[char]10,$utf8NoBom)
+    [IO.File]::WriteAllText("$ownerRoot\logs\sessions\own-live.jsonl",($ownLiveLines -join "`n")+"`n",$utf8NoBom)
+
+    $f4Source=$codec.DeserializeObject(('{"planName":"pro","selectedPlan":"pro200","apiModels":{"'+$model+'":1800},"models":{"'+$model+'":5000000},"status":"ok","referenceKind":"current"}'))
+    $f4BookPath="$ownerRoot\account-calibration\$acctHash\pro200\rolling-v1.json"
+
+    function Invoke-F4OwnerWorker($peerSnap,[DateTimeOffset]$when,[string]$etag) {
+        $cache=$codec.DeserializeObject(('{"groupId":"grp-f","memberId":"owner","etag":"'+$etag+'","lastSyncAt":"'+$when.ToString('o')+'"}'))
+        $pArr=[object[]]::new(1); $pArr[0]=$peerSnap
+        $cache['peers']=$pArr
+        [void]$calSync.GetMethod('SaveCache',$flags).Invoke($null,@($ownerCachePath,$cache))
+        $psi=[Diagnostics.ProcessStartInfo]::new($ownerExe,'--usage-worker')
+        $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+        $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true
+        $psi.EnvironmentVariables['CODEX_HOME']="$ownerRoot\logs"
+        $p=[Diagnostics.Process]::Start($psi)
+        try {
+            $req=@{kind='calibrate';key=$acctKey;source=$f4Source;at=$when.UtcTicks;ledger=$true;cache=$cache}
+            $p.StandardInput.WriteLine(($req | ConvertTo-Json -Depth 12 -Compress))
+            $p.StandardInput.WriteLine('-'); $p.StandardInput.WriteLine('-'); $p.StandardInput.Close()
+            $rd=$p.StandardOutput.ReadToEndAsync()
+            if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'F4 owner worker timeout' }
+            $lines=$rd.Result -split '\r?\n'
+            if ($p.ExitCode -ne 0) { throw "F4 owner worker exited $($p.ExitCode)" }
+            $reply=$codec.DeserializeObject($lines[0])
+            if (!$reply.complete -or !$reply.ContainsKey('reference')) { throw "F4 owner worker calibration incomplete: $($lines[0])" }
+        } finally { $p.Dispose() }
+        $calSync.GetMethod('InvalidateActivePreview',$flags).Invoke($null,$null)
+        [void]$calSync.GetMethod('PreloadActivePreview').Invoke($null,@([string]$ownerRoot,$acctKey,'pro200',$when,$null,[Nullable[double]]$cycleReset))
+        $loadedCache=$calSync.GetMethod('Cache',$flags).Invoke($null,@($ownerCachePath,$ownerCfg))
+        $st=$calSync.GetMethod('Status',$flags).Invoke($null,@([string]$ownerRoot,'status',$ownerCfg,$loadedCache,"$ownerRoot\logs",$acctKey))
+        $bk=$codec.DeserializeObject([IO.File]::ReadAllText($f4BookPath))
+        return @{ Status=$st; Book=$bk; Path=$f4BookPath }
+    }
+    # Step 1: Establish clean baseline across closed period + live cycle (produces Days + Forecasts + Holdouts).
+    $cleanPeerSnap=$codec.DeserializeObject($codec.Serialize($r18Wrap.Peer))
+    $cleanPeerSnap['partialDays']=[string[]]@()
+    $cleanPeerSnap['buckets']=[object[]]@()
+    $cleanPeerSnap['phases']=''
+    $cleanPeerSnap['accountSamples']=[object[]]@()
+    [void]$cleanPeerSnap.Remove('gapInfo'); [void]$cleanPeerSnap.Remove('gapSlots'); [void]$cleanPeerSnap.Remove('gapEvidence')
+    $cleanPeerSnap['scanBinding']='clean-init-1'
+    $cleanPeerSnap['updatedAt']=$cycleStart.AddDays(2).ToUnixTimeSeconds()
+    $cleanPeerSnap['relayUpdatedAt']=$cycleStart.AddDays(2).ToString('o')
+    $null=Invoke-F4OwnerWorker $cleanPeerSnap $cycleStart.AddDays(2) 'et-1'
+    $cleanPeerSnap['updatedAt']=$runWhen.ToUnixTimeSeconds()
+    $cleanPeerSnap['relayUpdatedAt']=$runWhen.ToString('o')
+    $cleanPeerSnap['scanBinding']='clean-init-2'
+    $baseF4=Invoke-F4OwnerWorker $cleanPeerSnap $runWhen 'et-2'
+    if ($baseF4.Book.Days.Count -lt 6 -or $baseF4.Book.Holdouts.Count -lt 1 -or $baseF4.Status.estimateAccuracy.status -ne 'current') {
+        throw "F4 baseline expected >=6 Days (3 closed + 3 live), >=1 Holdout, current accuracy; got Days=$($baseF4.Book.Days.Count) Holdouts=$($baseF4.Book.Holdouts.Count) Acc=$($baseF4.Status.estimateAccuracy.status)"
+    }
+    $savedForecastCount=$baseF4.Book.Forecasts.Count
+    $savedForecastRates=($baseF4.Book.Forecasts | ForEach-Object { "$($_.Day):$($_.Weekly)" }) -join ','
+    # Step 2: Strip Proof to null (simulating pre-v3.7.6 book) and apply Rule 17 peer open hard gap -> suspends ALL Days & Holdouts!
+    $stripped=$codec.DeserializeObject([IO.File]::ReadAllText($f4BookPath))
+    foreach ($d in @($stripped.Days) + @($stripped.Holdouts)) { $d['Proof']=$null }
+    [IO.File]::WriteAllText($f4BookPath,$codec.Serialize($stripped),$utf8NoBom)
+    $r17PeerObj=$codec.DeserializeObject($codec.Serialize($r17Wrap.Peer))
+    $r17PeerObj['buckets']=[object[]]@()
+    $r17PeerObj['phases']=''
+    $r17PeerObj['accountSamples']=[object[]]@()
+    $r17PeerObj['updatedAt']=$runWhen.AddMinutes(1).ToUnixTimeSeconds()
+    $r17PeerObj['relayUpdatedAt']=$runWhen.AddMinutes(1).ToString('o')
+    $suspF4=Invoke-F4OwnerWorker $r17PeerObj $runWhen.AddMinutes(1) 'et-r17'
+    if ($suspF4.Book.Days.Count -ne 0 -or $suspF4.Book.SuspendedDays.Count -lt 6 -or $suspF4.Book.Holdouts.Count -ne 0) {
+        throw "F4 Rule 17 open gap must suspend all legacy Proof==null closed+live Days and Holdouts (Days=$($suspF4.Book.Days.Count) Susp=$($suspF4.Book.SuspendedDays.Count))"
+    }
+    # Step 3: Apply Rule 18 peer snapshot (only Day 1 02:02 UTC 5-min slot protected — closed period & live Days 0,1(04:00),2 are ALL clean!).
+    $r18PeerObj=$codec.DeserializeObject($codec.Serialize($r18Wrap.Peer))
+    $r18PeerObj['buckets']=[object[]]@()
+    $r18PeerObj['phases']=''
+    $r18PeerObj['accountSamples']=[object[]]@()
+    $r18PeerObj['updatedAt']=$runWhen.AddMinutes(2).ToUnixTimeSeconds()
+    $r18PeerObj['relayUpdatedAt']=$runWhen.AddMinutes(2).ToString('o')
+    $recF4=Invoke-F4OwnerWorker $r18PeerObj $runWhen.AddMinutes(2) 'et-r18'
+    foreach ($sample in @($recF4.Book.Days) + @($recF4.Book.Holdouts)) {
+        if (!$sample.Proof.OfficialHash -or $sample.Proof.MemberHashes.Count -ne 2) {
+            throw "F4 missing rebuilt official + two-member proof on recovered sample $($sample.Day)"
+        }
+    }
+    $afterForecastRates=($recF4.Book.Forecasts | ForEach-Object { "$($_.Day):$($_.Weekly)" }) -join ','
+    if ($recF4.Book.Days.Count -ne $baseF4.Book.Days.Count -or $recF4.Book.Holdouts.Count -ne $baseF4.Book.Holdouts.Count -or
+        $recF4.Book.SuspendedDays.Count -ne 0 -or $recF4.Status.estimateAccuracy.status -ne 'current' -or
+        $recF4.Book.Forecasts.Count -ne $savedForecastCount -or $afterForecastRates -ne $savedForecastRates) {
+        throw "F4 Rule 18 recovery mismatch: Days=$($recF4.Book.Days.Count)/$($baseF4.Book.Days.Count) Holdouts=$($recF4.Book.Holdouts.Count)/$($baseF4.Book.Holdouts.Count) Acc=$($recF4.Status.estimateAccuracy.status) Forecasts=$afterForecastRates"
+    }
+    # Step 4: Pre-membership frozen Proof==null samples must check plan ownership on clean recovery and never fabricate Proof.
+    $acctDir=Join-Path $ownerRoot "account-calibration\$acctHash"
+    [IO.File]::WriteAllText((Join-Path $acctDir 'membership.json'),(@{changedAt=$cycleStart.UtcTicks}|ConvertTo-Json -Compress),$utf8NoBom)
+    $frozenBook=$codec.DeserializeObject([IO.File]::ReadAllText($f4BookPath))
+    $liveDays=New-Object System.Collections.ArrayList
+    $preDays=New-Object System.Collections.ArrayList
+    foreach ($d in @($frozenBook.Days)) {
+        if ([long]$d['Last'] -lt $cycleStart.UtcTicks) {
+            $d['Proof']=$null
+            [void]$preDays.Add($d)
+        } else { [void]$liveDays.Add($d) }
+    }
+    if ($preDays.Count -lt 3) { throw "F4 Step 4 expected >=3 pre-membership closed-period days; got $($preDays.Count)" }
+    $frozenBook['Days']=[object[]]$liveDays.ToArray()
+    $frozenBook['SuspendedDays']=[object[]]$preDays.ToArray()
+    [IO.File]::WriteAllText($f4BookPath,$codec.Serialize($frozenBook),$utf8NoBom)
+    # 4a: Negative control — closed period belonged to pro100, current plan is pro200 -> must NOT reinstate pre-membership samples.
+    $planHistPath=Join-Path $acctDir 'plan-changes.json'
+    [IO.File]::WriteAllText($planHistPath,('[{"Plan":"pro100","At":0},{"Plan":"pro200","At":'+$cycleStart.UtcTicks+'}]'),$utf8NoBom)
+    $r18PeerObj['updatedAt']=$runWhen.AddMinutes(3).ToUnixTimeSeconds()
+    $r18PeerObj['relayUpdatedAt']=$runWhen.AddMinutes(3).ToString('o')
+    $planMismatchF4=Invoke-F4OwnerWorker $r18PeerObj $runWhen.AddMinutes(3) 'et-r18-plan-mismatch'
+    if ($planMismatchF4.Book.Days.Count -ne $liveDays.Count -or $planMismatchF4.Book.SuspendedDays.Count -ne $preDays.Count) {
+        throw "F4 Step 4a different-plan pre-membership Proof==null samples must not reinstate (Days=$($planMismatchF4.Book.Days.Count) Susp=$($planMismatchF4.Book.SuspendedDays.Count))"
+    }
+    # 4b: Positive control — closed period belonged to pro200 -> reinstates cleanly with Proof still null and forecasts untouched.
+    [IO.File]::WriteAllText($planHistPath,'[{"Plan":"pro200","At":0}]',$utf8NoBom)
+    $r18PeerObj['updatedAt']=$runWhen.AddMinutes(4).ToUnixTimeSeconds()
+    $r18PeerObj['relayUpdatedAt']=$runWhen.AddMinutes(4).ToString('o')
+    $planMatchF4=Invoke-F4OwnerWorker $r18PeerObj $runWhen.AddMinutes(4) 'et-r18-plan-match'
+    $reinstatedPre=@($planMatchF4.Book.Days | Where-Object { [long]$_.Last -lt $cycleStart.UtcTicks })
+    $reinstatedForecasts=($planMatchF4.Book.Forecasts | ForEach-Object { "$($_.Day):$($_.Weekly)" }) -join ','
+    if ($planMatchF4.Book.Days.Count -ne $baseF4.Book.Days.Count -or $planMatchF4.Book.SuspendedDays.Count -ne 0 -or
+        $reinstatedPre.Count -ne $preDays.Count -or (@($reinstatedPre | Where-Object { $_.Proof -ne $null }).Count -ne 0) -or
+        $reinstatedForecasts -ne $savedForecastRates) {
+        throw "F4 Step 4b same-plan pre-membership recovery failed or fabricated Proof (Days=$($planMatchF4.Book.Days.Count) Pre=$($reinstatedPre.Count) Susp=$($planMatchF4.Book.SuspendedDays.Count))"
+    }
+    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->18 upgrade and closed-period recovery passed'
+}
 try {
     foreach ($i in 1..129) {
         $path=Join-Path $dir.FullName ("rollout-2026-12-20T15-00-00-"+[guid]::NewGuid()+".jsonl")
@@ -1243,6 +1869,7 @@ try {
 
     Test-WorkerGapRecovery (Join-Path $tmp 'gap')
     Test-WorkerInitialBalanceCalibration (Join-Path $tmp 'init-cal') $Rule16Helper
+    Test-WorkerForkInheritanceAndRecovery (Join-Path $tmp 'fork-rec')
 } finally {
     if ((Resolve-Path -LiteralPath $tmp).Path -eq $tmp -and (Split-Path $tmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         (Split-Path $tmp -Leaf) -like 'card-worker-*') { Remove-Item -LiteralPath $tmp -Recurse -Force }

@@ -559,15 +559,16 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=17;
+            const int RulesVersion=18;
             bool reproject=false;
-            long rev=0;
+            long rev=0, prevRules=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
                 if (r.Step())
                 {
                     rev=r.Int(0);
-                    if (r.Int(1)>RulesVersion) throw new IOException("Usage ledger migration required");
-                    if (r.Int(1)<RulesVersion) reproject=true;
+                    prevRules=r.Int(1);
+                    if (prevRules>RulesVersion) throw new IOException("Usage ledger migration required");
+                    if (prevRules<RulesVersion) reproject=true;
                 }
             var dirty=new HashSet<string>(batch.Select(log=>log.FileId));
             using (var r=db.Prepare("SELECT id FROM staging")) while (r.Step()) dirty.Add(r.Text(0));
@@ -598,7 +599,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%' AND family IN ("+PrefixFamilies+")");
+            if (reproject && prevRules<17) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%' AND family IN ("+PrefixFamilies+")");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
