@@ -649,14 +649,14 @@ internal static partial class CodexNativeQuotaPatch
         {
             return Utf8.GetString(ProtectedData.Unprotect(Convert.FromBase64String((string)cfg[key + "Protected"]), null, DataProtectionScope.CurrentUser));
         }
-        private static void WriteText(string path, string content)
+        private static void WriteText(string path, string content, string backup = null)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 File.WriteAllText(temp, content, Utf8);
-                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+                if (File.Exists(path)) File.Replace(temp, path, backup); else File.Move(temp, path);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
@@ -2807,12 +2807,38 @@ internal static partial class CodexNativeQuotaPatch
                 return pending;
             }
         }
+        public static void RefreshMembersCache(string root, string logs, string key, Func<bool> active)
+        {
+            if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
+            try
+            {
+                var account = AccountHash(key);
+                var cfg = Config(root, account);
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                var path = CachePath(root, account);
+                lock (Operation(path))
+                {
+                    cfg = Config(root, account);
+                    if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return;
+                    var cache = Cache(path, cfg);
+                    try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
+                    catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
+                }
+            }
+            catch (Exception e) { LogStartup("usage-members-cache-failed", 0, e); }
+        }
         public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false, LocalUsage.Billing billing = null, PeerView view = null)
         {
             Task pending = null;
             try
             {
                 var account = AccountHash(key);
+                if (refresh && membersOnly)
+                {
+                    RefreshMembersCache(root, logs, key, active);
+                    if (!active()) return null;
+                    view = null;
+                }
                 if (view != null && view.Error != null)
                 {
                     interval["group"] = new Map { { "enabled", true }, { "lastError", view.Error } };
@@ -2822,18 +2848,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var path = CachePath(root, account);
                 var cache = view == null ? Cache(path, cfg) : view.CacheData;
-                if (refresh && membersOnly && System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
-                {
-                    lock (Operation(path))
-                    {
-                        cfg = Config(root, account);
-                        if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return null;
-                        cache = Cache(path, cfg);
-                        try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
-                        catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
-                    }
-                }
-                else if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
+                if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key, billing);
                 if (membersOnly) return pending;
                 var local = (Map)interval["account"];

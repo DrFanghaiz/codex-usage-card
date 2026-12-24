@@ -576,7 +576,8 @@ test('Ultrafast promo metadata never creates local or peer charges',async()=>{
     if(amount!==undefined) row.promoUltrafast={inputTokens:amount,cachedInputTokens:0,outputTokens:0};
     await updateLocalUsage(page,data,id);
     assert.equal(await page.locator('.cq-billing-paid,.cq-billing-account,.cq-group-columns').count(),0);
-    assert.doesNotMatch(await page.locator('.cq-group-usage').innerText(),/Credits/);
+    assert.equal(await page.locator('.cq-group-member .cq-member-billing').innerText(),'Credits');
+    assert.doesNotMatch(await page.locator('.cq-group-usage').innerText(),/\$|≈|−/);
   }
  }finally{await close(page);}
 });

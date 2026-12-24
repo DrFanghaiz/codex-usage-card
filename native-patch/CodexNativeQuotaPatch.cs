@@ -636,6 +636,7 @@ internal static class CodexNativeQuotaPatch
             if (writes == null || writes.Length == 0) return;
             var baseDir = Path.GetFullPath(Path.Combine(root, "account-calibration", AccountHash(key)));
             var prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var pending = new List<Tuple<string,string>>();
             foreach (var raw in writes)
             {
                 var entry = raw as Map;
@@ -649,8 +650,30 @@ internal static class CodexNativeQuotaPatch
                 if (String.Equals(relative, "plan-changes.json", StringComparison.OrdinalIgnoreCase) &&
                     HasNewerPlanHistory(full, json))
                     continue;
-                WriteText(full, json);
+                pending.Add(Tuple.Create(full, json));
             }
+            // Publish the offer last. If a later replacement fails, restore exact
+            // previous files and withdraw any pins created by this computation.
+            var applied = new Stack<Tuple<string,string>>();
+            try
+            {
+                foreach (var item in pending)
+                {
+                    var backup = pending.Count > 1 && File.Exists(item.Item1)
+                        ? item.Item1 + "." + Guid.NewGuid().ToString("N") + ".bak" : null;
+                    WriteText(item.Item1, item.Item2, backup);
+                    applied.Push(Tuple.Create(item.Item1, backup));
+                }
+            }
+            catch
+            {
+                foreach (var item in applied)
+                    if (item.Item2 == null) File.Delete(item.Item1);
+                    else File.Replace(item.Item2, item.Item1, null);
+                throw;
+            }
+            foreach (var item in applied)
+                if (item.Item2 != null) File.Delete(item.Item2);
         }
 
         private static bool HasQuote(Map reference)
@@ -1211,21 +1234,27 @@ internal static class CodexNativeQuotaPatch
 
         private static Map BuildTeamRates(string key,string group,Map source,DateTimeOffset now,Map cfg=null)
         {
+            return CycleRates(key,group,source,now,cfg,activeStart,activeReset,activeBook,activeReference,activeSuspect);
+        }
+
+        private static Map CycleRates(string key,string group,Map source,DateTimeOffset now,Map cfg,
+            DateTimeOffset start,long reset,RollingBook ledger,Map reference,HashSet<string> suspect)
+        {
             var days=new List<Map>();
-            var first=activeStart;
+            var first=start;
             while (first<=now && days.Count<9)
             {
                 var next=new DateTimeOffset(first.LocalDateTime.Date.AddDays(1));
-                var quote=DisplayQuote(cfg,activeReference,RollingSelection(activeBook,activeReference,activeSuspect,first,
-                    activeStart.ToUnixTimeSeconds(),activeReset),source,first);
-                var day=new Map { {"from",first.ToUnixTimeSeconds()}, {"to",Math.Min(activeReset,next.ToUnixTimeSeconds())} };
+                var quote=DisplayQuote(cfg,reference,RollingSelection(ledger,reference,suspect,first,
+                    start.ToUnixTimeSeconds(),reset),source,first);
+                var day=new Map { {"from",first.ToUnixTimeSeconds()}, {"to",Math.Min(reset,next.ToUnixTimeSeconds())} };
                 if (Str(quote,"estimateMode")=="modeldial") day["estimateMode"]="modeldial";
                 foreach (var field in new[]{"models","apiModels","calibrated","suspect","rollingEvidence","basis","referenceKind","status"})
                     day[field]=Field(quote,field);
                 days.Add(day);
                 first=next;
             }
-            return new Map { {"account",AccountHash(key)}, {"group",group}, {"reset",activeReset},
+            return new Map { {"account",AccountHash(key)}, {"group",group}, {"reset",reset},
                 {"plan",Str(source,"selectedPlan")}, {"estimateMode",EstimateMode(cfg,now)}, {"days",days.ToArray()} };
         }
 
@@ -1504,16 +1533,18 @@ internal static class CodexNativeQuotaPatch
             {
                 var dir = Path.Combine(root, "account-calibration", AccountHash(key), selectedPlan);
                 long epoch;
+                bool resetDiffers = false;
                 lock (ReferenceGate)
                 {
                     if (active != null && !active()) return false;
-                    if (activeReference != null && activeDirectory == dir && officialResetAt.HasValue &&
-                        Math.Abs(officialResetAt.Value - activeReset) > 1)
-                        InvalidateActivePreview();
                     if (activeReference != null && activeDirectory == dir &&
                         (activeBook == null || activeBook.Zone == null || activeBook.Zone == TimeZoneInfo.Local.Id) &&
                         now.UtcTicks >= activeStart.UtcTicks && now.ToUnixTimeSeconds() < activeReset)
-                        return false;
+                    {
+                        if (!officialResetAt.HasValue || Math.Abs(officialResetAt.Value - activeReset) <= 1)
+                            return false;
+                        resetDiffers = true;
+                    }
                     epoch = Interlocked.Read(ref calibrationEpoch);
                 }
                 var view = new PeerView(root, key);
@@ -1524,8 +1555,28 @@ internal static class CodexNativeQuotaPatch
                 var from = DateTimeOffset.Parse(Str(current, "startAt"), CultureInfo.InvariantCulture);
                 long reset = Convert.ToInt64(current["resetAt"]);
                 if (now.ToUnixTimeSeconds() >= reset || from.ToUnixTimeSeconds() >= reset) return false;
-                var history = RecentUsage.Read(root, key, from, now);
-                if ((bool)history["clockChanged"] || (bool)history["crossReset"]) return false;
+                // A disagreeing live deadline cannot by itself establish a new
+                // week. A lone cached reading cannot validate the old price either.
+                bool disputed = officialResetAt.HasValue && Math.Abs(officialResetAt.Value - reset) > 1;
+                var history = RecentUsage.Read(root, key, from, now, disputed ? view.Samples : null);
+                bool supported = !(bool)history["clockChanged"] && !(bool)history["crossReset"] &&
+                    (!disputed || history["usedPercent"] != null);
+                if (resetDiffers)
+                {
+                    lock (ReferenceGate)
+                    {
+                        if (active != null && !active()) return false;
+                        if (supported && activeReference != null && activeDirectory == dir &&
+                            Math.Abs(activeReset - reset) <= 1 &&
+                            Math.Abs(activeStart.ToUnixTimeSeconds() - from.ToUnixTimeSeconds()) <= 1 &&
+                            now.UtcTicks >= activeStart.UtcTicks && now.ToUnixTimeSeconds() < activeReset)
+                            return false;
+                        if (Interlocked.Read(ref calibrationEpoch) != epoch) return false;
+                        ClearActivePreviewLocked();
+                        epoch = Interlocked.Read(ref calibrationEpoch);
+                    }
+                }
+                if (!supported) return false;
                 var kind = Str(current, "kind");
                 var identity = kind == "weekly" ? reset : from.ToUnixTimeSeconds();
                 var path = Path.Combine(dir, kind + "-" + identity + ".json");
@@ -2241,7 +2292,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.8";
+    internal const string ProductVersion = "3.7.9";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -2859,6 +2910,317 @@ internal static class CodexNativeQuotaPatch
     private static bool IsWeeklyProgressReplay(double before, double after, double candidate)
     {
         return candidate > after && (candidate == before || candidate - after >= 20);
+    }
+
+    private enum WeeklySampleStatus
+    {
+        Expired,
+        Confirmed,
+        ResolvedDrift,
+        Pending,
+        Conflict
+    }
+
+    private enum WeeklyTransitionKind
+    {
+        None,
+        Initial,
+        WeeklyReset,
+        EarlyReset,
+        InCycleReset
+    }
+
+    private struct WeeklyObservation
+    {
+        public long UtcTicks;
+        public double AtSec;
+        public double Used;
+        public double Reset;
+        public double[] AltResets;
+        public bool IsPeer;
+        public bool Official;
+        public bool SameTimeConflict;
+    }
+
+    private struct WeeklyClassification
+    {
+        public WeeklySampleStatus Status;
+        public WeeklyTransitionKind Transition;
+        public int CycleId;
+        public double ConfirmedReset;
+        public double EffectiveUsed;
+        public bool CounterDecreased;
+    }
+
+    // Unified weekly cycle state machine shared by RecentUsage, Billing.Resolve and calibration.
+    // Anchors each cycle to its confirmed reset deadline without adjacent chaining; isolated drifts
+    // and unconfirmed tail shifts stay pending until confirmed or resolved by continuous surrounding samples.
+    private static class WeeklyCycleEngine
+    {
+        private static bool PickMatchingReset(double[] alts, double target, out double matched)
+        {
+            matched = 0;
+            if (alts == null) return false;
+            for (int i = 0; i < alts.Length; i++)
+            {
+                if (Math.Abs(alts[i] - target) <= 1) { matched = alts[i]; return true; }
+            }
+            return false;
+        }
+
+        public static WeeklyClassification[] Analyze(IList<WeeklyObservation> items)
+        {
+            var results = new WeeklyClassification[items.Count];
+            bool hasConfirmed = false;
+            int cycleId = -1;
+            int firstConfirmedIdx = -1;
+            double confirmedReset = 0;
+            double confirmedUsed = Double.NaN;
+            bool confirmedFromLocal = false;
+            int confirmedCount = 0;
+            double officialUsed = Double.NaN;
+            double beforeResetUsed = Double.NaN;
+            long resetSkewUntil = 0;
+
+            var pending = new List<int>();
+            double pendingReset = 0;
+            double pendingFirstAt = 0;
+            double pendingLastUsed = Double.NaN;
+            bool pendingHasLocal = false;
+
+            Action<WeeklySampleStatus, int, double> markPending = (status, targetCycle, targetReset) => {
+                for (int k = 0; k < pending.Count; k++)
+                {
+                    int idx = pending[k];
+                    results[idx] = new WeeklyClassification {
+                        Status = status,
+                        Transition = WeeklyTransitionKind.None,
+                        CycleId = targetCycle,
+                        ConfirmedReset = targetReset,
+                        EffectiveUsed = items[idx].Used
+                    };
+                }
+                pending.Clear();
+            };
+
+            Action<int, WeeklyObservation, WeeklyTransitionKind, double, double> startCycle = (idx, obs, transition, newReset, prevUsed) => {
+                cycleId++;
+                hasConfirmed = true;
+                firstConfirmedIdx = idx;
+                confirmedReset = newReset;
+                confirmedUsed = obs.Used;
+                confirmedFromLocal = !obs.IsPeer;
+                confirmedCount = 1;
+                if (transition != WeeklyTransitionKind.Initial)
+                {
+                    beforeResetUsed = prevUsed;
+                    resetSkewUntil = obs.UtcTicks + 300 * TimeSpan.TicksPerSecond;
+                }
+                officialUsed = obs.Official ? obs.Used : Double.NaN;
+                results[idx] = new WeeklyClassification {
+                    Status = WeeklySampleStatus.Confirmed,
+                    Transition = transition,
+                    CycleId = cycleId,
+                    ConfirmedReset = confirmedReset,
+                    EffectiveUsed = obs.Used
+                };
+            };
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var item = items[i];
+                if (item.Reset <= item.AtSec && (item.AltResets == null || item.AltResets.Length == 0))
+                {
+                    if (pending.Count > 0) markPending(WeeklySampleStatus.Pending, cycleId, confirmedReset);
+                    results[i] = new WeeklyClassification {
+                        Status = WeeklySampleStatus.Expired,
+                        CycleId = -1,
+                        ConfirmedReset = hasConfirmed ? confirmedReset : 0,
+                        EffectiveUsed = item.Used
+                    };
+                    continue;
+                }
+
+                if (item.SameTimeConflict)
+                {
+                    if (hasConfirmed && confirmedReset <= item.AtSec) hasConfirmed = false;
+                    if (pending.Count > 0) markPending(WeeklySampleStatus.Conflict, hasConfirmed ? cycleId : -1, hasConfirmed ? confirmedReset : 0);
+                    results[i] = new WeeklyClassification {
+                        Status = WeeklySampleStatus.Conflict,
+                        CycleId = hasConfirmed ? cycleId : -1,
+                        ConfirmedReset = hasConfirmed ? confirmedReset : 0,
+                        EffectiveUsed = item.Used
+                    };
+                    continue;
+                }
+
+                double itemReset = item.Reset;
+                if (item.AltResets != null && item.AltResets.Length > 0)
+                {
+                    double matched;
+                    if (hasConfirmed && confirmedReset > item.AtSec && PickMatchingReset(item.AltResets, confirmedReset, out matched))
+                        itemReset = matched;
+                    else
+                    {
+                        if (hasConfirmed && confirmedReset <= item.AtSec) hasConfirmed = false;
+                        if (pending.Count > 0) markPending(WeeklySampleStatus.Conflict, hasConfirmed ? cycleId : -1, hasConfirmed ? confirmedReset : 0);
+                        results[i] = new WeeklyClassification {
+                            Status = WeeklySampleStatus.Conflict,
+                            CycleId = hasConfirmed ? cycleId : -1,
+                            ConfirmedReset = hasConfirmed ? confirmedReset : 0,
+                            EffectiveUsed = item.Used
+                        };
+                        continue;
+                    }
+                }
+
+                if (!hasConfirmed)
+                {
+                    startCycle(i, item, WeeklyTransitionKind.Initial, itemReset, Double.NaN);
+                    continue;
+                }
+
+                if (confirmedReset <= item.AtSec)
+                {
+                    if (pending.Count > 0) markPending(WeeklySampleStatus.Pending, cycleId, confirmedReset);
+                    startCycle(i, item, WeeklyTransitionKind.WeeklyReset, itemReset, confirmedUsed);
+                    continue;
+                }
+
+                double effectiveUsed = item.Used;
+                if (item.UtcTicks < resetSkewUntil && !item.Official && Math.Abs(itemReset - confirmedReset) <= 1 &&
+                    !Double.IsNaN(beforeResetUsed) && !Double.IsNaN(officialUsed) &&
+                    IsWeeklyProgressReplay(beforeResetUsed, officialUsed, item.Used))
+                {
+                    effectiveUsed = confirmedUsed;
+                }
+
+                if (Math.Abs(itemReset - confirmedReset) <= 1)
+                {
+                    bool midCycle = IsWeeklyProgressReset(confirmedUsed, effectiveUsed) ||
+                        (item.Official && !Double.IsNaN(officialUsed) && IsWeeklyProgressReset(officialUsed, effectiveUsed));
+                    if (pending.Count > 0)
+                    {
+                        if (midCycle)
+                        {
+                            markPending(WeeklySampleStatus.Conflict, cycleId, confirmedReset);
+                            startCycle(i, item, WeeklyTransitionKind.InCycleReset, confirmedReset, confirmedUsed);
+                            continue;
+                        }
+                        bool continuous = effectiveUsed >= confirmedUsed;
+                        if (continuous)
+                        {
+                            double prevU = confirmedUsed;
+                            for (int k = 0; k < pending.Count; k++)
+                            {
+                                double pu = items[pending[k]].Used;
+                                if (pu < prevU || pu > effectiveUsed) { continuous = false; break; }
+                                prevU = pu;
+                            }
+                        }
+                        markPending(continuous ? WeeklySampleStatus.ResolvedDrift : WeeklySampleStatus.Conflict, cycleId, confirmedReset);
+                    }
+                    else if (midCycle)
+                    {
+                        startCycle(i, item, WeeklyTransitionKind.InCycleReset, confirmedReset, confirmedUsed);
+                        continue;
+                    }
+
+                    bool decreased = effectiveUsed < confirmedUsed;
+                    confirmedUsed = effectiveUsed;
+                    if (!item.IsPeer) confirmedFromLocal = true;
+                    confirmedCount++;
+                    if (item.Official)
+                    {
+                        officialUsed = effectiveUsed;
+                        if (item.UtcTicks <= resetSkewUntil && effectiveUsed <= 10)
+                            resetSkewUntil = item.UtcTicks + 300 * TimeSpan.TicksPerSecond;
+                    }
+                    results[i] = new WeeklyClassification {
+                        Status = WeeklySampleStatus.Confirmed,
+                        Transition = WeeklyTransitionKind.None,
+                        CycleId = cycleId,
+                        ConfirmedReset = confirmedReset,
+                        EffectiveUsed = effectiveUsed,
+                        CounterDecreased = decreased
+                    };
+                    continue;
+                }
+
+                // Changed deadlines are candidates. Compare to one fixed deadline,
+                // never confirm a chain of adjacent one-second changes.
+                if (pending.Count > 0 && itemReset != pendingReset)
+                    markPending(WeeklySampleStatus.Conflict, cycleId, confirmedReset);
+
+                bool progressReset = IsWeeklyProgressReset(confirmedUsed, item.Used) ||
+                    (pending.Count > 0 && IsWeeklyProgressReset(pendingLastUsed, item.Used)) ||
+                    (item.Official && !Double.IsNaN(officialUsed) && IsWeeklyProgressReset(officialUsed, item.Used));
+                if (progressReset && (!item.IsPeer || !confirmedFromLocal))
+                {
+                    markPending(WeeklySampleStatus.Conflict, cycleId, confirmedReset);
+                    // A drop confirms the new progress, not necessarily a new deadline.
+                    // If the next reading continues from the low at the old deadline,
+                    // this was a reset card with one offset reading.
+                    if (i + 1 < items.Count)
+                    {
+                        var next = items[i + 1];
+                        if (!next.SameTimeConflict && next.AltResets == null &&
+                            next.AtSec < confirmedReset && next.Reset > next.AtSec &&
+                            Math.Abs(next.Reset - confirmedReset) <= 1 && next.Used >= item.Used &&
+                            !IsWeeklyProgressReplay(confirmedUsed, item.Used, next.Used))
+                        {
+                            startCycle(i, item, WeeklyTransitionKind.InCycleReset, confirmedReset, confirmedUsed);
+                            continue;
+                        }
+                    }
+                    startCycle(i, item, WeeklyTransitionKind.EarlyReset, itemReset, confirmedUsed);
+                    continue;
+                }
+
+                if (pending.Count == 0)
+                {
+                    pendingReset = itemReset;
+                    pendingFirstAt = item.AtSec;
+                    pendingHasLocal = false;
+                }
+                else if (item.AtSec > pendingFirstAt && (!confirmedFromLocal || pendingHasLocal || !item.IsPeer))
+                {
+                    int firstIdx = pending[0];
+                    bool replacePeerLead = cycleId == 0 && confirmedCount == 1 && !confirmedFromLocal &&
+                        (pendingHasLocal || !item.IsPeer) && !IsWeeklyProgressReset(confirmedUsed, items[firstIdx].Used);
+                    // Repeated 100% readings carry no evidence of a fresh allowance.
+                    // Two independently timed readings can establish a changed
+                    // deadline when the counter actually advances under it.
+                    if (replacePeerLead || item.Used > items[firstIdx].Used)
+                    {
+                        if (replacePeerLead)
+                        {
+                            results[firstConfirmedIdx].Status = WeeklySampleStatus.Conflict;
+                            results[firstConfirmedIdx].CycleId = -1;
+                            cycleId = -1;
+                        }
+                        startCycle(firstIdx, items[firstIdx], replacePeerLead ? WeeklyTransitionKind.Initial :
+                            WeeklyTransitionKind.EarlyReset, pendingReset, confirmedUsed);
+                        // Reclassify the rest under the newly confirmed anchor,
+                        // including any counter corrections or stale replays.
+                        pending.Clear();
+                        i = firstIdx;
+                        continue;
+                    }
+                }
+                pending.Add(i);
+                pendingLastUsed = item.Used;
+                if (!item.IsPeer) pendingHasLocal = true;
+                results[i] = new WeeklyClassification {
+                    Status = WeeklySampleStatus.Pending,
+                    CycleId = cycleId,
+                    ConfirmedReset = confirmedReset,
+                    EffectiveUsed = item.Used
+                };
+            }
+
+            return results;
+        }
     }
 
     private static string AccountFingerprint(string accountId)
@@ -3559,7 +3921,10 @@ internal static class CodexNativeQuotaPatch
             public int FrameLength, StringCount;
             // Prefix already durable in the immutable ledger page. A truncated
             // or rewritten file discards all four counts in Update.
-            public int BaseEntries, BaseSnapshots, BaseRecords, BaseSamples;
+            public int BaseEntries, BaseSnapshots, BaseRecords, BaseSamples, BaseLines;
+            // Logical (uncompressed) JSONL line ends. A page may inherit through
+            // a non-token line, even after its predecessor has continued writing.
+            public List<long> LineEnds;
             public int PreviousEntries, PreviousSamples;
             public byte[] ColdFrame, CachedFrame;
             public DateTimeOffset ColdUntil;
@@ -3579,6 +3944,7 @@ internal static class CodexNativeQuotaPatch
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
             public Entry PendingRecord;
+            public bool PendingUsesTurnTier;
             public int RecordLine;
             public bool Compacted;
             public int Line;
@@ -3739,6 +4105,7 @@ internal static class CodexNativeQuotaPatch
             public DateTimeOffset? ContextEnd { get; set; }
             public List<WeeklyLogSample> Points = new List<WeeklyLogSample>();
             public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
+            public long StateExpiresTicks { get; private set; }
             public bool ClockChanged { get; set; }
             private sealed class Span { public long First, Last; public int Kind; }
             private struct Decline
@@ -3895,6 +4262,13 @@ internal static class CodexNativeQuotaPatch
                 return lo;
             }
 
+            private struct BillingReading
+            {
+                public WeeklyLogSample Point;
+                public bool WeekConflict, ShortConflict, BalanceConflict, PeerResetDrift;
+                public int WeeklyIndex;
+            }
+
             public void Resolve(DateTimeOffset start, DateTimeOffset end)
             {
                 if (ClockChanged) { Points.Clear(); reported.Clear(); }
@@ -3905,11 +4279,131 @@ internal static class CodexNativeQuotaPatch
                 }
                 var barriers = new List<long>();
                 Points.Sort((a,b) => a.UtcTicks.CompareTo(b.UtcTicks));
+                var groups = new List<BillingReading>(Points.Count);
+                var weeklyObs = new List<WeeklyObservation>();
+                for (int i = 0; i < Points.Count; )
+                {
+                    var p = Points[i++];
+                    var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
+                    bool capConflict = false, balanceConflict = false;
+                    double maxShort = p.ShortReset;
+                    bool hasLocalWeek = !p.PeerOnly && p.Reset > 0;
+                    double minLocalReset = hasLocalWeek ? p.Reset : 0, maxLocalReset = hasLocalWeek ? p.Reset : 0;
+                    double localUsed = hasLocalWeek ? p.Used : Double.NaN;
+                    bool hasPeerWeek = p.PeerOnly && p.Reset > 0;
+                    double minPeerReset = hasPeerWeek ? p.Reset : 0, maxPeerReset = hasPeerWeek ? p.Reset : 0;
+                    double peerUsed = hasPeerWeek ? p.Used : Double.NaN;
+                    bool peerUsedConflict = false;
+                    List<double> peerResets = null;
+                    if (hasPeerWeek && p.Reset > at) peerResets = new List<double> { p.Reset };
+                    while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
+                    {
+                        var other = Points[i++];
+                        p.PeerOnly &= other.PeerOnly;
+                        p.NoCredits |= other.NoCredits;
+                        if (other.Reset > 0)
+                        {
+                            if (p.Reset > 0 && (p.Used >= 100) != (other.Used >= 100)) capConflict = true;
+                            p.Official |= other.Official;
+                            if (!other.PeerOnly)
+                            {
+                                if (!hasLocalWeek)
+                                {
+                                    hasLocalWeek = true;
+                                    minLocalReset = maxLocalReset = other.Reset;
+                                    localUsed = other.Used;
+                                }
+                                else
+                                {
+                                    if (other.Reset < minLocalReset) minLocalReset = other.Reset;
+                                    if (other.Reset > maxLocalReset) maxLocalReset = other.Reset;
+                                    localUsed = Math.Min(localUsed, other.Used);
+                                }
+                            }
+                            else
+                            {
+                                if (!hasPeerWeek)
+                                {
+                                    hasPeerWeek = true;
+                                    minPeerReset = maxPeerReset = other.Reset;
+                                    peerUsed = other.Used;
+                                    if (other.Reset > at) peerResets = new List<double> { other.Reset };
+                                }
+                                else
+                                {
+                                    if (other.Used != peerUsed) peerUsedConflict = true;
+                                    if (other.Reset < minPeerReset) minPeerReset = other.Reset;
+                                    if (other.Reset > maxPeerReset) maxPeerReset = other.Reset;
+                                    peerUsed = Math.Min(peerUsed, other.Used);
+                                    if (other.Reset > at)
+                                    {
+                                        if (peerResets == null) peerResets = new List<double>();
+                                        if (!peerResets.Contains(other.Reset)) peerResets.Add(other.Reset);
+                                    }
+                                }
+                            }
+                            p.Used = p.Reset == 0 ? other.Used : Math.Min(p.Used, other.Used);
+                            p.Reset = p.Reset == 0 ? other.Reset : Math.Min(p.Reset, other.Reset);
+                        }
+                        if (other.ShortReset != 0)
+                        {
+                            maxShort = p.ShortReset == 0 ? other.ShortReset : Math.Max(maxShort, other.ShortReset);
+                            p.ShortReset = p.ShortReset == 0 ? other.ShortReset : Math.Min(p.ShortReset, other.ShortReset);
+                        }
+                        if (!Double.IsNaN(other.Balance))
+                        {
+                            if (!Double.IsNaN(p.Balance) && p.Balance != other.Balance) balanceConflict = true;
+                            p.Balance = other.Balance;
+                        }
+                    }
+                    bool shortConflict = maxShort - p.ShortReset > 1;
+                    bool weekConflict = capConflict;
+                    bool peerResetDrift = false;
+                    int weeklyIndex = -1;
+                    if (p.Reset > 0)
+                    {
+                        if (hasLocalWeek)
+                        {
+                            if (maxLocalReset - minLocalReset > 1) weekConflict = true;
+                            if (hasPeerWeek && (Math.Abs(minPeerReset - minLocalReset) > 1 || Math.Abs(maxPeerReset - minLocalReset) > 1))
+                                peerResetDrift = true;
+                            p.Reset = minLocalReset;
+                            p.Used = localUsed;
+                            weeklyIndex = weeklyObs.Count;
+                            weeklyObs.Add(new WeeklyObservation {
+                                UtcTicks = p.UtcTicks, AtSec = at, Used = localUsed, Reset = minLocalReset,
+                                IsPeer = false, Official = p.Official, SameTimeConflict = weekConflict
+                            });
+                        }
+                        else if (hasPeerWeek)
+                        {
+                            double[] altResets = null;
+                            weekConflict |= peerUsedConflict;
+                            if (maxPeerReset - minPeerReset > 1)
+                            {
+                                peerResetDrift = true;
+                                if (peerUsedConflict || peerResets == null || peerResets.Count == 0) weekConflict = true;
+                                else altResets = peerResets.ToArray();
+                            }
+                            p.Reset = minPeerReset;
+                            p.Used = peerUsed;
+                            weeklyIndex = weeklyObs.Count;
+                            weeklyObs.Add(new WeeklyObservation {
+                                UtcTicks = p.UtcTicks, AtSec = at, Used = peerUsed, Reset = minPeerReset,
+                                AltResets = altResets, IsPeer = true, Official = false, SameTimeConflict = weekConflict
+                            });
+                        }
+                    }
+                    groups.Add(new BillingReading {
+                        Point = p, WeekConflict = weekConflict, ShortConflict = shortConflict,
+                        BalanceConflict = balanceConflict, PeerResetDrift = peerResetDrift, WeeklyIndex = weeklyIndex
+                    });
+                }
+                var weeklyAnalysis = WeeklyCycleEngine.Analyze(weeklyObs);
                 long? first = null, last = null, stateAt = null;
                 double opening = 0, closing = 0, previousBalance = 0, shortReset = 0, deadline = 0;
-                double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0;
-                double officialWeekUsed = Double.NaN, beforeReset = Double.NaN;
-                long resetSkewUntil = 0;
+                double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0, stateWeekDeadline = 0;
+                long lastCreditBreak = 0;
                 bool weekCapped = false;
                 long stateTicks = 0;
                 bool conflict = false;
@@ -3929,44 +4423,18 @@ internal static class CodexNativeQuotaPatch
                 long observed = 0;
                 double beforeDecline = Double.NaN;
                 long lastBalance = 0;
-                for (int i = 0; i < Points.Count; )
+                for (int gi = 0; gi < groups.Count; gi++)
                 {
-                    var p = Points[i++];
-                    double official = p.Official ? p.Used : Double.NaN;
-                    bool weekConflict = false, balanceConflict = false;
-                    double latestWeek = p.Reset, maxShort = p.ShortReset;
-                    while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
-                    {
-                        var other = Points[i++];
-                        p.PeerOnly &= other.PeerOnly;
-                        p.NoCredits |= other.NoCredits;
-                        if (other.Reset > 0)
-                        {
-                            if (p.Reset > 0 && (p.Used >= 100) != (other.Used >= 100)) weekConflict = true;
-                            latestWeek = Math.Max(latestWeek, other.Reset);
-                            // Either source may see the reset first at the same timestamp.
-                            if (other.Official) official = other.Used;
-                            p.Used = p.Reset == 0 ? other.Used : Math.Min(p.Used, other.Used);
-                            p.Reset = p.Reset == 0 ? other.Reset : Math.Min(p.Reset, other.Reset);
-                        }
-                        if (other.ShortReset != 0)
-                        {
-                            maxShort = p.ShortReset == 0 ? other.ShortReset : Math.Max(maxShort, other.ShortReset);
-                            p.ShortReset = p.ShortReset == 0 ? other.ShortReset : Math.Min(p.ShortReset, other.ShortReset);
-                        }
-                        if (!Double.IsNaN(other.Balance))
-                        {
-                            if (!Double.IsNaN(p.Balance) && p.Balance != other.Balance) balanceConflict = true;
-                            p.Balance = other.Balance;
-                        }
-                    }
+                    var group = groups[gi];
+                    var p = group.Point;
+                    bool balanceConflict = group.BalanceConflict;
+                    int weeklyIndex = group.WeeklyIndex;
                     var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
                     var selected = p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks;
-                    // Compare the entire same-time group. Opposite signs also disagree
-                    // about whether the 5h window is capped. Never carry a disputed deadline.
-                    weekConflict |= latestWeek - p.Reset > 1;
-                    bool shortConflict = maxShort - p.ShortReset > 1;
-                    bool mixed = weekConflict || shortConflict;
+                    if (group.PeerResetDrift) Conflicts.Add(p.UtcTicks);
+                    bool mixed = group.WeekConflict || group.ShortConflict;
+                    bool newOfficialCap = false;
+                    bool holdBadgeOnly = false;
                     // The first sample after weekly expiry may carry only the 5h window.
                     bool weekChanged = weekDeadline > 0 && weekDeadline <= at;
                     if (weekChanged)
@@ -3974,45 +4442,57 @@ internal static class CodexNativeQuotaPatch
                         if (reported.Count > 0) barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
                         weekDeadline = 0;
                         weekCapped = false;
-                        officialWeekUsed = Double.NaN;
                     }
-                    if (p.Reset > 0)
+                    if (weeklyIndex >= 0)
                     {
-                        // Match RecentUsage's five-minute allowance for clock skew after a reset.
-                        // Ignore a replay of the old progress, not the log's balance or 5h window.
-                        if (p.UtcTicks < resetSkewUntil && Double.IsNaN(official) && !weekConflict &&
-                            Math.Abs(weekDeadline - p.Reset) <= 1 && IsWeeklyProgressReplay(beforeReset, officialWeekUsed, p.Used))
-                            p.Used = weekUsed;
-                        weekChanged |= weekDeadline > 0 && (Math.Abs(weekDeadline - p.Reset) > 1 ||
-                            (weekCapped && p.Used < 100) || IsWeeklyProgressReset(weekUsed, p.Used));
-                        // A lagging log or peer must not hide a reset between official readings.
-                        // If another source saw the reset first, do not split the new cycle twice.
-                        if (!Double.IsNaN(official))
+                        var cls = weeklyAnalysis[weeklyIndex];
+                        if (cls.Status == WeeklySampleStatus.Pending)
                         {
-                            weekChanged |= IsWeeklyProgressReset(officialWeekUsed, official);
-                            officialWeekUsed = weekChanged ? p.Used : official;
-                        }
-                        else if (weekChanged) officialWeekUsed = Double.NaN;
-                        if (weekChanged) beforeReset = weekUsed;
-                        // Only fresh official lows can extend that protection across repeated stale updates.
-                        if (weekChanged || (p.UtcTicks <= resetSkewUntil && official <= 10))
-                            resetSkewUntil = p.UtcTicks + 300 * TimeSpan.TicksPerSecond;
-                        weekUsed = p.Used;
-                        weekDeadline = weekConflict ? 0 : p.Reset;
-                        weekCapped = !weekConflict && p.Used >= 100;
-                        // Peers transmit no 5h availability. Keep the reading for calibration, but
-                        // never extend an included span or veto a paid span with weekly headroom.
-                        if (p.PeerOnly && !weekCapped)
-                        {
-                            if (!mixed && !weekChanged)
-                            {
-                                if (shortReset <= 0) WeeklyOnly.Add(p.UtcTicks);
-                                continue;
-                            }
+                            bool reachedCheck;
+                            bool shortCapSame = p.ShortReset == 0 ||
+                                ((p.ShortReset > at) == (shortReset > at) && (shortReset <= 0 || Math.Abs(p.ShortReset - shortReset) <= 1));
+                            bool limitOk = !limits.TryGetValue(p.UtcTicks, out reachedCheck) || reachedCheck == (weekCapped || shortReset > at);
+                            bool safePendingHold = weekDeadline > 0 && weekDeadline > at && !weekChanged && !mixed && !balanceConflict &&
+                                !p.NoCredits && p.Balance != 0 && shortCapSame && limitOk &&
+                                (cls.EffectiveUsed >= 100) == weekCapped && (Double.IsNaN(weekUsed) || cls.EffectiveUsed >= weekUsed);
+                            // A non-overlapping official week rules out carrying the
+                            // old debit. The cap itself can be displayed independently.
+                            newOfficialCap = safePendingHold && p.Official && weekCapped && p.Reset - weekDeadline >= 7 * 86400;
+                            // Still process this point as a gap for local debits and
+                            // remote ranges. Only the previous badge and its expiry survive.
+                            holdBadgeOnly = safePendingHold && !newOfficialCap;
                             mixed = true;
                         }
+                        else if (cls.Status == WeeklySampleStatus.Conflict || cls.Status == WeeklySampleStatus.Expired)
+                        {
+                            mixed = true;
+                        }
+                        else
+                        {
+                            p.Used = cls.EffectiveUsed;
+                            p.Reset = cls.ConfirmedReset;
+                            bool transitionChanged = cls.Status == WeeklySampleStatus.Confirmed &&
+                                (cls.Transition == WeeklyTransitionKind.WeeklyReset ||
+                                 cls.Transition == WeeklyTransitionKind.EarlyReset ||
+                                 cls.Transition == WeeklyTransitionKind.InCycleReset);
+                            weekChanged |= transitionChanged || (weekDeadline > 0 && weekCapped && cls.EffectiveUsed < 100);
+                            weekUsed = cls.EffectiveUsed;
+                            weekDeadline = cls.ConfirmedReset;
+                            weekCapped = cls.EffectiveUsed >= 100;
+                            // Peers transmit no 5h availability. Keep the reading for calibration, but
+                            // never extend an included span or veto a paid span with weekly headroom.
+                            if (p.PeerOnly && !weekCapped)
+                            {
+                                if (!mixed && !weekChanged)
+                                {
+                                    if (shortReset <= 0) WeeklyOnly.Add(p.UtcTicks);
+                                    continue;
+                                }
+                                mixed = true;
+                            }
+                        }
                     }
-                    if (p.ShortReset != 0) shortReset = shortConflict ? Double.NaN : p.ShortReset;
+                    if (p.ShortReset != 0) shortReset = group.ShortConflict ? Double.NaN : p.ShortReset;
                     if (balanceConflict) { conflict |= selected; p.Balance = Double.NaN; }
                     // A 5h-only reading cannot change the still-active weekly cap's deadline.
                     var capped = weekCapped || shortReset > at;
@@ -4114,6 +4594,10 @@ internal static class CodexNativeQuotaPatch
                             barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)deadline).UtcTicks);
                         if (kind != 1 || reset || rising || balanceConflict) barriers.Add(p.UtcTicks);
                     }
+                    // Points are chronological. Only the last contradiction through the selected
+                    // endpoint can veto a recent badge. A top-up alone doesn't restore quota.
+                    if (!holdBadgeOnly && p.UtcTicks <= end.UtcTicks && (kind != 1 || weekChanged || balanceConflict ||
+                        (reset && current.Kind == 1))) lastCreditBreak = p.UtcTicks;
                     if (changed)
                     {
                         // A request reporting the first new reading may have straddled the change.
@@ -4154,11 +4638,11 @@ internal static class CodexNativeQuotaPatch
                         lastBalance = p.UtcTicks;
                         previousBalance = p.Balance;
                     }
-                    if (selected)
+                    if (selected && !holdBadgeOnly)
                     {
                         // Display cap status separately from whether Credits can be charged.
-                        state = kind == 0 ? "included" : !mixed && capped ? "capped" : "unknown";
-                        stateAt = at; stateTicks = p.UtcTicks; stateDeadline = deadline;
+                        state = kind == 0 ? "included" : newOfficialCap || (!mixed && capped) ? "capped" : "unknown";
+                        stateAt = at; stateTicks = p.UtcTicks; stateDeadline = deadline; stateWeekDeadline = weekDeadline;
                     }
                 }
                 if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
@@ -4217,17 +4701,43 @@ internal static class CodexNativeQuotaPatch
                 Summary["lastAt"] = last;
                 Summary["balanceDrop"] = paired ? (double?)Math.Round(opening - closing, 6) : null;
                 Summary["partial"] = !paired || conflict || first > start.ToUnixTimeSeconds() || last < end.ToUnixTimeSeconds();
+                var endSeconds = end.ToUnixTimeSeconds();
+                var maxSeconds = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+                if (!stateAt.HasValue || !(stateDeadline > endSeconds && stateDeadline <= maxSeconds) ||
+                    end.UtcTicks - stateTicks > MaxGap) state = "unknown";
+                if (state != "unknown")
+                {
+                    // The reset instant is excluded, whereas MaxGap itself is still valid.
+                    StateExpiresTicks = Math.Min(DateTimeOffset.FromUnixTimeSeconds((long)stateDeadline).UtcTicks - 1,
+                        stateTicks + MaxGap);
+                }
+                if (state == "capped" && (stateWeekDeadline == 0 ||
+                    (stateWeekDeadline > endSeconds && stateWeekDeadline <= maxSeconds)))
+                {
+                    // Use the final, non-revoked intervals. Never extend an interval or use a
+                    // later reading as the timestamp of payment in a historical selection.
+                    for (int i = spans.Count - 1; i >= 0; --i)
+                    {
+                        var span = spans[i];
+                        if (span.Kind != 1 || span.First > end.UtcTicks) continue;
+                        long paidEnd = Math.Min(span.Last, end.UtcTicks);
+                        if (paidEnd <= lastCreditBreak || end.UtcTicks - paidEnd > MaxGap) break;
+                        state = "credits";
+                        StateExpiresTicks = Math.Min(StateExpiresTicks, paidEnd + MaxGap);
+                        if (stateWeekDeadline > 0)
+                            StateExpiresTicks = Math.Min(StateExpiresTicks, DateTimeOffset.FromUnixTimeSeconds((long)stateWeekDeadline).UtcTicks - 1);
+                        break;
+                    }
+                }
                 Summary["stateAt"] = stateAt;
-                Summary["state"] = !stateAt.HasValue || stateDeadline <= end.ToUnixTimeSeconds() ||
-                    end.UtcTicks - stateTicks > MaxGap ? "unknown" :
-                    state == "capped" && Phase(stateTicks, stateTicks) == 1 ? "credits" : state;
+                Summary["state"] = state;
                 if (OnReadings != null) OnReadings(Points);
                 OnReadings = null;
                 Points = null;
                 LoadHistory = null;
             }
         }
-        private sealed class TurnRecord { public string Root, Thread, Response, Key; }
+        private sealed class TurnRecord { public string Root, Thread, Response, Key; public int Line; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
         // The promotion ends on a UTC five-minute boundary, so the same cutoff works
         // for local events and for peers' UTC buckets without changing the wire format.
@@ -6348,33 +6858,38 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
-        private static bool ValidPaginationBoundary(Log priorPage, Snapshot prior, Log log)
+        // Resolve the two coordinates against the same physical page. They may
+        // end between readings. Never search backwards for a convenient total.
+        private static int PaginationCut(Log page, Log child)
         {
-            if (priorPage == null || prior == null || log == null) return false;
-            long? row = log.HistoryEndOrdinal, bytes = log.HistoryEndOffset;
-            if (!row.HasValue && !bytes.HasValue) return false;
-            if (priorPage.Line <= 0 || priorPage.Offset <= 0) return false;
-            if (row > priorPage.Line || bytes > priorPage.Offset) return false;
-            if (row.HasValue && bytes.HasValue && (row == priorPage.Line) != (bytes == priorPage.Offset)) return false;
-            bool exactFullPage = (!row.HasValue || row.Value == priorPage.Line) &&
-                (!bytes.HasValue || bytes.Value == priorPage.Offset);
-            bool foundPrior = false;
-            for (int i = 0; i < priorPage.Snapshots.Count; i++)
+            var row=child.HistoryEndOrdinal;
+            var bytes=child.HistoryEndOffset;
+            if (row>page.Line || page.Line<=0 || !row.HasValue && !bytes.HasValue) return 0;
+            if (!bytes.HasValue) return (int)row.Value;
+            if (page.LineEnds!=null)
             {
-                var s = priorPage.Snapshots[i];
-                if (s == prior) foundPrior = true;
-                if (s.At > prior.At) return false;
-                bool missingPos = (row.HasValue && s.Line <= 0) || (bytes.HasValue && s.EndOffset <= 0);
-                if (missingPos)
-                {
-                    if (!exactFullPage) return false;
-                    continue;
-                }
-                if (row.HasValue && bytes.HasValue &&
-                    Math.Sign(s.Line - row.Value) != Math.Sign(s.EndOffset - bytes.Value)) return false;
-                if (s.Line > row || s.EndOffset > bytes) return false;
+                int line=page.LineEnds.BinarySearch(bytes.Value)+1;
+                return line>0 && (!row.HasValue || line==row.Value) ? line : 0;
             }
-            return foundPrior;
+            // Old offline frames only know token line ends and the page end.
+            if (bytes==page.Offset && (!row.HasValue || row==page.Line)) return page.Line;
+            var exact=page.Snapshots.Find(s=>s.EndOffset==bytes && (!row.HasValue || s.Line==row));
+            return exact==null ? 0 : exact.Line;
+        }
+
+        private static Snapshot PaginationAnchor(Log page, Log child)
+        {
+            int cut=PaginationCut(page,child);
+            if (cut<=0) return null;
+            Snapshot anchor=null;
+            foreach (var s in page.Snapshots)
+            {
+                if (s.Line<=0 && cut!=page.Line) return null;
+                if (s.Line>cut) break;
+                if (anchor!=null && s.At<anchor.At) return null;
+                anchor=s;
+            }
+            return anchor;
         }
 
         private static bool SamePaginatedEntryDetail(Entry a, Entry b)
@@ -6405,13 +6920,13 @@ internal static class CodexNativeQuotaPatch
         }
 
         private static bool ResponseHasConflict(Entry target, Log targetPage, bool disallowSameSessionPredecessor,
+            int afterLine, int throughLine,
             List<Log> allSessionPages, DateTimeOffset issueAt, Snapshot disallowEvent,
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries, ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
-            // The scanner deliberately leaves Response unset when token_usage_record
-            // disagrees with token_count. An unmatched record is contrary evidence,
-            // not a page that simply never emitted per-response records.
-            if (targetPage.TurnIssues.Count != 0) return true;
+            // Unmatched records can contradict this reading only inside its
+            // response interval. Identity conflicts still veto across all pages.
+            if (targetPage.TurnIssues.Any(q=>q.Line<=0 || q.Line>afterLine && q.Line<=throughLine)) return true;
             foreach (var record in targetPage.TurnRecords)
             {
                 if (record.Response == target.Response)
@@ -6420,11 +6935,12 @@ internal static class CodexNativeQuotaPatch
                         target.RootTurn != null && record.Root != target.RootTurn) return true;
                     continue;
                 }
+                if (record.Line>0 && (record.Line<=afterLine || record.Line>throughLine)) continue;
                 if (disallowSameSessionPredecessor && target.Response != null)
                 {
                     // On the new page the first identified response must be the one
                     // paired with the opening reading. Later turns are independent.
-                    if (record == targetPage.TurnRecords[0]) return true;
+                    if (record.Line>0 || record == targetPage.TurnRecords[0]) return true;
                     continue;
                 }
                 List<Tuple<Entry, Log>> matched;
@@ -6485,8 +7001,8 @@ internal static class CodexNativeQuotaPatch
             List<Log> allSessionPages, IEnumerable<Log> threadPages, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
             ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
-            // Reached only for an authenticated, monotonic chain separated by a login
-            // segment break. This proof can discharge the gap, never verify an entry.
+            // Prove the declared seam independently of the login segment. This
+            // proof can discharge the gap, never verify an entry.
             if (baseline == null || log.Subagent || log.Parent != null || log.ForkedFrom != null ||
                 log.LineageConflict || log.PrefixCorrupt || log.BaselineRecords != null ||
                 !log.MetadataAt.HasValue || log.MetadataAt.Value > first.At ||
@@ -6554,7 +7070,7 @@ internal static class CodexNativeQuotaPatch
                 priorEntry.LastKey == null || priorEntry.LastKey != priorEntry.Usage.Key ||
                 !IsDirectTrustedAnchor(priorPage, prior, null, true, OfficialOrigin))
                 return null;
-            if (!ValidPaginationBoundary(priorPage, prior, log))
+            if (PaginationAnchor(priorPage,log)!=prior)
                 return null;
 
             string priorSource = PhysicalSourceId(priorPage);
@@ -6577,7 +7093,7 @@ internal static class CodexNativeQuotaPatch
                             if (!isSamePhysicalPrior || s.At != prior.At ||
                                 p.Line != priorPage.Line || p.Offset != priorPage.Offset ||
                                 !SamePaginatedSnapshotCopy(p, s, priorPage, prior, priorEntry) ||
-                                !ValidPaginationBoundary(p, s, log))
+                                PaginationAnchor(p,log)!=s)
                                 return null;
                         }
                     }
@@ -6604,9 +7120,13 @@ internal static class CodexNativeQuotaPatch
                 return null;
             if (!String.IsNullOrEmpty(verifiedEntry.Response) && verifiedEntry.Response == priorEntry.Response)
                 return null;
-            if (ResponseHasConflict(verifiedEntry, log, true, allSessionPages, pending.At, prior, responseEntries, prefixes))
+            int previousIndex=priorPage.Snapshots.IndexOf(prior)-1;
+            int afterLine=previousIndex<0 ? 0 : priorPage.Snapshots[previousIndex].Line;
+            if (ResponseHasConflict(verifiedEntry, log, true, 0, first.Line>0 ? first.Line : log.Line,
+                allSessionPages, pending.At, prior, responseEntries, prefixes))
                 return null;
-            if (ResponseHasConflict(priorEntry, priorPage, false, null, pending.At, first, responseEntries, prefixes))
+            if (ResponseHasConflict(priorEntry, priorPage, false, afterLine, PaginationCut(priorPage,log),
+                null, pending.At, first, responseEntries, prefixes))
                 return null;
 
             return new PaginatedReconciliationCandidate {
@@ -6877,13 +7397,42 @@ internal static class CodexNativeQuotaPatch
                     // chain up to issue.At before accepting baseline proof or overlap vetoes.
                     sessionTimeline=new List<Tuple<Snapshot,Counts,Log>>();
                     sessionMonotonic=firstCounts!=null && !allSessionPages.Any(p=>p.LineageConflict);
+                    bool positioned=machine && !fork && !log.Subagent && log.Parent==null &&
+                        log.HistoryBaseThread!=null && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue);
+                    Log predecessor=null;
+                    Snapshot cutAnchor=null;
+                    if (positioned)
+                    {
+                        // Locate the cut before comparing amounts. A real residual
+                        // must never be compared with the independent suffix.
+                        foreach (var page in allSessionPages)
+                        {
+                            if (page.Thread!=log.HistoryBaseThread || page.Session!=(log.HistoryBaseSession ?? log.Session)) continue;
+                            var anchor=PaginationAnchor(page,log);
+                            if (anchor==null || anchor.At>=issue.At) continue;
+                            if (predecessor!=null && (PhysicalSourceId(predecessor)!=PhysicalSourceId(page) ||
+                                cutAnchor.EventKey!=anchor.EventKey))
+                            {
+                                rejectedAncestor=true;
+                                predecessor=null;
+                                cutAnchor=null;
+                                break;
+                            }
+                            predecessor=page;
+                            cutAnchor=anchor;
+                        }
+                    }
                     foreach (var page in allSessionPages)
                     {
+                        // This is a view for the proof only. Keep the full page
+                        // for accounting, duplicate checks and subsequent pages.
+                        if (predecessor!=null && page!=predecessor) continue;
                         bool hasBefore=false, hasEqual=false;
                         Snapshot after=null;
                         foreach (var s in page.Snapshots)
                         {
-                            if (!fork && inheritedPage && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue))
+                            if (cutAnchor!=null && s.Line>cutAnchor.Line) break;
+                            if (cutAnchor==null && !fork && inheritedPage && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue))
                             {
                                 // Counted lines are one-based. For older pages without per-reading
                                 // positions only a fully covered page can vouch for a reading.
@@ -7045,7 +7594,7 @@ internal static class CodexNativeQuotaPatch
                     }
                     bool authChainValid = chainValid && prior!=null && priorAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
                     bool timeChainValid = chainValid && prior!=null && timeAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
-                    string segmentBreakOwner = null;
+                    string paginationOwner = null;
                     if ((authChainValid || timeChainValid) && machine && !pureOther)
                     {
                         if (authChainValid)
@@ -7055,10 +7604,18 @@ internal static class CodexNativeQuotaPatch
                                 !observationConflicts.Contains(prior.At.UtcTicks) && !observationConflicts.Contains(issue.At.UtcTicks) &&
                                 !PageContradictsAccount(log,owner,issue.At) && !allSessionPages.Any(p=>PageContradictsAccount(p,owner,issue.At)) &&
                                 !SnapshotContradictsAccount(log,first,owner) && !SnapshotContradictsAccount(priorPage,prior,owner);
-                            if (!endpointsVerified ||
+                            // A zero-last compaction has no billable child entry
+                            // to finalize. Only an exact, continuously authenticated
+                            // cut with no intervening response can prove it.
+                            bool zeroAtCut=positioned && !rejectedAncestor && prior==cutAnchor &&
+                                first.ZeroOrigin==OfficialOrigin && entry==null && priorCounts.SameTokens(firstCounts) &&
+                                !lastBadAt.HasValue && !log.PrefixCorrupt && !priorPage.PrefixCorrupt &&
+                                !log.TurnRecords.Any(r=>r.Line<=first.Line) && !log.TurnIssues.Any(q=>q.Line<=first.Line) &&
+                                !priorPage.TurnRecords.Any(r=>r.Line<=0 || r.Line>prior.Line && r.Line<=PaginationCut(priorPage,log));
+                            if (!endpointsVerified || positioned && !zeroAtCut ||
                                 ObservationRun(prior.At.UtcTicks,owner)!=ObservationRun(issue.At.UtcTicks,owner))
                             {
-                                if (endpointsVerified) segmentBreakOwner = owner;
+                                if (endpointsVerified) paginationOwner = owner;
                                 authChainValid=false;
                             }
                         }
@@ -7120,12 +7677,12 @@ internal static class CodexNativeQuotaPatch
                             .Min(i=>i.Since);
                         if (since.HasValue && (!pending.Since.HasValue || since<pending.Since)) pending=issue.WithSince(since.Value);
                     }
-                    if (segmentBreakOwner != null && !fork && !rejectedAncestor && !lastBadAt.HasValue &&
+                    if (paginationOwner != null && !fork && !rejectedAncestor && !lastBadAt.HasValue &&
                         pages.Count == allSessionPages.Count && verifiedEntry != null && !overlaps.Contains(verifiedEntry) &&
                         pending.Since == prior.At)
                     {
                         var candidate = TryBuildPaginatedReconciliationCandidate(log, pending, first, firstCounts,
-                            verifiedEntry, baseline, priorPage, prior, priorCounts, segmentBreakOwner,
+                            verifiedEntry, baseline, priorPage, prior, priorCounts, paginationOwner,
                             allSessionPages, byThread[log.Thread], responseEntries, prefixes);
                         if (candidate != null) paginatedCandidates[pending] = candidate;
                     }
@@ -7506,7 +8063,7 @@ internal static class CodexNativeQuotaPatch
                 Ranges = new List<ReadRange>(log.Ranges), VerifyAfter = log.VerifyAfter,
                 Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
                 Provider = log.Provider, AccountKey = log.AccountKey, LegacyOwner = log.LegacyOwner, Previous = log.Previous, Line = log.Line,
-                PendingRecord = log.PendingRecord, RecordLine = log.RecordLine, Compacted = log.Compacted,
+                PendingRecord = log.PendingRecord, PendingUsesTurnTier = log.PendingUsesTurnTier, RecordLine = log.RecordLine, Compacted = log.Compacted,
                 CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
                 SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
                 Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
@@ -8374,10 +8931,12 @@ internal static class CodexNativeQuotaPatch
                         if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
                     bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
                         log.HistoryBaseSession != null || log.LineageConflict);
-                    if (records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
+                    bool positions = LedgerFrame && log.LineEnds != null;
+                    bool extended = positions || pending && log.PendingUsesTurnTier;
+                    if (extended || records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
-                        writer.Write((byte)3);
+                        writer.Write((byte)(extended ? 4 : 3));
                         writer.Write(log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
@@ -8401,6 +8960,18 @@ internal static class CodexNativeQuotaPatch
                             Field(ref log.Snapshots[i].TotalWritten);
                             Field(ref log.Snapshots[i].LastWritten);
                         }
+                        if (extended)
+                        {
+                            if (pending) Field(ref log.PendingUsesTurnTier);
+                            writer.Write(positions);
+                        }
+                        if (positions)
+                        {
+                            // A separately flushed newline can change the last prefix end.
+                            Items<long>(log.LineEnds, Field, suffix ? Math.Max(0,log.BaseLines-1) : 0);
+                            for (int i = suffix ? log.BaseRecords : 0; i < log.TurnRecords.Count; i++)
+                                Field(ref log.TurnRecords[i].Line);
+                        }
                     }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -8413,7 +8984,7 @@ internal static class CodexNativeQuotaPatch
                         if (end == -1L)
                         {
                             byte extVersion = reader.ReadByte();
-                            if (extVersion != 2 && extVersion != 3) throw new InvalidDataException();
+                            if (extVersion < 2 || extVersion > 4) throw new InvalidDataException();
                             log.PrefixCorrupt = reader.ReadBoolean();
                             var records = new List<PrefixRecord>();
                             Items(records, Field);
@@ -8451,6 +9022,14 @@ internal static class CodexNativeQuotaPatch
                                     Field(ref snapshot.TotalWritten);
                                     Field(ref snapshot.LastWritten);
                                 }
+                            }
+                            if (extVersion >= 4)
+                            {
+                                if (pending) Field(ref log.PendingUsesTurnTier);
+                                if (!reader.ReadBoolean()) break;
+                                log.LineEnds = new List<long>();
+                                Items<long>(log.LineEnds, Field);
+                                foreach (var record in log.TurnRecords) Field(ref record.Line);
                             }
                             break;
                         }
@@ -8817,13 +9396,20 @@ internal static class CodexNativeQuotaPatch
                     input.Seek(log.Offset, SeekOrigin.Begin);
                     var next = input.ReadByte();
                     if (next == '\r') next = input.ReadByte();
-                    if (next == '\n') { log.Offset = input.Position; log.CompleteTokenTail = false; }
+                    if (next == '\n')
+                    {
+                        log.Offset = input.Position;
+                        log.CompleteTokenTail = false;
+                        if (log.LineEnds != null) log.LineEnds[log.Line-1] = log.Offset;
+                    }
                     else reset = true;
                 }
                 if (reset)
                 {
                     log.ColdFrame=null;
                     log.BaseEntries=log.BaseSnapshots=log.BaseRecords=log.BaseSamples=0;
+                    log.BaseLines=0;
+                    log.LineEnds=null;
                     log.Ranges.Clear();
                     log.VerifyAfter = 0;
                     log.Length = 0;
@@ -8836,6 +9422,7 @@ internal static class CodexNativeQuotaPatch
                     log.LegacyOwner = false;
                     log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
+                    log.PendingUsesTurnTier = false;
                     log.PrefixRecords = null;
                     log.PrefixResponseSet = null;
                     log.BaselineRecords = null;
@@ -8845,6 +9432,7 @@ internal static class CodexNativeQuotaPatch
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
+                if (log.Neutral && log.Line==0) log.LineEnds=new List<long>();
                 log.Tail = null;
                 var previousLength = log.Length;
                 log.Length = file.Length;
@@ -8917,6 +9505,7 @@ internal static class CodexNativeQuotaPatch
                             if (newline < 0) break;
                             position++;
                             log.Line++;
+                            if (log.LineEnds!=null) log.LineEnds.Add(position);
                             if (oversized)
                             {
                                 if (IsTokenLine(oversizedPrefix)) log.Issues.Add(ParseIssue(oversizedPrefix, log, "INVALID_TOKEN_EVENT"));
@@ -8956,6 +9545,7 @@ internal static class CodexNativeQuotaPatch
                             else
                             {
                                 log.Line++;
+                                if (log.LineEnds!=null) log.LineEnds.Add(position);
                                 Consume(text, log, position, record);
                                 log.Offset = position;
                                 log.CompleteTokenTail = true;
@@ -9231,6 +9821,7 @@ internal static class CodexNativeQuotaPatch
                 if (data == null) return;
                 var type = StringValue(root, "type");
                 var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
+                bool settingsUpdate = type == "event_msg" && StringValue(data, "type") == "thread_settings_applied";
                 Entry compression = null, responseUsage = null;
                 if (log.PendingRecord != null)
                 {
@@ -9246,9 +9837,10 @@ internal static class CodexNativeQuotaPatch
                         return;
                     }
                     if (log.Compacted && (type == "world_state" || type == "turn_context" ||
-                        (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")))
+                        settingsUpdate))
                         log.RecordLine = log.Line;
-                    else if (log.Compacted || type != "response_item")
+                    // An ordinary settings notification does not consume a response.
+                    else if (log.Compacted || type != "response_item" && !settingsUpdate)
                     {
                         if (log.Compacted) compression = log.PendingRecord;
                         else responseUsage = log.PendingRecord;
@@ -9396,7 +9988,7 @@ internal static class CodexNativeQuotaPatch
                     if (!String.IsNullOrEmpty(metaTier)) ApplyServiceTier(log, ParseTier(metaTier), StringValue(root, "timestamp"));
                     return;
                 }
-                if (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")
+                if (settingsUpdate)
                 {
                     if (replayedHistory) return;
                     var settings = data.TryGetValue("thread_settings", out raw) ? raw as Dictionary<string, object> : null;
@@ -9404,6 +9996,14 @@ internal static class CodexNativeQuotaPatch
                     {
                         var rawTier = StringValue(settings, "service_tier");
                         if (!String.IsNullOrEmpty(rawTier)) ApplyServiceTier(log, ParseTier(rawTier), StringValue(root, "timestamp"));
+                        // An explicit response tier wins. Without one, preserve
+                        // the existing turn latch, including startup settings
+                        // received before the first token_count.
+                        if (log.PendingRecord!=null && !log.Compacted && log.PendingUsesTurnTier)
+                        {
+                            log.PendingRecord.ServiceTier=log.ActiveTier;
+                            log.PendingRecord.TierAtTicks=log.ActiveTierTicks;
+                        }
                         if (log.Model == "unknown")
                         {
                             var settingsModel = StringValue(settings, "model");
@@ -9483,7 +10083,7 @@ internal static class CodexNativeQuotaPatch
                     if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrWhiteSpace(response) && response.Length <= 200 && usage != null)
                     {
                         var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
-                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
+                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key, Line = log.Line });
                         var recTimestamp = StringValue(root, "timestamp");
                         DateTimeOffset at;
                         if (!replayedHistory && thread == log.Thread && usage.Total > 0 &&
@@ -9492,11 +10092,12 @@ internal static class CodexNativeQuotaPatch
                             var model = StringValue(data, "model");
                             var tier = StringValue(data, "service_tier");
                             log.RecordLine = log.Line;
+                            log.PendingUsesTurnTier = String.IsNullOrEmpty(tier);
                             log.PendingRecord = new Entry { At = at.ToUniversalTime(), Key = "compaction/" + digest, Usage = usage,
                                 Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : log.Model,
                                 Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
-                                Response = digest, ServiceTier = String.IsNullOrEmpty(tier) ? log.ActiveTier : ParseTier(tier),
-                                TierAtTicks = String.IsNullOrEmpty(tier) ? log.ActiveTierTicks : at.UtcTicks };
+                                Response = digest, ServiceTier = log.PendingUsesTurnTier ? log.ActiveTier : ParseTier(tier),
+                                TierAtTicks = log.PendingUsesTurnTier ? log.ActiveTierTicks : at.UtcTicks };
                             if (!log.SeenCounts && !log.PrefixCorrupt)
                             {
                                 var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
@@ -9520,7 +10121,7 @@ internal static class CodexNativeQuotaPatch
                     else
                     {
                         if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
-                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn, Line = log.Line });
                     }
                     return;
                 }
@@ -10137,7 +10738,7 @@ internal static class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const string PrefixFamilies = "SELECT DISTINCT family FROM gaps WHERE at<untilAt";
+        private const int RulesVersion=20;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -10221,6 +10822,7 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
             log.BaseEntries=prefix.Entries.Count;
             log.BaseSnapshots=prefix.Snapshots.Count;
             log.BaseRecords=prefix.TurnRecords.Count;
+            log.BaseLines=prefix.Line;
             log.BaseSamples=prefix.WeeklySamples==null ? 0 : prefix.WeeklySamples.Count;
             if (tail!=null)
             {
@@ -10238,6 +10840,12 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.Entries.InsertRange(0,prefix.Entries);
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
+                if (log.LineEnds!=null && prefix.Line>1)
+                {
+                    if (prefix.LineEnds==null || prefix.LineEnds.Count!=prefix.Line)
+                        throw new InvalidDataException("Missing ledger line positions");
+                    log.LineEnds.InsertRange(0,prefix.LineEnds.Take(prefix.Line-1));
+                }
                 if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
                 if (log.ForkedFrom == null && prefix.ForkedFrom != null) log.ForkedFrom = prefix.ForkedFrom;
                 if (log.HistoryBaseThread == null && prefix.HistoryBaseThread != null) log.HistoryBaseThread = prefix.HistoryBaseThread;
@@ -10248,6 +10856,8 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 if (!log.PrefixCorrupt && prefix.PrefixCorrupt) log.PrefixCorrupt = true;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
+            if (log.LineEnds!=null && log.LineEnds.Count!=log.Line)
+                throw new InvalidDataException("Inconsistent ledger line positions");
             return log;
         }
 
@@ -10383,20 +10993,24 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Re-read affected families once for prefix and lineage evidence.
-                        // Missing pages keep their committed frames until they return.
+                        // Any page can become the predecessor of a future continuation.
+                        // Rebuild line positions and response pairings once, including
+                        // pages that have not yet acquired a child.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
                             if (version.Step())
                             {
                                 long currentRules = version.Int(0);
-                                if (currentRules < 13)
-                                    using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
-    (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
-        (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
-                                        while (rows.Step()) cursors.Remove(rows.Text(0));
-                                if (currentRules < 19)
-                                    using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
-                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                                if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
+                                if (currentRules<20)
+                                {
+                                    cursors.Clear();
+                                    // Resume a partially completed upgrade, but never
+                                    // mistake a staged legacy frame for a fresh scan.
+                                    using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging"))
+                                        while (rows.Step())
+                                            if (ReadFrame(rows.Text(0),rows.Blob(5)).LineEnds!=null)
+                                                cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                                }
                             }
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
@@ -10674,7 +11288,6 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=19;
             bool reproject=false;
             long rev=0, prevRules=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -10714,7 +11327,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<19) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%' AND family IN ("+PrefixFamilies+")");
+            if (reproject && prevRules<20) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -10856,7 +11469,10 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     WriteSourceLinks(link,id,log);
                     long firstAt,lastAt;
                     ComputeSourceSpan(log,out firstAt,out lastAt);
-                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,firstAt,lastAt);
+                    // A staged legacy page can be absent throughout the upgrade.
+                    // Keep its receipts, and still rescan if it returns unchanged.
+                    long verify=log.LineEnds==null ? -1 : log.VerifyAfter;
+                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,verify,id,firstAt,lastAt);
                 }
             }
             db.Exec("DELETE FROM staging");
@@ -11343,6 +11959,27 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             queryConnection=null;
             queryPath=null;
             reusableLedgerView=false;
+        }
+
+        // Lightweight metadata check for visible-panel refreshes without scanning logs.
+        public static string LedgerRevision(string root)
+        {
+            if (!UseLedger)
+            {
+                lock (Gate) { return "scan:" + ScanVersion.ToString(CultureInfo.InvariantCulture); }
+            }
+            try
+            {
+                var path = LedgerPath(Path.GetFullPath(root));
+                if (!File.Exists(path)) return "missing";
+                using (var db = new LedgerDb(path, true))
+                using (var r = db.Prepare("SELECT rev,EXISTS(SELECT 1 FROM staging) OR EXISTS(SELECT 1 FROM scan_errors) FROM meta"))
+                    return r.Step()
+                        ? "ledger:" + r.Int(0).ToString(CultureInfo.InvariantCulture) + "/" + r.Int(1).ToString(CultureInfo.InvariantCulture)
+                        : "empty";
+            }
+            catch (IOException) { return "io"; }
+            catch (UnauthorizedAccessException) { return "io"; }
         }
 
         private static HashSet<string> LoadLedger(string root,string key,long left,long right,string[] turns=null,bool sync=false,
@@ -13366,6 +14003,43 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
     }
     #endregion
 
+    internal static string LocalEvidenceRevision(string root, string logs, string accountKey,
+        DateTimeOffset histFrom, DateTimeOffset histToLimit, DateTimeOffset now)
+    {
+        return LocalUsage.LedgerRevision(logs) + "|" +
+            RecentUsage.HistoryRevision(root, accountKey, histFrom, histToLimit, now);
+    }
+
+    internal static Map CheckCachedInterval(string root, string logs, string accountKey, Map saved, bool membersOpen, Func<bool> active)
+    {
+        if (accountKey == null || saved == null || !active()) return null;
+        UsageSync.RefreshMembersCache(root, logs, accountKey, active);
+        if (!active()) return null;
+        var now = DateTimeOffset.UtcNow;
+        var current = new UsageSync.PeerView(root, accountKey);
+        var histFrom = (DateTimeOffset)saved["histFrom"];
+        var histToLimit = (DateTimeOffset)saved["histToLimit"];
+        var localRevision = LocalEvidenceRevision(root, logs, accountKey, histFrom, histToLimit, now);
+        object rawExpires;
+        bool stateExpired = saved.TryGetValue("stateExpiresTicks", out rawExpires) && rawExpires is long &&
+            (long)rawExpires > 0 && now.UtcTicks > (long)rawExpires;
+        bool unchanged = !stateExpired &&
+            current.Revision == (string)saved["revision"] &&
+            ReferenceRevision() == (string)saved["refRevision"] &&
+            localRevision == (string)saved["localRevision"];
+        if (!unchanged) return new Map { { "refreshInterval", true } };
+        if (!membersOpen) return new Map { { "unchanged", true } };
+        // Render presence from the same snapshot that passed the revision check. Do not
+        // serialize any of the Helper's private cache keys or rebuild a superseded group.
+        var view = new Map { { "start", saved["start"] }, { "end", saved["end"] }, { "local", saved["local"] } };
+        UsageSync.AttachInterval(root, logs, accountKey, view,
+            DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
+            DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), active,
+            refresh: false, membersOnly: true, billing: (LocalUsage.Billing)saved["timeline"], view: current);
+        view.Remove("local");
+        return active() ? new Map { { "interval", view } } : null;
+    }
+
     private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range, bool sparkbar = false)
     {
         if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
@@ -13398,23 +14072,13 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             // Keep the panel's selected period and local totals. A presence tick must not reopen history.
             var saved = socket.MemberInterval;
             if (accountKey == null || saved == null) return;
+            object openFlag;
+            var membersOpen = !(range != null && range.TryGetValue("membersOpen", out openFlag) && object.Equals(openFlag, false));
             QueuePageReply(socket, reply => {
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
-                var view = new Map(saved);
-                var timeline = (LocalUsage.Billing)view["timeline"];
-                view.Remove("timeline");
-                view.Remove("revision");
-                view.Remove("refRevision");
-                UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
-                    DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
-                    DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
-                    refresh: true, membersOnly: true, billing: timeline);
-                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
-                view.Remove("local");
-                var current = new UsageSync.PeerView(AppDomain.CurrentDomain.BaseDirectory,accountKey);
-                var response = current.Revision == (string)saved["revision"] &&
-                    ReferenceRevision() == (string)saved["refRevision"] ? new Map { { "interval", view } } :
-                    new Map { { "refreshInterval", true } };
+                var response = CheckCachedInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey,
+                    saved, membersOpen, () => CurrentLogin == socket.Login && saved == socket.MemberInterval);
+                if (response == null || CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
                     ") globalThis.__codexQuotaUpdateLocalUsage?.(" + Json.Serialize(response) + "," + Json.Serialize(requestId) + ")");
             });
@@ -13439,6 +14103,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             var root = AppDomain.CurrentDomain.BaseDirectory;
             UsageSync.PeerView previous = null;
             string previousRefRevision = null;
+            string previousLocalRevision = null;
+            DateTimeOffset previousHistFrom = default(DateTimeOffset);
+            DateTimeOffset previousHistToLimit = default(DateTimeOffset);
             string initialPlanName = "";
             Map payload = null;
             Task syncPending = null;
@@ -13493,6 +14160,20 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             else cycle = null;
                         }
                     }
+                    var histFrom = now.AddDays(-1);
+                    var histToLimit = DateTimeOffset.MaxValue;
+                    DateTimeOffset parsedStart, parsedEnd;
+                    if (!sparkbar && accountKey != null &&
+                        !String.IsNullOrEmpty(resolvedIntervalStart) && !String.IsNullOrEmpty(intervalEnd) &&
+                        DateTimeOffset.TryParse(resolvedIntervalStart, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedStart) &&
+                        DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedEnd))
+                    {
+                        histFrom = period == "cycle" && parsedStart.AddDays(-1) > now.AddDays(-14) ? now.AddDays(-14) : parsedStart.AddDays(-1);
+                        histToLimit = period == "custom" ? parsedEnd.AddDays(1) : DateTimeOffset.MaxValue;
+                        previousHistFrom = histFrom;
+                        previousHistToLimit = histToLimit;
+                        previousLocalRevision = LocalEvidenceRevision(root, ConfigurationRoot(), accountKey, histFrom, histToLimit, now);
+                    }
                     Map account = null;
                     var billing = sparkbar || peers == null ? null : new LocalUsage.Billing();
                     if (billing != null) billing.LoadHistory = (from, to) =>
@@ -13533,6 +14214,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             socket.MemberInterval = new Map {
                                 { "start", resolvedIntervalStart }, { "end", intervalEnd }, { "timeline", billing },
                                 { "revision", peers.Revision }, { "refRevision", previousRefRevision },
+                                { "localRevision", previousLocalRevision },
+                                { "histFrom", histFrom }, { "histToLimit", histToLimit },
+                                { "stateExpiresTicks", period != "custom" ? billing.StateExpiresTicks : 0L },
                                 { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
                             };
                         }
@@ -13583,7 +14267,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     var peers = new UsageSync.PeerView(root, accountKey);
                     var peersChanged = previous == null || previous.Revision != peers.Revision;
                     var refChanged = ReferenceRevision() != previousRefRevision;
-                    if (!peersChanged && !refChanged)
+                    var localChanged = previousLocalRevision != null &&
+                        LocalEvidenceRevision(root, ConfigurationRoot(), accountKey, previousHistFrom, previousHistToLimit, DateTimeOffset.UtcNow) != previousLocalRevision;
+                    if (!peersChanged && !refChanged && !localChanged)
                     {
                         if (!syncDone) return true;
                         // The background pull only changed presence, leave the original accounting intact.
@@ -14070,6 +14756,9 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             public double Used, Reset, ShortReset;
             public bool? LimitReached;
             public string Segment;
+            public bool IsPeer;
+            public bool SameTimeConflict;
+            public double[] AltResets;
         }
         private static readonly object Gate = new object();
         private static readonly Dictionary<string, Sample> Latest = new Dictionary<string, Sample>(StringComparer.OrdinalIgnoreCase);
@@ -14253,47 +14942,114 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             }
         }
 
-        private static bool SameDeadline(Sample previous, Sample current, DateTimeOffset epoch)
+        private static WeeklyClassification[] AnalyzeSamples(List<Sample> samples, DateTimeOffset epoch)
         {
-            var stillActive = previous.Reset > (current.At - epoch).TotalSeconds;
-            return current.Reset == previous.Reset || (stillActive && Math.Abs(current.Reset - previous.Reset) <= 1);
+            var obs = new WeeklyObservation[samples.Count];
+            for (int i = 0; i < samples.Count; i++)
+            {
+                var s = samples[i];
+                obs[i] = new WeeklyObservation {
+                    UtcTicks = s.At.UtcTicks,
+                    AtSec = (s.At - epoch).TotalSeconds,
+                    Used = s.Used,
+                    Reset = s.Reset,
+                    AltResets = s.AltResets,
+                    IsPeer = s.IsPeer,
+                    Official = !s.IsPeer,
+                    SameTimeConflict = s.SameTimeConflict
+                };
+            }
+            return WeeklyCycleEngine.Analyze(obs);
         }
 
-        private static bool IsMidCycleReset(Sample previous, Sample current, DateTimeOffset epoch)
+        private static List<Sample> GroupExternalSamples(IEnumerable<object[]> external, DateTimeOffset start, DateTimeOffset end, DateTimeOffset origin)
         {
-            var stillActive = previous.Reset > (current.At - epoch).TotalSeconds;
-            return stillActive && SameDeadline(previous, current, epoch) && IsWeeklyProgressReset(previous.Used, current.Used);
+            var raw = new List<Sample>();
+            foreach (var row in external)
+            {
+                if (row == null || row.Length < 3) continue;
+                var at = origin.AddSeconds(Convert.ToInt64(row[0]));
+                if (at < start || at > end) continue;
+                raw.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]), IsPeer = true });
+            }
+            raw.Sort((a, b) => {
+                int order = a.At.CompareTo(b.At);
+                if (order == 0) order = a.Reset.CompareTo(b.Reset);
+                return order != 0 ? order : a.Used.CompareTo(b.Used);
+            });
+            var grouped = new List<Sample>();
+            for (int i = 0; i < raw.Count; )
+            {
+                var first = raw[i++];
+                var atSec = (first.At - origin).TotalSeconds;
+                bool usedConflict = false;
+                double minReset = first.Reset, maxReset = first.Reset;
+                List<double> distinctResets = null;
+                while (i < raw.Count && raw[i].At == first.At)
+                {
+                    var other = raw[i++];
+                    if (other.Used != first.Used) usedConflict = true;
+                    if (other.Reset != first.Reset)
+                    {
+                        if (distinctResets == null)
+                        {
+                            distinctResets = new List<double>();
+                            if (first.Reset > atSec) distinctResets.Add(first.Reset);
+                        }
+                        if (other.Reset > atSec && !distinctResets.Contains(other.Reset))
+                            distinctResets.Add(other.Reset);
+                    }
+                    if (other.Reset < minReset) minReset = other.Reset;
+                    if (other.Reset > maxReset) maxReset = other.Reset;
+                }
+                if (usedConflict)
+                {
+                    first.SameTimeConflict = true;
+                }
+                else if (distinctResets != null && maxReset - minReset > 1)
+                {
+                    first.AltResets = distinctResets.ToArray();
+                }
+                grouped.Add(first);
+            }
+            return grouped;
         }
 
         // Interval usage and cycle selection must agree about stale peer readings.
         private static bool ConflictsWithLocalResets(List<Sample> samples, List<Sample> peers, DateTimeOffset epoch)
         {
-            Sample previous = null;
+            if (samples.Count < 2 || peers.Count == 0) return false;
+            var analysis = AnalyzeSamples(samples, epoch);
+            int lastConfirmedIdx = -1;
             for (int i = 0; i < samples.Count; i++)
             {
+                var a = analysis[i];
+                if (a.Status != WeeklySampleStatus.Confirmed) continue;
+                var beforeIdx = lastConfirmedIdx;
+                lastConfirmedIdx = i;
+                if (beforeIdx < 0 || a.Transition == WeeklyTransitionKind.None || a.Transition == WeeklyTransitionKind.Initial) continue;
+                var before = samples[beforeIdx];
+                var beforeReset = analysis[beforeIdx].ConfirmedReset;
                 var current = samples[i];
-                if (current.Reset <= (current.At - epoch).TotalSeconds) continue;
-                var before = previous;
-                previous = current;
-                if (before == null || (SameDeadline(before, current, epoch) && !IsMidCycleReset(before, current, epoch))) continue;
-
+                var currentReset = a.ConfirmedReset;
                 var peak = current.Used;
-                var last = current;
                 for (int j = i + 1; j < samples.Count; j++)
                 {
-                    var next = samples[j];
-                    if (next.Reset <= (next.At - epoch).TotalSeconds) continue;
-                    if (!SameDeadline(last, next, epoch) || IsMidCycleReset(last, next, epoch)) break;
-                    peak = Math.Max(peak, next.Used);
-                    last = next;
+                    var next = analysis[j];
+                    if (next.Status != WeeklySampleStatus.Confirmed) continue;
+                    if (next.CycleId != a.CycleId) break;
+                    peak = Math.Max(peak, samples[j].Used);
                 }
                 var sawLow = false;
                 foreach (var peer in peers)
                 {
-                    if (peer.At < current.At || peer.Reset <= (peer.At - epoch).TotalSeconds) continue;
-                    if (!SameDeadline(current, peer, epoch))
+                    var peerSec = (peer.At - epoch).TotalSeconds;
+                    if (peer.SameTimeConflict || peer.AltResets != null || peer.At < current.At || peer.Reset <= peerSec) continue;
+                    var sameCurrent = Math.Abs(peer.Reset - currentReset) <= 1;
+                    var sameBefore = Math.Abs(peer.Reset - beforeReset) <= 1;
+                    if (!sameCurrent)
                     {
-                        if (SameDeadline(before, peer, epoch)) return true;
+                        if (sameBefore) return true;
                         continue;
                     }
                     if ((peer.At - current.At).TotalSeconds < 300 &&
@@ -14304,6 +15060,64 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 }
             }
             return false;
+        }
+
+        private static bool ConflictsWithExternalResets(List<Sample> samples, List<Sample> peers, DateTimeOffset epoch)
+        {
+            if (peers.Count < 2 || samples.Count == 0) return false;
+            var analysis = AnalyzeSamples(peers, epoch);
+            int lastConfirmedIdx = -1;
+            for (int i = 0; i < peers.Count; i++)
+            {
+                var a = analysis[i];
+                if (a.Status != WeeklySampleStatus.Confirmed) continue;
+                var beforeIdx = lastConfirmedIdx;
+                lastConfirmedIdx = i;
+                if (beforeIdx < 0 || a.Transition == WeeklyTransitionKind.None || a.Transition == WeeklyTransitionKind.Initial) continue;
+                var before = peers[beforeIdx];
+                var beforeReset = analysis[beforeIdx].ConfirmedReset;
+                var current = peers[i];
+                var currentReset = a.ConfirmedReset;
+                foreach (var ls in samples)
+                {
+                    var lsSec = (ls.At - epoch).TotalSeconds;
+                    if (ls.At < current.At || ls.Reset <= lsSec) continue;
+                    var sameCurrent = Math.Abs(ls.Reset - currentReset) <= 1;
+                    var sameBefore = Math.Abs(ls.Reset - beforeReset) <= 1;
+                    if (!sameCurrent && sameBefore) return true;
+                    if (sameCurrent && (ls.At - current.At).TotalSeconds < 300 &&
+                        IsWeeklyProgressReplay(before.Used, current.Used, ls.Used)) return true;
+                }
+            }
+            return false;
+        }
+
+        private static List<Sample> MergeWithExternal(List<Sample> localSamples, IEnumerable<object[]> external,
+            DateTimeOffset start, DateTimeOffset end, DateTimeOffset origin, bool abortOnUsedMismatch, out bool aborted)
+        {
+            aborted = false;
+            var extList = GroupExternalSamples(external, start, end, origin);
+            if (extList.Count == 0) return localSamples;
+            if (ConflictsWithLocalResets(localSamples, extList, origin) ||
+                ConflictsWithExternalResets(localSamples, extList, origin))
+                return localSamples;
+            var timeline = new SortedDictionary<DateTimeOffset, Sample>();
+            foreach (var s in localSamples) timeline[s.At] = s;
+            foreach (var es in extList)
+            {
+                Sample existing;
+                if (timeline.TryGetValue(es.At, out existing))
+                {
+                    if (existing.Used != es.Used || es.SameTimeConflict)
+                    {
+                        if (abortOnUsedMismatch) { aborted = true; return null; }
+                    }
+                    // Local reading wins when timestamps collide with matching usage (even if peer reset drifted).
+                    continue;
+                }
+                timeline.Add(es.At, es);
+            }
+            return new List<Sample>(timeline.Values);
         }
 
         public static object[][] SharedSamples(string root, string accountKey, DateTimeOffset now,
@@ -14341,35 +15155,35 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     }
                 }
             }
-            var subCycles = new int[ordered.Count];
-            var cycle = 0;
-            Sample prevActive = null;
             for (int i = 0; i < ordered.Count; i++)
             {
                 var sample = ordered[i];
                 if (observe != null) observe(sample.At, sample.Used, sample.Reset, sample.ShortReset);
                 if (observeLimit != null && sample.LimitReached.HasValue) observeLimit(sample.At, sample.LimitReached.Value);
-                if (sample.Reset <= (sample.At - epoch).TotalSeconds) { subCycles[i] = -1; continue; }
-                if (prevActive != null && (!SameDeadline(prevActive, sample, epoch) || IsMidCycleReset(prevActive, sample, epoch))) cycle++;
-                subCycles[i] = cycle;
-                prevActive = sample;
             }
+            var analysis = AnalyzeSamples(ordered, epoch);
             var rows = new List<object[]>();
             var next = (long)(now - epoch).TotalSeconds;
             Sample lastEmitted = null;
             var lastEmittedCycle = -1;
+            var lastEmittedReset = 0d;
             for (int i = ordered.Count - 1; i >= 0 && rows.Count < 2000; i--)
             {
                 var sample = ordered[i];
+                var cls = analysis[i];
                 var seconds = (long)(sample.At - epoch).TotalSeconds;
                 if (sample.At<cutoff) break;
                 if (seconds > next) continue;
+                // Withhold unconfirmed, isolated drifted, or conflicting readings from peers while preserving raw local history.
+                if (cls.Status != WeeklySampleStatus.Confirmed && cls.Status != WeeklySampleStatus.Expired) continue;
+                var subCycle = cls.Status == WeeklySampleStatus.Confirmed ? cls.CycleId : -1;
                 // Never emit an earlier same-deadline pre-reset sample that would hide an in-cycle reset from peers.
-                if (lastEmitted != null && subCycles[i] >= 0 && lastEmittedCycle >= 0 && subCycles[i] != lastEmittedCycle &&
-                    SameDeadline(sample, lastEmitted, epoch) && !IsMidCycleReset(sample, lastEmitted, epoch)) continue;
-                rows.Add(new object[] { seconds, sample.Used, (long)sample.Reset });
+                if (lastEmitted != null && subCycle >= 0 && lastEmittedCycle >= 0 && subCycle != lastEmittedCycle &&
+                    Math.Abs(cls.ConfirmedReset - lastEmittedReset) <= 1 && !IsWeeklyProgressReset(sample.Used, lastEmitted.Used)) continue;
+                rows.Add(new object[] { seconds, sample.Used, (long)(subCycle >= 0 ? cls.ConfirmedReset : sample.Reset) });
                 lastEmitted = sample;
-                lastEmittedCycle = subCycles[i];
+                lastEmittedCycle = subCycle;
+                lastEmittedReset = cls.ConfirmedReset;
                 next = seconds - 300;
             }
             rows.Reverse();
@@ -14451,48 +15265,12 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 if (external != null && !(bool)result["clockChanged"] && result["historyError"] == null)
                 {
                     var origin = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
-                    var extList = new List<Sample>();
-                    foreach (var row in external)
+                    bool aborted;
+                    var merged = MergeWithExternal(samples, external, start, end, origin, true, out aborted);
+                    if (aborted) return result;
+                    if (!ReferenceEquals(merged, samples))
                     {
-                        var at = origin.AddSeconds(Convert.ToInt64(row[0]));
-                        if (at < start || at > end) continue;
-                        extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
-                    }
-                    extList.Sort((a, b) => a.At.CompareTo(b.At));
-                    var extResets = new List<Tuple<Sample, Sample>>();
-                    Sample ep = null;
-                    foreach (var s in extList)
-                    {
-                        if (s.Reset <= (s.At - origin).TotalSeconds) continue;
-                        if (ep != null && (!SameDeadline(ep, s, origin) || IsMidCycleReset(ep, s, origin))) extResets.Add(Tuple.Create(ep, s));
-                        ep = s;
-                    }
-                    var resetConflict = ConflictsWithLocalResets(samples, extList, origin);
-                    if (!resetConflict) foreach (var er in extResets)
-                    {
-                        foreach (var ls in samples)
-                        {
-                            if (ls.At < er.Item2.At || ls.Reset <= (ls.At - origin).TotalSeconds) continue;
-                            if (!SameDeadline(er.Item2, ls, origin) && SameDeadline(er.Item1, ls, origin)) { resetConflict = true; break; }
-                            if (SameDeadline(er.Item2, ls, origin) && (ls.At - er.Item2.At).TotalSeconds < 300 &&
-                                IsWeeklyProgressReplay(er.Item1.Used, er.Item2.Used, ls.Used)) { resetConflict = true; break; }
-                        }
-                        if (resetConflict) break;
-                    }
-                    if (!resetConflict)
-                    {
-                        var timeline = new SortedDictionary<DateTimeOffset, Sample>();
-                        foreach (var sample in samples) timeline.Add(sample.At, sample);
-                        foreach (var es in extList)
-                        {
-                            Sample existing;
-                            if (timeline.TryGetValue(es.At, out existing))
-                            {
-                                if (existing.Used != es.Used || existing.Reset != es.Reset) return result;
-                            }
-                            else timeline.Add(es.At, es);
-                        }
-                        samples = new List<Sample>(timeline.Values);
+                        samples = merged;
                         string segment = null;
                         foreach (var sample in samples) if (sample.Segment != null) { segment = sample.Segment; break; }
                         foreach (var sample in samples)
@@ -14518,17 +15296,32 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 result["coveredSeconds"] = (last.At - first.At).TotalSeconds;
                 if (last.At <= first.At) return result;
                 var epoch = new DateTimeOffset(1970, 1, 1, 0, 0, 0, TimeSpan.Zero);
+                var analysis = AnalyzeSamples(samples, epoch);
                 Sample previous = null, periodStart = null;
                 var periods = new List<Tuple<Sample, Sample>>();
                 var crossed = false;
                 var expired = false;
-                foreach (var sample in samples)
+                var disputedGap = false;
+                for (int i = 0; i < samples.Count; i++)
                 {
-                    if (sample.Reset <= (sample.At - epoch).TotalSeconds)
+                    var sample = samples[i];
+                    var cls = analysis[i];
+                    // Only the newly materialized peer readings can be stale replays.
+                    // Leave stored local evidence unchanged.
+                    if (sample.IsPeer) sample.Used = cls.EffectiveUsed;
+                    if (cls.Status == WeeklySampleStatus.Expired)
                     {
                         if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
                         periodStart = null;
                         expired = true; result["hasGaps"] = true;
+                        if (observeGap != null) observeGap(sample.At.UtcTicks);
+                        continue;
+                    }
+                    if (cls.Status == WeeklySampleStatus.Pending || cls.Status == WeeklySampleStatus.Conflict)
+                    {
+                        if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
+                        periodStart = null;
+                        disputedGap = true; result["hasGaps"] = true;
                         if (observeGap != null) observeGap(sample.At.UtcTicks);
                         continue;
                     }
@@ -14539,27 +15332,37 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             result["hasGaps"] = true;
                             if (observeGap != null) observeGap(sample.At.UtcTicks);
                         }
-                        var stillActive = previous.Reset > (sample.At - epoch).TotalSeconds;
-                        var sameDeadline = SameDeadline(previous, sample, epoch);
-                        var midCycleReset = IsMidCycleReset(previous, sample, epoch);
-                        var sameCycle = sameDeadline && !midCycleReset;
-                        if (!sameCycle)
+                        if (cls.Status == WeeklySampleStatus.Confirmed &&
+                            cls.Transition != WeeklyTransitionKind.None && cls.Transition != WeeklyTransitionKind.Initial)
                         {
                             crossed = true; result["crossReset"] = true;
-                            var adjusted = midCycleReset || sample.Reset <= previous.Reset || stillActive;
-                            if (adjusted) result["resetAdjusted"] = true;
-                            else result["weeklyReset"] = true;
-                            if (midCycleReset) result["inCycleReset"] = true;
-                            else if (adjusted) result["earlyReset"] = true;
+                            if (cls.Transition == WeeklyTransitionKind.InCycleReset)
+                            {
+                                result["resetAdjusted"] = true;
+                                result["inCycleReset"] = true;
+                            }
+                            else if (cls.Transition == WeeklyTransitionKind.EarlyReset)
+                            {
+                                result["resetAdjusted"] = true;
+                                result["earlyReset"] = true;
+                            }
+                            else
+                            {
+                                result["weeklyReset"] = true;
+                            }
                             if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
                             periodStart = null;
                         }
-                        else if (sample.Used < previous.Used) { result["status"] = "counter_decreased"; return result; }
+                        else if (cls.Status == WeeklySampleStatus.Confirmed && cls.CounterDecreased)
+                        {
+                            result["status"] = "counter_decreased";
+                            return result;
+                        }
                     }
                     if (periodStart == null) periodStart = sample;
                     previous = sample;
                 }
-                if (crossed || expired)
+                if (crossed || expired || disputedGap)
                 {
                     if (periodStart != null && periodStart.At < previous.At) periods.Add(Tuple.Create(periodStart, previous));
                     if (periods.Count == 0)
@@ -14612,21 +15415,100 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             }
         }
 
+        // Lightweight official-history metadata check (no file opens) for visible-panel refreshes.
+        public static string HistoryRevision(string root, string key, DateTimeOffset from, DateTimeOffset untilLimit, DateTimeOffset now)
+        {
+            if (String.IsNullOrEmpty(key)) return "none";
+            var account = Folder(root, key);
+            var until = untilLimit < now ? untilLimit : now;
+            lock (Gate)
+            {
+                int revision;
+                long boundary;
+                var folder = ClockFolder(account, until.UtcTicks, out revision, out boundary);
+                var first = from.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var last = until.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var version = new StringBuilder()
+                    .Append(WriteFailures.Contains(account) ? "1/" : "0/")
+                    .Append(revision).Append('/').Append(boundary);
+                try
+                {
+                    if (Directory.Exists(folder))
+                    {
+                        var files = new DirectoryInfo(folder).GetFiles("????-??-??.jsonl");
+                        Array.Sort(files, (a, b) => StringComparer.Ordinal.Compare(a.Name, b.Name));
+                        foreach (var file in files)
+                        {
+                            string date = Path.GetFileNameWithoutExtension(file.Name);
+                            if (String.CompareOrdinal(date, first) < 0 || String.CompareOrdinal(date, last) > 0) continue;
+                            version.Append('/').Append(date).Append(':').Append(file.Length).Append(':').Append(file.LastWriteTimeUtc.Ticks);
+                        }
+                    }
+                }
+                catch (IOException) { version.Append("/io"); }
+                catch (UnauthorizedAccessException) { version.Append("/io"); }
+                catch (System.Security.SecurityException) { version.Append("/io"); }
+                return version.ToString();
+            }
+        }
+
         // Read only the current clock generation. Never bridge a damaged UTC day,
         // a reset with the same deadline, or a counter that moved backwards.
         public static List<List<Sample>> ClosedCycles(string root,string key,DateTimeOffset from,DateTimeOffset until,DateTimeOffset now)
         {
             var cycles=new List<List<Sample>>();
             var epoch=new DateTimeOffset(1970,1,1,0,0,0,TimeSpan.Zero);
+            Action<List<Sample>> flushStretch=stretch=>{
+                if (stretch.Count==0) return;
+                var analysis=AnalyzeSamples(stretch,epoch);
+                List<Sample> current=null;
+                int activeCycleId=-1;
+                bool vetoed=false;
+                for (int i=0;i<stretch.Count;i++)
+                {
+                    var p=stretch[i];
+                    var cls=analysis[i];
+                    if (cls.Status==WeeklySampleStatus.Expired || cls.Status==WeeklySampleStatus.Pending || cls.Status==WeeklySampleStatus.Conflict)
+                    {
+                        current=null;
+                        if (!vetoed) activeCycleId=-1;
+                        continue;
+                    }
+                    if (cls.Status==WeeklySampleStatus.ResolvedDrift)
+                    {
+                        // Preserve raw drifted sample inside the intact cycle so calibration still sees it.
+                        if (!vetoed && current!=null) current.Add(p);
+                        continue;
+                    }
+                    if (activeCycleId!=cls.CycleId)
+                    {
+                        activeCycleId=cls.CycleId;
+                        vetoed=false;
+                        current=new List<Sample>();
+                        cycles.Add(current);
+                    }
+                    else if (cls.CounterDecreased && !vetoed)
+                    {
+                        // Match Read's counter_decreased veto through the next real reset.
+                        vetoed=true;
+                        if (current!=null)
+                        {
+                            cycles.RemoveAt(cycles.Count-1);
+                            current=null;
+                        }
+                    }
+                    if (!vetoed && current!=null) current.Add(p);
+                }
+                stretch.Clear();
+            };
             lock (Gate)
             {
                 int revision;
                 long boundary;
                 var folder=ClockFolder(Folder(root,key),now.UtcTicks,out revision,out boundary);
-                Sample previous=null;
-                List<Sample> current=null;
                 // Enumerating distinguishes an absent day from an inaccessible folder.
                 var files=new HashSet<string>(Directory.GetFiles(folder,"????-??-??.jsonl"),StringComparer.OrdinalIgnoreCase);
+                var stretch=new List<Sample>();
                 for (var date=from.UtcDateTime.Date;date<=until.UtcDateTime.Date;date=date.AddDays(1))
                 {
                     var path=Path.Combine(folder,date.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)+".jsonl");
@@ -14634,26 +15516,14 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     string error;
                     var saved=ReadFile(path,out error);
                     if (error=="HISTORY_READ_FAILED") return null;
-                    if (error!=null) { previous=null; continue; }
+                    if (error!=null) { flushStretch(stretch); continue; }
                     foreach (var p in saved)
                     {
                         if (p.At<from || p.At>=until || p.At.UtcTicks<boundary) continue;
-                        if (p.Reset<=(p.At-epoch).TotalSeconds) { previous=null; continue; }
-                        if (previous==null || !SameDeadline(previous,p,epoch) || IsMidCycleReset(previous,p,epoch))
-                        {
-                            current=new List<Sample>();
-                            cycles.Add(current);
-                        }
-                        else if (p.Used<previous.Used && current!=null)
-                        {
-                            // Match Read's counter_decreased veto through the next real reset.
-                            cycles.RemoveAt(cycles.Count-1);
-                            current=null;
-                        }
-                        if (current!=null) current.Add(p);
-                        previous=p;
+                        stretch.Add(p);
                     }
                 }
+                flushStretch(stretch);
             }
             return cycles;
         }
@@ -14698,92 +15568,87 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             }
             if (external != null && !clockChanged)
             {
-                var extList = new List<Sample>();
-                foreach (var row in external)
-                {
-                    if (row == null || row.Length < 3) continue;
-                    var at = origin.AddSeconds(Convert.ToInt64(row[0]));
-                    if (at < lookback || at > now) continue;
-                    extList.Add(new Sample { At = at, Used = Convert.ToDouble(row[1]), Reset = Convert.ToDouble(row[2]) });
-                }
-                extList.Sort((a, b) => a.At.CompareTo(b.At));
-                if (!ConflictsWithLocalResets(samples, extList, origin))
-                {
-                    var timeline = new SortedDictionary<DateTimeOffset, Sample>();
-                    foreach (var s in samples) timeline[s.At] = s;
-                    foreach (var es in extList)
-                        if (!timeline.ContainsKey(es.At)) timeline[es.At] = es;
-                    samples = new List<Sample>(timeline.Values);
-                }
+                bool ignored;
+                samples = MergeWithExternal(samples, external, lookback, now, origin, false, out ignored);
             }
-            var activeReset = officialResetAt.HasValue && !Double.IsNaN(officialResetAt.Value) && !Double.IsInfinity(officialResetAt.Value) && officialResetAt.Value > nowSec
-                ? officialResetAt.Value : 0d;
-            if (activeReset <= 0)
+            var analysis = AnalyzeSamples(samples, origin);
+            int lastConfirmedIdx = -1;
+            for (int i = samples.Count - 1; i >= 0; i--)
             {
-                for (int i = samples.Count - 1; i >= 0; i--)
+                if (analysis[i].Status == WeeklySampleStatus.Confirmed && analysis[i].ConfirmedReset > nowSec)
                 {
-                    if (samples[i].Reset > nowSec) { activeReset = samples[i].Reset; break; }
+                    lastConfirmedIdx = i;
+                    break;
                 }
             }
-            if (activeReset <= 0) return null;
+            if (lastConfirmedIdx < 0)
+            {
+                var fallbackReset = officialResetAt.HasValue && !Double.IsNaN(officialResetAt.Value) &&
+                    !Double.IsInfinity(officialResetAt.Value) && officialResetAt.Value > nowSec
+                    ? officialResetAt.Value : 0d;
+                if (fallbackReset <= 0) return null;
+                var fallbackStart = origin.AddSeconds(fallbackReset - 7d * 86400d);
+                if (fallbackStart >= now || fallbackStart.Year < 2022) return null;
+                return new Dictionary<string, object> {
+                    { "startAt", fallbackStart.ToString("o", CultureInfo.InvariantCulture) },
+                    { "resetAt", fallbackReset },
+                    { "kind", "weekly" }
+                };
+            }
+            var activeReset = analysis[lastConfirmedIdx].ConfirmedReset;
+            var targetCycleId = analysis[lastConfirmedIdx].CycleId;
+            int firstInCycleIdx = lastConfirmedIdx;
+            for (int i = lastConfirmedIdx - 1; i >= 0; i--)
+            {
+                if (analysis[i].Status == WeeklySampleStatus.Confirmed && analysis[i].CycleId == targetCycleId)
+                    firstInCycleIdx = i;
+            }
+            int prevConfirmedIdx = -1;
+            for (int i = firstInCycleIdx - 1; i >= 0; i--)
+            {
+                if (analysis[i].Status == WeeklySampleStatus.Confirmed) { prevConfirmedIdx = i; break; }
+            }
+            var firstSample = samples[firstInCycleIdx];
+            var transition = analysis[firstInCycleIdx].Transition;
             var naturalStart = origin.AddSeconds(activeReset - 7d * 86400d);
-            Sample prev = null;
-            Sample currentCycleFirst = null;
-            DateTimeOffset? transitionStart = null;
-            string transitionKind = null;
-            foreach (var s in samples)
-            {
-                var sec = (s.At - origin).TotalSeconds;
-                if (s.Reset <= sec) continue;
-                var inActiveCycle = Math.Abs(s.Reset - activeReset) <= 1 || s.Reset == activeReset;
-                if (prev != null)
-                {
-                    var sameDeadline = SameDeadline(prev, s, origin);
-                    var midCycle = IsMidCycleReset(prev, s, origin);
-                    if (!sameDeadline || midCycle)
-                    {
-                        if (inActiveCycle)
-                        {
-                            currentCycleFirst = s;
-                            if (midCycle)
-                            {
-                                transitionKind = "in_cycle";
-                                transitionStart = s.At;
-                            }
-                            else if (prev.Reset > sec || s.Reset <= prev.Reset)
-                            {
-                                transitionKind = "early";
-                                transitionStart = naturalStart > prev.At && naturalStart <= s.At ? naturalStart : s.At;
-                            }
-                            else
-                            {
-                                transitionKind = "weekly";
-                                transitionStart = naturalStart >= prev.At && naturalStart <= s.At ? naturalStart : (naturalStart < now ? naturalStart : s.At);
-                            }
-                        }
-                    }
-                }
-                if (inActiveCycle && currentCycleFirst == null) currentCycleFirst = s;
-                prev = s;
-            }
             DateTimeOffset startAt;
             string kind;
-            if (transitionStart.HasValue && transitionStart.Value < now)
+            if (transition == WeeklyTransitionKind.InCycleReset)
             {
-                startAt = transitionStart.Value;
-                kind = transitionKind;
+                kind = "in_cycle";
+                startAt = firstSample.At;
             }
-            else if (naturalStart < now && naturalStart.Year >= 2022)
+            else if (transition == WeeklyTransitionKind.EarlyReset)
             {
-                startAt = naturalStart;
+                kind = "early";
+                startAt = prevConfirmedIdx >= 0 && naturalStart > samples[prevConfirmedIdx].At && naturalStart <= firstSample.At
+                    ? naturalStart : firstSample.At;
+            }
+            else if (transition == WeeklyTransitionKind.WeeklyReset)
+            {
                 kind = "weekly";
+                startAt = prevConfirmedIdx >= 0 && naturalStart >= samples[prevConfirmedIdx].At && naturalStart <= firstSample.At
+                    ? naturalStart : (naturalStart < now ? naturalStart : firstSample.At);
             }
-            else if (currentCycleFirst != null && currentCycleFirst.At < now)
+            else
             {
-                startAt = currentCycleFirst.At;
                 kind = "weekly";
+                startAt = naturalStart < now && naturalStart.Year >= 2022 ? naturalStart : firstSample.At;
             }
-            else return null;
+            if (startAt > now)
+            {
+                if (naturalStart < now && naturalStart.Year >= 2022)
+                {
+                    startAt = naturalStart;
+                    kind = "weekly";
+                }
+                else if (firstSample.At < now)
+                {
+                    startAt = firstSample.At;
+                    kind = "weekly";
+                }
+                else return null;
+            }
             return new Dictionary<string, object> {
                 { "startAt", startAt.ToString("o", CultureInfo.InvariantCulture) },
                 { "resetAt", activeReset },
@@ -16519,7 +17384,14 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 Math.Abs(book.CycleReset-reset)>1 || !suspect.SetEquals(book.Suspect) ||
                 !book.QuoteOverrides.SequenceEqual(quotes)))
             {
-                if (revised==null) revised=book.CopyForDiagnosis();
+                if (revised==null)
+                {
+                    // A measurement starts at its first usable reading, which can be
+                    // later than the cycle start. Rebind the preview, keep the evidence.
+                    revised=book.CopyForDiagnosis();
+                    if (Math.Abs(book.CycleStart-cycleStart)>1 || Math.Abs(book.CycleReset-reset)>1)
+                        revised.CoverageScope=null;
+                }
                 if (revised.LastAccuracy!=null && (Math.Abs(revised.LastAccuracy.CycleStart-cycleStart)>1 ||
                     Math.Abs(revised.LastAccuracy.CycleReset-reset)>1)) revised.LastAccuracy=null;
                 revised.CycleStart=cycleStart;
@@ -17889,14 +18761,14 @@ try {
         {
             return Utf8.GetString(ProtectedData.Unprotect(Convert.FromBase64String((string)cfg[key + "Protected"]), null, DataProtectionScope.CurrentUser));
         }
-        private static void WriteText(string path, string content)
+        private static void WriteText(string path, string content, string backup = null)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 File.WriteAllText(temp, content, Utf8);
-                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+                if (File.Exists(path)) File.Replace(temp, path, backup); else File.Move(temp, path);
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
@@ -20047,12 +20919,38 @@ try {
                 return pending;
             }
         }
+        public static void RefreshMembersCache(string root, string logs, string key, Func<bool> active)
+        {
+            if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
+            try
+            {
+                var account = AccountHash(key);
+                var cfg = Config(root, account);
+                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                var path = CachePath(root, account);
+                lock (Operation(path))
+                {
+                    cfg = Config(root, account);
+                    if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return;
+                    var cache = Cache(path, cfg);
+                    try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
+                    catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
+                }
+            }
+            catch (Exception e) { LogStartup("usage-members-cache-failed", 0, e); }
+        }
         public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset start, DateTimeOffset end, Func<bool> active, bool refresh = true, bool membersOnly = false, LocalUsage.Billing billing = null, PeerView view = null)
         {
             Task pending = null;
             try
             {
                 var account = AccountHash(key);
+                if (refresh && membersOnly)
+                {
+                    RefreshMembersCache(root, logs, key, active);
+                    if (!active()) return null;
+                    view = null;
+                }
                 if (view != null && view.Error != null)
                 {
                     interval["group"] = new Map { { "enabled", true }, { "lastError", view.Error } };
@@ -20062,18 +20960,7 @@ try {
                 if (cfg == null || !object.Equals(cfg["enabled"], true)) return null;
                 var path = CachePath(root, account);
                 var cache = view == null ? Cache(path, cfg) : view.CacheData;
-                if (refresh && membersOnly && System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
-                {
-                    lock (Operation(path))
-                    {
-                        cfg = Config(root, account);
-                        if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return null;
-                        cache = Cache(path, cfg);
-                        try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
-                        catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
-                    }
-                }
-                else if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
+                if (refresh && !membersOnly) pending = TriggerBackgroundSync(root, logs, key, account, path, cfg, cache, active);
                 interval["group"] = BuildGroupPayload(cfg, cache, (Map)interval["local"], start, end, logs, key, billing);
                 if (membersOnly) return pending;
                 var local = (Map)interval["account"];
@@ -20579,11 +21466,6 @@ try {
                     }
                     if (Field(result,"reference")==null) return false;
                     var writes=ArrayField(result,"writes");
-                    if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
-                    // Refresh host-side disk caches after worker writes are committed.
-                    book=null; lastHistoryScan=null;
-                    planFile=null; planChanges=null;
-                    lastReferencePath=null; lastReference=null;
                     var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
                     if (Field(result,"prior")!=null)
                     {
@@ -20599,6 +21481,25 @@ try {
                     var nextReference=(Map)result["reference"];
                     var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
                     bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
+                    if (Str(view.ConfigData,"role")=="admin")
+                    {
+                        // A selection can change while the separate Worker computes a forecast.
+                        var latest=Config(root,AccountHash(key));
+                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
+                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
+                        {
+                            var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
+                            var json=Json.Serialize(offer);
+                            var path=OfferPath(root,AccountHash(key));
+                            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
+                                writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
+                        }
+                    }
+                    if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
+                    // Refresh disk caches and publish the preview only after the whole batch succeeds.
+                    book=null; lastHistoryScan=null;
+                    planFile=null; planChanges=null;
+                    lastReferencePath=null; lastReference=null;
                     activeDirectory=targetDir;
                     activeStart=nextStart;
                     activeReset=nextReset;
@@ -20609,14 +21510,6 @@ try {
                     Interlocked.Increment(ref calibrationEpoch);
                     if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
-                    if (Str(view.ConfigData,"role")=="admin")
-                    {
-                        // A selection can change while the separate Worker computes a forecast.
-                        var latest=Config(root,AccountHash(key));
-                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
-                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
-                            SaveOffer(root,key,latest,BuildTeamRates(key,Str(latest,"groupId"),source,now,latest));
-                    }
                     return true;
                 }
             }

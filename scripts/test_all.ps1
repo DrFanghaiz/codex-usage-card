@@ -98,8 +98,10 @@ $windowsRegressions = @(
   'startup_window_regressions.ps1',
   'calibration_gap_regressions.ps1',
   'calibration_concurrency_regressions.ps1',
+  'cycle_recovery_regressions.ps1',
   'usage_sync_regressions.ps1',
-  'usage_worker_regressions.ps1'
+  'usage_worker_regressions.ps1',
+  'billing_phase_refresh_regressions.ps1'
 )
 
 $previousNodePath = $env:NODE_PATH

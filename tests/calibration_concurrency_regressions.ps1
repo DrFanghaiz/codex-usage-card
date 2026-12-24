@@ -831,7 +831,7 @@ public static class CalibrationConcurrencyHarness
                     return ((object[])book["Days"]).Cast<Map>().Sum(d => Convert.ToDouble(d["Points"], CultureInfo.InvariantCulture));
                 };
 
-                // Initial selection: Pro200 -> plan-changes.json starts at At=0 so earlier same-day Pro200 work still calibrates.
+                // Initial selection: Pro200 -> plan-changes.json starts at At=0 so earlier Pro200 work still calibrates.
                 savePlan(tierRoot, acct, "pro200", () => true);
                 Assert(File.Exists(planPath), "Initial Pro200 selection must initialize plan-changes.json");
                 var initEntries = readPlanHistory(planPath);
@@ -839,6 +839,10 @@ public static class CalibrationConcurrencyHarness
                     "Initial Pro200 plan history must be [pro200@0]");
 
                 var tBase = DateTimeOffset.UtcNow;
+                // DailyWork never pairs samples across local midnight. In the first
+                // ten minutes, put the entire initial interval before midnight.
+                if (tBase.LocalDateTime.TimeOfDay < TimeSpan.FromMinutes(10))
+                    tBase = tBase.AddMinutes(-10);
                 addSample(tBase.AddMinutes(-10), 10);
                 addTokenPoint(tBase.AddMinutes(-8), 1);
                 addSample(tBase.AddMinutes(-5), 15);
@@ -1046,6 +1050,295 @@ public static class CalibrationConcurrencyHarness
 
             Environment.SetEnvironmentVariable("CODEX_HOME", homeDir);
             Console.WriteLine("PASS [6] Immediate Pro100/200/500 plan-changes.json, delayed real-worker attribution (5/5/5), initial history, rapid switches, stale-worker guard and Plus isolation");
+        }
+
+        // =========================================================================
+        // 7. Real incident quote protection & upgrade auto-recovery via real --usage-worker:
+        //    - Pre-upgrade corrupted early-<19:02:47>.json + rolling-v1.json (CycleStart=19:02:47 + bogus forecast)
+        //      + team-rates.json (starting 19:02:47) with original weekly-<R>.json still on disk.
+        //    - Replaying raw history + Peer C +2s drift must reuse weekly-<R>.json, restore original forecast price/date,
+        //      repair rolling-v1.json & team-rates.json, leave early-<19:02:47>.json untouched & unused,
+        //      protect PreloadActivePreview against unconfirmed +2s officialResetAt, and perform zero rewrites on repeat.
+        //    - Covers Synced Pro 200 (with legacy20x history lock), Local Pro, and Single Plus.
+        // =========================================================================
+        {
+            var recRoot = Path.Combine(workRoot, "recovery-root");
+            var recHome = Path.Combine(recRoot, "home");
+            Directory.CreateDirectory(recHome);
+            Environment.SetEnvironmentVariable("CODEX_HOME", recHome);
+            var recExe = Path.Combine(recRoot, "CodexNativeQuotaPatch.next.exe");
+            File.Copy(exePath, recExe, true);
+
+            // Use real-incident relative offsets anchored near UtcNow so active cycle is live.
+            var recNow = DateTimeOffset.UtcNow;
+            var recReset = recNow.AddDays(2).AddHours(12).ToUnixTimeSeconds();
+            var recCycleStart = recReset - 604800L;
+            var recTodayDay = (int)(recNow.LocalDateTime.Ticks / TimeSpan.TicksPerDay);
+            var recT0 = recNow.AddMinutes(-12);
+            var recT1 = recNow.AddMinutes(-10);
+            var recT2Drift = recNow.AddMinutes(-5);
+            var recT3Return = recNow.AddMinutes(-4);
+            var recT4 = recNow.AddMinutes(-2);
+            var recBogusStart = recT3Return.ToUnixTimeSeconds();
+
+            var recAcct = fp("acct-recovery-pro200");
+            var recHash = AccountHash(recAcct);
+            WriteAuth(recHome, "acct-recovery-pro200");
+            Assert((bool)tryLoadLogin.Invoke(null, new object[] { true }), "Load login acct-recovery-pro200");
+
+            // Seed local history (100% capped, confirmed reset) and session log
+            var recHistDir = Path.Combine(recRoot, "account-usage-history", recHash);
+            Directory.CreateDirectory(recHistDir);
+            var histLines = new Dictionary<string, List<string>>();
+            Action<DateTimeOffset, double, long> addHist = (at, used, rst) => {
+                var dayKey = at.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                List<string> list;
+                if (!histLines.TryGetValue(dayKey, out list)) histLines[dayKey] = list = new List<string>();
+                list.Add(Json.Serialize(new Map {
+                    { "at", at.UtcDateTime.ToString("o", CultureInfo.InvariantCulture) },
+                    { "used", used }, { "reset", (double)rst }, { "segment", "rec-seg" }
+                }));
+            };
+            addHist(recNow.AddDays(-2), 40, recReset);
+            addHist(recT0, 100, recReset);
+            addHist(recT4, 100, recReset);
+            foreach (var kv in histLines)
+                File.WriteAllLines(Path.Combine(recHistDir, kv.Key + ".jsonl"), kv.Value.ToArray(), Utf8);
+
+            // Seed minimal valid session log for worker Prewarm
+            var recSessDir = Path.Combine(recHome, "sessions", "2026", "12", "24");
+            Directory.CreateDirectory(recSessDir);
+            File.WriteAllLines(Path.Combine(recSessDir, "rollout-rec.jsonl"), new[] {
+                Json.Serialize(new Map {
+                    { "timestamp", recT0.ToString("o", CultureInfo.InvariantCulture) }, { "type", "session_meta" },
+                    { "payload", new Map { { "id", "rec-s" }, { "session_id", "rec-s" }, { "creator_account_id", "acct-recovery-pro200" }, { "account_scoped", true }, { "model_provider", "openai" } } }
+                })
+            }, Utf8);
+
+            // Seed sync config (admin) + sync cache with Peer C +2s drift at recT2Drift and Peer A return at recT3Return
+            var recGroupId = "grp-rec";
+            var recAdminId = "owner-rec";
+            File.WriteAllText(Path.Combine(recRoot, "sync-config.json"), Json.Serialize(new Map {
+                { "version", 1 }, { "accounts", new Map {
+                    { recHash, new Map { { "role", "admin" }, { "enabled", true }, { "memberId", recAdminId }, { "groupId", recGroupId } } }
+                }}
+            }), Utf8);
+            var recCacheDir = Path.Combine(recRoot, "sync-cache");
+            Directory.CreateDirectory(recCacheDir);
+            var peerSamples = new object[] {
+                new object[] { recT1.ToUnixTimeSeconds(), 100d, recReset },
+                new object[] { recT2Drift.ToUnixTimeSeconds(), 100d, recReset + 2 },
+                new object[] { recT3Return.ToUnixTimeSeconds(), 100d, recReset }
+            };
+            File.WriteAllText(Path.Combine(recCacheDir, recHash + ".json"), Json.Serialize(new Map {
+                { "groupId", recGroupId }, { "memberId", recAdminId },
+                { "etag", "e-rec" }, { "lastSyncAt", recNow.ToString("o", CultureInfo.InvariantCulture) },
+                { "peers", new object[] {
+                    new Map {
+                        { "memberId", "peer-c" }, { "v", 3 }, { "accountHash", recHash },
+                        { "updatedAt", recNow.ToUnixTimeSeconds() }, { "coverage", recNow.ToUnixTimeSeconds() },
+                        { "models", new object[0] }, { "buckets", new object[0] }, { "phases", "" },
+                        { "accountSamples", peerSamples }
+                    }
+                }}
+            }), Utf8);
+
+            // Seed pre-upgrade artifacts: original weekly-<R>.json (with Pro 200 legacy20x -> current promotion & quoteDay),
+            // PLUS corrupted early-<bogus>.json, corrupted rolling-v1.json, and corrupted team-rates.json!
+            var recAcctCalib = Path.Combine(recRoot, "account-calibration", recHash);
+            var recDir200 = Path.Combine(recAcctCalib, "pro200");
+            Directory.CreateDirectory(recDir200);
+            var origLegacyQuote = new Map {
+                { "planName", "pro" }, { "selectedPlan", "pro200" }, { "referenceKind", "legacy20x" },
+                { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 700d } } }, { "suspect", new object[0] }
+            };
+            var origCurrentQuote = new Map {
+                { "planName", "pro" }, { "selectedPlan", "pro200" }, { "referenceKind", "current" },
+                { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 1000d } } },
+                { "quoteDay", recTodayDay - 1 }, { "previousQuote", origLegacyQuote }
+            };
+            var newerCatalog = new Map {
+                { "planName", "pro" }, { "selectedPlan", "pro200" }, { "referenceKind", "current" },
+                { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 1500d } } }
+            };
+            var weeklyPath = Path.Combine(recDir200, "weekly-" + recReset + ".json");
+            var weeklyOrigJson = Json.Serialize(new Map {
+                { "evidenceVersion", 2 }, { "start", recCycleStart }, { "reset", recReset },
+                { "suspect", new object[0] }, { "suspended", new object[0] }, { "evidence", new Map() }, { "trialHistory", new object[0] },
+                { "reference", origCurrentQuote }
+            });
+            File.WriteAllText(weeklyPath, weeklyOrigJson, Utf8);
+
+            var bogusEarlyPath = Path.Combine(recDir200, "early-" + recBogusStart + ".json");
+            var bogusEarlyJson = Json.Serialize(new Map {
+                { "evidenceVersion", 2 }, { "start", recBogusStart }, { "reset", recReset },
+                { "suspect", new object[0] }, { "suspended", new object[0] }, { "evidence", new Map() }, { "trialHistory", new object[0] },
+                { "reference", newerCatalog }
+            });
+            File.WriteAllText(bogusEarlyPath, bogusEarlyJson, Utf8);
+
+            var rollingLegacyPath = Path.Combine(recDir200, "rolling-legacy-v1.json");
+            File.WriteAllText(rollingLegacyPath, Json.Serialize(new Map {
+                { "Zone", TimeZoneInfo.Local.Id }, { "CycleStart", recCycleStart }, { "CycleReset", recReset },
+                { "Forecasts", new object[] {
+                    new Map { { "Day", recTodayDay - 2 }, { "Days", 3 }, { "Start", recCycleStart }, { "Reset", recReset }, { "At", recNow.AddDays(-2).UtcTicks }, { "Model", "gpt-6-astra" }, { "Weekly", 720d }, { "Points", 30d } }
+                }}
+            }), Utf8);
+
+            var rollingPath = Path.Combine(recDir200, "rolling-v1.json");
+            File.WriteAllText(rollingPath, Json.Serialize(new Map {
+                { "Zone", TimeZoneInfo.Local.Id }, { "CycleStart", recBogusStart }, { "CycleReset", recReset },
+                { "CoverageScope", "corrupted-scope" },
+                { "Forecasts", new object[] {
+                    new Map { { "Day", recTodayDay - 1 }, { "Days", 3 }, { "Start", recCycleStart }, { "Reset", recReset }, { "At", recNow.AddDays(-1).UtcTicks }, { "Model", "gpt-6-astra" }, { "Weekly", 888d }, { "Points", 30d }, { "Dial", 1000d } },
+                    new Map { { "Day", recTodayDay }, { "Days", 2 }, { "Start", recBogusStart }, { "Reset", recReset }, { "At", recT3Return.UtcTicks }, { "Model", "gpt-6-astra" }, { "Weekly", 1500d }, { "Points", 20d }, { "Dial", 1500d } }
+                }}
+            }), Utf8);
+
+            var teamRatesPath = Path.Combine(recAcctCalib, "team-rates.json");
+            File.WriteAllText(teamRatesPath, Json.Serialize(new Map {
+                { "account", recHash }, { "group", recGroupId }, { "reset", recReset }, { "plan", "pro200" }, { "estimateMode", "rolling" },
+                { "days", new object[] {
+                    new Map { { "from", recBogusStart }, { "to", recReset }, { "basis", "cycle" }, { "referenceKind", "current" }, { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 1500d } } } }
+                }}
+            }), Utf8);
+
+            savePlan(recRoot, recAcct, "pro200", () => true);
+
+            // 7a. PreloadActivePreview must load original weekly-<R>.json (NOT bogus early file) and preserve original forecast 888 (today) & 720 (legacy day)
+            Assert(preload(recRoot, recAcct, "pro200", recNow, () => true, (double)recReset), "Preload must recover original weekly cycle");
+            var preToday = preview(recRoot, recAcct, newerCatalog, recNow.UtcTicks, recNow.UtcTicks);
+            var preLegacyDay = preview(recRoot, recAcct, newerCatalog, recNow.AddDays(-2).UtcTicks, recNow.AddDays(-2).UtcTicks);
+            Assert(Convert.ToDouble(((Map)preToday["apiModels"])["gpt-6-astra"], CultureInfo.InvariantCulture) == 888d,
+                "Preload today preview must restore original pinned forecast 888 instead of bogus 1500");
+            var preEvidence = (Map)((Map)preToday["rollingEvidence"])["gpt-6-astra"];
+            Assert((string)preEvidence["asOf"] == new DateTime((recTodayDay - 1) * TimeSpan.TicksPerDay).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+                "Preload today preview must keep original forecast date asOf");
+            Assert(Convert.ToDouble(((Map)preLegacyDay["apiModels"])["gpt-6-astra"], CultureInfo.InvariantCulture) == 720d,
+                "Preload Pro 200 historical date must preserve legacy20x Prior forecast 720");
+
+            // 7b. Unconfirmed +2s officialResetAt wobble in PreloadActivePreview must NOT invalidate active preview or bump revision
+            long revBeforeWobble = getCalibRev();
+            Assert(!preload(recRoot, recAcct, "pro200", recNow, () => true, (double)(recReset + 2)),
+                "Unconfirmed +2s officialResetAt must not reload or invalidate confirmed preview");
+            Assert(getCalibRev() == revBeforeWobble, "Unconfirmed +2s officialResetAt must not bump CalibrationRevision");
+
+            // 7c. Run REAL --usage-worker subprocess: must repair rolling-v1.json & team-rates.json, reuse weekly-<R>.json, leave early-*.json untouched
+            Func<string, string, Map, Func<Map>, Map> recWorkerCompute = (r, l, req, prev) => InvokeRealWorkerExe(recExe, recHome, req);
+            computeField.SetValue(null, recWorkerCompute);
+            Assert(runCalib(recRoot, recAcct, newerCatalog, recNow, () => readPlan(recRoot, recAcct) == "pro200"),
+                "Real worker upgrade recovery must succeed");
+            Assert(File.ReadAllText(weeklyPath, Utf8) == weeklyOrigJson, "Original weekly-<R>.json must be reused without rewriting");
+            Assert(File.Exists(bogusEarlyPath) && File.ReadAllText(bogusEarlyPath, Utf8) == bogusEarlyJson,
+                "Bogus early-*.json must remain untouched on disk and unused");
+            var repairedBook = (Map)Json.DeserializeObject(File.ReadAllText(rollingPath, Utf8));
+            Assert(Math.Abs(Convert.ToInt64(repairedBook["CycleStart"]) - recCycleStart) <= 1 &&
+                Math.Abs(Convert.ToInt64(repairedBook["CycleReset"]) - recReset) <= 1,
+                "rolling-v1.json CycleStart/CycleReset must be repaired to original weekly cycle");
+            var repairedForecasts = (object[])repairedBook["Forecasts"];
+            Assert(repairedForecasts.Length == 2 && Convert.ToDouble(((Map)repairedForecasts[0])["Weekly"], CultureInfo.InvariantCulture) == 888d &&
+                Convert.ToDouble(((Map)repairedForecasts[1])["Weekly"], CultureInfo.InvariantCulture) == 1500d,
+                "Cycle selection must keep the dated forecasts intact even when a later forecast is ineligible");
+            var repairedTeamRates = (Map)Json.DeserializeObject(File.ReadAllText(teamRatesPath, Utf8));
+            var teamDays = (object[])repairedTeamRates["days"];
+            Assert(teamDays.Length >= 3 && Math.Abs(Convert.ToInt64(((Map)teamDays[0])["from"]) - recCycleStart) <= 1,
+                "team-rates.json must be repaired to start at original cycle start with multi-day history");
+            var lastTeamDay = (Map)teamDays[teamDays.Length - 1];
+            Assert(Convert.ToDouble(((Map)lastTeamDay["apiModels"])["gpt-6-astra"], CultureInfo.InvariantCulture) == 888d,
+                "Repaired team-rates.json must publish original 888 forecast");
+
+            // 7d. Repeat real worker run & simulated restart: ZERO writes to rolling-v1.json / team-rates.json / weekly-<R>.json and ZERO CalibrationRevision bump
+            long revAfterRecovery = getCalibRev();
+            var rollingBeforeRepeat = File.ReadAllText(rollingPath, Utf8);
+            var rollingMtimeBefore = File.GetLastWriteTimeUtc(rollingPath);
+            var teamBeforeRepeat = File.ReadAllText(teamRatesPath, Utf8);
+            var teamMtimeBefore = File.GetLastWriteTimeUtc(teamRatesPath);
+            int deferredWriteCount = 0;
+            computeField.SetValue(null, (Func<string, string, Map, Func<Map>, Map>)((r, l, req, prev) => {
+                var rep = InvokeRealWorkerExe(recExe, recHome, req);
+                if (rep.ContainsKey("writes")) deferredWriteCount += ((object[])rep["writes"]).Length;
+                return rep;
+            }));
+            Assert(runCalib(recRoot, recAcct, newerCatalog, recNow.AddSeconds(10), () => readPlan(recRoot, recAcct) == "pro200"),
+                "Repeat real worker calibration must succeed");
+            Assert(deferredWriteCount == 0 && getCalibRev() == revAfterRecovery &&
+                File.ReadAllText(rollingPath, Utf8) == rollingBeforeRepeat && File.GetLastWriteTimeUtc(rollingPath) == rollingMtimeBefore &&
+                File.ReadAllText(teamRatesPath, Utf8) == teamBeforeRepeat && File.GetLastWriteTimeUtc(teamRatesPath) == teamMtimeBefore,
+                "Repeat run after recovery must perform zero disk writes and zero CalibrationRevision bumps");
+
+            // Simulate fresh helper restart: invalidate in-memory preview -> Preload -> Worker -> still zero writes
+            invalidate();
+            Assert(preload(recRoot, recAcct, "pro200", recNow.AddSeconds(15), () => true, (double)recReset), "Restart preload must succeed");
+            long revAfterRestartPreload = getCalibRev();
+            Assert(runCalib(recRoot, recAcct, newerCatalog, recNow.AddSeconds(20), () => readPlan(recRoot, recAcct) == "pro200"),
+                "Post-restart real worker calibration must succeed");
+            Assert(deferredWriteCount == 0 && getCalibRev() == revAfterRestartPreload,
+                "Restart after recovery must perform zero disk writes and zero CalibrationRevision bumps");
+
+            // 7e. Single-user offline Plus AND unsynced local Pro100 recovery (local-only isolated +2s drift, no sync-config)
+            foreach (var soloPlan in new[] { "plus", "pro100" })
+            {
+                var soloRoot = Path.Combine(workRoot, "recovery-solo-" + soloPlan);
+                var soloHome = Path.Combine(soloRoot, "home");
+                Directory.CreateDirectory(soloHome);
+                Environment.SetEnvironmentVariable("CODEX_HOME", soloHome);
+                var soloExe = Path.Combine(soloRoot, "CodexNativeQuotaPatch.next.exe");
+                File.Copy(exePath, soloExe, true);
+                var soloId = "acct-solo-" + soloPlan;
+                var soloAcct = fp(soloId);
+                var soloHash = AccountHash(soloAcct);
+                WriteAuth(soloHome, soloId);
+                Assert((bool)tryLoadLogin.Invoke(null, new object[] { true }), "Load login " + soloId);
+                var soloHist = Path.Combine(soloRoot, "account-usage-history", soloHash);
+                Directory.CreateDirectory(soloHist);
+                var soloDay = recNow.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                File.WriteAllLines(Path.Combine(soloHist, soloDay + ".jsonl"), new[] {
+                    Json.Serialize(new Map { { "at", recT0.UtcDateTime.ToString("o", CultureInfo.InvariantCulture) }, { "used", 40d }, { "reset", (double)recReset }, { "segment", "solo" } }),
+                    Json.Serialize(new Map { { "at", recT2Drift.UtcDateTime.ToString("o", CultureInfo.InvariantCulture) }, { "used", 42d }, { "reset", (double)(recReset + 2) }, { "segment", "solo" } }),
+                    Json.Serialize(new Map { { "at", recT4.UtcDateTime.ToString("o", CultureInfo.InvariantCulture) }, { "used", 45d }, { "reset", (double)recReset }, { "segment", "solo" } })
+                }, Utf8);
+                var soloSess = Path.Combine(soloHome, "sessions", "2026", "12", "24");
+                Directory.CreateDirectory(soloSess);
+                File.WriteAllLines(Path.Combine(soloSess, "rollout-solo.jsonl"), new[] {
+                    Json.Serialize(new Map {
+                        { "timestamp", recT0.ToString("o", CultureInfo.InvariantCulture) }, { "type", "session_meta" },
+                        { "payload", new Map { { "id", "solo-s" }, { "session_id", "solo-s" }, { "creator_account_id", soloId }, { "account_scoped", true }, { "model_provider", "openai" } } }
+                    })
+                }, Utf8);
+                var soloDir = Path.Combine(soloRoot, "account-calibration", soloHash, soloPlan);
+                Directory.CreateDirectory(soloDir);
+                var soloOrigQuote = new Map { { "planName", soloPlan == "plus" ? "plus" : "pro" }, { "selectedPlan", soloPlan }, { "referenceKind", "current" }, { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 220d } } } };
+                var soloNewQuote = new Map { { "planName", soloPlan == "plus" ? "plus" : "pro" }, { "selectedPlan", soloPlan }, { "referenceKind", "current" }, { "status", "ok" }, { "apiModels", new Map { { "gpt-6-astra", 330d } } } };
+                var soloWeeklyPath = Path.Combine(soloDir, "weekly-" + recReset + ".json");
+                var soloWeeklyJson = Json.Serialize(new Map { { "evidenceVersion", 2 }, { "start", recCycleStart }, { "reset", recReset }, { "suspect", new object[0] }, { "suspended", new object[0] }, { "evidence", new Map() }, { "trialHistory", new object[0] }, { "reference", soloOrigQuote } });
+                File.WriteAllText(soloWeeklyPath, soloWeeklyJson, Utf8);
+                var soloBogusPath = Path.Combine(soloDir, "early-" + recBogusStart + ".json");
+                var soloBogusJson = Json.Serialize(new Map { { "evidenceVersion", 2 }, { "start", recBogusStart }, { "reset", recReset }, { "suspect", new object[0] }, { "suspended", new object[0] }, { "evidence", new Map() }, { "trialHistory", new object[0] }, { "reference", soloNewQuote } });
+                File.WriteAllText(soloBogusPath, soloBogusJson, Utf8);
+                var soloRollingPath = Path.Combine(soloDir, "rolling-v1.json");
+                File.WriteAllText(soloRollingPath, Json.Serialize(new Map {
+                    { "Zone", TimeZoneInfo.Local.Id }, { "CycleStart", recBogusStart }, { "CycleReset", recReset },
+                    { "Forecasts", new object[] {
+                        new Map { { "Day", recTodayDay }, { "Days", 3 }, { "Start", recCycleStart }, { "Reset", recReset }, { "At", recT0.AddMinutes(-30).UtcTicks }, { "Model", "gpt-6-astra" }, { "Weekly", 205d }, { "Points", 20d }, { "Dial", 220d } },
+                        new Map { { "Day", recTodayDay }, { "Days", 2 }, { "Start", recBogusStart }, { "Reset", recReset }, { "At", recT3Return.UtcTicks }, { "Model", "gpt-6-astra" }, { "Weekly", 330d }, { "Points", 15d }, { "Dial", 330d } }
+                    }}
+                }), Utf8);
+                if (soloPlan != "plus") savePlan(soloRoot, soloAcct, soloPlan, () => true);
+                invalidate();
+                computeField.SetValue(null, (Func<string, string, Map, Func<Map>, Map>)((r, l, req, prev) => InvokeRealWorkerExe(soloExe, soloHome, req)));
+                Assert(runCalib(soloRoot, soloAcct, soloNewQuote, recNow, () => true), "Solo " + soloPlan + " offline recovery must succeed");
+                Assert(File.ReadAllText(soloWeeklyPath, Utf8) == soloWeeklyJson, "Solo " + soloPlan + " must reuse original weekly quote");
+                Assert(File.Exists(soloBogusPath) && File.ReadAllText(soloBogusPath, Utf8) == soloBogusJson, "Solo " + soloPlan + " must leave bogus early file untouched");
+                var soloPreview = preview(soloRoot, soloAcct, soloNewQuote, recNow.UtcTicks, recNow.UtcTicks);
+                Assert(Convert.ToDouble(((Map)soloPreview["apiModels"])["gpt-6-astra"], CultureInfo.InvariantCulture) == 205d,
+                    "Solo " + soloPlan + " preview must restore original pinned forecast 205");
+                var soloBook = (Map)Json.DeserializeObject(File.ReadAllText(soloRollingPath, Utf8));
+                Assert(Math.Abs(Convert.ToInt64(soloBook["CycleStart"]) - recCycleStart) <= 1, "Solo " + soloPlan + " rolling-v1 CycleStart must be repaired");
+            }
+
+            computeField.SetValue(null, defaultCompute);
+            Environment.SetEnvironmentVariable("CODEX_HOME", homeDir);
+            Console.WriteLine("PASS [7] Real incident quote protection, Pro200 legacy20x history lock, rolling-v1 & team-rates auto-recovery, solo Plus/Pro recovery, and zero repeat/restart writes");
         }
 
         Console.WriteLine("ALL CALIBRATION CONCURRENCY REGRESSIONS PASSED");

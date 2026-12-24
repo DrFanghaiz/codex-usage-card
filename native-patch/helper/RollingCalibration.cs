@@ -1428,7 +1428,14 @@ internal static partial class CodexNativeQuotaPatch
                 Math.Abs(book.CycleReset-reset)>1 || !suspect.SetEquals(book.Suspect) ||
                 !book.QuoteOverrides.SequenceEqual(quotes)))
             {
-                if (revised==null) revised=book.CopyForDiagnosis();
+                if (revised==null)
+                {
+                    // A measurement starts at its first usable reading, which can be
+                    // later than the cycle start. Rebind the preview, keep the evidence.
+                    revised=book.CopyForDiagnosis();
+                    if (Math.Abs(book.CycleStart-cycleStart)>1 || Math.Abs(book.CycleReset-reset)>1)
+                        revised.CoverageScope=null;
+                }
                 if (revised.LastAccuracy!=null && (Math.Abs(revised.LastAccuracy.CycleStart-cycleStart)>1 ||
                     Math.Abs(revised.LastAccuracy.CycleReset-reset)>1)) revised.LastAccuracy=null;
                 revised.CycleStart=cycleStart;

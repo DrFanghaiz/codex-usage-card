@@ -225,9 +225,13 @@ export function createOfficialQuota(ui) {
       if (result && local.cqPeriod !== "custom") {
         const capped = windows => windows.filter(w => w.usedPercent === 100).map(w => w.label).sort().join(",");
         const limits = capped(data.windows);
-        // While capped, balance samples can change even when the percentages stay fixed.
-        if (limits !== capped(previous?.windows || []) ||
-            (limits && local.cqLastReadAt && now - local.cqLastReadAt >= 60000))
+        const prevWindows = previous?.windows || [];
+        const resetOrDrop = prevWindows.length > 0 && data.windows.some(w => {
+          const prev = prevWindows.find(p => p.label === w.label);
+          return prev && (Math.abs(w.resetAt - prev.resetAt) > 1 || w.usedPercent < prev.usedPercent);
+        });
+        // The panel's evidence check already watches for balance changes under a steady cap.
+        if (limits !== capped(prevWindows) || resetOrDrop)
           local.cqBillingDirty = true;
       }
       const panelVisible = Boolean(result && !local.hidden && !result.hidden && local.closest(":popover-open"));

@@ -160,6 +160,7 @@ export function createSettings(ui) {
         !referenceTarget && opener.hasAttribute("data-cq-update") ? "tools" : "display";
       panel.cqShowSettings(tab);
       animatePane(host, panel, true);
+      ui.usage.scheduleMembers();
       syncReleaseUI();
       ui.official.syncQuotaRetry();
       const target = referenceTarget && panel.querySelector(referenceTarget);
@@ -435,6 +436,7 @@ export function createSettings(ui) {
       clearTimeout(globalThis.__codexQuotaDiagnosisTimer);
       diagnosisRequest = null;
       animatePane(host, panel, false);
+      ui.usage.scheduleMembers();
       if (refreshAfterSync || (((host.cqBillingDirty && host.cqPeriod !== "custom") || ui.usage.localUsagePlanStale || host.cqReferenceDirty) && !ui.usage.readingUsage)) ui.usage.requestLocalUsage(host);
       (opener.isConnected ? opener : host.querySelector(".cq-settings-button"))?.focus({preventScroll: true});
     };

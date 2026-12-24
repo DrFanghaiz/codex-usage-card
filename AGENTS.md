@@ -3,6 +3,7 @@
 改动套餐、基准、计费、Worker、预览或成员刷新等共享路径时，先确定哪些账号和窗口共用这段逻辑。在实现前用一次性数据复现问题，保留能在修复前失败的行为测试。不要连接真实同步组或改动已安装的 Helper。
 
 - 同时检查单人 Plus、本机 Pro 及启用同步的 Pro。涉及档位时覆盖 Pro 200 旧报价升级、历史日期锁价和切档。涉及计费时分别断言状态显示与实际扣费区间，保持 MaxGap 和校准门槛，除非用户明确要求调整。
+- 改动周周期或套餐报价时，重放已用 100% 时单个成员截止时间偏移后恢复的场景，包括偏移仍在末尾、连续偏移、乱序和重复副本。对照自然到期、提前重置和同截止重置卡。预置旧版误写的周期和团队报价，检查写入失败回滚、重启恢复、预测原价与日期、团队各日覆盖。首个有效采样可以晚于周期起点，重放同步未完成时必须核对训练和验证记录仍完整。未确认的时段不能被成员扣费区间或单独的 5 小时读数跨过。
 - 跨进程写入要运行实际发布用的 Worker，检查临时目录里的套餐历史、周期文件和团队报价。模拟返回值只能证明调用方的行为。
 - 改动登录识别时，验证 API 冷启动、官方账号切到 API 再切回、第三方提供商和 CC Switch 接管。检查旧窗口退出、后台停止扫描和恢复后的首次上传。独立的 API 记录不能扩大订阅缺口，混合来源和真正缺失的订阅记录仍需保护。
 - 改动缺口或滑动校准时，用真实 Worker 和 v3 收发验证未知起点、已知终点、重复副本和整日保护的并集。还要重放一个成员遮住全部样本后跨日、旧版已写初始价、部分补齐、全部恢复和付费纠正。分别断言有效样本、验证样本、沿用价格及原始日期，核对预览与团队报价。
@@ -19,7 +20,7 @@
 改动源码后运行 `./scripts/sync_and_verify.ps1` 更新仓库镜像。共享路径的本地回归可在 PowerShell 7 执行以下命令，另加受影响的专项套件。
 
 ```powershell
-./scripts/test_all.ps1 -Only 'helper:sync_and_verify','test:runtime','api_mode_regressions','ledger_host_login_transitions','ledger_rollback_regressions','machine_ledger_regressions','usage_worker_regressions','calibration_concurrency_regressions','usage_sync_regressions','modeldial_reference_regressions','reference_plan_regressions','local_usage_regressions'
+./scripts/test_all.ps1 -Only 'helper:sync_and_verify','test:runtime','api_mode_regressions','ledger_host_login_transitions','ledger_rollback_regressions','machine_ledger_regressions','usage_worker_regressions','calibration_concurrency_regressions','usage_sync_regressions','modeldial_reference_regressions','reference_plan_regressions','local_usage_regressions','recent_usage_regressions','cycle_recovery_regressions','billing_phase_refresh_regressions'
 ```
 
 `npm run test:ci` 单独运行不覆盖 Windows Worker 或浏览器。新增的 `tests/*_regressions.ps1` 须在 `scripts/test_all.ps1` 注册，浏览器用例放在 `tests/runtime/*.test.cjs`。报告失败和跳过项，未运行的检查不能计入通过。

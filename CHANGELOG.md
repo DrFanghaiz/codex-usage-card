@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.9 分页核对、周周期与 Credits 明细（必更）
+
+修复旧页继续写入、会话设置变更导致的校准样本误暂停，以及重置时间短暂偏移造成的周周期和团队报价异常。用量明细分开显示 Credits 与待确认用量，折叠成员列表后面板也会按需刷新。详见 [v3.7.9 发布记录](docs/releases/v3.7.9.md)。
+
 ## v3.7.8 跨页会话与滑动校准样本恢复（必更）
 
 修复后台助手重启后，同一会话的分页日志可能让校准样本持续暂停的问题。账号一致、前后累计用量完全衔接时，助手会解除该处缺口并同步结果。其余未核实的时段继续保留。详见 [v3.7.8 发布记录](docs/releases/v3.7.8.md)。

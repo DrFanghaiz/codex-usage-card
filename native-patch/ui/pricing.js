@@ -27,8 +27,13 @@ export function billingEstimate(ui, billing, total, planMaps) {
   const phases = [billing?.included, billing?.credits, billing?.unknown];
   const tokens = rows => rows.reduce((sum, row) => sum + row.totalTokens, 0);
   if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
-    return {status:words("计费数据不足", "Billing unavailable")};
+    return {status:words("计费数据不足", "Billing unavailable"), breakdown:[]};
   const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0));
+  const planTokens = tokens(included);
+  const creditsTokens = tokens(credits);
+  const pendingTokens = tokens(unknown);
+  const exemptTokens = phases.reduce((sum, rows) =>
+    sum + rows.reduce((part, row) => part + (row.model === quotaExemptModel && row.totalTokens > 0 ? row.totalTokens : 0), 0), 0);
   let plan = "", estimate = null;
   if (included.length) {
     if (Array.isArray(billing.planSlices)) {
@@ -56,20 +61,32 @@ export function billingEstimate(ui, billing, total, planMaps) {
         range[0] += day.range[0];
         range[1] += day.range[1];
       }
-      const totalPlan = tokens(included);
-      if (assigned > totalPlan) return {status:words("计费数据不足", "Billing unavailable")};
+      if (assigned > planTokens) return {status:words("计费数据不足", "Billing unavailable"), breakdown:[]};
       estimate = {
-        range:assigned ? range : null, partial:partial || assigned < totalPlan, blocked, suspect, api, token, proxy, carried,
+        range:assigned ? range : null, partial:partial || assigned < planTokens, blocked, suspect, api, token, proxy, carried,
         accelerated:ui.pricing.speedTierSummary(included),
         basis:!assigned ? (blocked ? "blocked" : "unverified") : bases.size===1 ? [...bases][0] : "mixed",
       };
     } else estimate = localQuotaEstimate(included, planMaps);
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
-    plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(tokens(included)).text + " tokens";
+    plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(planTokens).text + " tokens";
   }
-  const pending = unknown.length ? compactLocalTokens(tokens(unknown)).text + " tokens" : "";
-  return {plan, estimate, hasPaid:credits.length > 0, pending,
-    status:plan || credits.length || pending ? "" : words("免计费", "Exempt")};
+  const pending = pendingTokens ? compactLocalTokens(pendingTokens).text + " tokens" : "";
+  const breakdown = [
+    ["plan", words("套餐内", "Plan"), planTokens],
+    ["credits", "Credits", creditsTokens],
+    ["pending", words("待确认", "Pending"), pendingTokens],
+    ["exempt", words("免计费", "Exempt"), exemptTokens],
+  ].filter(([,, count]) => count > 0).map(([key, label, count]) => {
+    const compact = compactLocalTokens(count).text;
+    return {key, label, tokens:count, compact, text:`${compact} tokens`};
+  });
+  return {
+    plan, estimate, hasPaid:creditsTokens > 0, pending,
+    tokens:{plan:planTokens, credits:creditsTokens, pending:pendingTokens, exempt:exemptTokens, total},
+    breakdown,
+    status:plan || creditsTokens || pendingTokens ? "" : words("免计费", "Exempt"),
+  };
 }
 
 export function createPricing() {

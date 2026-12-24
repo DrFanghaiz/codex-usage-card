@@ -378,10 +378,20 @@ export function renderSyncMembers(ui, {
       }
       if (boundary.length) addText("small","cq-mini-tag",words("部分","Partial"),name).title = boundary.join(" · ");
       if (split && member.eventCount !== 0) {
-        if (split.status || split.plan || split.pending) {
-          const amounts = addText("strong","cq-member-billing",split.plan ? "" : split.status || split.pending,header);
-          if (split.plan) addText("span","cq-billing-plan",words("套餐 ", "Plan ") + split.plan,amounts);
-          if (split.pending) amounts.title = words("计费未分类 ","Unclassified usage ") + split.pending;
+        if (split.status || split.plan || split.hasPaid || split.pending) {
+          const amounts = addText("strong","cq-member-billing",split.status || "",header);
+          if (!split.status) {
+            if (split.plan) addText("span","cq-billing-plan",words("套餐 ", "Plan ") + split.plan,amounts);
+            else {
+              if (split.hasPaid) addText("span","cq-billing-credits","Credits",amounts);
+              if (split.hasPaid && split.pending) addText("span","cq-member-billing-sep"," · ",amounts).setAttribute("aria-hidden","true");
+              if (split.pending) addText("span","cq-billing-phase-pending",words("待确认", "Pending"),amounts);
+            }
+          }
+          if (split.breakdown?.length) {
+            amounts.title = split.breakdown.map(part => `${part.label} ${part.text}`).join(" · ");
+            amounts.setAttribute("aria-description", amounts.title);
+          }
         }
       } else addText("strong","",member.eventCount === 0 ? words("无记录", "No records") :
         memberEstimate(member.models), header);
@@ -447,6 +457,16 @@ export function renderSyncMembers(ui, {
       if (presence === "active" || presence === "online") age.dataset.presence = presence;
       if (title) age.title = title;
       age.toggleAttribute("data-cq-warning", Boolean(member.stale || fault));
+      if (split?.breakdown?.length > 1 && member.eventCount !== 0) {
+        const phases = addText("div", "cq-member-breakdown", "", entry);
+        split.breakdown.forEach((part, idx) => {
+          if (idx) addText("span", "cq-member-phase-sep", " · ", phases).setAttribute("aria-hidden", "true");
+          const tag = addText("span", "cq-member-phase", `${part.label} ${part.compact}`, phases);
+          tag.dataset.billingPhase = part.key;
+          tag.dataset.tokens = String(part.tokens);
+          tag.title = `${part.label} ${numberText(part.tokens)} token`;
+        });
+      }
     }
     if (extraEntries.length) {
       const moreBtn = addText("button", "cq-group-more",

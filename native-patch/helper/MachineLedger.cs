@@ -22,7 +22,7 @@ internal static partial class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const string PrefixFamilies = "SELECT DISTINCT family FROM gaps WHERE at<untilAt";
+        private const int RulesVersion=20;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -106,6 +106,7 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
             log.BaseEntries=prefix.Entries.Count;
             log.BaseSnapshots=prefix.Snapshots.Count;
             log.BaseRecords=prefix.TurnRecords.Count;
+            log.BaseLines=prefix.Line;
             log.BaseSamples=prefix.WeeklySamples==null ? 0 : prefix.WeeklySamples.Count;
             if (tail!=null)
             {
@@ -123,6 +124,12 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 log.Entries.InsertRange(0,prefix.Entries);
                 log.Snapshots.InsertRange(0,prefix.Snapshots);
                 log.TurnRecords.InsertRange(0,prefix.TurnRecords);
+                if (log.LineEnds!=null && prefix.Line>1)
+                {
+                    if (prefix.LineEnds==null || prefix.LineEnds.Count!=prefix.Line)
+                        throw new InvalidDataException("Missing ledger line positions");
+                    log.LineEnds.InsertRange(0,prefix.LineEnds.Take(prefix.Line-1));
+                }
                 if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
                 if (log.ForkedFrom == null && prefix.ForkedFrom != null) log.ForkedFrom = prefix.ForkedFrom;
                 if (log.HistoryBaseThread == null && prefix.HistoryBaseThread != null) log.HistoryBaseThread = prefix.HistoryBaseThread;
@@ -133,6 +140,8 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                 if (!log.PrefixCorrupt && prefix.PrefixCorrupt) log.PrefixCorrupt = true;
                 if (log.BaseSamples>0) log.WeeklySamples.InsertRange(0,prefix.WeeklySamples);
             }
+            if (log.LineEnds!=null && log.LineEnds.Count!=log.Line)
+                throw new InvalidDataException("Inconsistent ledger line positions");
             return log;
         }
 
@@ -268,20 +277,24 @@ FROM events CROSS JOIN meta"))
                         var cursors=new Dictionary<string,long[]>();
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                        // Re-read affected families once for prefix and lineage evidence.
-                        // Missing pages keep their committed frames until they return.
+                        // Any page can become the predecessor of a future continuation.
+                        // Rebuild line positions and response pairings once, including
+                        // pages that have not yet acquired a child.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
                             if (version.Step())
                             {
                                 long currentRules = version.Int(0);
-                                if (currentRules < 13)
-                                    using (var rows=db.Prepare(@"SELECT id FROM sources WHERE family IN
-    (SELECT g.family FROM gaps g WHERE g.scope IS NULL AND NOT EXISTS
-        (SELECT 1 FROM events e WHERE e.at=g.untilAt AND e.family=g.family))"))
-                                        while (rows.Step()) cursors.Remove(rows.Text(0));
-                                if (currentRules < 19)
-                                    using (var rows=db.Prepare("SELECT id FROM sources WHERE family IN ("+PrefixFamilies+")"))
-                                        while (rows.Step()) cursors.Remove(rows.Text(0));
+                                if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
+                                if (currentRules<20)
+                                {
+                                    cursors.Clear();
+                                    // Resume a partially completed upgrade, but never
+                                    // mistake a staged legacy frame for a fresh scan.
+                                    using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging"))
+                                        while (rows.Step())
+                                            if (ReadFrame(rows.Text(0),rows.Blob(5)).LineEnds!=null)
+                                                cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                                }
                             }
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
@@ -559,7 +572,6 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
         // Relink both sides on replacement; a missing file alone never deletes usage.
         private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
         {
-            const int RulesVersion=19;
             bool reproject=false;
             long rev=0, prevRules=0;
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
@@ -599,7 +611,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<19) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%' AND family IN ("+PrefixFamilies+")");
+            if (reproject && prevRules<20) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -741,7 +753,10 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     WriteSourceLinks(link,id,log);
                     long firstAt,lastAt;
                     ComputeSourceSpan(log,out firstAt,out lastAt);
-                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,log.VerifyAfter,id,firstAt,lastAt);
+                    // A staged legacy page can be absent throughout the upgrade.
+                    // Keep its receipts, and still rescan if it returns unchanged.
+                    long verify=log.LineEnds==null ? -1 : log.VerifyAfter;
+                    save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,verify,id,firstAt,lastAt);
                 }
             }
             db.Exec("DELETE FROM staging");
@@ -1228,6 +1243,27 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             queryConnection=null;
             queryPath=null;
             reusableLedgerView=false;
+        }
+
+        // Lightweight metadata check for visible-panel refreshes without scanning logs.
+        public static string LedgerRevision(string root)
+        {
+            if (!UseLedger)
+            {
+                lock (Gate) { return "scan:" + ScanVersion.ToString(CultureInfo.InvariantCulture); }
+            }
+            try
+            {
+                var path = LedgerPath(Path.GetFullPath(root));
+                if (!File.Exists(path)) return "missing";
+                using (var db = new LedgerDb(path, true))
+                using (var r = db.Prepare("SELECT rev,EXISTS(SELECT 1 FROM staging) OR EXISTS(SELECT 1 FROM scan_errors) FROM meta"))
+                    return r.Step()
+                        ? "ledger:" + r.Int(0).ToString(CultureInfo.InvariantCulture) + "/" + r.Int(1).ToString(CultureInfo.InvariantCulture)
+                        : "empty";
+            }
+            catch (IOException) { return "io"; }
+            catch (UnauthorizedAccessException) { return "io"; }
         }
 
         private static HashSet<string> LoadLedger(string root,string key,long left,long right,string[] turns=null,bool sync=false,

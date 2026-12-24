@@ -276,11 +276,6 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (Field(result,"reference")==null) return false;
                     var writes=ArrayField(result,"writes");
-                    if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
-                    // Refresh host-side disk caches after worker writes are committed.
-                    book=null; lastHistoryScan=null;
-                    planFile=null; planChanges=null;
-                    lastReferencePath=null; lastReference=null;
                     var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
                     if (Field(result,"prior")!=null)
                     {
@@ -296,6 +291,25 @@ internal static partial class CodexNativeQuotaPatch
                     var nextReference=(Map)result["reference"];
                     var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
                     bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
+                    if (Str(view.ConfigData,"role")=="admin")
+                    {
+                        // A selection can change while the separate Worker computes a forecast.
+                        var latest=Config(root,AccountHash(key));
+                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
+                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
+                        {
+                            var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
+                            var json=Json.Serialize(offer);
+                            var path=OfferPath(root,AccountHash(key));
+                            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
+                                writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
+                        }
+                    }
+                    if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
+                    // Refresh disk caches and publish the preview only after the whole batch succeeds.
+                    book=null; lastHistoryScan=null;
+                    planFile=null; planChanges=null;
+                    lastReferencePath=null; lastReference=null;
                     activeDirectory=targetDir;
                     activeStart=nextStart;
                     activeReset=nextReset;
@@ -306,14 +320,6 @@ internal static partial class CodexNativeQuotaPatch
                     Interlocked.Increment(ref calibrationEpoch);
                     if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
-                    if (Str(view.ConfigData,"role")=="admin")
-                    {
-                        // A selection can change while the separate Worker computes a forecast.
-                        var latest=Config(root,AccountHash(key));
-                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
-                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
-                            SaveOffer(root,key,latest,BuildTeamRates(key,Str(latest,"groupId"),source,now,latest));
-                    }
                     return true;
                 }
             }

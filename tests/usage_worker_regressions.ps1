@@ -1,5 +1,5 @@
 ﻿# Exercise the shipped process and its real stdin/stdout protocol with no user data.
-param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper)
+param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper, [string]$Rule19Helper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
@@ -1321,7 +1321,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
         throw 'F3 nested fork changed the ancestor gap or counted an inherited balance twice'
     }
 
-    # F4: Rule 17 -> 18 upgrade + re-sync trigger + RollingCalibration closed-period & live legacy Proof==null recovery!
+    # F4: Rule 17 upgrade, re-sync and rolling calibration recovery.
     $f4Dir=Seed-CaseDir 'f4-upgrade'
     Copy-Item -LiteralPath "$f1a\home\sessions\parent.jsonl" -Destination "$f4Dir\home\sessions\parent.jsonl"
     Copy-Item -LiteralPath "$f1a\home\sessions\child.jsonl" -Destination "$f4Dir\home\sessions\child.jsonl"
@@ -1337,19 +1337,19 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     $ledgerDbType=$parent.GetNestedType('LocalUsage','NonPublic').GetNestedType('LedgerDb','NonPublic')
     $dbInst=[Activator]::CreateInstance($ledgerDbType,@($f4Db,$false))
     try { $dbInst.Exec('UPDATE meta SET rules=17;') } finally { $dbInst.Dispose() }
-    # Re-run real Rule 18 worker -> upgrades rules 17->18, preserves events, and produces a DIFFERENT hash/binding (triggers re-sync!).
+    # The upgraded worker keeps usage and changes the binding to trigger re-sync.
     $f4Run2=Run-CaseUpload $f4Dir $scanAt
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($f4Db,$true))
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 19) { throw 'F4 ledger did not upgrade from rules 17 to 19' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 20) { throw 'F4 ledger did not upgrade from rules 17 to 20' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
     if ($null -eq $r18Wrap.Wire -or $r18Wrap.Wire.contentHash -eq $r17Wrap.Wire.contentHash -or
         $r18Wrap.Peer.scanBinding -eq $r17Wrap.Peer.scanBinding) {
-        throw 'F4 gap change after 17->18 upgrade did not produce a new UploadBody / scanBinding for re-sync'
+        throw 'F4 gap change after 17->20 upgrade did not produce a new UploadBody / scanBinding for re-sync'
     }
 
     # Verify real packaged --usage-worker closed-period + live-cycle RollingCalibration recovery of legacy Proof==null samples after gap clears!
@@ -1517,10 +1517,10 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
         $reinstatedForecasts -ne $savedForecastRates) {
         throw "F4 Step 4b same-plan pre-membership recovery failed or fabricated Proof (Days=$($planMatchF4.Book.Days.Count) Pre=$($reinstatedPre.Count) Susp=$($planMatchF4.Book.SuspendedDays.Count))"
     }
-    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->19 upgrade and closed-period recovery passed'
+    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->20 upgrade and closed-period recovery passed'
 }
 function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
-    # End-to-end real packaged --usage-worker + v3 envelope + Rule 18->19 upgrade + restart + auth/correction revocation regressions.
+    # Real packaged --usage-worker, v3 sync, ledger upgrades and evidence revocation.
     $null=New-Item -ItemType Directory -Path $tmp -Force
     $utf8NoBom=[Text.UTF8Encoding]::new($false)
     $identity='r19-worker-acct-a'
@@ -1636,7 +1636,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 19) { throw 'R19 P1 expected rules=19' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 20) { throw 'R19 P1 expected rules=20' } } finally { $st.Dispose() }
         $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
         $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
         try {
@@ -1690,7 +1690,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         throw 'R19 P4 restoring exact p1 did not clear gap with preserved total'
     }
 
-    # P5: Rule 18 -> 19 upgrade + v3 re-sync trigger (both with files present AND with raw logs absent!).
+    # P5: Rule 18 upgrade and v3 re-sync with missing raw logs.
     $r18Snap=$codec.DeserializeObject($codec.Serialize($upRestRun.snapshot))
     $slotStart=[long]([Math]::Floor($p1At.ToUnixTimeSeconds()/300)*300)
     $slotEnd=[long]([Math]::Floor($p2At.ToUnixTimeSeconds()/300)*300)
@@ -1706,14 +1706,14 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbVerify.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 19) { throw 'R19 P5 ledger did not upgrade from rules 18 to 19' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 20) { throw 'R19 P5 ledger did not upgrade from rules 18 to 20' } } finally { $st.Dispose() }
     } finally { $dbVerify.Dispose() }
     $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
     if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
         $r19Wrap.Peer.scanBinding -eq $r18Wrap.Peer.scanBinding -or
         $r19Wrap.Peer.partialDays.Count -ne 0 -or (Test-R19SampleBlocked $r19Wrap.Peer) -or
         (Sum-R19Tokens $r19Wrap.Peer) -ne 755646) {
-        throw 'R19 P5 18->19 upgrade without raw logs did not clear gap, keep totals, or trigger v3 re-sync'
+        throw 'R19 P5 18->20 upgrade without raw logs did not clear gap, keep totals, or trigger v3 re-sync'
     }
 
     # P6: Real worker negative controls through v3 envelope (cached off-by-1, missing position, out-of-bounds, fork, subagent, cache_write mismatch).
@@ -1807,7 +1807,123 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $clean.Forecasts.Count -eq 0 -or $codec.Serialize($clean.Forecasts) -cne $codec.Serialize($restored.Forecasts)) {
         throw 'Rule 19 must suspend and restore only the 10:38 sample without rewriting historical forecasts'
     }
-    Write-Host 'Worker Rule 19 paginated segment reconciliation, v3 sync, restart, auth/correction revocation, 18->19 upgrade, negative controls and calibration recovery passed'
+
+    # Page 2 inherits only a prefix of page 1. Both subsequent responses on
+    # page 1 are real, and the earlier response separated by settings must pair.
+    $branch=Seed-R19Case 'partial-page'
+    $p1Path="$branch\home\sessions\prior.jsonl"
+    $p2Path="$branch\home\sessions\new.jsonl"
+    function New-PageResponse([DateTimeOffset]$at,[string]$response,$total,$last,[int]$used) {
+        $rootId="turn-$response"
+        @{timestamp=$at.AddSeconds(-4).ToString('o');type='event_msg';payload=@{type='task_started';root_turn_id=$rootId;turn_id=$rootId}} | ConvertTo-Json -Compress
+        @{timestamp=$at.AddSeconds(-3).ToString('o');type='token_usage_record';payload=@{thread_id='th-r20';root_turn_id=$rootId;response_id=$response;model='gpt-6.3-astra';service_tier='default';usage=$last}} | ConvertTo-Json -Depth 5 -Compress
+        if ($response -eq 'older') {
+            @{timestamp=$at.AddSeconds(-2).ToString('o');type='event_msg';payload=@{type='thread_settings_applied';thread_settings=@{model='gpt-6.3-astra';service_tier='default'}}} | ConvertTo-Json -Depth 5 -Compress
+            @{timestamp=$at.AddSeconds(-1).ToString('o');type='response_item';payload=@{type='custom_tool_call_output'}} | ConvertTo-Json -Compress
+        }
+        New-R19Cnt $at $total $last $used
+    }
+    $older=New-R19Tok 164422 163792 2864 0
+    $prefixLines=@(
+        $p1Lines[0].Replace('th-r19','th-r20')
+        New-PageResponse (New-R19Bjt 10 32 0) 'older' $older $older 28
+        New-PageResponse $p1At 'anchor' (New-R19Tok 328803389 325217147 645108 0) (New-R19Tok 328638967 325053355 642244 0) 28
+        '{"type":"response_item","payload":{}}'
+    )
+    $prefix=($prefixLines -join "`n")+"`n"
+    $suffix=@(
+        New-PageResponse (New-R19Bjt 10 36 0) 'tail-one' (New-R19Tok 328899349 325312325 645206 0) (New-R19Tok 95960 95178 98 0) 28
+        New-PageResponse (New-R19Bjt 10 36 5) 'tail-two' (New-R19Tok 328995924 325408282 645324 0) (New-R19Tok 96575 95957 118 0) 28
+    )
+    $page1=$prefix+($suffix -join "`n")+"`n"
+    [IO.File]::WriteAllText($p1Path,$page1,$utf8NoBom)
+    $meta=$codec.DeserializeObject($p2Lines[0].Replace('th-r19','th-r20'))
+    $meta.payload.timestamp=(New-R19Bjt 10 37 0).ToString('o')
+    $meta.payload.history_base.end_ordinal_exclusive=$prefixLines.Count
+    $meta.payload.history_base.end_byte_offset=$utf8NoBom.GetByteCount($prefix)
+    $page2=@(
+        $codec.Serialize($meta)
+        New-PageResponse $p2At 'new' (New-R19Tok 328902225 325313019 645192 0) (New-R19Tok 98836 95872 84 0) 32
+    )
+    # Optionally run the real previous binary. In CI seed the same open
+    # gap by hiding the declaration, then restore it with matching file stats.
+    $oldPage2=$page2 -replace '"history_base"', '"history_stub"'
+    $branchExe=Join-Path $branch (Split-Path $exe -Leaf)
+    if ($Rule19Helper) {
+        Copy-Item -LiteralPath $Rule19Helper -Destination $branchExe -Force
+        [IO.File]::WriteAllLines($p2Path,[string[]]$page2,$utf8NoBom)
+    } else {
+        [IO.File]::WriteAllLines($p2Path,[string[]]$oldPage2,$utf8NoBom)
+    }
+    $written=[DateTime]::UtcNow.AddMinutes(-2)
+    [IO.File]::SetLastWriteTimeUtc($p2Path,$written)
+    $before=Wrap-R19V3 (Run-R19Upload $branch $acctKey $scanAt).snapshot $scanAt
+    if ((Sum-R19Tokens $before.Peer) -ne 329740168 -or $before.Peer.partialDays.Count -ne 91 -or
+        $before.Peer.gapInfo.openUntil -ne $slotEnd -or
+        !(Test-R19SampleBlocked $before.Peer)) { throw 'Expected the original open gap without any lost usage' }
+    $branchDb=(Get-ChildItem -LiteralPath $branch -Filter 'machine-usage.*.v1.sqlite').FullName
+    if ($Rule19Helper) {
+        Copy-Item -LiteralPath $exe -Destination $branchExe -Force
+    } else {
+        $db=[Activator]::CreateInstance($ledgerDbType,@($branchDb,$false))
+        try { $db.Exec('UPDATE meta SET rules=19;') } finally { $db.Dispose() }
+        [IO.File]::WriteAllLines($p2Path,[string[]]$page2,$utf8NoBom)
+        [IO.File]::SetLastWriteTimeUtc($p2Path,$written)
+    }
+    # An absent raw page cannot certify a cut between snapshots in the old
+    # frame. Its unchanged return must trigger a scan even after the upgrade.
+    [IO.File]::Move($p1Path,"$branch\prior.jsonl")
+    [IO.File]::Move($p2Path,"$branch\new.jsonl")
+    $offline=(Run-R19Upload $branch $acctKey $scanAt).snapshot
+    if ((Sum-R19Tokens $offline) -ne 329740168 -or !(Test-R19SampleBlocked $offline)) {
+        throw 'Rule 20 lost committed usage or cleared protection without prefix evidence'
+    }
+    [IO.File]::Move("$branch\prior.jsonl",$p1Path)
+    [IO.File]::Move("$branch\new.jsonl",$p2Path)
+    foreach ($pass in 1,2) {
+        $localPage=(Run-R19Upload $branch $acctKey $scanAt).snapshot
+        $wrapped=Wrap-R19V3 $localPage $scanAt $before.Wire.contentHash
+        if (!$wrapped.Wire -or $wrapped.Wire.contentHash -eq $before.Wire.contentHash) {
+            throw 'Rule 20 did not trigger a v3 update after resolving the partial page'
+        }
+        foreach ($snap in $localPage,$wrapped.Peer) {
+            if ((Sum-R19Tokens $snap) -ne 329740168 -or $snap.partialDays.Count -or $snap.ContainsKey('gapInfo') -or
+                (Test-R19SampleBlocked $snap)) {
+                throw "Rule 20 partial page pass $pass, tokens=$(Sum-R19Tokens $snap) partial=$($snap.partialDays.Count)"
+            }
+        }
+    }
+    $db=[Activator]::CreateInstance($ledgerDbType,@($branchDb,$true))
+    try {
+        $st=$db.Prepare('SELECT payload,owner,(SELECT rules FROM meta) FROM events ORDER BY at')
+        try {
+            foreach ($tokens in '164422/163792/2864','328638967/325053355/642244','95960/95178/98','96575/95957/118','98836/95872/84') {
+                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 20) { throw 'Rule 20 lost usage or owner' }
+                $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
+                if (!$entry.Response -or $entry.Usage.Key -ne $tokens -or $entry.Model -ne 'gpt-6.3-astra' -or
+                    $entry.ServiceTier -ne 0 -or ($entry.At -eq $p2At -and $entry.HasBaseline)) {
+                    throw "Rule 20 changed the response, pricing or baseline at $($entry.At)"
+                }
+            }
+            if ($st.Step()) { throw 'Rule 20 duplicated a response' }
+        } finally { $st.Dispose() }
+    } finally { $db.Dispose() }
+
+    # A late declaration restores already suspended training and validation
+    # rows. All partial-page usage is outside the original validation window.
+    [IO.File]::WriteAllText("$sessions\prior.jsonl",$page1,$utf8NoBom)
+    [IO.File]::WriteAllLines("$sessions\new.jsonl",[string[]]$oldPage2,$utf8NoBom)
+    $blocked=Read-R19Book $cal $at24.AddMinutes(9)
+    [IO.File]::WriteAllLines("$sessions\new.jsonl",[string[]]$page2,$utf8NoBom)
+    $resumed=Read-R19Book $cal $at24.AddMinutes(12)
+    if ($first -notin $blocked.SuspendedHoldouts.First -or $first -notin $blocked.SuspendedDays.First -or
+        $resumed.SuspendedDays.Count -or $resumed.SuspendedHoldouts.Count -or
+        ($restored.Days.First -join ',') -ne ($resumed.Days.First -join ',') -or
+        ($restored.Holdouts.First -join ',') -ne ($resumed.Holdouts.First -join ',') -or
+        $codec.Serialize($restored.Forecasts) -cne $codec.Serialize($resumed.Forecasts)) {
+        throw 'Rule 20 did not restore the 10:38 sample under the original forecast'
+    }
+    Write-Host 'Worker paginated segment and prefix reconciliation, v3 sync, restart, revocation, 18/19->20 upgrades, negative controls and calibration recovery passed'
 }
 try {
     foreach ($i in 1..129) {

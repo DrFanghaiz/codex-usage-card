@@ -441,9 +441,14 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                     using (var row=db.Prepare("SELECT frame FROM observations WHERE id=?").Bind(priorId))
                         if (row.Step()) page=ReadFrame(priorId,row.Blob(0));
                     if (page==null) throw new Exception("Missing prior page frame");
+                    page.LineEnds=null;
                     foreach (var s in page.Snapshots) { s.Line=0; s.EndOffset=0; }
                     using (var upd=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
                         upd.Run(LedgerBytes(page),priorId);
+                    // Interrupted old scan: the missing predecessor also has a
+                    // staged frame without line positions or a rescan marker.
+                    using (var stage=db.Prepare("INSERT INTO staging SELECT id,size,created,written,0,frame FROM sources JOIN observations USING(id) WHERE id=?"))
+                        stage.Run(priorId);
                 }
                 var issue=new Issue { Code="BASELINE_MISSING", Key=eventKey, Day=issueAt.UtcDateTime.Date,
                     At=issueAt, Since=priorAt, Before=true, NeedsBaseline=true, Missing=missing,
@@ -462,6 +467,13 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 if (!r.Step()) throw new Exception("Missing ledger event: "+eventKey);
                 return LedgerEntry(r.Blob(0)).HasBaseline;
             }
+        }
+        public static bool HasResponse(string root, DateTimeOffset at, string response, int tier)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT payload,tier FROM events WHERE at=?").Bind(at.UtcTicks))
+                return r.Step() && r.Int(1)==tier && LedgerEntry(r.Blob(0)).Response==Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
         }
         public static void SimulateRules11UnboundedGap(string root)
         {
@@ -602,7 +614,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),19,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),20,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -642,7 +654,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),19,"Ledger upgrades RulesVersion from 11 to 19");
+        Expect(LocalUsage.LedgerRulesVersion(home),20,"Ledger upgrades RulesVersion from 11 to 20");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -814,7 +826,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),19,"Upgraded ledger to RulesVersion 19");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),20,"Upgraded ledger to RulesVersion 20");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -854,7 +866,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),19,"Upgraded ledger from RulesVersion 14 to 19");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),20,"Upgraded ledger from RulesVersion 14 to 20");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1531,7 +1543,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),19,"Upgraded ledger from RulesVersion 17 to 19 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),20,"Upgraded ledger from RulesVersion 17 to 20 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
             Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
@@ -1654,7 +1666,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 File.Delete(p1Path);
                 File.Delete(p2Path);
                 if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
-                Expect(LocalUsage.LedgerRulesVersion(rHome),19,"Upgraded Rule 18 ledger to Rule 19 without raw logs");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),20,"Upgraded Rule 18 ledger to Rule 20 without raw logs");
                 var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
                 Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
                 Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
@@ -1727,10 +1739,78 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                     "p2 zero-delta pagination seam does not add 10:35..13:15 bounded range after historical gap");
             }
 
+            // A page may inherit a prefix while its predecessor continues independently.
+            // The two later responses are real spending, not part of the inherited counter.
+            foreach (var variant in new[]{"cut","settings","explicit-tier","unrelated","wrong-byte","wrong-row","conflicting-response","chain",
+                "same-run","same-run-invalid","same-run-zero","same-run-wrong-thread","residual"})
+            {
+                seedReproHistory();
+                var root=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"prefix-"+variant)).FullName;
+                var dir=Directory.CreateDirectory(Path.Combine(root,"sessions")).FullName;
+                var th="prefix-"+variant;
+                Func<string,string,DateTimeOffset,object,string> response=(turn,id,at,usage)=>
+                    jLine(at,"event_msg",new {type="task_started",root_turn_id=turn,turn_id=turn})+
+                    jLine(at,"token_usage_record",new {thread_id=th,root_turn_id=turn,response_id=id,model="gpt-6.3-astra",usage=usage});
+                Func<string,DateTimeOffset,int,int,string> continuation=(previous,at,badRow,badByte)=>
+                    jLine(at.AddSeconds(-1),"session_meta",new {id=th,session_id=th,creator_account_id="fixture-a",model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=th,end_ordinal_exclusive=previous.Count(c=>c=='\n')+badRow,
+                            end_byte_offset=Encoding.UTF8.GetByteCount(previous)+badByte}});
+                var early=bjt(10,32,0,0);
+                var settings=jLine(early.AddSeconds(-1),"event_msg",new {type="thread_settings_applied",thread_settings=new {model="gpt-6.3-astra",service_tier="default"}});
+                var header=jLine(bjt(10,30,0,0),"session_meta",new {id=th,session_id=th,creator_account_id="fixture-a",model_provider="openai",service_tier="ultrafast"});
+                var first=r19Tok(100,20,0,1);
+                var earlyResponse=response("prev","early",early.AddSeconds(-2),variant=="unrelated"?r19Tok(101,20,0,1):first);
+                if (variant=="explicit-tier") earlyResponse=earlyResponse.Replace("\"usage\":","\"service_tier\":\"priority\",\"usage\":");
+                string start=header+earlyResponse+
+                    (variant=="settings" || variant=="explicit-tier"?settings:"")+proPrimary(early,first,first,28,r19Reset,"pro")+
+                    response("anchor","anchor-id",p1At.AddSeconds(-1),r19Tok(200,80,0,2))+
+                    proPrimary(p1At,r19Tok(300,100,0,3),r19Tok(200,80,0,2),28,r19Reset,"pro")+
+                    jLine(p1At.AddSeconds(1),"event_msg",new {type="task_complete",root_turn_id="anchor",turn_id="anchor"});
+                string tail=response("tail",variant=="conflicting-response"?"new":"tail1",p1At.AddSeconds(3),r19Tok(140,40,0,1))+
+                    proPrimary(p1At.AddSeconds(4),r19Tok(440,140,0,4),r19Tok(140,40,0,1),28,r19Reset,"pro")+
+                    response("tail","tail2",p1At.AddSeconds(5),r19Tok(100,60,0,1))+
+                    proPrimary(p1At.AddSeconds(6),r19Tok(540,200,0,5),r19Tok(100,60,0,1),28,r19Reset,"pro");
+                var at=variant.StartsWith("same-run")?p1At.AddSeconds(15):p2At;
+                string child=continuation(start,at,variant=="wrong-row"?1:0,variant=="wrong-byte"||variant=="same-run-invalid"?1:0)+
+                    response("next","new",at.AddMilliseconds(-2),r19Tok(110,50,0,4))+
+                    proPrimary(at,r19Tok(410,150,0,7),r19Tok(110,50,0,4),variant.StartsWith("same-run")?28:32,r19Reset,"pro");
+                if (variant=="same-run-zero")
+                    child=continuation(start,at,0,0)+proPrimary(at,r19Tok(300,100,0,3),r19Tok(0,0,0,0),28,r19Reset,"pro");
+                if (variant=="same-run-wrong-thread")
+                {
+                    tail="";
+                    child=child.Replace("\"history_base\":{\"thread_id\":\""+th+"\"","\"history_base\":{\"thread_id\":\"missing\"");
+                }
+                if (variant=="residual")
+                {
+                    // The independent suffix advances to 540. Using it as the
+                    // predecessor would shrink the measured growth to 50 and
+                    // incorrectly discard the new 114-token response.
+                    child=continuation(start,at,0,0)+response("next","new",at.AddMilliseconds(-2),r19Tok(110,50,0,4))+
+                        proPrimary(at,r19Tok(590,220,0,9),r19Tok(110,50,0,4),32,r19Reset,"pro");
+                }
+                File.WriteAllText(Path.Combine(dir,"b.jsonl"),child);
+                File.WriteAllText(Path.Combine(dir,"a.jsonl"),start+tail);
+                if (variant=="chain")
+                    File.WriteAllText(Path.Combine(dir,"c.jsonl"),continuation(child,p2NextAt,0,0)+
+                        proPrimary(p2NextAt,r19Tok(510,200,0,9),r19Tok(100,50,0,2),33,r19Reset,"pro"));
+                if (!LocalUsage.Prewarm(root,false)) throw new Exception("Prefix scan "+variant);
+                if (variant=="settings" || variant=="explicit-tier")
+                    Expect(LocalUsage.HasResponse(root,early,"early",variant=="settings"?0:1)?1:0,1,"Preserve response identity and tier precedence "+variant);
+                var sync=LocalUsage.ReadSyncBuckets(root,r19Now,KeyA);
+                bool veto=variant=="conflicting-response" || variant=="same-run-invalid" || variant=="same-run-wrong-thread" ||
+                    variant=="residual" || variant.StartsWith("wrong-");
+                Expect(((string[])sync["partialDays"]).Length>0?1:0,veto?1:0,"Prefix proof "+variant);
+                if (variant=="residual")
+                    Expect(((long[])sync["gapSlots"]).Length,33,"Unproven growth remains bounded by the inherited reading");
+                if (!veto || variant=="residual")
+                    Expect(((List<long[]>)sync["buckets"]).Sum(r=>r[2]+r[6]),variant=="chain"?761:variant=="same-run-zero"?545:659,"Tail and new page counted once "+variant);
+            }
+
             // 8d. Compare invalid evidence with a matching, independently recorded response.
             var cases19=new[]{
                 "no-base","ord-small","ord-large","byte-small","byte-large","ord-byte-conflict","wrong-base-thread","wrong-base-session",
-                "cached-off1","cw-mismatch","nonzero-gap","overlap","missing-last","zero-last",
+                "cached-off1","cw-mismatch","nonzero-gap","overlap","overlap-wrong-thread","missing-last","zero-last",
                 "diff-account","unscoped","p1-no-auth","p2-no-auth","fork","subagent",
                 "p1-api","p1-unknown","p1-reset","non-unique-prior","dup-response","conflict-p2-copy","unsegmented-break",
                 "damaged-token","copy-time","copy-tier","future-meta",
@@ -1801,7 +1881,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                     long ord=nk=="ord-small" ? p1LineCount-1 : nk=="ord-large" || nk=="ord-byte-conflict" ? p1LineCount+1 : p1LineCount;
                     long byt=nk=="byte-small" ? p1Len-5 : nk=="byte-large" ? p1Len+1 : p1Len;
                     var hb=new Map {
-                        {"thread_id",nk=="wrong-base-thread" ? "other-th" : th},
+                        {"thread_id",nk=="wrong-base-thread" || nk=="overlap-wrong-thread" ? "other-th" : th},
                         {"end_ordinal_exclusive",ord}, {"end_byte_offset",byt}
                     };
                     if (nk=="wrong-base-session") hb["session_id"]="wrong-sess";
@@ -1827,7 +1907,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                     r19Tok(738137,646883,cw2Tot,2359);
                 object p2Lst=nk=="missing-last" ? null :
                     nk=="zero-last" ? r19Tok(0,0,-1,0) :
-                    nk=="overlap" ? r19Tok(69515,12416,-1,68) :
+                    nk.StartsWith("overlap") ? r19Tok(69515,12416,-1,68) :
                     r19Tok(59515,12416,cw2Lst,68);
                 p2Sb.Append(proPrimary(p2At,p2Tot,p2Lst,32,r19Reset,"pro"));
                 File.WriteAllText(Path.Combine(nSessions,"p2.jsonl"),p2Sb.ToString());
@@ -1847,7 +1927,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 if (!LocalUsage.Prewarm(nHome,false)) throw new Exception("Rule 19 scan failed: "+nk);
                 var nSync=LocalUsage.ReadSyncBuckets(nHome,r19Now,KeyA);
                 Expect(((string[])nSync["partialDays"]).Length>0 ? 1 : 0,nk=="record-match" ? 0 : 1,"Rule 19 protection: "+nk);
-                if (nk=="overlap")
+                if (nk.StartsWith("overlap"))
                     Expect(((List<long[]>)nSync["buckets"]).Sum(r=>r[2]+r[6]),680913,"Overlapping last_token_usage stays withheld (only p1 680913 billed)");
             }
         }

@@ -227,9 +227,11 @@ public static class ApiModeRegressions
         {
             public Func<DateTimeOffset, DateTimeOffset, Map> LoadHistory;
             public bool ClockChanged = false;
+            public long StateExpiresTicks = 0;
             public void ApplyPlanWindows() { }
         }
         public sealed class RetainedUsage { }
+        public static string LedgerRevision(string root) { return "stub:1"; }
         public static string LocalDateString(DateTimeOffset at, string tz) { return at.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture); }
         public static IEnumerable<string> ActivityRoots(string root) { yield break; }
         public static Func<string, bool> ActivityProbe(string root, string key) { return p => false; }
@@ -286,6 +288,7 @@ public static class ApiModeRegressions
         {
             return reference;
         }
+        public static void RefreshMembersCache(string root, string logs, string key, Func<bool> active) { }
         public static Task AttachInterval(string root, string logs, string key, Map interval, DateTimeOffset from, DateTimeOffset to, Func<bool> active, bool refresh = false, bool membersOnly = false, LocalUsage.Billing billing = null, PeerView view = null)
         {
             return null;

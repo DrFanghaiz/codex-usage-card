@@ -389,6 +389,43 @@ internal static partial class CodexNativeQuotaPatch
     }
     #endregion
 
+    internal static string LocalEvidenceRevision(string root, string logs, string accountKey,
+        DateTimeOffset histFrom, DateTimeOffset histToLimit, DateTimeOffset now)
+    {
+        return LocalUsage.LedgerRevision(logs) + "|" +
+            RecentUsage.HistoryRevision(root, accountKey, histFrom, histToLimit, now);
+    }
+
+    internal static Map CheckCachedInterval(string root, string logs, string accountKey, Map saved, bool membersOpen, Func<bool> active)
+    {
+        if (accountKey == null || saved == null || !active()) return null;
+        UsageSync.RefreshMembersCache(root, logs, accountKey, active);
+        if (!active()) return null;
+        var now = DateTimeOffset.UtcNow;
+        var current = new UsageSync.PeerView(root, accountKey);
+        var histFrom = (DateTimeOffset)saved["histFrom"];
+        var histToLimit = (DateTimeOffset)saved["histToLimit"];
+        var localRevision = LocalEvidenceRevision(root, logs, accountKey, histFrom, histToLimit, now);
+        object rawExpires;
+        bool stateExpired = saved.TryGetValue("stateExpiresTicks", out rawExpires) && rawExpires is long &&
+            (long)rawExpires > 0 && now.UtcTicks > (long)rawExpires;
+        bool unchanged = !stateExpired &&
+            current.Revision == (string)saved["revision"] &&
+            ReferenceRevision() == (string)saved["refRevision"] &&
+            localRevision == (string)saved["localRevision"];
+        if (!unchanged) return new Map { { "refreshInterval", true } };
+        if (!membersOpen) return new Map { { "unchanged", true } };
+        // Render presence from the same snapshot that passed the revision check. Do not
+        // serialize any of the Helper's private cache keys or rebuild a superseded group.
+        var view = new Map { { "start", saved["start"] }, { "end", saved["end"] }, { "local", saved["local"] } };
+        UsageSync.AttachInterval(root, logs, accountKey, view,
+            DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
+            DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), active,
+            refresh: false, membersOnly: true, billing: (LocalUsage.Billing)saved["timeline"], view: current);
+        view.Remove("local");
+        return active() ? new Map { { "interval", view } } : null;
+    }
+
     private static void PublishLocalUsage(CdpSocket socket, string requestId, Dictionary<string, object> range, bool sparkbar = false)
     {
         if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
@@ -421,23 +458,13 @@ internal static partial class CodexNativeQuotaPatch
             // Keep the panel's selected period and local totals. A presence tick must not reopen history.
             var saved = socket.MemberInterval;
             if (accountKey == null || saved == null) return;
+            object openFlag;
+            var membersOpen = !(range != null && range.TryGetValue("membersOpen", out openFlag) && object.Equals(openFlag, false));
             QueuePageReply(socket, reply => {
                 if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
-                var view = new Map(saved);
-                var timeline = (LocalUsage.Billing)view["timeline"];
-                view.Remove("timeline");
-                view.Remove("revision");
-                view.Remove("refRevision");
-                UsageSync.AttachInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey, view,
-                    DateTimeOffset.Parse((string)view["start"], CultureInfo.InvariantCulture),
-                    DateTimeOffset.Parse((string)view["end"], CultureInfo.InvariantCulture), () => CurrentLogin == socket.Login,
-                    refresh: true, membersOnly: true, billing: timeline);
-                if (CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
-                view.Remove("local");
-                var current = new UsageSync.PeerView(AppDomain.CurrentDomain.BaseDirectory,accountKey);
-                var response = current.Revision == (string)saved["revision"] &&
-                    ReferenceRevision() == (string)saved["refRevision"] ? new Map { { "interval", view } } :
-                    new Map { { "refreshInterval", true } };
+                var response = CheckCachedInterval(AppDomain.CurrentDomain.BaseDirectory, ConfigurationRoot(), accountKey,
+                    saved, membersOpen, () => CurrentLogin == socket.Login && saved == socket.MemberInterval);
+                if (response == null || CurrentLogin != socket.Login || saved != socket.MemberInterval) return;
                 Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
                     ") globalThis.__codexQuotaUpdateLocalUsage?.(" + Json.Serialize(response) + "," + Json.Serialize(requestId) + ")");
             });
@@ -462,6 +489,9 @@ internal static partial class CodexNativeQuotaPatch
             var root = AppDomain.CurrentDomain.BaseDirectory;
             UsageSync.PeerView previous = null;
             string previousRefRevision = null;
+            string previousLocalRevision = null;
+            DateTimeOffset previousHistFrom = default(DateTimeOffset);
+            DateTimeOffset previousHistToLimit = default(DateTimeOffset);
             string initialPlanName = "";
             Map payload = null;
             Task syncPending = null;
@@ -516,6 +546,20 @@ internal static partial class CodexNativeQuotaPatch
                             else cycle = null;
                         }
                     }
+                    var histFrom = now.AddDays(-1);
+                    var histToLimit = DateTimeOffset.MaxValue;
+                    DateTimeOffset parsedStart, parsedEnd;
+                    if (!sparkbar && accountKey != null &&
+                        !String.IsNullOrEmpty(resolvedIntervalStart) && !String.IsNullOrEmpty(intervalEnd) &&
+                        DateTimeOffset.TryParse(resolvedIntervalStart, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedStart) &&
+                        DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedEnd))
+                    {
+                        histFrom = period == "cycle" && parsedStart.AddDays(-1) > now.AddDays(-14) ? now.AddDays(-14) : parsedStart.AddDays(-1);
+                        histToLimit = period == "custom" ? parsedEnd.AddDays(1) : DateTimeOffset.MaxValue;
+                        previousHistFrom = histFrom;
+                        previousHistToLimit = histToLimit;
+                        previousLocalRevision = LocalEvidenceRevision(root, ConfigurationRoot(), accountKey, histFrom, histToLimit, now);
+                    }
                     Map account = null;
                     var billing = sparkbar || peers == null ? null : new LocalUsage.Billing();
                     if (billing != null) billing.LoadHistory = (from, to) =>
@@ -556,6 +600,9 @@ internal static partial class CodexNativeQuotaPatch
                             socket.MemberInterval = new Map {
                                 { "start", resolvedIntervalStart }, { "end", intervalEnd }, { "timeline", billing },
                                 { "revision", peers.Revision }, { "refRevision", previousRefRevision },
+                                { "localRevision", previousLocalRevision },
+                                { "histFrom", histFrom }, { "histToLimit", histToLimit },
+                                { "stateExpiresTicks", period != "custom" ? billing.StateExpiresTicks : 0L },
                                 { "local", new Map { { "models", local["models"] }, { "eventCount", local["eventCount"] }, { "partial", local["partial"] } } }
                             };
                         }
@@ -606,7 +653,9 @@ internal static partial class CodexNativeQuotaPatch
                     var peers = new UsageSync.PeerView(root, accountKey);
                     var peersChanged = previous == null || previous.Revision != peers.Revision;
                     var refChanged = ReferenceRevision() != previousRefRevision;
-                    if (!peersChanged && !refChanged)
+                    var localChanged = previousLocalRevision != null &&
+                        LocalEvidenceRevision(root, ConfigurationRoot(), accountKey, previousHistFrom, previousHistToLimit, DateTimeOffset.UtcNow) != previousLocalRevision;
+                    if (!peersChanged && !refChanged && !localChanged)
                     {
                         if (!syncDone) return true;
                         // The background pull only changed presence, leave the original accounting intact.

@@ -147,13 +147,20 @@ internal static partial class CodexNativeQuotaPatch
                     input.Seek(log.Offset, SeekOrigin.Begin);
                     var next = input.ReadByte();
                     if (next == '\r') next = input.ReadByte();
-                    if (next == '\n') { log.Offset = input.Position; log.CompleteTokenTail = false; }
+                    if (next == '\n')
+                    {
+                        log.Offset = input.Position;
+                        log.CompleteTokenTail = false;
+                        if (log.LineEnds != null) log.LineEnds[log.Line-1] = log.Offset;
+                    }
                     else reset = true;
                 }
                 if (reset)
                 {
                     log.ColdFrame=null;
                     log.BaseEntries=log.BaseSnapshots=log.BaseRecords=log.BaseSamples=0;
+                    log.BaseLines=0;
+                    log.LineEnds=null;
                     log.Ranges.Clear();
                     log.VerifyAfter = 0;
                     log.Length = 0;
@@ -166,6 +173,7 @@ internal static partial class CodexNativeQuotaPatch
                     log.LegacyOwner = false;
                     log.OwnRoots.Clear(); log.OfficialRoots.Clear(); log.ExcludedRoots.Clear(); log.DeferredCompressions.Clear();
                     log.PendingRecord = null;
+                    log.PendingUsesTurnTier = false;
                     log.PrefixRecords = null;
                     log.PrefixResponseSet = null;
                     log.BaselineRecords = null;
@@ -175,6 +183,7 @@ internal static partial class CodexNativeQuotaPatch
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
+                if (log.Neutral && log.Line==0) log.LineEnds=new List<long>();
                 log.Tail = null;
                 var previousLength = log.Length;
                 log.Length = file.Length;
@@ -247,6 +256,7 @@ internal static partial class CodexNativeQuotaPatch
                             if (newline < 0) break;
                             position++;
                             log.Line++;
+                            if (log.LineEnds!=null) log.LineEnds.Add(position);
                             if (oversized)
                             {
                                 if (IsTokenLine(oversizedPrefix)) log.Issues.Add(ParseIssue(oversizedPrefix, log, "INVALID_TOKEN_EVENT"));
@@ -286,6 +296,7 @@ internal static partial class CodexNativeQuotaPatch
                             else
                             {
                                 log.Line++;
+                                if (log.LineEnds!=null) log.LineEnds.Add(position);
                                 Consume(text, log, position, record);
                                 log.Offset = position;
                                 log.CompleteTokenTail = true;
@@ -561,6 +572,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (data == null) return;
                 var type = StringValue(root, "type");
                 var replayedHistory = log.Subagent && log.Line <= log.HistoryStart;
+                bool settingsUpdate = type == "event_msg" && StringValue(data, "type") == "thread_settings_applied";
                 Entry compression = null, responseUsage = null;
                 if (log.PendingRecord != null)
                 {
@@ -576,9 +588,10 @@ internal static partial class CodexNativeQuotaPatch
                         return;
                     }
                     if (log.Compacted && (type == "world_state" || type == "turn_context" ||
-                        (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")))
+                        settingsUpdate))
                         log.RecordLine = log.Line;
-                    else if (log.Compacted || type != "response_item")
+                    // An ordinary settings notification does not consume a response.
+                    else if (log.Compacted || type != "response_item" && !settingsUpdate)
                     {
                         if (log.Compacted) compression = log.PendingRecord;
                         else responseUsage = log.PendingRecord;
@@ -726,7 +739,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (!String.IsNullOrEmpty(metaTier)) ApplyServiceTier(log, ParseTier(metaTier), StringValue(root, "timestamp"));
                     return;
                 }
-                if (type == "event_msg" && StringValue(data, "type") == "thread_settings_applied")
+                if (settingsUpdate)
                 {
                     if (replayedHistory) return;
                     var settings = data.TryGetValue("thread_settings", out raw) ? raw as Dictionary<string, object> : null;
@@ -734,6 +747,14 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         var rawTier = StringValue(settings, "service_tier");
                         if (!String.IsNullOrEmpty(rawTier)) ApplyServiceTier(log, ParseTier(rawTier), StringValue(root, "timestamp"));
+                        // An explicit response tier wins. Without one, preserve
+                        // the existing turn latch, including startup settings
+                        // received before the first token_count.
+                        if (log.PendingRecord!=null && !log.Compacted && log.PendingUsesTurnTier)
+                        {
+                            log.PendingRecord.ServiceTier=log.ActiveTier;
+                            log.PendingRecord.TierAtTicks=log.ActiveTierTicks;
+                        }
                         if (log.Model == "unknown")
                         {
                             var settingsModel = StringValue(settings, "model");
@@ -813,7 +834,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (ValidTurnId(rootTurn) && ValidTurnId(thread) && !String.IsNullOrWhiteSpace(response) && response.Length <= 200 && usage != null)
                     {
                         var digest = Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(response)));
-                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key });
+                        log.TurnRecords.Add(new TurnRecord { Root = rootTurn, Thread = thread, Response = digest, Key = usage.Key, Line = log.Line });
                         var recTimestamp = StringValue(root, "timestamp");
                         DateTimeOffset at;
                         if (!replayedHistory && thread == log.Thread && usage.Total > 0 &&
@@ -822,11 +843,12 @@ internal static partial class CodexNativeQuotaPatch
                             var model = StringValue(data, "model");
                             var tier = StringValue(data, "service_tier");
                             log.RecordLine = log.Line;
+                            log.PendingUsesTurnTier = String.IsNullOrEmpty(tier);
                             log.PendingRecord = new Entry { At = at.ToUniversalTime(), Key = "compaction/" + digest, Usage = usage,
                                 Model = Regex.IsMatch(model, @"\A[A-Za-z0-9._:/-]{1,100}\z") ? model : log.Model,
                                 Thread = thread, RootTurn = rootTurn, LastKey = usage.Key, HasBaseline = true,
-                                Response = digest, ServiceTier = String.IsNullOrEmpty(tier) ? log.ActiveTier : ParseTier(tier),
-                                TierAtTicks = String.IsNullOrEmpty(tier) ? log.ActiveTierTicks : at.UtcTicks };
+                                Response = digest, ServiceTier = log.PendingUsesTurnTier ? log.ActiveTier : ParseTier(tier),
+                                TierAtTicks = log.PendingUsesTurnTier ? log.ActiveTierTicks : at.UtcTicks };
                             if (!log.SeenCounts && !log.PrefixCorrupt)
                             {
                                 var list = log.PrefixRecords ?? (log.PrefixRecords = new List<PrefixRecord>());
@@ -850,7 +872,7 @@ internal static partial class CodexNativeQuotaPatch
                     else
                     {
                         if (!log.SeenCounts) { log.PrefixCorrupt = true; log.PrefixRecords = null; log.PrefixResponseSet = null; }
-                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn });
+                        if (ValidTurnId(rootTurn)) log.TurnIssues.Add(new Issue { Code = "INVALID_TOKEN_EVENT", Key = log.FileId + "/turn/" + log.Line, RootTurn = rootTurn, Line = log.Line });
                     }
                     return;
                 }

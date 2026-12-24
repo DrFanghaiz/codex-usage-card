@@ -277,10 +277,12 @@ internal static partial class CodexNativeQuotaPatch
                         if (log.Entries[i].ResponseAt != 0) { responseTimes = true; break; }
                     bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
                         log.HistoryBaseSession != null || log.LineageConflict);
-                    if (records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
+                    bool positions = LedgerFrame && log.LineEnds != null;
+                    bool extended = positions || pending && log.PendingUsesTurnTier;
+                    if (extended || records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
-                        writer.Write((byte)3);
+                        writer.Write((byte)(extended ? 4 : 3));
                         writer.Write(log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
@@ -304,6 +306,18 @@ internal static partial class CodexNativeQuotaPatch
                             Field(ref log.Snapshots[i].TotalWritten);
                             Field(ref log.Snapshots[i].LastWritten);
                         }
+                        if (extended)
+                        {
+                            if (pending) Field(ref log.PendingUsesTurnTier);
+                            writer.Write(positions);
+                        }
+                        if (positions)
+                        {
+                            // A separately flushed newline can change the last prefix end.
+                            Items<long>(log.LineEnds, Field, suffix ? Math.Max(0,log.BaseLines-1) : 0);
+                            for (int i = suffix ? log.BaseRecords : 0; i < log.TurnRecords.Count; i++)
+                                Field(ref log.TurnRecords[i].Line);
+                        }
                     }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -316,7 +330,7 @@ internal static partial class CodexNativeQuotaPatch
                         if (end == -1L)
                         {
                             byte extVersion = reader.ReadByte();
-                            if (extVersion != 2 && extVersion != 3) throw new InvalidDataException();
+                            if (extVersion < 2 || extVersion > 4) throw new InvalidDataException();
                             log.PrefixCorrupt = reader.ReadBoolean();
                             var records = new List<PrefixRecord>();
                             Items(records, Field);
@@ -354,6 +368,14 @@ internal static partial class CodexNativeQuotaPatch
                                     Field(ref snapshot.TotalWritten);
                                     Field(ref snapshot.LastWritten);
                                 }
+                            }
+                            if (extVersion >= 4)
+                            {
+                                if (pending) Field(ref log.PendingUsesTurnTier);
+                                if (!reader.ReadBoolean()) break;
+                                log.LineEnds = new List<long>();
+                                Items<long>(log.LineEnds, Field);
+                                foreach (var record in log.TurnRecords) Field(ref record.Line);
                             }
                             break;
                         }

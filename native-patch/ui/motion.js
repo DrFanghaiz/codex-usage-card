@@ -573,6 +573,7 @@ export function createMotion(ui) {
     collapse.firstElementChild.style.removeProperty("transform");
     ui.layout.positionPopover();
     ui.release.syncReleaseUI();
+    ui.usage.scheduleMembers();
   };
   const animatePane = (host, panel, settings, open = ui.layout.quotaShell.popup.matches(":popover-open"), change) => {
     const {popup, trigger, collapse} = ui.layout.quotaShell;

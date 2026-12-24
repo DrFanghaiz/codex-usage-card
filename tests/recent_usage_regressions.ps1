@@ -275,6 +275,140 @@ public static class RecentUsageRegressions
             "Early reset before previous deadline sets cycle start to new cycle");
         Check(RecentUsage.CurrentCycle(Root,Key("cyc-none"),Now)==null,"Missing reset metadata returns null for week fallback");
         Pass("current cycle resolves natural, early, in-cycle and peer resets cleanly");
+
+        // Exact real-world incident (CST 2026-12-20 07:30:34 -> 2026-12-27 07:30:34):
+        // Local 18:57:09 & 19:06:10 (100%, :34); Peer C 18:57:34 (:34), 19:02:37 (+2s -> :36), 19:07:39 (:34);
+        // Peer B 18:59:14 & 19:04:28 (:34); Peer A 19:02:47 (:34); all 100%.
+        var cst=TimeSpan.FromHours(8);
+        var incStart=new DateTimeOffset(2026,12,20,7,30,34,cst).ToUniversalTime();
+        var incEnd=new DateTimeOffset(2026,12,27,7,30,34,cst).ToUniversalTime();
+        var incReset=(double)incEnd.ToUnixTimeSeconds();
+        var t185709=new DateTimeOffset(2026,12,24,18,57,9,cst).ToUniversalTime();
+        var t185734=new DateTimeOffset(2026,12,24,18,57,34,cst).ToUniversalTime();
+        var t185914=new DateTimeOffset(2026,12,24,18,59,14,cst).ToUniversalTime();
+        var t190237=new DateTimeOffset(2026,12,24,19,2,37,cst).ToUniversalTime();
+        var t190247=new DateTimeOffset(2026,12,24,19,2,47,cst).ToUniversalTime();
+        var t190428=new DateTimeOffset(2026,12,24,19,4,28,cst).ToUniversalTime();
+        var t190610=new DateTimeOffset(2026,12,24,19,6,10,cst).ToUniversalTime();
+        var t190739=new DateTimeOffset(2026,12,24,19,7,39,cst).ToUniversalTime();
+        Sample("inc","inc-s",t185709,100,incReset);
+        Sample("inc","inc-s",t190610,100,incReset);
+        var incPeers=new object[][] {
+            new object[]{t190739.ToUnixTimeSeconds(),100,(long)incReset},
+            new object[]{t190237.ToUnixTimeSeconds(),100,(long)incReset+2},
+            new object[]{t185734.ToUnixTimeSeconds(),100,(long)incReset},
+            new object[]{t190247.ToUnixTimeSeconds(),100,(long)incReset},
+            new object[]{t185914.ToUnixTimeSeconds(),100,(long)incReset},
+            new object[]{t190428.ToUnixTimeSeconds(),100,(long)incReset},
+            // Duplicate drifted reading at exact same timestamp must not self-confirm
+            new object[]{t190237.ToUnixTimeSeconds(),100,(long)incReset+2}
+        };
+        var incCycleAtRecovery=RecentUsage.CurrentCycle(Root,Key("inc"),t190739,incReset,incPeers);
+        Check(incCycleAtRecovery!=null && (string)incCycleAtRecovery["kind"]=="weekly" &&
+            (string)incCycleAtRecovery["startAt"]==incStart.ToString("o") &&
+            (double)incCycleAtRecovery["resetAt"]==incReset,
+            "Real incident: isolated +2s peer drift must keep weekly cycle starting 12/20 07:30:34 CST, not early 19:02:47");
+        var incCycleAtTail=RecentUsage.CurrentCycle(Root,Key("inc"),t190237,incReset+2,incPeers);
+        Check(incCycleAtTail!=null && (string)incCycleAtTail["kind"]=="weekly" &&
+            (string)incCycleAtTail["startAt"]==incStart.ToString("o") &&
+            (double)incCycleAtTail["resetAt"]==incReset,
+            "Real incident tail: unconfirmed +2s tail and officialResetAt cannot overwrite confirmed weekly cycle");
+        var incRead=RecentUsage.Read(Root,Key("inc"),t185709,t190739,incPeers);
+        Check((double)incRead["usedPercent"]==0 && !(bool)incRead["crossReset"] && !(bool)incRead["earlyReset"] &&
+            !(bool)incRead["resetAdjusted"] && (string)incRead["status"]!="counter_decreased",
+            "Real incident Read: isolated +2s drift resolved by continuous surrounding cycle must not split or flag earlyReset");
+        var incReadTail=RecentUsage.Read(Root,Key("inc"),t185709,t190237,incPeers);
+        Check(!(bool)incReadTail["crossReset"] && !(bool)incReadTail["earlyReset"] && !(bool)incReadTail["resetAdjusted"] &&
+            (bool)incReadTail["hasGaps"],
+            "Real incident Read tail: unconfirmed +2s tail marks gap without inventing crossReset/earlyReset");
+        // Local-only offline member experiencing isolated +2s drift in local history
+        Sample("inc-local","s",t185709,40,incReset);
+        Sample("inc-local","s",t190237,42,incReset+2);
+        var localTailCycle=RecentUsage.CurrentCycle(Root,Key("inc-local"),t190237,incReset+2);
+        Check(localTailCycle!=null && (string)localTailCycle["kind"]=="weekly" &&
+            (string)localTailCycle["startAt"]==incStart.ToString("o") && (double)localTailCycle["resetAt"]==incReset,
+            "Offline single member: unconfirmed local +2s tail cannot flip confirmed weekly cycle");
+        Sample("inc-local","s",t190610,45,incReset);
+        var localResolvedCycle=RecentUsage.CurrentCycle(Root,Key("inc-local"),t190610,incReset);
+        var localResolvedRead=RecentUsage.Read(Root,Key("inc-local"),t185709,t190610);
+        var localClosed=RecentUsage.ClosedCycles(Root,Key("inc-local"),t185709.AddMinutes(-1),t190610.AddMinutes(1),t190610.AddMinutes(1));
+        var localShared=RecentUsage.SharedSamples(Root,Key("inc-local"),t190610);
+        Check(localResolvedCycle!=null && (string)localResolvedCycle["kind"]=="weekly" &&
+            (string)localResolvedCycle["startAt"]==incStart.ToString("o"),
+            "Offline single member: local +2s drift resolved by returning to confirmed reset keeps weekly cycle");
+        Check((double)localResolvedRead["usedPercent"]==5 && !(bool)localResolvedRead["crossReset"] &&
+            !(bool)localResolvedRead["earlyReset"] && !(bool)localResolvedRead["resetAdjusted"],
+            "Offline single member Read: resolved local +2s drift measures continuous 5pp without reset");
+        Check(localClosed!=null && localClosed.Count==1 && localClosed[0].Count==3 &&
+            localClosed[0][1].Reset==incReset+2,
+            "ClosedCycles keeps one intact cycle while preserving raw drifted reset for calibration");
+        Check(localShared.Length==2 && Convert.ToInt64(localShared[0][0])==t185709.ToUnixTimeSeconds() &&
+            Convert.ToInt64(localShared[1][0])==t190610.ToUnixTimeSeconds(),
+            "SharedSamples preserves earlier same-cycle sample and withholds isolated drifted sample");
+        // Adjacent +1s chaining must NOT silently drift away from confirmed baseline D
+        Sample("chain","s",Now.AddMinutes(-30),10,Reset);
+        Sample("chain","s",Now.AddMinutes(-20),12,Reset+1);
+        Sample("chain","s",Now.AddMinutes(-10),14,Reset+2);
+        var chainTailRead=RecentUsage.Read(Root,Key("chain"),Now.AddMinutes(-30),Now.AddMinutes(-10));
+        var chainTailCycle=RecentUsage.CurrentCycle(Root,Key("chain"),Now.AddMinutes(-10),Reset+2);
+        Check((double)chainTailRead["usedPercent"]==2 && (bool)chainTailRead["hasGaps"] && !(bool)chainTailRead["crossReset"] &&
+            chainTailCycle!=null && (double)chainTailCycle["resetAt"]==Reset,
+            "Adjacent +1s->+2s chaining must not silently drift past confirmed baseline");
+        Sample("chain","s",Now.AddMinutes(-8),16,Reset+3);
+        Sample("chain","s",Now.AddMinutes(-6),18,Reset+4);
+        Check((double)RecentUsage.CurrentCycle(Root,Key("chain"),Now,Reset+4)["resetAt"]==Reset,
+            "Consecutive different offsets cannot confirm one another as a new deadline");
+        foreach (int offset in new[]{-5,-3,-2,2,3,5,3600})
+        {
+            string account="capped-shift-"+offset;
+            Sample(account,"s",Now.AddMinutes(-25),100,Reset);
+            Sample(account,"s",Now.AddMinutes(-20),100,Reset);
+            Sample(account,"s",Now.AddMinutes(-15),100,Reset+offset);
+            Sample(account,"s",Now.AddMinutes(-10),100,Reset+offset);
+            Sample(account,"s",Now.AddMinutes(-5),100,Reset);
+            var afterShift=RecentUsage.CurrentCycle(Root,Key(account),Now,Reset);
+            Check((double)afterShift["resetAt"]==Reset && (string)afterShift["kind"]=="weekly" &&
+                !(bool)Read(account,Now.AddMinutes(-25),Now)["crossReset"],
+                "Repeated unchanged capped progress is not evidence of a reset: "+offset);
+        }
+        Sample("card-drift","s",Now.AddMinutes(-15),95,Reset);
+        Sample("card-drift","s",Now.AddMinutes(-10),100,Reset);
+        Sample("card-drift","s",Now.AddMinutes(-5),0,Reset+2);
+        Sample("card-drift","s",Now,1,Reset);
+        var cardDrift=RecentUsage.CurrentCycle(Root,Key("card-drift"),Now,Reset);
+        var cardRead=Read("card-drift",Now.AddMinutes(-15),Now);
+        Check((double)cardDrift["resetAt"]==Reset && (string)cardDrift["kind"]=="in_cycle" &&
+            (string)cardDrift["startAt"]==Now.AddMinutes(-5).ToString("o") && (double)cardRead["usedPercent"]==6,
+            "A real progress reset followed by the original deadline keeps the reset card and its new progress");
+        // Non-continuous progress during isolated +2s drift must remain a conflict gap, never bridged
+        Sample("disputed-dip","s",Now.AddMinutes(-30),70,Reset);
+        Sample("disputed-dip","s",Now.AddMinutes(-20),80,Reset);
+        Sample("disputed-dip","s",Now.AddMinutes(-10),50,Reset+2);
+        Sample("disputed-dip","s",Now,85,Reset);
+        var disputedRead=RecentUsage.Read(Root,Key("disputed-dip"),Now.AddMinutes(-30),Now);
+        Check((bool)disputedRead["hasGaps"] && !(bool)disputedRead["crossReset"] && (double)disputedRead["usedPercent"]==10,
+            "Non-continuous progress during +2s drift must not auto-resolve or bridge across the dispute");
+        // Same-timestamp local vs drifted peer must not abort Read or corrupt cycle
+        Sample("same-ts","s",Now.AddMinutes(-10),20,Reset);
+        Sample("same-ts","s",Now,25,Reset);
+        var sameTsPeers=new object[][] {
+            new object[]{Now.AddMinutes(-10).ToUnixTimeSeconds(),20,(long)Reset+2},
+            new object[]{Now.AddMinutes(-5).ToUnixTimeSeconds(),22,(long)Reset}
+        };
+        var sameTsRead=RecentUsage.Read(Root,Key("same-ts"),Now.AddMinutes(-10),Now,sameTsPeers);
+        Check((double)sameTsRead["usedPercent"]==5 && !(bool)sameTsRead["crossReset"],
+            "Same-timestamp peer +2s reset drift with identical usage must not abort Read");
+        // Peer-only repeated +2s drift without progress reset must not hijack a local-confirmed cycle
+        Sample("peer-repeat","s",t185709,100,incReset);
+        var peerRepeat=new object[][] {
+            new object[]{t185734.ToUnixTimeSeconds(),100,(long)incReset+2},
+            new object[]{t190237.ToUnixTimeSeconds(),100,(long)incReset+2}
+        };
+        var peerRepeatCycle=RecentUsage.CurrentCycle(Root,Key("peer-repeat"),t190237,null,peerRepeat);
+        Check(peerRepeatCycle!=null && (string)peerRepeatCycle["kind"]=="weekly" &&
+            (double)peerRepeatCycle["resetAt"]==incReset,
+            "Repeated peer-only +2s readings without progress reset cannot hijack a local-confirmed cycle");
+        Pass("unified weekly cycle baseline, pending tail, isolated drift auto-resolution, anti-chaining, and conflict preservation");
         Console.WriteLine("Durable account history regressions: "+Groups+" groups passed.");
     }
 __RECENT__

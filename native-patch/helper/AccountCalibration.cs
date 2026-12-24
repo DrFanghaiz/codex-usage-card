@@ -618,6 +618,7 @@ internal static partial class CodexNativeQuotaPatch
             if (writes == null || writes.Length == 0) return;
             var baseDir = Path.GetFullPath(Path.Combine(root, "account-calibration", AccountHash(key)));
             var prefix = baseDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            var pending = new List<Tuple<string,string>>();
             foreach (var raw in writes)
             {
                 var entry = raw as Map;
@@ -631,8 +632,30 @@ internal static partial class CodexNativeQuotaPatch
                 if (String.Equals(relative, "plan-changes.json", StringComparison.OrdinalIgnoreCase) &&
                     HasNewerPlanHistory(full, json))
                     continue;
-                WriteText(full, json);
+                pending.Add(Tuple.Create(full, json));
             }
+            // Publish the offer last. If a later replacement fails, restore exact
+            // previous files and withdraw any pins created by this computation.
+            var applied = new Stack<Tuple<string,string>>();
+            try
+            {
+                foreach (var item in pending)
+                {
+                    var backup = pending.Count > 1 && File.Exists(item.Item1)
+                        ? item.Item1 + "." + Guid.NewGuid().ToString("N") + ".bak" : null;
+                    WriteText(item.Item1, item.Item2, backup);
+                    applied.Push(Tuple.Create(item.Item1, backup));
+                }
+            }
+            catch
+            {
+                foreach (var item in applied)
+                    if (item.Item2 == null) File.Delete(item.Item1);
+                    else File.Replace(item.Item2, item.Item1, null);
+                throw;
+            }
+            foreach (var item in applied)
+                if (item.Item2 != null) File.Delete(item.Item2);
         }
 
         private static bool HasQuote(Map reference)
@@ -1193,21 +1216,27 @@ internal static partial class CodexNativeQuotaPatch
 
         private static Map BuildTeamRates(string key,string group,Map source,DateTimeOffset now,Map cfg=null)
         {
+            return CycleRates(key,group,source,now,cfg,activeStart,activeReset,activeBook,activeReference,activeSuspect);
+        }
+
+        private static Map CycleRates(string key,string group,Map source,DateTimeOffset now,Map cfg,
+            DateTimeOffset start,long reset,RollingBook ledger,Map reference,HashSet<string> suspect)
+        {
             var days=new List<Map>();
-            var first=activeStart;
+            var first=start;
             while (first<=now && days.Count<9)
             {
                 var next=new DateTimeOffset(first.LocalDateTime.Date.AddDays(1));
-                var quote=DisplayQuote(cfg,activeReference,RollingSelection(activeBook,activeReference,activeSuspect,first,
-                    activeStart.ToUnixTimeSeconds(),activeReset),source,first);
-                var day=new Map { {"from",first.ToUnixTimeSeconds()}, {"to",Math.Min(activeReset,next.ToUnixTimeSeconds())} };
+                var quote=DisplayQuote(cfg,reference,RollingSelection(ledger,reference,suspect,first,
+                    start.ToUnixTimeSeconds(),reset),source,first);
+                var day=new Map { {"from",first.ToUnixTimeSeconds()}, {"to",Math.Min(reset,next.ToUnixTimeSeconds())} };
                 if (Str(quote,"estimateMode")=="modeldial") day["estimateMode"]="modeldial";
                 foreach (var field in new[]{"models","apiModels","calibrated","suspect","rollingEvidence","basis","referenceKind","status"})
                     day[field]=Field(quote,field);
                 days.Add(day);
                 first=next;
             }
-            return new Map { {"account",AccountHash(key)}, {"group",group}, {"reset",activeReset},
+            return new Map { {"account",AccountHash(key)}, {"group",group}, {"reset",reset},
                 {"plan",Str(source,"selectedPlan")}, {"estimateMode",EstimateMode(cfg,now)}, {"days",days.ToArray()} };
         }
 
@@ -1486,16 +1515,18 @@ internal static partial class CodexNativeQuotaPatch
             {
                 var dir = Path.Combine(root, "account-calibration", AccountHash(key), selectedPlan);
                 long epoch;
+                bool resetDiffers = false;
                 lock (ReferenceGate)
                 {
                     if (active != null && !active()) return false;
-                    if (activeReference != null && activeDirectory == dir && officialResetAt.HasValue &&
-                        Math.Abs(officialResetAt.Value - activeReset) > 1)
-                        InvalidateActivePreview();
                     if (activeReference != null && activeDirectory == dir &&
                         (activeBook == null || activeBook.Zone == null || activeBook.Zone == TimeZoneInfo.Local.Id) &&
                         now.UtcTicks >= activeStart.UtcTicks && now.ToUnixTimeSeconds() < activeReset)
-                        return false;
+                    {
+                        if (!officialResetAt.HasValue || Math.Abs(officialResetAt.Value - activeReset) <= 1)
+                            return false;
+                        resetDiffers = true;
+                    }
                     epoch = Interlocked.Read(ref calibrationEpoch);
                 }
                 var view = new PeerView(root, key);
@@ -1506,8 +1537,28 @@ internal static partial class CodexNativeQuotaPatch
                 var from = DateTimeOffset.Parse(Str(current, "startAt"), CultureInfo.InvariantCulture);
                 long reset = Convert.ToInt64(current["resetAt"]);
                 if (now.ToUnixTimeSeconds() >= reset || from.ToUnixTimeSeconds() >= reset) return false;
-                var history = RecentUsage.Read(root, key, from, now);
-                if ((bool)history["clockChanged"] || (bool)history["crossReset"]) return false;
+                // A disagreeing live deadline cannot by itself establish a new
+                // week. A lone cached reading cannot validate the old price either.
+                bool disputed = officialResetAt.HasValue && Math.Abs(officialResetAt.Value - reset) > 1;
+                var history = RecentUsage.Read(root, key, from, now, disputed ? view.Samples : null);
+                bool supported = !(bool)history["clockChanged"] && !(bool)history["crossReset"] &&
+                    (!disputed || history["usedPercent"] != null);
+                if (resetDiffers)
+                {
+                    lock (ReferenceGate)
+                    {
+                        if (active != null && !active()) return false;
+                        if (supported && activeReference != null && activeDirectory == dir &&
+                            Math.Abs(activeReset - reset) <= 1 &&
+                            Math.Abs(activeStart.ToUnixTimeSeconds() - from.ToUnixTimeSeconds()) <= 1 &&
+                            now.UtcTicks >= activeStart.UtcTicks && now.ToUnixTimeSeconds() < activeReset)
+                            return false;
+                        if (Interlocked.Read(ref calibrationEpoch) != epoch) return false;
+                        ClearActivePreviewLocked();
+                        epoch = Interlocked.Read(ref calibrationEpoch);
+                    }
+                }
+                if (!supported) return false;
                 var kind = Str(current, "kind");
                 var identity = kind == "weekly" ? reset : from.ToUnixTimeSeconds();
                 var path = Path.Combine(dir, kind + "-" + identity + ".json");

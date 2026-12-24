@@ -221,7 +221,10 @@ internal static partial class CodexNativeQuotaPatch
             public int FrameLength, StringCount;
             // Prefix already durable in the immutable ledger page. A truncated
             // or rewritten file discards all four counts in Update.
-            public int BaseEntries, BaseSnapshots, BaseRecords, BaseSamples;
+            public int BaseEntries, BaseSnapshots, BaseRecords, BaseSamples, BaseLines;
+            // Logical (uncompressed) JSONL line ends. A page may inherit through
+            // a non-token line, even after its predecessor has continued writing.
+            public List<long> LineEnds;
             public int PreviousEntries, PreviousSamples;
             public byte[] ColdFrame, CachedFrame;
             public DateTimeOffset ColdUntil;
@@ -241,6 +244,7 @@ internal static partial class CodexNativeQuotaPatch
             public DateTimeOffset? MetadataAt;
             public Counts Previous;
             public Entry PendingRecord;
+            public bool PendingUsesTurnTier;
             public int RecordLine;
             public bool Compacted;
             public int Line;
@@ -401,6 +405,7 @@ internal static partial class CodexNativeQuotaPatch
             public DateTimeOffset? ContextEnd { get; set; }
             public List<WeeklyLogSample> Points = new List<WeeklyLogSample>();
             public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
+            public long StateExpiresTicks { get; private set; }
             public bool ClockChanged { get; set; }
             private sealed class Span { public long First, Last; public int Kind; }
             private struct Decline
@@ -557,6 +562,13 @@ internal static partial class CodexNativeQuotaPatch
                 return lo;
             }
 
+            private struct BillingReading
+            {
+                public WeeklyLogSample Point;
+                public bool WeekConflict, ShortConflict, BalanceConflict, PeerResetDrift;
+                public int WeeklyIndex;
+            }
+
             public void Resolve(DateTimeOffset start, DateTimeOffset end)
             {
                 if (ClockChanged) { Points.Clear(); reported.Clear(); }
@@ -567,11 +579,131 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 var barriers = new List<long>();
                 Points.Sort((a,b) => a.UtcTicks.CompareTo(b.UtcTicks));
+                var groups = new List<BillingReading>(Points.Count);
+                var weeklyObs = new List<WeeklyObservation>();
+                for (int i = 0; i < Points.Count; )
+                {
+                    var p = Points[i++];
+                    var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
+                    bool capConflict = false, balanceConflict = false;
+                    double maxShort = p.ShortReset;
+                    bool hasLocalWeek = !p.PeerOnly && p.Reset > 0;
+                    double minLocalReset = hasLocalWeek ? p.Reset : 0, maxLocalReset = hasLocalWeek ? p.Reset : 0;
+                    double localUsed = hasLocalWeek ? p.Used : Double.NaN;
+                    bool hasPeerWeek = p.PeerOnly && p.Reset > 0;
+                    double minPeerReset = hasPeerWeek ? p.Reset : 0, maxPeerReset = hasPeerWeek ? p.Reset : 0;
+                    double peerUsed = hasPeerWeek ? p.Used : Double.NaN;
+                    bool peerUsedConflict = false;
+                    List<double> peerResets = null;
+                    if (hasPeerWeek && p.Reset > at) peerResets = new List<double> { p.Reset };
+                    while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
+                    {
+                        var other = Points[i++];
+                        p.PeerOnly &= other.PeerOnly;
+                        p.NoCredits |= other.NoCredits;
+                        if (other.Reset > 0)
+                        {
+                            if (p.Reset > 0 && (p.Used >= 100) != (other.Used >= 100)) capConflict = true;
+                            p.Official |= other.Official;
+                            if (!other.PeerOnly)
+                            {
+                                if (!hasLocalWeek)
+                                {
+                                    hasLocalWeek = true;
+                                    minLocalReset = maxLocalReset = other.Reset;
+                                    localUsed = other.Used;
+                                }
+                                else
+                                {
+                                    if (other.Reset < minLocalReset) minLocalReset = other.Reset;
+                                    if (other.Reset > maxLocalReset) maxLocalReset = other.Reset;
+                                    localUsed = Math.Min(localUsed, other.Used);
+                                }
+                            }
+                            else
+                            {
+                                if (!hasPeerWeek)
+                                {
+                                    hasPeerWeek = true;
+                                    minPeerReset = maxPeerReset = other.Reset;
+                                    peerUsed = other.Used;
+                                    if (other.Reset > at) peerResets = new List<double> { other.Reset };
+                                }
+                                else
+                                {
+                                    if (other.Used != peerUsed) peerUsedConflict = true;
+                                    if (other.Reset < minPeerReset) minPeerReset = other.Reset;
+                                    if (other.Reset > maxPeerReset) maxPeerReset = other.Reset;
+                                    peerUsed = Math.Min(peerUsed, other.Used);
+                                    if (other.Reset > at)
+                                    {
+                                        if (peerResets == null) peerResets = new List<double>();
+                                        if (!peerResets.Contains(other.Reset)) peerResets.Add(other.Reset);
+                                    }
+                                }
+                            }
+                            p.Used = p.Reset == 0 ? other.Used : Math.Min(p.Used, other.Used);
+                            p.Reset = p.Reset == 0 ? other.Reset : Math.Min(p.Reset, other.Reset);
+                        }
+                        if (other.ShortReset != 0)
+                        {
+                            maxShort = p.ShortReset == 0 ? other.ShortReset : Math.Max(maxShort, other.ShortReset);
+                            p.ShortReset = p.ShortReset == 0 ? other.ShortReset : Math.Min(p.ShortReset, other.ShortReset);
+                        }
+                        if (!Double.IsNaN(other.Balance))
+                        {
+                            if (!Double.IsNaN(p.Balance) && p.Balance != other.Balance) balanceConflict = true;
+                            p.Balance = other.Balance;
+                        }
+                    }
+                    bool shortConflict = maxShort - p.ShortReset > 1;
+                    bool weekConflict = capConflict;
+                    bool peerResetDrift = false;
+                    int weeklyIndex = -1;
+                    if (p.Reset > 0)
+                    {
+                        if (hasLocalWeek)
+                        {
+                            if (maxLocalReset - minLocalReset > 1) weekConflict = true;
+                            if (hasPeerWeek && (Math.Abs(minPeerReset - minLocalReset) > 1 || Math.Abs(maxPeerReset - minLocalReset) > 1))
+                                peerResetDrift = true;
+                            p.Reset = minLocalReset;
+                            p.Used = localUsed;
+                            weeklyIndex = weeklyObs.Count;
+                            weeklyObs.Add(new WeeklyObservation {
+                                UtcTicks = p.UtcTicks, AtSec = at, Used = localUsed, Reset = minLocalReset,
+                                IsPeer = false, Official = p.Official, SameTimeConflict = weekConflict
+                            });
+                        }
+                        else if (hasPeerWeek)
+                        {
+                            double[] altResets = null;
+                            weekConflict |= peerUsedConflict;
+                            if (maxPeerReset - minPeerReset > 1)
+                            {
+                                peerResetDrift = true;
+                                if (peerUsedConflict || peerResets == null || peerResets.Count == 0) weekConflict = true;
+                                else altResets = peerResets.ToArray();
+                            }
+                            p.Reset = minPeerReset;
+                            p.Used = peerUsed;
+                            weeklyIndex = weeklyObs.Count;
+                            weeklyObs.Add(new WeeklyObservation {
+                                UtcTicks = p.UtcTicks, AtSec = at, Used = peerUsed, Reset = minPeerReset,
+                                AltResets = altResets, IsPeer = true, Official = false, SameTimeConflict = weekConflict
+                            });
+                        }
+                    }
+                    groups.Add(new BillingReading {
+                        Point = p, WeekConflict = weekConflict, ShortConflict = shortConflict,
+                        BalanceConflict = balanceConflict, PeerResetDrift = peerResetDrift, WeeklyIndex = weeklyIndex
+                    });
+                }
+                var weeklyAnalysis = WeeklyCycleEngine.Analyze(weeklyObs);
                 long? first = null, last = null, stateAt = null;
                 double opening = 0, closing = 0, previousBalance = 0, shortReset = 0, deadline = 0;
-                double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0;
-                double officialWeekUsed = Double.NaN, beforeReset = Double.NaN;
-                long resetSkewUntil = 0;
+                double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0, stateWeekDeadline = 0;
+                long lastCreditBreak = 0;
                 bool weekCapped = false;
                 long stateTicks = 0;
                 bool conflict = false;
@@ -591,44 +723,18 @@ internal static partial class CodexNativeQuotaPatch
                 long observed = 0;
                 double beforeDecline = Double.NaN;
                 long lastBalance = 0;
-                for (int i = 0; i < Points.Count; )
+                for (int gi = 0; gi < groups.Count; gi++)
                 {
-                    var p = Points[i++];
-                    double official = p.Official ? p.Used : Double.NaN;
-                    bool weekConflict = false, balanceConflict = false;
-                    double latestWeek = p.Reset, maxShort = p.ShortReset;
-                    while (i < Points.Count && Points[i].UtcTicks == p.UtcTicks)
-                    {
-                        var other = Points[i++];
-                        p.PeerOnly &= other.PeerOnly;
-                        p.NoCredits |= other.NoCredits;
-                        if (other.Reset > 0)
-                        {
-                            if (p.Reset > 0 && (p.Used >= 100) != (other.Used >= 100)) weekConflict = true;
-                            latestWeek = Math.Max(latestWeek, other.Reset);
-                            // Either source may see the reset first at the same timestamp.
-                            if (other.Official) official = other.Used;
-                            p.Used = p.Reset == 0 ? other.Used : Math.Min(p.Used, other.Used);
-                            p.Reset = p.Reset == 0 ? other.Reset : Math.Min(p.Reset, other.Reset);
-                        }
-                        if (other.ShortReset != 0)
-                        {
-                            maxShort = p.ShortReset == 0 ? other.ShortReset : Math.Max(maxShort, other.ShortReset);
-                            p.ShortReset = p.ShortReset == 0 ? other.ShortReset : Math.Min(p.ShortReset, other.ShortReset);
-                        }
-                        if (!Double.IsNaN(other.Balance))
-                        {
-                            if (!Double.IsNaN(p.Balance) && p.Balance != other.Balance) balanceConflict = true;
-                            p.Balance = other.Balance;
-                        }
-                    }
+                    var group = groups[gi];
+                    var p = group.Point;
+                    bool balanceConflict = group.BalanceConflict;
+                    int weeklyIndex = group.WeeklyIndex;
                     var at = new DateTimeOffset(p.UtcTicks, TimeSpan.Zero).ToUnixTimeSeconds();
                     var selected = p.UtcTicks >= start.UtcTicks && p.UtcTicks <= end.UtcTicks;
-                    // Compare the entire same-time group. Opposite signs also disagree
-                    // about whether the 5h window is capped. Never carry a disputed deadline.
-                    weekConflict |= latestWeek - p.Reset > 1;
-                    bool shortConflict = maxShort - p.ShortReset > 1;
-                    bool mixed = weekConflict || shortConflict;
+                    if (group.PeerResetDrift) Conflicts.Add(p.UtcTicks);
+                    bool mixed = group.WeekConflict || group.ShortConflict;
+                    bool newOfficialCap = false;
+                    bool holdBadgeOnly = false;
                     // The first sample after weekly expiry may carry only the 5h window.
                     bool weekChanged = weekDeadline > 0 && weekDeadline <= at;
                     if (weekChanged)
@@ -636,45 +742,57 @@ internal static partial class CodexNativeQuotaPatch
                         if (reported.Count > 0) barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)weekDeadline).UtcTicks);
                         weekDeadline = 0;
                         weekCapped = false;
-                        officialWeekUsed = Double.NaN;
                     }
-                    if (p.Reset > 0)
+                    if (weeklyIndex >= 0)
                     {
-                        // Match RecentUsage's five-minute allowance for clock skew after a reset.
-                        // Ignore a replay of the old progress, not the log's balance or 5h window.
-                        if (p.UtcTicks < resetSkewUntil && Double.IsNaN(official) && !weekConflict &&
-                            Math.Abs(weekDeadline - p.Reset) <= 1 && IsWeeklyProgressReplay(beforeReset, officialWeekUsed, p.Used))
-                            p.Used = weekUsed;
-                        weekChanged |= weekDeadline > 0 && (Math.Abs(weekDeadline - p.Reset) > 1 ||
-                            (weekCapped && p.Used < 100) || IsWeeklyProgressReset(weekUsed, p.Used));
-                        // A lagging log or peer must not hide a reset between official readings.
-                        // If another source saw the reset first, do not split the new cycle twice.
-                        if (!Double.IsNaN(official))
+                        var cls = weeklyAnalysis[weeklyIndex];
+                        if (cls.Status == WeeklySampleStatus.Pending)
                         {
-                            weekChanged |= IsWeeklyProgressReset(officialWeekUsed, official);
-                            officialWeekUsed = weekChanged ? p.Used : official;
-                        }
-                        else if (weekChanged) officialWeekUsed = Double.NaN;
-                        if (weekChanged) beforeReset = weekUsed;
-                        // Only fresh official lows can extend that protection across repeated stale updates.
-                        if (weekChanged || (p.UtcTicks <= resetSkewUntil && official <= 10))
-                            resetSkewUntil = p.UtcTicks + 300 * TimeSpan.TicksPerSecond;
-                        weekUsed = p.Used;
-                        weekDeadline = weekConflict ? 0 : p.Reset;
-                        weekCapped = !weekConflict && p.Used >= 100;
-                        // Peers transmit no 5h availability. Keep the reading for calibration, but
-                        // never extend an included span or veto a paid span with weekly headroom.
-                        if (p.PeerOnly && !weekCapped)
-                        {
-                            if (!mixed && !weekChanged)
-                            {
-                                if (shortReset <= 0) WeeklyOnly.Add(p.UtcTicks);
-                                continue;
-                            }
+                            bool reachedCheck;
+                            bool shortCapSame = p.ShortReset == 0 ||
+                                ((p.ShortReset > at) == (shortReset > at) && (shortReset <= 0 || Math.Abs(p.ShortReset - shortReset) <= 1));
+                            bool limitOk = !limits.TryGetValue(p.UtcTicks, out reachedCheck) || reachedCheck == (weekCapped || shortReset > at);
+                            bool safePendingHold = weekDeadline > 0 && weekDeadline > at && !weekChanged && !mixed && !balanceConflict &&
+                                !p.NoCredits && p.Balance != 0 && shortCapSame && limitOk &&
+                                (cls.EffectiveUsed >= 100) == weekCapped && (Double.IsNaN(weekUsed) || cls.EffectiveUsed >= weekUsed);
+                            // A non-overlapping official week rules out carrying the
+                            // old debit. The cap itself can be displayed independently.
+                            newOfficialCap = safePendingHold && p.Official && weekCapped && p.Reset - weekDeadline >= 7 * 86400;
+                            // Still process this point as a gap for local debits and
+                            // remote ranges. Only the previous badge and its expiry survive.
+                            holdBadgeOnly = safePendingHold && !newOfficialCap;
                             mixed = true;
                         }
+                        else if (cls.Status == WeeklySampleStatus.Conflict || cls.Status == WeeklySampleStatus.Expired)
+                        {
+                            mixed = true;
+                        }
+                        else
+                        {
+                            p.Used = cls.EffectiveUsed;
+                            p.Reset = cls.ConfirmedReset;
+                            bool transitionChanged = cls.Status == WeeklySampleStatus.Confirmed &&
+                                (cls.Transition == WeeklyTransitionKind.WeeklyReset ||
+                                 cls.Transition == WeeklyTransitionKind.EarlyReset ||
+                                 cls.Transition == WeeklyTransitionKind.InCycleReset);
+                            weekChanged |= transitionChanged || (weekDeadline > 0 && weekCapped && cls.EffectiveUsed < 100);
+                            weekUsed = cls.EffectiveUsed;
+                            weekDeadline = cls.ConfirmedReset;
+                            weekCapped = cls.EffectiveUsed >= 100;
+                            // Peers transmit no 5h availability. Keep the reading for calibration, but
+                            // never extend an included span or veto a paid span with weekly headroom.
+                            if (p.PeerOnly && !weekCapped)
+                            {
+                                if (!mixed && !weekChanged)
+                                {
+                                    if (shortReset <= 0) WeeklyOnly.Add(p.UtcTicks);
+                                    continue;
+                                }
+                                mixed = true;
+                            }
+                        }
                     }
-                    if (p.ShortReset != 0) shortReset = shortConflict ? Double.NaN : p.ShortReset;
+                    if (p.ShortReset != 0) shortReset = group.ShortConflict ? Double.NaN : p.ShortReset;
                     if (balanceConflict) { conflict |= selected; p.Balance = Double.NaN; }
                     // A 5h-only reading cannot change the still-active weekly cap's deadline.
                     var capped = weekCapped || shortReset > at;
@@ -776,6 +894,10 @@ internal static partial class CodexNativeQuotaPatch
                             barriers.Add(DateTimeOffset.FromUnixTimeSeconds((long)deadline).UtcTicks);
                         if (kind != 1 || reset || rising || balanceConflict) barriers.Add(p.UtcTicks);
                     }
+                    // Points are chronological. Only the last contradiction through the selected
+                    // endpoint can veto a recent badge. A top-up alone doesn't restore quota.
+                    if (!holdBadgeOnly && p.UtcTicks <= end.UtcTicks && (kind != 1 || weekChanged || balanceConflict ||
+                        (reset && current.Kind == 1))) lastCreditBreak = p.UtcTicks;
                     if (changed)
                     {
                         // A request reporting the first new reading may have straddled the change.
@@ -816,11 +938,11 @@ internal static partial class CodexNativeQuotaPatch
                         lastBalance = p.UtcTicks;
                         previousBalance = p.Balance;
                     }
-                    if (selected)
+                    if (selected && !holdBadgeOnly)
                     {
                         // Display cap status separately from whether Credits can be charged.
-                        state = kind == 0 ? "included" : !mixed && capped ? "capped" : "unknown";
-                        stateAt = at; stateTicks = p.UtcTicks; stateDeadline = deadline;
+                        state = kind == 0 ? "included" : newOfficialCap || (!mixed && capped) ? "capped" : "unknown";
+                        stateAt = at; stateTicks = p.UtcTicks; stateDeadline = deadline; stateWeekDeadline = weekDeadline;
                     }
                 }
                 if (current != null && current.Kind == 0 && current.First <= current.Last) spans.Add(current);
@@ -879,17 +1001,43 @@ internal static partial class CodexNativeQuotaPatch
                 Summary["lastAt"] = last;
                 Summary["balanceDrop"] = paired ? (double?)Math.Round(opening - closing, 6) : null;
                 Summary["partial"] = !paired || conflict || first > start.ToUnixTimeSeconds() || last < end.ToUnixTimeSeconds();
+                var endSeconds = end.ToUnixTimeSeconds();
+                var maxSeconds = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+                if (!stateAt.HasValue || !(stateDeadline > endSeconds && stateDeadline <= maxSeconds) ||
+                    end.UtcTicks - stateTicks > MaxGap) state = "unknown";
+                if (state != "unknown")
+                {
+                    // The reset instant is excluded, whereas MaxGap itself is still valid.
+                    StateExpiresTicks = Math.Min(DateTimeOffset.FromUnixTimeSeconds((long)stateDeadline).UtcTicks - 1,
+                        stateTicks + MaxGap);
+                }
+                if (state == "capped" && (stateWeekDeadline == 0 ||
+                    (stateWeekDeadline > endSeconds && stateWeekDeadline <= maxSeconds)))
+                {
+                    // Use the final, non-revoked intervals. Never extend an interval or use a
+                    // later reading as the timestamp of payment in a historical selection.
+                    for (int i = spans.Count - 1; i >= 0; --i)
+                    {
+                        var span = spans[i];
+                        if (span.Kind != 1 || span.First > end.UtcTicks) continue;
+                        long paidEnd = Math.Min(span.Last, end.UtcTicks);
+                        if (paidEnd <= lastCreditBreak || end.UtcTicks - paidEnd > MaxGap) break;
+                        state = "credits";
+                        StateExpiresTicks = Math.Min(StateExpiresTicks, paidEnd + MaxGap);
+                        if (stateWeekDeadline > 0)
+                            StateExpiresTicks = Math.Min(StateExpiresTicks, DateTimeOffset.FromUnixTimeSeconds((long)stateWeekDeadline).UtcTicks - 1);
+                        break;
+                    }
+                }
                 Summary["stateAt"] = stateAt;
-                Summary["state"] = !stateAt.HasValue || stateDeadline <= end.ToUnixTimeSeconds() ||
-                    end.UtcTicks - stateTicks > MaxGap ? "unknown" :
-                    state == "capped" && Phase(stateTicks, stateTicks) == 1 ? "credits" : state;
+                Summary["state"] = state;
                 if (OnReadings != null) OnReadings(Points);
                 OnReadings = null;
                 Points = null;
                 LoadHistory = null;
             }
         }
-        private sealed class TurnRecord { public string Root, Thread, Response, Key; }
+        private sealed class TurnRecord { public string Root, Thread, Response, Key; public int Line; }
         private struct TurnActivity { public string Root; public bool Active; public DateTimeOffset? At; }
         // The promotion ends on a UTC five-minute boundary, so the same cutoff works
         // for local events and for peers' UTC buckets without changing the wire format.
@@ -3010,33 +3158,38 @@ internal static partial class CodexNativeQuotaPatch
             return true;
         }
 
-        private static bool ValidPaginationBoundary(Log priorPage, Snapshot prior, Log log)
+        // Resolve the two coordinates against the same physical page. They may
+        // end between readings. Never search backwards for a convenient total.
+        private static int PaginationCut(Log page, Log child)
         {
-            if (priorPage == null || prior == null || log == null) return false;
-            long? row = log.HistoryEndOrdinal, bytes = log.HistoryEndOffset;
-            if (!row.HasValue && !bytes.HasValue) return false;
-            if (priorPage.Line <= 0 || priorPage.Offset <= 0) return false;
-            if (row > priorPage.Line || bytes > priorPage.Offset) return false;
-            if (row.HasValue && bytes.HasValue && (row == priorPage.Line) != (bytes == priorPage.Offset)) return false;
-            bool exactFullPage = (!row.HasValue || row.Value == priorPage.Line) &&
-                (!bytes.HasValue || bytes.Value == priorPage.Offset);
-            bool foundPrior = false;
-            for (int i = 0; i < priorPage.Snapshots.Count; i++)
+            var row=child.HistoryEndOrdinal;
+            var bytes=child.HistoryEndOffset;
+            if (row>page.Line || page.Line<=0 || !row.HasValue && !bytes.HasValue) return 0;
+            if (!bytes.HasValue) return (int)row.Value;
+            if (page.LineEnds!=null)
             {
-                var s = priorPage.Snapshots[i];
-                if (s == prior) foundPrior = true;
-                if (s.At > prior.At) return false;
-                bool missingPos = (row.HasValue && s.Line <= 0) || (bytes.HasValue && s.EndOffset <= 0);
-                if (missingPos)
-                {
-                    if (!exactFullPage) return false;
-                    continue;
-                }
-                if (row.HasValue && bytes.HasValue &&
-                    Math.Sign(s.Line - row.Value) != Math.Sign(s.EndOffset - bytes.Value)) return false;
-                if (s.Line > row || s.EndOffset > bytes) return false;
+                int line=page.LineEnds.BinarySearch(bytes.Value)+1;
+                return line>0 && (!row.HasValue || line==row.Value) ? line : 0;
             }
-            return foundPrior;
+            // Old offline frames only know token line ends and the page end.
+            if (bytes==page.Offset && (!row.HasValue || row==page.Line)) return page.Line;
+            var exact=page.Snapshots.Find(s=>s.EndOffset==bytes && (!row.HasValue || s.Line==row));
+            return exact==null ? 0 : exact.Line;
+        }
+
+        private static Snapshot PaginationAnchor(Log page, Log child)
+        {
+            int cut=PaginationCut(page,child);
+            if (cut<=0) return null;
+            Snapshot anchor=null;
+            foreach (var s in page.Snapshots)
+            {
+                if (s.Line<=0 && cut!=page.Line) return null;
+                if (s.Line>cut) break;
+                if (anchor!=null && s.At<anchor.At) return null;
+                anchor=s;
+            }
+            return anchor;
         }
 
         private static bool SamePaginatedEntryDetail(Entry a, Entry b)
@@ -3067,13 +3220,13 @@ internal static partial class CodexNativeQuotaPatch
         }
 
         private static bool ResponseHasConflict(Entry target, Log targetPage, bool disallowSameSessionPredecessor,
+            int afterLine, int throughLine,
             List<Log> allSessionPages, DateTimeOffset issueAt, Snapshot disallowEvent,
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries, ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
-            // The scanner deliberately leaves Response unset when token_usage_record
-            // disagrees with token_count. An unmatched record is contrary evidence,
-            // not a page that simply never emitted per-response records.
-            if (targetPage.TurnIssues.Count != 0) return true;
+            // Unmatched records can contradict this reading only inside its
+            // response interval. Identity conflicts still veto across all pages.
+            if (targetPage.TurnIssues.Any(q=>q.Line<=0 || q.Line>afterLine && q.Line<=throughLine)) return true;
             foreach (var record in targetPage.TurnRecords)
             {
                 if (record.Response == target.Response)
@@ -3082,11 +3235,12 @@ internal static partial class CodexNativeQuotaPatch
                         target.RootTurn != null && record.Root != target.RootTurn) return true;
                     continue;
                 }
+                if (record.Line>0 && (record.Line<=afterLine || record.Line>throughLine)) continue;
                 if (disallowSameSessionPredecessor && target.Response != null)
                 {
                     // On the new page the first identified response must be the one
                     // paired with the opening reading. Later turns are independent.
-                    if (record == targetPage.TurnRecords[0]) return true;
+                    if (record.Line>0 || record == targetPage.TurnRecords[0]) return true;
                     continue;
                 }
                 List<Tuple<Entry, Log>> matched;
@@ -3147,8 +3301,8 @@ internal static partial class CodexNativeQuotaPatch
             List<Log> allSessionPages, IEnumerable<Log> threadPages, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
             ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
-            // Reached only for an authenticated, monotonic chain separated by a login
-            // segment break. This proof can discharge the gap, never verify an entry.
+            // Prove the declared seam independently of the login segment. This
+            // proof can discharge the gap, never verify an entry.
             if (baseline == null || log.Subagent || log.Parent != null || log.ForkedFrom != null ||
                 log.LineageConflict || log.PrefixCorrupt || log.BaselineRecords != null ||
                 !log.MetadataAt.HasValue || log.MetadataAt.Value > first.At ||
@@ -3216,7 +3370,7 @@ internal static partial class CodexNativeQuotaPatch
                 priorEntry.LastKey == null || priorEntry.LastKey != priorEntry.Usage.Key ||
                 !IsDirectTrustedAnchor(priorPage, prior, null, true, OfficialOrigin))
                 return null;
-            if (!ValidPaginationBoundary(priorPage, prior, log))
+            if (PaginationAnchor(priorPage,log)!=prior)
                 return null;
 
             string priorSource = PhysicalSourceId(priorPage);
@@ -3239,7 +3393,7 @@ internal static partial class CodexNativeQuotaPatch
                             if (!isSamePhysicalPrior || s.At != prior.At ||
                                 p.Line != priorPage.Line || p.Offset != priorPage.Offset ||
                                 !SamePaginatedSnapshotCopy(p, s, priorPage, prior, priorEntry) ||
-                                !ValidPaginationBoundary(p, s, log))
+                                PaginationAnchor(p,log)!=s)
                                 return null;
                         }
                     }
@@ -3266,9 +3420,13 @@ internal static partial class CodexNativeQuotaPatch
                 return null;
             if (!String.IsNullOrEmpty(verifiedEntry.Response) && verifiedEntry.Response == priorEntry.Response)
                 return null;
-            if (ResponseHasConflict(verifiedEntry, log, true, allSessionPages, pending.At, prior, responseEntries, prefixes))
+            int previousIndex=priorPage.Snapshots.IndexOf(prior)-1;
+            int afterLine=previousIndex<0 ? 0 : priorPage.Snapshots[previousIndex].Line;
+            if (ResponseHasConflict(verifiedEntry, log, true, 0, first.Line>0 ? first.Line : log.Line,
+                allSessionPages, pending.At, prior, responseEntries, prefixes))
                 return null;
-            if (ResponseHasConflict(priorEntry, priorPage, false, null, pending.At, first, responseEntries, prefixes))
+            if (ResponseHasConflict(priorEntry, priorPage, false, afterLine, PaginationCut(priorPage,log),
+                null, pending.At, first, responseEntries, prefixes))
                 return null;
 
             return new PaginatedReconciliationCandidate {
@@ -3539,13 +3697,42 @@ internal static partial class CodexNativeQuotaPatch
                     // chain up to issue.At before accepting baseline proof or overlap vetoes.
                     sessionTimeline=new List<Tuple<Snapshot,Counts,Log>>();
                     sessionMonotonic=firstCounts!=null && !allSessionPages.Any(p=>p.LineageConflict);
+                    bool positioned=machine && !fork && !log.Subagent && log.Parent==null &&
+                        log.HistoryBaseThread!=null && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue);
+                    Log predecessor=null;
+                    Snapshot cutAnchor=null;
+                    if (positioned)
+                    {
+                        // Locate the cut before comparing amounts. A real residual
+                        // must never be compared with the independent suffix.
+                        foreach (var page in allSessionPages)
+                        {
+                            if (page.Thread!=log.HistoryBaseThread || page.Session!=(log.HistoryBaseSession ?? log.Session)) continue;
+                            var anchor=PaginationAnchor(page,log);
+                            if (anchor==null || anchor.At>=issue.At) continue;
+                            if (predecessor!=null && (PhysicalSourceId(predecessor)!=PhysicalSourceId(page) ||
+                                cutAnchor.EventKey!=anchor.EventKey))
+                            {
+                                rejectedAncestor=true;
+                                predecessor=null;
+                                cutAnchor=null;
+                                break;
+                            }
+                            predecessor=page;
+                            cutAnchor=anchor;
+                        }
+                    }
                     foreach (var page in allSessionPages)
                     {
+                        // This is a view for the proof only. Keep the full page
+                        // for accounting, duplicate checks and subsequent pages.
+                        if (predecessor!=null && page!=predecessor) continue;
                         bool hasBefore=false, hasEqual=false;
                         Snapshot after=null;
                         foreach (var s in page.Snapshots)
                         {
-                            if (!fork && inheritedPage && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue))
+                            if (cutAnchor!=null && s.Line>cutAnchor.Line) break;
+                            if (cutAnchor==null && !fork && inheritedPage && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue))
                             {
                                 // Counted lines are one-based. For older pages without per-reading
                                 // positions only a fully covered page can vouch for a reading.
@@ -3707,7 +3894,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     bool authChainValid = chainValid && prior!=null && priorAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
                     bool timeChainValid = chainValid && prior!=null && timeAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
-                    string segmentBreakOwner = null;
+                    string paginationOwner = null;
                     if ((authChainValid || timeChainValid) && machine && !pureOther)
                     {
                         if (authChainValid)
@@ -3717,10 +3904,18 @@ internal static partial class CodexNativeQuotaPatch
                                 !observationConflicts.Contains(prior.At.UtcTicks) && !observationConflicts.Contains(issue.At.UtcTicks) &&
                                 !PageContradictsAccount(log,owner,issue.At) && !allSessionPages.Any(p=>PageContradictsAccount(p,owner,issue.At)) &&
                                 !SnapshotContradictsAccount(log,first,owner) && !SnapshotContradictsAccount(priorPage,prior,owner);
-                            if (!endpointsVerified ||
+                            // A zero-last compaction has no billable child entry
+                            // to finalize. Only an exact, continuously authenticated
+                            // cut with no intervening response can prove it.
+                            bool zeroAtCut=positioned && !rejectedAncestor && prior==cutAnchor &&
+                                first.ZeroOrigin==OfficialOrigin && entry==null && priorCounts.SameTokens(firstCounts) &&
+                                !lastBadAt.HasValue && !log.PrefixCorrupt && !priorPage.PrefixCorrupt &&
+                                !log.TurnRecords.Any(r=>r.Line<=first.Line) && !log.TurnIssues.Any(q=>q.Line<=first.Line) &&
+                                !priorPage.TurnRecords.Any(r=>r.Line<=0 || r.Line>prior.Line && r.Line<=PaginationCut(priorPage,log));
+                            if (!endpointsVerified || positioned && !zeroAtCut ||
                                 ObservationRun(prior.At.UtcTicks,owner)!=ObservationRun(issue.At.UtcTicks,owner))
                             {
-                                if (endpointsVerified) segmentBreakOwner = owner;
+                                if (endpointsVerified) paginationOwner = owner;
                                 authChainValid=false;
                             }
                         }
@@ -3782,12 +3977,12 @@ internal static partial class CodexNativeQuotaPatch
                             .Min(i=>i.Since);
                         if (since.HasValue && (!pending.Since.HasValue || since<pending.Since)) pending=issue.WithSince(since.Value);
                     }
-                    if (segmentBreakOwner != null && !fork && !rejectedAncestor && !lastBadAt.HasValue &&
+                    if (paginationOwner != null && !fork && !rejectedAncestor && !lastBadAt.HasValue &&
                         pages.Count == allSessionPages.Count && verifiedEntry != null && !overlaps.Contains(verifiedEntry) &&
                         pending.Since == prior.At)
                     {
                         var candidate = TryBuildPaginatedReconciliationCandidate(log, pending, first, firstCounts,
-                            verifiedEntry, baseline, priorPage, prior, priorCounts, segmentBreakOwner,
+                            verifiedEntry, baseline, priorPage, prior, priorCounts, paginationOwner,
                             allSessionPages, byThread[log.Thread], responseEntries, prefixes);
                         if (candidate != null) paginatedCandidates[pending] = candidate;
                     }
@@ -4168,7 +4363,7 @@ internal static partial class CodexNativeQuotaPatch
                 Ranges = new List<ReadRange>(log.Ranges), VerifyAfter = log.VerifyAfter,
                 Written = log.Written, Created = log.Created, FileKey = log.FileKey, FileId = log.FileId,
                 Provider = log.Provider, AccountKey = log.AccountKey, LegacyOwner = log.LegacyOwner, Previous = log.Previous, Line = log.Line,
-                PendingRecord = log.PendingRecord, RecordLine = log.RecordLine, Compacted = log.Compacted,
+                PendingRecord = log.PendingRecord, PendingUsesTurnTier = log.PendingUsesTurnTier, RecordLine = log.RecordLine, Compacted = log.Compacted,
                 CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
                 SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
                 Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
