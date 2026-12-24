@@ -5247,15 +5247,23 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
 
             long[] pBAltered=new[]{5000000L,5000000L,2000000L,5000000L};
             long[] pBTier=new[]{0L,0L,1L,0L};
-            var peersCleanBEdit=new[]{makePeer("peerA",t3.AddMinutes(12),pABase,null,null,false,3,true),makePeer("peerB",t3.AddMinutes(12),pBAltered,pBTier,null,false,null,false)};
-            var beforeEdit=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
+            // Read both snapshots at the same simulated instant. The runner's wall clock can
+            // still be earlier than the worker's 05:11 comparison, which must then stay hidden.
+            var editAt=t3.AddMinutes(12);
+            var peersCleanBEdit=new[]{makePeer("peerA",editAt,pABase,null,null,false,3,true),makePeer("peerB",editAt,pBAltered,pBTier,null,false,null,false)};
+            var beforeCache=Cache(syncCachePath,syncCfg);
+            var justBefore=new DateTimeOffset(bookTempLoss.LastAccuracy.ComputedAt,TimeSpan.Zero).AddTicks(-1);
+            Check(OwnerAccuracy(syncRoot,syncHash,syncKey,justBefore,syncCfg,beforeCache)==null,
+                "S4future a comparison computed after the read time must stay hidden");
+            var beforeEdit=OwnerAccuracy(syncRoot,syncHash,syncKey,editAt,syncCfg,beforeCache);
+            Check(Str(beforeEdit,"status")=="historical",
+                "S4before coverage loss preserves the historical comparison before a correction");
             SaveCache(syncCachePath,new Map{{"groupId","g-multi"},{"memberId","owner"},{"etag","suspended-edit"},
-                {"lastSyncAt",t3.AddMinutes(12).ToString("o")},{"peers",peersCleanBEdit.Cast<object>().ToArray()}});
-            var editPending=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
-            Check(Str(Field(beforeEdit,"estimateAccuracy") as Map,"status")=="historical" &&
-                Field(editPending,"estimateAccuracy")==null,
+                {"lastSyncAt",editAt.ToString("o")},{"peers",peersCleanBEdit.Cast<object>().ToArray()}});
+            var editPending=OwnerAccuracy(syncRoot,syncHash,syncKey,editAt,syncCfg,Cache(syncCachePath,syncCfg));
+            Check(editPending==null,
                 "S4pending a peer correction revokes historical accuracy before suspended holdouts are rescanned");
-            runMulti(t3.AddMinutes(12),peersCleanBEdit,ownBase,false,false);
+            runMulti(editAt,peersCleanBEdit,ownBase,false,false);
             var bookCleanBEdit=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
             Check(bookCleanBEdit.Days.Count==0 && bookCleanBEdit.SuspendedDays.Count==4 &&
                 bookCleanBEdit.SuspendedDays.Any(d=>!d.CoverageOnly),
