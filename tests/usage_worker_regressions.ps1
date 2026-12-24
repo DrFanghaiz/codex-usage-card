@@ -1786,8 +1786,11 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $null=Invoke-WorkerScan calibrate $true @{kind='calibrate';key=$acctKey;source=$source;at=$at.UtcTicks;ledger=$true}
         $codec.DeserializeObject([IO.File]::ReadAllText("$tmp\account-calibration\$acctHash\pro200\rolling-v1.json"))
     }
-    $null=Read-R19Book $cal (New-R19Bjt 0 14 0)
-    $null=Read-R19Book $cal (New-R19Bjt 0 14 0).AddDays(1)
+    # Forecasts match samples by the worker's local date. 00:14 in Beijing
+    # is the previous day on UTC runners. Pin before the first session on both.
+    $forecastAt=New-R19Bjt 9 14 0
+    $null=Read-R19Book $cal $forecastAt
+    $null=Read-R19Book $cal $forecastAt.AddDays(1)
     $clean=Read-R19Book $cal $at24
     [IO.File]::WriteAllText("$sessions\p1.jsonl",($p1CorrLines -join "`n")+"`n",$utf8NoBom)
     $held=Read-R19Book $cal $at24.AddMinutes(3)
