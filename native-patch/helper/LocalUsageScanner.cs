@@ -165,7 +165,7 @@ internal static partial class CodexNativeQuotaPatch
                     log.VerifyAfter = 0;
                     log.Length = 0;
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.PageId = RolloutPageId(path); log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                     log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                     log.WeeklySamples = null;
                     log.TierChanges = null;
@@ -183,6 +183,8 @@ internal static partial class CodexNativeQuotaPatch
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
+                if (log.PageId == null) log.PageId = RolloutPageId(path);
+                if (log.Neutral) log.FrameExtVersion = 5;
                 if (log.Neutral && log.Line==0) log.LineEnds=new List<long>();
                 log.Tail = null;
                 var previousLength = log.Length;
@@ -1034,7 +1036,7 @@ internal static partial class CodexNativeQuotaPatch
                     !(responseUsage.Usage.WriteKnown && current.WriteKnown && responseUsage.Usage.Written != current.Written);
                 // The response may be the only source of the opening cache-write
                 // count. Keep it on the snapshot for reconciliation, not on the bill.
-                if (firstCountInFile && paired && log.HistoryBaseThread != null && log.HistoryBaseThread == log.Thread &&
+                if (firstCountInFile && paired && log.HistoryBaseThread != null && !log.LineageConflict &&
                     !snapshot.LastWritten.HasValue && responseUsage.Usage.WriteKnown)
                     snapshot.LastWritten = responseUsage.Usage.Written;
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);

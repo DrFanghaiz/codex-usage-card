@@ -353,6 +353,47 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             using (var r=db.Prepare("SELECT rules FROM meta"))
                 return r.Step() ? r.Int(0) : 0;
         }
+        public static void SimulateRules20Ledger(string root, string stageFile=null)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                db.Exec("BEGIN IMMEDIATE");
+                var rows=new List<Tuple<string,byte[],long,long,long>>();
+                using (var r=db.Prepare("SELECT s.id,o.frame,s.size,s.created,s.written FROM sources s JOIN observations o USING(id) WHERE s.id NOT LIKE 'g:%'"))
+                    while (r.Step()) rows.Add(Tuple.Create(r.Text(0),r.Blob(1),r.Int(2),r.Int(3),r.Int(4)));
+                // Strip PageId by writing an extVersion=4 frame (identical to Rule 20 output).
+                using (var up=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
+                using (var st=db.Prepare("INSERT OR REPLACE INTO staging VALUES(?,?,?,?,?,?)"))
+                foreach (var row in rows)
+                {
+                    var page=ReadFrame(row.Item1,row.Item2);
+                    page.PageId=null;
+                    page.FrameExtVersion=4;
+                    var v4=LedgerBytes(page);
+                    var staged=ReadFrame(row.Item1,v4);
+                    if (staged.FrameExtVersion!=4 || staged.LineEnds==null || staged.PageId!=null)
+                        throw new Exception("Fixture requires real Rule 20 line positions without a page id");
+                    up.Run(v4,row.Item1);
+                    if (stageFile!=null && row.Item1==PathId(stageFile))
+                        st.Run(row.Item1,row.Item3,row.Item4,row.Item5,0L,v4);
+                }
+                db.Exec("DELETE FROM tails; DELETE FROM links WHERE link LIKE 'p%'; UPDATE meta SET rules=20;");
+                db.Exec("COMMIT");
+            }
+        }
+        public static long SourceVerify(string root, string filePath,string expectedPage=null)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT verify,frame FROM sources JOIN observations USING(id) WHERE id=?").Bind(PathId(filePath)))
+            {
+                if (!r.Step()) return long.MinValue;
+                if (expectedPage!=null && ReadFrame(PathId(filePath),r.Blob(1)).PageId!=expectedPage)
+                    throw new Exception("A stale staged frame survived the upgrade");
+                return r.Int(0);
+            }
+        }
         public static void SimulateRules12SparsePage(string root)
         {
             // Rule 12 had neither an Entry nor origin evidence on this gap.
@@ -614,7 +655,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),20,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),21,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -654,7 +695,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),20,"Ledger upgrades RulesVersion from 11 to 20");
+        Expect(LocalUsage.LedgerRulesVersion(home),21,"Ledger upgrades RulesVersion from 11 to 21");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -826,7 +867,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),20,"Upgraded ledger to RulesVersion 20");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),21,"Upgraded ledger to RulesVersion 21");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -866,7 +907,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),20,"Upgraded ledger from RulesVersion 14 to 20");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),21,"Upgraded ledger from RulesVersion 14 to 21");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1543,7 +1584,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),20,"Upgraded ledger from RulesVersion 17 to 20 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),21,"Upgraded ledger from RulesVersion 17 to 21 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
             Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
@@ -1666,7 +1707,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 File.Delete(p1Path);
                 File.Delete(p2Path);
                 if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
-                Expect(LocalUsage.LedgerRulesVersion(rHome),20,"Upgraded Rule 18 ledger to Rule 20 without raw logs");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),21,"Upgraded Rule 18 ledger to Rule 21 without raw logs");
                 var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
                 Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
                 Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
@@ -1932,6 +1973,382 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             }
         }
     }
+    private static byte[] MakeZstdRleFrame(string prefix, int padSpaces, string suffix)
+    {
+        // Valid single-segment Zstd frame with raw + RLE + raw blocks so compressed bytes << uncompressed bytes.
+        var a=Encoding.UTF8.GetBytes(prefix);
+        var b=Encoding.UTF8.GetBytes(suffix);
+        int total=a.Length+padSpaces+b.Length;
+        using (var ms=new MemoryStream())
+        {
+            ms.Write(new byte[]{0x28,0xb5,0x2f,0xfd,0xa0},0,5);
+            ms.Write(BitConverter.GetBytes(total),0,4);
+            // Raw block (not last)
+            int hdrA=(a.Length<<3)|0;
+            ms.Write(new byte[]{(byte)(hdrA&0xff),(byte)((hdrA>>8)&0xff),(byte)((hdrA>>16)&0xff)},0,3);
+            ms.Write(a,0,a.Length);
+            // RLE block of spaces (not last): blockType=1
+            int rem=padSpaces;
+            while (rem>0)
+            {
+                int chunk=Math.Min(rem,65535);
+                int hdrR=(chunk<<3)|2;
+                ms.Write(new byte[]{(byte)(hdrR&0xff),(byte)((hdrR>>8)&0xff),(byte)((hdrR>>16)&0xff),0x20},0,4);
+                rem-=chunk;
+            }
+            // Final raw block (last=1)
+            int hdrB=(b.Length<<3)|1;
+            ms.Write(new byte[]{(byte)(hdrB&0xff),(byte)((hdrB>>8)&0xff),(byte)((hdrB>>16)&0xff)},0,3);
+            ms.Write(b,0,b.Length);
+            return ms.ToArray();
+        }
+    }
+    private static void Rule21Regressions()
+    {
+        var tz8=TimeSpan.FromHours(8);
+        Func<int,int,int,int,DateTimeOffset> bjt=(day,h,m,s)=>new DateTimeOffset(2026,12,day,h,m,s,0,tz8);
+        long r21Reset=bjt(18,12,0,0).ToUnixTimeSeconds(), r21ResetB=r21Reset+3600;
+        var r21Now=bjt(15,13,30,0);
+        Action clearHistory=()=>{
+            var hDir=Path.Combine(TestIndexDirectory,"account-usage-history");
+            if (Directory.Exists(hDir)) Directory.Delete(hDir,true);
+            Directory.CreateDirectory(hDir);
+        };
+        Action<string,DateTimeOffset,double,long,string> writeHist=(acctKey,at,used,reset,seg)=>{
+            var dir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"account-usage-history",
+                acctKey.TrimEnd('=').Replace('+','-').Replace('/','_'))).FullName;
+            var file=Path.Combine(dir,at.UtcDateTime.ToString("yyyy-MM-dd")+".jsonl");
+            File.AppendAllText(file,Json.Serialize(new {at=at.ToString("o"),used=used,reset=reset,segment=seg})+"\n");
+        };
+        Func<DateTimeOffset,string,object,string> jLine=(at,type,payload)=>
+            Json.Serialize(new {timestamp=at.ToString("o"),type=type,payload=payload})+"\n";
+        Func<long,long,long,long,object> tok=(inp,cac,cw,outp)=>cw>=0
+            ? (object)new {input_tokens=inp,cached_input_tokens=cac,cache_write_input_tokens=cw,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp}
+            : (object)new {input_tokens=inp,cached_input_tokens=cac,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp};
+        Func<DateTimeOffset,object,object,double,long,string,string> cnt=(at,tot,lst,used,res,plan)=>{
+            var info=new Map { {"total_token_usage",tot} };
+            if (lst!=null) info["last_token_usage"]=lst;
+            object lim=plan==null ? null : (object)new Map {
+                {"limit_id","codex"}, {"plan_type",plan},
+                {"primary",new {used_percent=used,window_minutes=10080,resets_at=res}}
+            };
+            return jLine(at,"event_msg",new {type="token_count",info=info,rate_limits=lim});
+        };
+        Action seedHistory=()=>{
+            clearHistory();
+            writeHist(KeyA,bjt(12,9,0,0),10,r21Reset,"seg1");
+            writeHist(KeyA,bjt(12,11,0,0),12,r21Reset,"seg1");
+            writeHist(KeyA,bjt(13,9,0,0),15,r21Reset,"seg2");
+            writeHist(KeyA,bjt(13,11,0,0),18,r21Reset,"seg2");
+            writeHist(KeyA,bjt(15,12,50,0),25,r21Reset,"seg3");
+            writeHist(KeyA,bjt(15,13,5,0),25,r21Reset,"seg3");
+            writeHist(KeyA,bjt(15,13,12,0),26,r21Reset,"seg4");
+            writeHist(KeyA,bjt(15,13,25,0),27,r21Reset,"seg4");
+        };
+
+        // 1. Multi-page history_base.thread_id -> physical rollout filename PageId + global ordinal + rotated session_id
+        //    + opening cache_write from token_usage_record (scanner line 1037) + isolated prior source/turn compactions
+        //    + compressed/plain equivalent copies + Rule 20->21 upgrade + offline verify=-1 return + tail suffix preserving PageId!
+        seedHistory();
+        {
+            var mHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r21-multipage")).FullName;
+            var mSess=Directory.CreateDirectory(Path.Combine(mHome,"sessions")).FullName;
+            var mArch=Directory.CreateDirectory(Path.Combine(mHome,"archived_sessions")).FullName;
+            string s1="019a0000-0000-7000-8000-000000000001";
+            string p2Id="019a0000-0000-7000-8000-000000000002";
+            string p3Id="019a0000-0000-7000-8000-000000000003";
+
+            // Page 1 (rollout filename ends in s1): 1 official response + 1 isolated unknown compaction (stays reason="source") + 1 official anchor.
+            string p1Text=
+                jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id="sess-a",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                jLine(bjt(12,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+                jLine(bjt(12,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-1",response_id="r-p1-1",model="gpt-6.3-astra",usage=tok(1000,200,100,50)})+
+                cnt(bjt(12,9,13,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r21Reset,"pro")+
+                // Isolated unknown compaction (no surrounding turn official anchor after it -> stays reason="source")
+                jLine(bjt(12,9,20,0),"event_msg",new {type="task_started",root_turn_id="rt-u",turn_id="rt-u"})+
+                jLine(bjt(12,9,21,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-u",response_id="r-p1-unk",model="gpt-6.3-astra",usage=tok(300,100,-1,10)})+
+                jLine(bjt(12,9,22,0),"compacted",new {message="ctx"})+
+                cnt(bjt(12,9,23,0),tok(1000,200,100,50),tok(0,0,-1,0),10,0,null)+
+                jLine(bjt(12,10,0,0),"event_msg",new {type="task_started",root_turn_id="rt-2",turn_id="rt-2"})+
+                jLine(bjt(12,10,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-2",response_id="r-p1-2",model="gpt-6.3-astra",usage=tok(2000,400,200,100)})+
+                cnt(bjt(12,10,2,0),tok(3000,600,300,150),tok(2000,400,200,100),11,r21Reset,"pro")+
+                "{\"type\":\"response_item\",\"payload\":{}}\n";
+            int p1Lines=p1Text.Count(c=>c=='\n');
+            long p1Bytes=Encoding.UTF8.GetByteCount(p1Text);
+            File.WriteAllText(Path.Combine(mSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1Text);
+
+            // Page 2 (rollout filename ends in p2Id, internal id STILL s1, rotated session_id="sess-b"):
+            // includes bracketed unknown compaction (projects to reason="turn"!) + suffix after cut, compressed in archived_sessions AND plain copy!
+            string p2Head=
+                jLine(bjt(13,9,10,0),"session_meta",new {id=s1,session_id="sess-b",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=s1,session_id="sess-a",end_ordinal_exclusive=p1Lines,end_byte_offset=p1Bytes}})+
+                jLine(bjt(13,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-3",turn_id="rt-3"})+
+                jLine(bjt(13,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r-p2-1",model="gpt-6.3-astra",usage=tok(500,100,50,20)})+
+                cnt(bjt(13,9,13,0),tok(3500,700,350,170),tok(500,100,-1,20),15,r21Reset,"pro")+
+                // Bracketed compaction in rt-3 (rate_limits=null, projects to reason="turn" via surrounding rt-3 verified calls!)
+                jLine(bjt(13,9,15,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r-p2-turnc",model="gpt-6.3-astra",usage=tok(400,50,-1,15)})+
+                jLine(bjt(13,9,16,0),"compacted",new {message="ctx"})+
+                cnt(bjt(13,9,17,0),tok(3500,700,350,170),tok(0,0,-1,0),15,0,null)+
+                jLine(bjt(13,9,20,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r-p2-2",model="gpt-6.3-astra",usage=tok(600,100,60,30)})+
+                cnt(bjt(13,9,21,0),tok(4100,800,410,200),tok(600,100,60,30),16,r21Reset,"pro")+
+                jLine(bjt(15,13,0,0),"event_msg",new {type="task_started",root_turn_id="rt-4",turn_id="rt-4"})+
+                jLine(bjt(15,13,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-4",response_id="r-p2-anchor",model="gpt-6.3-astra",usage=tok(900,200,90,40)})+
+                cnt(bjt(15,13,2,0),tok(5000,1000,500,240),tok(900,200,90,40),25,r21Reset,"pro");
+            string p2PadPre="{\"type\":\"response_item\",\"payload\":{\"pad\":\"";
+            string p2PadSuf="\"}}\n";
+            int padLen=30000;
+            string p2CutText=p2Head+p2PadPre+new string(' ',padLen)+p2PadSuf;
+            int p2CutLines=p2CutText.Count(c=>c=='\n');
+            long p2CutBytes=Encoding.UTF8.GetByteCount(p2CutText);
+            string p2Suffix=jLine(bjt(15,13,4,0),"event_msg",new {type="task_complete",root_turn_id="rt-4",turn_id="rt-4"});
+            string p2ZstPath=Path.Combine(mArch,"rollout-2026-12-13T09-10-00-"+p2Id+".jsonl.zst");
+            string p2PlainPath=Path.Combine(mSess,"rollout-2026-12-13T09-10-00-"+p2Id+".jsonl");
+            byte[] p2ZstBytes=MakeZstdRleFrame(p2Head+p2PadPre,padLen,p2PadSuf+p2Suffix);
+            Expect(p2ZstBytes.Length < p2CutBytes ? 1 : 0,1,"Test zst archive must be strictly smaller than decompressed cut offset");
+            File.WriteAllBytes(p2ZstPath,p2ZstBytes);
+            File.WriteAllText(p2PlainPath,p2CutText+p2Suffix);
+
+            // Page 3 (rollout filename ends in p3Id, internal id STILL s1, history_base.thread_id = p2Id, global ordinal = p1Lines + p2CutLines):
+            // Note: last_token_usage omits cache_write_input_tokens while token_usage_record carries 80 -> tests scanner line 1037!
+            string p3Path=Path.Combine(mSess,"rollout-2026-12-15T13-13-00-"+p3Id+".jsonl");
+            string p3Text=
+                jLine(bjt(15,13,13,0),"session_meta",new {id=s1,session_id="sess-b",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=p2Id,end_ordinal_exclusive=p1Lines+p2CutLines,end_byte_offset=p2CutBytes}})+
+                jLine(bjt(15,13,14,0),"event_msg",new {type="task_started",root_turn_id="rt-5",turn_id="rt-5"})+
+                jLine(bjt(15,13,14,10),"token_usage_record",new {thread_id=s1,root_turn_id="rt-5",response_id="r-p3-1",model="gpt-6.3-astra",usage=tok(800,100,80,30)})+
+                cnt(bjt(15,13,14,20),tok(5800,1100,580,270),tok(800,100,-1,30),26,r21Reset,"pro");
+            File.WriteAllText(p3Path,p3Text);
+
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 multipage scan failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),21,"Rule 21 sets meta.rules=21");
+            var view=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            var gInfo=view["gapInfo"] as Dictionary<string,object>;
+            Expect(gInfo!=null && !gInfo.ContainsKey("openUntil") && !gInfo.ContainsKey("ranges") && gInfo.ContainsKey("slots") ? 1 : 0,1,
+                "Multi-page E1/E2/E6 chain clears openUntil & ranges while preserving isolated 12-12 SOURCE_UNCONFIRMED slot");
+            Expect(((long[])gInfo["slots"]).Length,1,"Exactly 1 isolated SOURCE_UNCONFIRMED 5-min slot remains");
+            Expect(((string[])view["partialDays"]).Length,1,"Only the 12-12 UTC day of the isolated unknown compaction is partial");
+            // Total = 1050 + 2100 + 520 + 415 (turn compaction!) + 630 + 940 + 830 = 6485 (12-12 unk 310 stays unbilled!)
+            Expect(((List<long[]>)view["buckets"]).Sum(r=>r[2]+r[6]),6485,"Multi-page totals include turn-projected compaction (415) and exclude unconfirmed compaction (310)");
+            Expect(LocalUsage.EventHasBaseline(mHome,s1+"/"+bjt(15,13,14,20).ToString("o")+"/5800/1100/270") ? 1 : 0,0,
+                "Page 3 reconciled opening reading never forges HasBaseline=true");
+
+            // Suffix append to Page 3 preserves PageId and stays reconciled across restart.
+            File.AppendAllText(p3Path,cnt(bjt(15,13,16,0),tok(6000,1150,600,290),tok(200,50,20,20),26,r21Reset,"pro"));
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 suffix append failed");
+            var afterAppend=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            var gAppend=afterAppend["gapInfo"] as Dictionary<string,object>;
+            Expect(gAppend!=null && !gAppend.ContainsKey("openUntil") && ((long[])gAppend["slots"]).Length==1 ? 1 : 0,1,
+                "Incremental suffix append on Page 3 keeps PageId and reconciliation intact");
+            Expect(((List<long[]>)afterAppend["buckets"]).Sum(r=>r[2]+r[6]),6705,"Suffix append adds exact 220 tokens");
+
+            // Negative: off-by-1 opening cache_write on Page 3 (581 instead of 580) MUST reject reconciliation!
+            string p3BadCw=p3Text.Replace("\"cache_write_input_tokens\":580","\"cache_write_input_tokens\":581");
+            File.WriteAllText(p3Path,p3BadCw);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 bad cw scan failed");
+            var cwView=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            var cwInfo=cwView["gapInfo"] as Dictionary<string,object>;
+            Expect(cwInfo!=null && (cwInfo.ContainsKey("openUntil") || cwInfo.ContainsKey("ranges")) ? 1 : 0,1,
+                "Multi-page opening cache_write off-by-1 must retain gap protection");
+            File.WriteAllText(p3Path,p3Text);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 restore scan failed");
+
+            // Rule 20 -> 21 upgrade: stale Rule 20 staging rejected; offline Page 2 retains receipts & verify=-1; unchanged return clears!
+            var oldWrite=DateTime.UtcNow.AddMinutes(-5);
+            File.SetLastWriteTimeUtc(p2ZstPath,oldWrite);
+            File.SetLastWriteTimeUtc(p2PlainPath,oldWrite);
+            File.SetLastWriteTimeUtc(p3Path,oldWrite);
+            LocalUsage.SimulateRules20Ledger(mHome,p3Path);
+            string detZst=Path.Combine(mHome,"p2.zst.off"), detPlain=Path.Combine(mHome,"p2.plain.off");
+            File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->21 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),21,"Rule 20->21 upgraded to 21 with Page 2 offline");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath)==-1 ? 1 : 0,1,
+                "Offline Page 2 frames retain verify=-1 for rescan on return");
+            Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
+                "Stale Rule 20 staging on available Page 3 was ignored and rescanned to Rule 21");
+            var offView=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            Expect(((List<long[]>)offView["buckets"]).Sum(r=>r[2]+r[6]),6485,"Offline Rule 20->21 upgrade preserves all committed receipts");
+            var offInfo=offView["gapInfo"] as Dictionary<string,object>;
+            Expect(offInfo!=null && offInfo.ContainsKey("openUntil") ? 1 : 0,1,"Page 3 stays protected while Rule 20 Page 2 is offline without PageId");
+            File.Move(detZst,p2ZstPath); File.Move(detPlain,p2PlainPath);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 offline return scan failed");
+            var retView=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            var retInfo=retView["gapInfo"] as Dictionary<string,object>;
+            Expect(retInfo!=null && !retInfo.ContainsKey("openUntil") && !retInfo.ContainsKey("ranges") && ((long[])retInfo["slots"]).Length==1 ? 1 : 0,1,
+                "Returning Page 2 with identical timestamps rescans via verify=-1 and clears Page 3 open gap");
+        }
+
+        // 2. E5 Compressed .jsonl.zst fork parent (compressedLen << cutBytes) + plain & zst +1 byte negative controls!
+        seedHistory();
+        {
+            foreach (var mode in new[]{"zst-ok","plain-ok","both-copies-ok","plain-byte-plus1","zst-byte-plus1","zst-row-plus1"})
+            {
+                var fHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r21-e5-"+mode)).FullName;
+                var fSess=Directory.CreateDirectory(Path.Combine(fHome,"sessions")).FullName;
+                var fArch=Directory.CreateDirectory(Path.Combine(fHome,"archived_sessions")).FullName;
+                string parentId="019a0000-0000-7000-8000-0000000000e5";
+                string childId="019a0000-0000-7000-8000-0000000000e6";
+                string pPre=
+                    jLine(bjt(15,12,51,0),"session_meta",new {id=parentId,session_id=parentId,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    cnt(bjt(15,12,52,0),tok(200000,190000,1000,500),tok(200000,190000,1000,500),25,r21Reset,"pro");
+                string padPre="{\"type\":\"response_item\",\"payload\":{\"pad\":\"";
+                string padSuf="\"}}\n";
+                int padLen=32000;
+                string pSuffix=jLine(bjt(15,12,55,0),"event_msg",new {type="task_complete",root_turn_id="rt-s",turn_id="rt-s"});
+                string pCutText=pPre+padPre+new string(' ',padLen)+padSuf;
+                int cutLine=pCutText.Count(c=>c=='\n');
+                long cutBytes=Encoding.UTF8.GetByteCount(pCutText);
+                byte[] zst=MakeZstdRleFrame(pPre+padPre,padLen,padSuf+pSuffix);
+                Expect(zst.Length < cutBytes ? 1 : 0,1,"E5 zst parent compressed length < cut byte offset ("+mode+")");
+                if (mode.StartsWith("zst") || mode=="both-copies-ok")
+                    File.WriteAllBytes(Path.Combine(fArch,"rollout-2026-12-15T12-51-00-"+parentId+".jsonl.zst"),zst);
+                if (mode.StartsWith("plain") || mode=="both-copies-ok")
+                    File.WriteAllText(Path.Combine(fSess,"rollout-2026-12-15T12-51-00-"+parentId+".jsonl"),pCutText+pSuffix);
+                int cOrd=mode=="zst-row-plus1" ? cutLine+1 : cutLine;
+                long cByte=mode.EndsWith("byte-plus1") ? cutBytes+1 : cutBytes;
+                File.WriteAllText(Path.Combine(fSess,"rollout-2026-12-15T13-00-00-"+childId+".jsonl"),
+                    jLine(bjt(15,13,0,0),"session_meta",new {id=childId,session_id=childId,forked_from_id=parentId,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=parentId,end_ordinal_exclusive=cOrd,end_byte_offset=cByte}})+
+                    cnt(bjt(15,13,2,0),tok(210000,195000,1200,600),tok(10000,5000,200,100),25,r21Reset,"pro"));
+                if (!LocalUsage.Prewarm(fHome,false)) throw new Exception("Rule 21 E5 scan failed: "+mode);
+                var fView=LocalUsage.ReadSyncBuckets(fHome,r21Now,KeyA);
+                bool expectOk=mode.EndsWith("-ok");
+                Expect(((string[])fView["partialDays"]).Length==0 ? 1 : 0,expectOk ? 1 : 0,"Rule 21 E5 fork cut validation: "+mode);
+                Expect(((List<long[]>)fView["buckets"]).Sum(r=>r[2]+r[6]),210600,"Rule 21 E5 exact total: "+mode);
+            }
+        }
+
+        // A compaction is attributed only during projection. Its presence
+        // must not prevent replay correction or erase a real new response.
+        foreach (bool independent in new[]{false,true})
+        {
+            var dir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r21-repeat-"+independent)).FullName;
+            var files=Directory.CreateDirectory(Path.Combine(dir,"sessions")).FullName;
+            const string thread="019a0000-0000-7000-8000-0000000000e4";
+            var total=tok(25208609,24404224,-1,149797);
+            var last=tok(189028,188416,-1,498);
+            var initial=tok(25019581,24215808,-1,149299);
+            string head=jLine(bjt(15,12,51,0),"session_meta",new {id=thread,session_id=thread,
+                creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                jLine(bjt(15,12,51,1),"event_msg",new {type="task_started",root_turn_id="t",turn_id="t"})+
+                cnt(bjt(15,12,52,0),initial,initial,25,r21Reset,"pro")+
+                jLine(bjt(15,12,53,0),"token_usage_record",new {thread_id=thread,root_turn_id="t",
+                    response_id="c",model="gpt-6.3-astra",usage=tok(450134,14976,-1,2467)})+
+                jLine(bjt(15,12,53,1),"compacted",new {message="ctx"})+
+                cnt(bjt(15,12,53,2),initial,tok(0,0,-1,0),25,0,null)+
+                jLine(bjt(15,12,54,0),"token_usage_record",new {thread_id=thread,root_turn_id="t",
+                    response_id="first",model="gpt-6.3-astra",usage=last})+
+                cnt(bjt(15,12,54,1),total,last,25,r21Reset,"pro");
+            File.WriteAllText(Path.Combine(files,thread+".jsonl"),head);
+            string child=jLine(bjt(15,13,12,1),"session_meta",new {id=thread,session_id=thread,
+                creator_account_id="fixture-a",account_scoped=true,model_provider="openai",history_mode="paginated",
+                history_base=new {thread_id=thread,end_ordinal_exclusive=8,end_byte_offset=Encoding.UTF8.GetByteCount(head)}});
+            if (independent) child+=
+                jLine(bjt(15,13,12,2),"event_msg",new {type="task_started",root_turn_id="u",turn_id="u"})+
+                jLine(bjt(15,13,12,3),"token_usage_record",new {thread_id=thread,root_turn_id="u",
+                    response_id="second",model="gpt-6.3-astra",usage=last});
+            File.WriteAllText(Path.Combine(files,"child.jsonl"),child+cnt(bjt(15,13,12,4),total,last,26,r21Reset,"pro"));
+            if (!LocalUsage.Prewarm(dir,false)) throw new Exception("Compaction replay scan failed");
+            var view=LocalUsage.ReadSyncBuckets(dir,r21Now,KeyA);
+            Expect(((List<long[]>)view["buckets"]).Sum(r=>r[2]+r[6]),25358406+452601+(independent?189526:0),
+                "Separate earlier attributed compaction from a later replay, independent="+independent);
+            Expect(((Map)view["gapInfo"]).ContainsKey(independent?"openUntil":"ranges") ? 1 : 0,1,
+                "Retain protection when responding again with identical counters, independent="+independent);
+        }
+
+        // E7: compression can report a context length in total_tokens despite
+        // zero input/output. An independent response prevents automatic closure.
+        {
+            var dir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r21-compaction")).FullName;
+            var files=Directory.CreateDirectory(Path.Combine(dir,"sessions")).FullName;
+            const string thread="019a0000-0000-7000-8000-0000000000e7";
+            var total=tok(136213573,134762368,-1,804293);
+            string head=jLine(bjt(15,12,51,0),"session_meta",new {id=thread,session_id=thread,
+                creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(15,12,52,0),total,total,25,r21Reset,"pro");
+            File.WriteAllText(Path.Combine(files,thread+".jsonl"),head+
+                cnt(bjt(15,13,16,0),tok(136213614,134762378,-1,804294),tok(41,10,-1,1),26,r21Reset,"pro"));
+            string child=jLine(bjt(15,13,12,1),"session_meta",new {id=thread,session_id=thread,
+                creator_account_id="fixture-a",account_scoped=true,model_provider="openai",history_mode="paginated",
+                history_base=new {thread_id=thread,end_ordinal_exclusive=2,end_byte_offset=Encoding.UTF8.GetByteCount(head)}})+
+                jLine(bjt(15,13,13,0),"event_msg",new {type="task_started",root_turn_id="rt-c",turn_id="rt-c"})+
+                jLine(bjt(15,13,13,1),"token_usage_record",new {thread_id=thread,root_turn_id="rt-c",
+                    response_id="r-c",model="gpt-6.3-astra",usage=tok(363453,363264,-1,4619)})+
+                jLine(bjt(15,13,13,2),"compacted",new {message="ctx"})+
+                cnt(bjt(15,13,13,3),total,new {input_tokens=0,cached_input_tokens=0,output_tokens=0,total_tokens=45214},26,r21Reset,"pro");
+            File.WriteAllText(Path.Combine(files,"continuation.jsonl"),child);
+            if (!LocalUsage.Prewarm(dir,false)) throw new Exception("Compaction scan failed");
+            var view=LocalUsage.ReadSyncBuckets(dir,r21Now,KeyA);
+            var gaps=(Map)view["gapInfo"];
+            Expect(gaps.ContainsKey("ranges") && !gaps.ContainsKey("openUntil") ? 1 : 0,1,
+                "Intervening response retains bounded protection");
+            Expect(((List<long[]>)view["buckets"]).Sum(r=>r[2]+r[6]),137017908,
+                "Count the independent suffix exactly once and never charge context length");
+        }
+
+        // Non-isolated unknowns at the anchor, catch-ups and explicit API usage still veto.
+        seedHistory();
+        {
+            foreach (var badKind in new[]{"unk-at-anchor","unk-after-anchor","unk-catchup","prior-api","wrong-acct-turn"})
+            {
+                seedHistory();
+                if (badKind=="wrong-acct-turn")
+                {
+                    writeHist(KeyB,bjt(12,9,10,0),10,r21ResetB,"segB");
+                    writeHist(KeyB,bjt(12,9,30,0),10,r21ResetB,"segB");
+                }
+                var bHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r21-bad-"+badKind)).FullName;
+                var bSess=Directory.CreateDirectory(Path.Combine(bHome,"sessions")).FullName;
+                string sId="019a0000-0000-7000-8000-0000000000b1";
+                string p2="019a0000-0000-7000-8000-0000000000b2";
+                var sb=new StringBuilder();
+                sb.Append(jLine(bjt(12,9,0,0),"session_meta",new {id=sId,session_id=sId,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"}));
+                if (badKind=="prior-api")
+                {
+                    sb.Append(cnt(bjt(12,9,10,0),tok(1000,0,-1,0),tok(1000,0,-1,0),10,r21Reset,"api"));
+                    sb.Append(cnt(bjt(15,13,2,0),tok(5000,0,-1,0),tok(4000,0,-1,0),25,r21Reset,"pro"));
+                }
+                else if (badKind=="unk-catchup")
+                {
+                    sb.Append(cnt(bjt(12,9,10,0),tok(1000,0,-1,0),tok(1000,0,-1,0),10,r21Reset,"pro"));
+                    sb.Append(cnt(bjt(12,9,20,0),tok(3000,0,-1,0),tok(500,0,-1,0),10,0,null)); // aggregate catch-up UnknownOrigin
+                    sb.Append(cnt(bjt(15,13,2,0),tok(5000,0,-1,0),tok(2000,0,-1,0),25,r21Reset,"pro"));
+                }
+                else if (badKind=="unk-at-anchor")
+                {
+                    sb.Append(cnt(bjt(15,13,2,0),tok(5000,0,-1,0),tok(5000,0,-1,0),25,0,null));
+                }
+                else if (badKind=="unk-after-anchor")
+                {
+                    sb.Append(cnt(bjt(15,13,2,0),tok(5000,0,-1,0),tok(5000,0,-1,0),25,r21Reset,"pro"));
+                    sb.Append(jLine(bjt(15,13,3,0),"event_msg",new {type="task_started",root_turn_id="rt-x",turn_id="rt-x"}));
+                    sb.Append(jLine(bjt(15,13,3,1),"token_usage_record",new {thread_id=sId,root_turn_id="rt-x",response_id="r-after",model="gpt-6.3-astra",usage=tok(300,0,-1,0)}));
+                    sb.Append(jLine(bjt(15,13,3,2),"compacted",new {message="ctx"}));
+                    sb.Append(cnt(bjt(15,13,3,3),tok(5000,0,-1,0),tok(0,0,-1,0),25,0,null));
+                }
+                else // wrong-acct-turn
+                {
+                    sb.Append(jLine(bjt(12,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-b",turn_id="rt-b"}));
+                    sb.Append(cnt(bjt(12,9,12,0),tok(1000,0,-1,0),tok(1000,0,-1,0),10,r21ResetB,"pro"));
+                    sb.Append(jLine(bjt(12,9,15,0),"token_usage_record",new {thread_id=sId,root_turn_id="rt-b",response_id="r-b-comp",model="gpt-6.3-astra",usage=tok(200,0,-1,0)}));
+                    sb.Append(jLine(bjt(12,9,16,0),"compacted",new {message="ctx"}));
+                    sb.Append(cnt(bjt(12,9,17,0),tok(1000,0,-1,0),tok(0,0,-1,0),10,0,null));
+                    sb.Append(cnt(bjt(12,9,20,0),tok(2000,0,-1,0),tok(1000,0,-1,0),10,r21ResetB,"pro"));
+                    sb.Append(cnt(bjt(15,13,2,0),tok(5000,0,-1,0),tok(3000,0,-1,0),25,r21Reset,"pro"));
+                }
+                string p1Str=sb.ToString();
+                File.WriteAllText(Path.Combine(bSess,"rollout-2026-12-12T09-00-00-"+sId+".jsonl"),p1Str);
+                File.WriteAllText(Path.Combine(bSess,"rollout-2026-12-15T13-13-00-"+p2+".jsonl"),
+                    jLine(bjt(15,13,13,0),"session_meta",new {id=sId,session_id=sId,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=sId,end_ordinal_exclusive=p1Str.Count(c=>c=='\n'),end_byte_offset=Encoding.UTF8.GetByteCount(p1Str)}})+
+                    cnt(bjt(15,13,14,0),tok(5800,0,-1,0),tok(800,0,-1,0),26,r21Reset,"pro"));
+                if (!LocalUsage.Prewarm(bHome,false)) throw new Exception("Rule 21 bad scan failed: "+badKind);
+                var bView=LocalUsage.ReadSyncBuckets(bHome,r21Now,KeyA);
+                var bInfo=bView["gapInfo"] as Dictionary<string,object>;
+                Expect(bInfo!=null && bInfo.ContainsKey("openUntil") ? 1 : 0,1,"Rule 21 non-isolated/API/wrong-account veto stays hard open: "+badKind);
+            }
+        }
+    }
     public static int Main(string[] args)
     {
         LocalUsage.UseLedger=true;
@@ -1948,6 +2365,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             else if (args[1]=="guardian") GuardianEvidence();
             else if (args[1]=="baseline") CrossPageBaseline();
             else if (args[1]=="hardening") HardeningRegressions();
+            else if (args[1]=="rule21") Rule21Regressions();
             else Switch(args[2]);
         }
         catch (Exception error)
@@ -1970,7 +2388,7 @@ try {
     & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
     foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
-            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger','hardening ledger') {
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger','hardening ledger','rule21 ledger') {
         $argv = $phase.Split(' ')
         & $exe $stage @argv
         if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }

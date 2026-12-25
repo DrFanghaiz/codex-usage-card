@@ -278,11 +278,13 @@ internal static partial class CodexNativeQuotaPatch
                     bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
                         log.HistoryBaseSession != null || log.LineageConflict);
                     bool positions = LedgerFrame && log.LineEnds != null;
-                    bool extended = positions || pending && log.PendingUsesTurnTier;
+                    bool hasPageId = LedgerFrame && !suffix && log.PageId != null;
+                    bool v5 = hasPageId || positions && log.FrameExtVersion >= 5;
+                    bool extended = v5 || positions || pending && log.PendingUsesTurnTier;
                     if (extended || records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
-                        writer.Write((byte)(extended ? 4 : 3));
+                        writer.Write((byte)(v5 ? 5 : extended ? 4 : 3));
                         writer.Write(log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
@@ -318,6 +320,11 @@ internal static partial class CodexNativeQuotaPatch
                             for (int i = suffix ? log.BaseRecords : 0; i < log.TurnRecords.Count; i++)
                                 Field(ref log.TurnRecords[i].Line);
                         }
+                        if (v5)
+                        {
+                            string pageId = suffix ? null : log.PageId;
+                            Field(ref pageId);
+                        }
                     }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -330,7 +337,8 @@ internal static partial class CodexNativeQuotaPatch
                         if (end == -1L)
                         {
                             byte extVersion = reader.ReadByte();
-                            if (extVersion < 2 || extVersion > 4) throw new InvalidDataException();
+                            if (extVersion < 2 || extVersion > 5) throw new InvalidDataException();
+                            log.FrameExtVersion = extVersion;
                             log.PrefixCorrupt = reader.ReadBoolean();
                             var records = new List<PrefixRecord>();
                             Items(records, Field);
@@ -372,10 +380,16 @@ internal static partial class CodexNativeQuotaPatch
                             if (extVersion >= 4)
                             {
                                 if (pending) Field(ref log.PendingUsesTurnTier);
-                                if (!reader.ReadBoolean()) break;
-                                log.LineEnds = new List<long>();
-                                Items<long>(log.LineEnds, Field);
-                                foreach (var record in log.TurnRecords) Field(ref record.Line);
+                                if (reader.ReadBoolean())
+                                {
+                                    log.LineEnds = new List<long>();
+                                    Items<long>(log.LineEnds, Field);
+                                    foreach (var record in log.TurnRecords) Field(ref record.Line);
+                                }
+                            }
+                            if (extVersion >= 5)
+                            {
+                                Field(ref log.PageId);
                             }
                             break;
                         }

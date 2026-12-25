@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
 $exe=(Copy-Item "$PSScriptRoot\..\skills\codex-usage-card\assets\native-patch\CodexNativeQuotaPatch.next.exe" $tmp -PassThru).FullName
-function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
+function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null,[hashtable]$receipts=$null) {
     if (!$request) { $request=@{kind=$kind;key=$null;source=@{};at=[DateTimeOffset]::UtcNow.UtcTicks} }
     $psi=[Diagnostics.ProcessStartInfo]::new($exe,'--usage-worker')
     $psi.UseShellExecute=$false
@@ -15,12 +15,19 @@ function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
     $p=[Diagnostics.Process]::Start($psi)
     try {
         $p.StandardInput.WriteLine(($request|ConvertTo-Json -Depth 6 -Compress))
-        $p.StandardInput.WriteLine('-')
-        $p.StandardInput.WriteLine('-')
+        if ($receipts -and $receipts.checkpoint) {
+            $p.StandardInput.WriteLine($receipts.checkpoint)
+            $p.StandardInput.WriteLine($receipts.chains)
+            $p.StandardInput.WriteLine($receipts.snapshot)
+        } else {
+            $p.StandardInput.WriteLine('-')
+            $p.StandardInput.WriteLine('-')
+        }
         $p.StandardInput.Close()
         $reader=$p.StandardOutput.ReadToEndAsync()
         if (!$p.WaitForExit(15000)) { $p.Kill(); throw 'worker timeout' }
         $lines=$reader.Result -split '\r?\n'
+        if ($receipts -and $lines[0] -eq 'previous') { $lines=$lines[1..($lines.Length-1)] }
         $result=$lines[0] | ConvertFrom-Json
         $upload=$kind -eq 'upload'
         $success=if ($upload) { $result.ok } else { $result.complete }
@@ -28,6 +35,11 @@ function Invoke-WorkerScan([string]$kind,[bool]$expected,$request=$null) {
         if ($p.ExitCode -ne 0 -or $lines[1] -notmatch $proof -or $lines[2] -notmatch $proof -or
             $success -ne $expected) { throw "$kind reply invalid: $lines" }
         if ($kind -ne 'ledger-scan' -and $result.ledger -ne [bool]$request.ledger) { throw 'Worker used wrong backend' }
+        if ($null -ne $receipts) {
+            $receipts.checkpoint=$lines[1]
+            $receipts.chains=$lines[2]
+            $receipts.snapshot=$codec.Serialize($codec.DeserializeObject($lines[0]).snapshot)
+        }
         if ($request.key) { return $codec.DeserializeObject($lines[0]) }
     } finally { $p.Dispose() }
 }
@@ -1343,7 +1355,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 20) { throw 'F4 ledger did not upgrade from rules 17 to 20' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 21) { throw 'F4 ledger did not upgrade from rules 17 to 21' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
@@ -1636,7 +1648,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 20) { throw 'R19 P1 expected rules=20' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'R19 P1 expected rules=21' } } finally { $st.Dispose() }
         $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
         $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
         try {
@@ -1706,7 +1718,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbVerify.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 20) { throw 'R19 P5 ledger did not upgrade from rules 18 to 20' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'R19 P5 ledger did not upgrade from rules 18 to 21' } } finally { $st.Dispose() }
     } finally { $dbVerify.Dispose() }
     $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
     if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
@@ -1898,7 +1910,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $st=$db.Prepare('SELECT payload,owner,(SELECT rules FROM meta) FROM events ORDER BY at')
         try {
             foreach ($tokens in '164422/163792/2864','328638967/325053355/642244','95960/95178/98','96575/95957/118','98836/95872/84') {
-                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 20) { throw 'Rule 20 lost usage or owner' }
+                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 21) { throw 'Rule 20 lost usage or owner' }
                 $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
                 if (!$entry.Response -or $entry.Usage.Key -ne $tokens -or $entry.Model -ne 'gpt-6.3-astra' -or
                     $entry.ServiceTier -ne 0 -or ($entry.At -eq $p2At -and $entry.HasBaseline)) {
@@ -1924,6 +1936,425 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         throw 'Rule 20 did not restore the 10:38 sample under the original forecast'
     }
     Write-Host 'Worker paginated segment and prefix reconciliation, v3 sync, restart, revocation, 18/19->20 upgrades, negative controls and calibration recovery passed'
+}
+function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
+    $utf8NoBom=[Text.UTF8Encoding]::new($false)
+    $codec=[Web.Script.Serialization.JavaScriptSerializer]::new()
+    $codec.MaxJsonLength=64*1024*1024
+    $identity='r21-worker-acct'
+    $identityB='r21-worker-acct-b'
+    $wireKey=[byte[]](1..32 | ForEach-Object { [byte](($_ * 17) % 251) })
+    $flags=[Reflection.BindingFlags]'NonPublic,Public,Static'
+    $assembly=[Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exe))
+    $parent=$assembly.GetType('CodexNativeQuotaPatch')
+    $acctKey=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identity))
+    $acctHash=$acctKey.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $acctKeyB=$parent.GetMethod('AccountFingerprint',$flags).Invoke($null,@($identityB))
+    $acctHashB=$acctKeyB.Replace('+','-').Replace('/','_').TrimEnd('=')
+    $sync=$parent.GetNestedType('UsageSync','NonPublic')
+    $localType=$parent.GetNestedType('LocalUsage','NonPublic')
+    $ledgerDbType=$localType.GetNestedType('LedgerDb','NonPublic')
+    $ledgerEntryFn=$localType.GetMethod('LedgerEntry',$flags)
+    $missingFn=$sync.GetMethod('MissingUsage',$flags)
+    $tz=[TimeSpan]::FromHours(8)
+    function New-R21Bjt([int]$month,[int]$day,[int]$h,[int]$m,[int]$s,[int]$ms=0) {
+        return [DateTimeOffset]::new(2026,$month,$day,$h,$m,$s,$ms,$tz)
+    }
+    function New-R21ZstRle([string]$prefix,[int]$padSpaces,[string]$suffix) {
+        $a=$utf8NoBom.GetBytes($prefix)
+        $b=$utf8NoBom.GetBytes($suffix)
+        $total=$a.Length+$padSpaces+$b.Length
+        $ms=[IO.MemoryStream]::new()
+        try {
+            $ms.Write([byte[]]@(0x28,0xb5,0x2f,0xfd,0xa0),0,5)
+            $ms.Write([BitConverter]::GetBytes([int]$total),0,4)
+            $hdrA=($a.Length -shl 3)
+            $ms.Write([byte[]]@([byte]($hdrA -band 0xff),[byte](($hdrA -shr 8) -band 0xff),[byte](($hdrA -shr 16) -band 0xff)),0,3)
+            $ms.Write($a,0,$a.Length)
+            $rem=$padSpaces
+            while ($rem -gt 0) {
+                $chunk=[Math]::Min($rem,65535)
+                $hdrR=($chunk -shl 3) -bor 2
+                $ms.Write([byte[]]@([byte]($hdrR -band 0xff),[byte](($hdrR -shr 8) -band 0xff),[byte](($hdrR -shr 16) -band 0xff),0x20),0,4)
+                $rem-=$chunk
+            }
+            $hdrB=($b.Length -shl 3) -bor 1
+            $ms.Write([byte[]]@([byte]($hdrB -band 0xff),[byte](($hdrB -shr 8) -band 0xff),[byte](($hdrB -shr 16) -band 0xff)),0,3)
+            $ms.Write($b,0,$b.Length)
+            return $ms.ToArray()
+        } finally { $ms.Dispose() }
+    }
+    function New-R21ZstRaw([string]$text) {
+        $raw=$utf8NoBom.GetBytes($text)
+        $ms=[IO.MemoryStream]::new()
+        try {
+            $ms.Write([byte[]]@(0x28,0xb5,0x2f,0xfd,0xa0),0,5)
+            $ms.Write([BitConverter]::GetBytes([int]$raw.Length),0,4)
+            $off=0
+            while ($off -lt $raw.Length) {
+                $chunk=[Math]::Min($raw.Length-$off,131072)
+                $last=if ($off+$chunk -ge $raw.Length) { 1 } else { 0 }
+                $hdr=($chunk -shl 3) -bor $last
+                $ms.Write([byte[]]@([byte]($hdr -band 0xff),[byte](($hdr -shr 8) -band 0xff),[byte](($hdr -shr 16) -band 0xff)),0,3)
+                $ms.Write($raw,$off,$chunk)
+                $off+=$chunk
+            }
+            return $ms.ToArray()
+        } finally { $ms.Dispose() }
+    }
+    function Seed-R21Case([string]$name,[object[]]$histRows) {
+        $dir=Join-Path $baseDir $name
+        $null=New-Item -ItemType Directory -Path "$dir\home\sessions","$dir\home\archived_sessions","$dir\account-usage-history\$acctHash" -Force
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $dir (Split-Path -Leaf $exe)) -Force
+        [IO.File]::WriteAllText("$dir\home\auth.json",('{"tokens":{"account_id":"'+$identity+'","access_token":"r21-tok"}}'),$utf8NoBom)
+        $byDay=@{}
+        foreach ($row in $histRows) {
+            $day=$row.at.UtcDateTime.ToString('yyyy-MM-dd')
+            $targetHash=if ($row.acctHash) { $row.acctHash } else { $acctHash }
+            $key=$targetHash+'|'+$day
+            if (!$byDay.ContainsKey($key)) { $byDay[$key]=New-Object System.Collections.Generic.List[string] }
+            $byDay[$key].Add((@{at=$row.at.ToString('o');used=$row.used;reset=$row.reset;segment=$row.seg} | ConvertTo-Json -Compress))
+        }
+        foreach ($kv in $byDay.GetEnumerator()) {
+            $parts=$kv.Key.Split('|')
+            $hDir="$dir\account-usage-history\$($parts[0])"
+            $null=New-Item -ItemType Directory -Path $hDir -Force
+            [IO.File]::WriteAllLines("$hDir\$($parts[1]).jsonl",$kv.Value,$utf8NoBom)
+        }
+        return $dir
+    }
+    function Run-R21Upload([string]$dir,[string]$key,[DateTimeOffset]$at,[hashtable]$receipts=$null) {
+        $localExe=Join-Path $dir (Split-Path -Leaf $exe)
+        return (& { $tmp=$dir; $exe=$localExe; Invoke-WorkerScan upload $true @{kind='upload';key=$key;at=$at.UtcTicks;ledger=$true} $receipts })
+    }
+    function Wrap-R21V3($snap,[DateTimeOffset]$at,[string]$prevHash=$null) {
+        $copy=$codec.DeserializeObject($codec.Serialize($snap))
+        $copy['format']='codex-bar-sync'; $copy['v']=3; $copy['accountHash']=$acctHash
+        $copy['memberId']='peer-r21'; $copy['nickname']='Peer R21'; $copy['bucketSeconds']=300; $copy['retentionDays']=90
+        $wire=$sync.GetMethod('UploadBody',$flags).Invoke($null,@($copy,$at.ToUnixTimeSeconds(),$wireKey,'grp-r21','peer-r21',$prevHash,$false))
+        if ($null -eq $wire) { return @{ Wire=$null; Peer=$null } }
+        $peer=$sync.GetMethod('Decrypt',$flags).Invoke($null,@($wire.blob,$wireKey,'grp-r21','peer-r21',$acctHash))
+        [void]$sync.GetMethod('AttachPaid',$flags).Invoke($null,@($peer,$wire.blob,$wire.paidBlob,$wireKey,'grp-r21','peer-r21'))
+        $peer['relayUpdatedAt']=$at.ToUniversalTime().ToString('o')
+        $peer['scanBinding']=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($utf8NoBom.GetBytes($wire.blob+'|'+$wire.paidBlob))).Replace('+','-').Replace('/','_').TrimEnd('=')
+        return @{ Wire=$wire; Peer=$peer }
+    }
+    function Sum-R21Tokens($snap) {
+        if (!$snap.buckets -or $snap.buckets.Count -eq 0) { return 0L }
+        return [long](($snap.buckets | ForEach-Object { [long]$_[2] + [long]$_[6] } | Measure-Object -Sum).Sum)
+    }
+    function Test-R21IntervalBlocked($snap,[DateTimeOffset]$start,[DateTimeOffset]$end) {
+        $g=$sync.GetMethod('CalibrationGaps',$flags).Invoke($null,@($codec.DeserializeObject('{}')))
+        [void]$sync.GetMethod('AddPeerGaps',$flags).Invoke($null,@($snap,$g))
+        return [bool]$missingFn.Invoke($null,@($g,$start.UtcTicks,$end.UtcTicks))
+    }
+
+    # W1: Synthetic responses between the reported page boundaries. The last
+    # two counters and all four charges in the affected slot are exact.
+    $w1Hist=@()
+    $weekStarts=@(
+        (New-R21Bjt 10 21 17 0 0),(New-R21Bjt 10 28 17 0 0),(New-R21Bjt 11 4 12 0 0),
+        (New-R21Bjt 11 11 12 0 0),(New-R21Bjt 11 18 12 0 0),(New-R21Bjt 11 25 12 0 0),
+        (New-R21Bjt 12 2 12 0 0),(New-R21Bjt 12 9 12 0 0),(New-R21Bjt 12 15 12 0 0)
+    )
+    $weekResets=@()
+    for ($wi=0;$wi -lt $weekStarts.Count;$wi++) {
+        $ws=$weekStarts[$wi]
+        $res=[long]$ws.AddDays(7).ToUnixTimeSeconds()
+        $weekResets+=$res
+        $seg="w$wi"
+        $w1Hist+=@{at=$ws;used=10;reset=$res;seg=$seg}
+        $w1Hist+=@{at=$ws.AddDays(6).AddHours(23);used=50;reset=$res;seg=$seg}
+    }
+    $scanW1=New-R21Bjt 12 15 13 30 0
+    $w1Dir=Seed-R21Case 'w1-six-page-4082' $w1Hist
+    $s1Id='019a0500-0000-7000-8000-000000000001'
+    $pageIds=@($s1Id,'019a0500-0000-7000-8000-000000000002','019a0500-0000-7000-8000-000000000003','019a0500-0000-7000-8000-000000000004','019a0500-0000-7000-8000-000000000005','019a0500-0000-7000-8000-000000000006')
+    $pageCounts=@(439,262,1088,688,1604,1)
+    $pageLines=@(4000,2152,9158,5524,12184)
+    $pageTotals=@(
+        @(79499158,78170496,390631),@(123360459,121211392,605002),
+        @(386749348,378834048,1441216),@(560275550,549052544,1958633),
+        @(980648844,956884085,2732333),@(980784707,957019137,2732543)
+    )
+    $slotEvents=@(@(24,957,135863,135052,210),@(35,824,136909,135860,258),
+                  @(47,482,137946,136870,409),@(58,289,60143,0,231))
+    $filler='{"type":"response_item","payload":{}}'+"`n"
+    $pageStarts=@((New-R21Bjt 10 21 17 59 21),(New-R21Bjt 10 24 16 14 38),(New-R21Bjt 10 24 20 24 1),(New-R21Bjt 11 4 14 33 37),(New-R21Bjt 11 19 10 21 48),(New-R21Bjt 12 15 13 13 35))
+    function Get-WeekReset([DateTimeOffset]$t) {
+        for ($i=$weekStarts.Count-1;$i -ge 0;$i--) { if ($t -ge $weekStarts[$i]) { return $weekResets[$i] } }
+        return $weekResets[0]
+    }
+    $cumIn=0L; $cumCa=0L; $cumOut=0L; $globalOrd=0; $prevCutBytes=0L; $respNo=0
+    for ($pi=0;$pi -lt 6;$pi++) {
+        $sb=[Text.StringBuilder]::new(1048576)
+        $metaAt=$pageStarts[$pi]
+        $metaPayload=@{id=$s1Id;session_id=$s1Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai';timestamp=$metaAt.ToString('o')}
+        if ($pi -gt 0) {
+            $metaPayload['history_mode']='paginated'
+            $metaPayload['history_base']=@{thread_id=$pageIds[$pi-1];end_ordinal_exclusive=$globalOrd;end_byte_offset=$prevCutBytes}
+        }
+        [void]$sb.Append((@{timestamp=$metaAt.ToString('o');type='session_meta';payload=$metaPayload} | ConvertTo-Json -Depth 6 -Compress)).Append("`n")
+        $n=$pageCounts[$pi]
+        $baseT=if ($pi -eq 5) { New-R21Bjt 12 15 13 14 23 } else { $metaAt.AddSeconds(10) }
+        if ($pi -eq 5 -and $globalOrd -ne 33018) { throw 'Incorrect global cut ordinal' }
+        $stepMs=if ($pi -eq 4) { 1000 } else { 500 }
+        $turnId="rt-p$pi"
+        [void]$sb.Append(('{"timestamp":"'+$baseT.AddSeconds(-2).ToString('o')+'","type":"event_msg","payload":{"type":"task_started","root_turn_id":"'+$turnId+'","turn_id":"'+$turnId+'"}}'+"`n"))
+        for ($ri=0;$ri -lt $n;$ri++) {
+            $respNo++
+            $at=if ($pi -eq 2 -and $ri -gt 500) { (New-R21Bjt 11 4 12 32 43 241).AddMilliseconds(($ri-$n+1)*$stepMs) }
+                elseif ($pi -eq 3 -and $ri -eq $n-1) { New-R21Bjt 11 19 10 21 5 606 }
+                elseif ($pi -eq 4 -and $ri -eq $n-1) { New-R21Bjt 12 15 13 3 9 899 }
+                elseif ($pi -eq 4 -and $ri -ge 800) { (New-R21Bjt 11 22 15 0 0).AddMilliseconds(($ri-800)*$stepMs) }
+                elseif ($pi -eq 5) { New-R21Bjt 12 15 13 14 $slotEvents[0][0] $slotEvents[0][1] }
+                else { $baseT.AddMilliseconds($ri * $stepMs) }
+            $remaining=$n-$ri
+            $dIn=[math]::Floor(($pageTotals[$pi][0]-$cumIn)/$remaining)
+            $dCa=[math]::Floor(($pageTotals[$pi][1]-$cumCa)/$remaining)
+            $dOut=[math]::Floor(($pageTotals[$pi][2]-$cumOut)/$remaining)
+            if ($pi -eq 4 -and $remaining -eq 2) {
+                $dIn=980648844-135055-$cumIn; $dCa=956884085-134454-$cumCa; $dOut=2732333-694-$cumOut
+            }
+            if ($pi -eq 4 -and $remaining -eq 1) {
+                $padding=12180-($sb.ToString().Split("`n").Length-1)
+                [void]$sb.Append($filler*$padding)
+            }
+            if ($pi -eq 5) { [void]$sb.Append($filler*14) }
+            $cumIn+=$dIn; $cumCa+=$dCa; $cumOut+=$dOut
+            $tot=$cumIn+$cumOut; $lst=$dIn+$dOut
+            $res=Get-WeekReset $at
+            $tsRec=$at.AddMilliseconds(-50).ToString('o'); $tsCnt=$at.ToString('o')
+            [void]$sb.Append(('{"timestamp":"'+$tsRec+'","type":"token_usage_record","payload":{"thread_id":"'+$s1Id+'","root_turn_id":"'+$turnId+'","response_id":"resp-'+$respNo+'","model":"gpt-6.3-astra","usage":{"input_tokens":'+$dIn+',"cached_input_tokens":'+$dCa+',"output_tokens":'+$dOut+',"total_tokens":'+$lst+'}}}'+"`n"))
+            [void]$sb.Append(('{"timestamp":"'+$tsCnt+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":'+$cumIn+',"cached_input_tokens":'+$cumCa+',"output_tokens":'+$cumOut+',"reasoning_output_tokens":0,"total_tokens":'+$tot+'},"last_token_usage":{"input_tokens":'+$dIn+',"cached_input_tokens":'+$dCa+',"output_tokens":'+$dOut+',"reasoning_output_tokens":0,"total_tokens":'+$lst+'}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":20,"window_minutes":10080,"resets_at":'+$res+'}}}}'+"`n"))
+            # Isolated unknown compaction on Page 3 stays unassigned.
+            if ($pi -eq 2 -and $ri -eq 500) {
+                $uAt=New-R21Bjt 10 30 14 57 25
+                [void]$sb.Append(('{"timestamp":"'+$uAt.AddSeconds(-2).ToString('o')+'","type":"event_msg","payload":{"type":"task_started","root_turn_id":"rt-unk3","turn_id":"rt-unk3"}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$uAt.AddMilliseconds(-20).ToString('o')+'","type":"token_usage_record","payload":{"thread_id":"'+$s1Id+'","root_turn_id":"rt-unk3","response_id":"resp-unk-p3","model":"gpt-6.3-astra","usage":{"input_tokens":391612,"cached_input_tokens":391424,"output_tokens":5337,"total_tokens":396949}}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$uAt.AddMilliseconds(-10).ToString('o')+'","type":"compacted","payload":{}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$uAt.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":'+$cumIn+',"cached_input_tokens":'+$cumCa+',"output_tokens":'+$cumOut+',"reasoning_output_tokens":0,"total_tokens":'+$tot+'},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":0}},"rate_limits":null}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$uAt.AddSeconds(2).ToString('o')+'","type":"event_msg","payload":{"type":"task_started","root_turn_id":"'+$turnId+'","turn_id":"'+$turnId+'"}}'+"`n"))
+            }
+            # Bracketed compaction on Page 5 is later assigned by turn.
+            if ($pi -eq 4 -and $ri -eq 800) {
+                $tAt=$at.AddMilliseconds(100)
+                [void]$sb.Append(('{"timestamp":"'+$tAt.AddMilliseconds(-20).ToString('o')+'","type":"token_usage_record","payload":{"thread_id":"'+$s1Id+'","root_turn_id":"'+$turnId+'","response_id":"resp-turn-p5","model":"gpt-6.3-astra","usage":{"input_tokens":450134,"cached_input_tokens":14976,"output_tokens":2467,"total_tokens":452601}}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$tAt.AddMilliseconds(-10).ToString('o')+'","type":"compacted","payload":{}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$tAt.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":'+$cumIn+',"cached_input_tokens":'+$cumCa+',"output_tokens":'+$cumOut+',"reasoning_output_tokens":0,"total_tokens":'+$tot+'},"last_token_usage":{"input_tokens":0,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":0}},"rate_limits":null}}'+"`n"))
+            }
+        }
+        if ($pi -lt 5) {
+            $padding=$pageLines[$pi]-($sb.ToString().Split("`n").Length-1)
+            [void]$sb.Append($filler*$padding)
+            $cutStr=$sb.ToString()
+            $localCutLines=$cutStr.Split("`n").Length - 1
+            $prevCutBytes=$utf8NoBom.GetByteCount($cutStr)
+            $globalOrd+=$localCutLines
+            $fullStr=if ($pi -eq 4) { $cutStr + $filler*8 } else { $cutStr }
+            $fname="rollout-$($metaAt.ToString('yyyy-MM-ddTHH-mm-ss'))-$($pageIds[$pi]).jsonl.zst"
+            $zPath=Join-Path "$w1Dir\home\archived_sessions" $fname
+            [IO.File]::WriteAllBytes($zPath,(New-R21ZstRaw $fullStr))
+            if ($pi -eq 4) {
+                $p5PlainPath=Join-Path "$w1Dir\home\sessions" ("rollout-$($metaAt.ToString('yyyy-MM-ddTHH-mm-ss'))-$($pageIds[$pi]).jsonl")
+                [IO.File]::WriteAllText($p5PlainPath,$fullStr,$utf8NoBom)
+            }
+        } else {
+            # Add 3 more responses in the 13:10 slot on Page 6 (total 4 in 13:10 slot)
+            for ($k=1;$k -le 3;$k++) {
+                $respNo++
+                $sec,$ms,$dIn,$dCa,$dOut=$slotEvents[$k]
+                $at=New-R21Bjt 12 15 13 14 $sec $ms
+                $cumIn+=$dIn; $cumCa+=$dCa; $cumOut+=$dOut
+                $tot=$cumIn+$cumOut; $lst=$dIn+$dOut; $res=Get-WeekReset $at
+                [void]$sb.Append(('{"timestamp":"'+$at.AddMilliseconds(-50).ToString('o')+'","type":"token_usage_record","payload":{"thread_id":"'+$s1Id+'","root_turn_id":"'+$turnId+'","response_id":"resp-'+$respNo+'","model":"gpt-6.3-astra","usage":{"input_tokens":'+$dIn+',"cached_input_tokens":'+$dCa+',"output_tokens":'+$dOut+',"total_tokens":'+$lst+'}}}'+"`n"))
+                [void]$sb.Append(('{"timestamp":"'+$at.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":'+$cumIn+',"cached_input_tokens":'+$cumCa+',"output_tokens":'+$cumOut+',"reasoning_output_tokens":0,"total_tokens":'+$tot+'},"last_token_usage":{"input_tokens":'+$dIn+',"cached_input_tokens":'+$dCa+',"output_tokens":'+$dOut+',"reasoning_output_tokens":0,"total_tokens":'+$lst+'}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":20,"window_minutes":10080,"resets_at":'+$res+'}}}}'+"`n"))
+            }
+            $p6Path=Join-Path "$w1Dir\home\sessions" ("rollout-$($metaAt.ToString('yyyy-MM-ddTHH-mm-ss'))-$($pageIds[5]).jsonl")
+            [IO.File]::WriteAllText($p6Path,$sb.ToString(),$utf8NoBom)
+        }
+    }
+    $expectedW1Total=983381177L+471969L+452601L
+    # Read the exact same events without a usable page-5 reference first.
+    $legacyDir=Seed-R21Case 'w1-unresolved' $w1Hist
+    foreach ($folder in 'sessions','archived_sessions') {
+        Get-ChildItem -LiteralPath "$w1Dir\home\$folder" -File | Copy-Item -Destination "$legacyDir\home\$folder"
+    }
+    $unresolved=Join-Path "$legacyDir\home\sessions" (Split-Path -Leaf $p6Path)
+    [IO.File]::WriteAllText($unresolved,[IO.File]::ReadAllText($p6Path).Replace($pageIds[4],'unavailable'),$utf8NoBom)
+    $oldUp=Run-R21Upload $legacyDir $acctKey $scanW1
+    $w1Up=Run-R21Upload $w1Dir $acctKey $scanW1
+    $w1Recv=(Wrap-R21V3 $w1Up.snapshot $scanW1).Peer
+    if ((Sum-R21Tokens $w1Up.snapshot) -ne $expectedW1Total -or (Sum-R21Tokens $w1Recv) -ne $expectedW1Total -or
+        $w1Recv.gapInfo.ContainsKey('openUntil') -or $w1Recv.gapInfo.ContainsKey('ranges') -or
+        $w1Recv.gapInfo.slots.Count -ne 1 -or $w1Recv.partialDays.Count -ne 1) {
+        throw "W1 6-page 4082-response chain failed: sum=$(Sum-R21Tokens $w1Recv) exp=$expectedW1Total partial=$($w1Recv.partialDays.Count) open=$($w1Recv.gapInfo.openUntil)"
+    }
+    # Verify rules=21, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
+    $w1Db=(Get-ChildItem -LiteralPath $w1Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+    $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($w1Db,$true))
+    try {
+        $st=$dbCheck.Prepare('SELECT rules FROM meta')
+        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'W1 expected rules=21' } } finally { $st.Dispose() }
+        $st=$dbCheck.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
+        try {
+            if (!$st.Step()) { throw 'W1 missing first event on page 6' }
+            $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
+            if ($entry.HasBaseline -or $entry.Usage.Total -ne 136073) { throw 'W1 changed the opening response' }
+        } finally { $st.Dispose() }
+        $st=$dbCheck.Prepare("SELECT count(*) FROM events WHERE reason='source' AND owner IS NULL")
+        try { if (!$st.Step() -or $st.Int(0) -ne 1) { throw 'W1 expected 1 unconfirmed source compaction' } } finally { $st.Dispose() }
+        $st=$dbCheck.Prepare("SELECT count(*) FROM events WHERE reason='turn' AND owner=?")
+        [void]$st.Bind($acctKey)
+        try { if (!$st.Step() -or $st.Int(0) -ne 1) { throw 'W1 expected 1 turn-attributed compaction' } } finally { $st.Dispose() }
+    } finally { $dbCheck.Dispose() }
+
+    # W1b: Gap-only v3 re-upload trigger when Rule 20 open gap clears to Rule 21 (buckets identical, only gaps change!).
+    $e1Slot=[long]([Math]::Floor((New-R21Bjt 12 15 13 14 24).ToUnixTimeSeconds()/300)*300)
+    $simOldWrap=Wrap-R21V3 $oldUp.snapshot $scanW1
+    $nCharges=0; $slotTotal=0
+    foreach ($row in $w1Recv.buckets) {
+        if ($row[0] -eq $e1Slot) { $nCharges+=$row[7]; $slotTotal+=$row[2]+$row[6] }
+    }
+    if ($nCharges -ne 4 -or $slotTotal -ne 471969) { throw 'W1 changed the four charges in the 13:10 slot' }
+    if ($simOldWrap.Peer.gapInfo.openUntil -ne $e1Slot -or
+        $codec.Serialize($oldUp.snapshot.buckets) -cne $codec.Serialize($w1Up.snapshot.buckets)) {
+        throw 'W1b the unavailable page reference must affect protection only'
+    }
+    $reupWrap=Wrap-R21V3 $w1Up.snapshot $scanW1 $simOldWrap.Wire.contentHash
+    if ($null -eq $reupWrap.Wire -or $reupWrap.Wire.contentHash -eq $simOldWrap.Wire.contentHash -or
+        $reupWrap.Peer.scanBinding -eq $simOldWrap.Peer.scanBinding) {
+        throw 'W1b gap-only clearance did not trigger v3 contentHash / scanBinding update'
+    }
+    foreach ($range in @(
+        @(4,8,29,10,3),@(4,13,23,21,49),@(5,12,55,23,58),@(6,0,0,8,59),
+        @(6,19,55,23,58),@(7,0,0,0,31),@(7,12,47,13,22),@(10,0,39,0,48),
+        @(12,21,50,23,58),@(13,0,0,0,57),@(14,22,45,23,54),@(15,0,1,0,49))) {
+        $day,$h1,$m1,$h2,$m2=$range
+        $start=New-R21Bjt 12 $day $h1 $m1 0
+        $end=New-R21Bjt 12 $day $h2 $m2 59
+        if (!(Test-R21IntervalBlocked $simOldWrap.Peer $start $end) -or
+             (Test-R21IntervalBlocked $reupWrap.Peer $start $end)) { throw "W1b stale receiver protection for $start" }
+    }
+
+    # W2: E5 compressed .jsonl.zst fork parent (compressed << cut bytes) + plain & zst +1 byte negative controls!
+    $w2Reset=$weekResets[-1]
+    $w2Hist=@(@{at=(New-R21Bjt 12 15 12 0 0);used=20;reset=$w2Reset;seg='s1'},@{at=(New-R21Bjt 12 15 13 20 0);used=25;reset=$w2Reset;seg='s1'})
+    foreach ($mode in @('zst-ok','both-ok','plain-byte-plus1','zst-byte-plus1')) {
+        $fDir=Seed-R21Case ("w2-e5-$mode") $w2Hist
+        $fpId='019a0500-0000-7000-8000-0000000000e5'
+        $fcId='019a0500-0000-7000-8000-0000000000e6'
+        $pPre=(@{timestamp=(New-R21Bjt 12 15 12 10 0).ToString('o');type='session_meta';payload=@{id=$fpId;session_id=$fpId;creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+            ('{"timestamp":"'+(New-R21Bjt 12 15 12 11 0).ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":200000,"cached_input_tokens":190000,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":200500},"last_token_usage":{"input_tokens":200000,"cached_input_tokens":190000,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":200500}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":20,"window_minutes":10080,"resets_at":'+$w2Reset+'}}}}'+"`n")
+        $padPre='{"type":"response_item","payload":{"pad":"'; $padSuf='"}}'+"`n"; $padLen=30000
+        $pSuffix='{"type":"response_item","payload":{"after":true}}'+"`n"
+        $pCut=$pPre+$padPre+(' ' * $padLen)+$padSuf
+        $cutOrd=$pCut.Split("`n").Length - 1
+        $cutBytes=$utf8NoBom.GetByteCount($pCut)
+        $zstBytes=New-R21ZstRle ($pPre+$padPre) $padLen ($padSuf+$pSuffix)
+        if ($zstBytes.Length -ge $cutBytes) { throw 'W2 zst frame must be smaller than uncompressed cut' }
+        if ($mode -like 'zst*' -or $mode -eq 'both-ok') {
+            [IO.File]::WriteAllBytes("$fDir\home\archived_sessions\rollout-2026-12-15T12-10-00-$fpId.jsonl.zst",$zstBytes)
+        }
+        if ($mode -like 'plain*' -or $mode -eq 'both-ok') {
+            [IO.File]::WriteAllText("$fDir\home\sessions\rollout-2026-12-15T12-10-00-$fpId.jsonl",($pCut+$pSuffix),$utf8NoBom)
+        }
+        $useBytes=if ($mode -like '*plus1') { $cutBytes + 1 } else { $cutBytes }
+        $childText=(@{timestamp=(New-R21Bjt 12 15 12 30 0).ToString('o');type='session_meta';payload=@{id=$fcId;session_id=$fcId;forked_from_id=$fpId;creator_account_id=$identity;account_scoped=$true;model_provider='openai';history_mode='paginated';history_base=@{thread_id=$fpId;end_ordinal_exclusive=$cutOrd;end_byte_offset=$useBytes}}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+            ('{"timestamp":"'+(New-R21Bjt 12 15 12 31 0).ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":210000,"cached_input_tokens":195000,"output_tokens":600,"reasoning_output_tokens":0,"total_tokens":210600},"last_token_usage":{"input_tokens":10000,"cached_input_tokens":5000,"output_tokens":100,"reasoning_output_tokens":0,"total_tokens":10100}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":22,"window_minutes":10080,"resets_at":'+$w2Reset+'}}}}'+"`n")
+        [IO.File]::WriteAllText("$fDir\home\sessions\rollout-2026-12-15T12-30-00-$fcId.jsonl",$childText,$utf8NoBom)
+        $fRecv=(Wrap-R21V3 (Run-R21Upload $fDir $acctKey $scanW1).snapshot $scanW1).Peer
+        $expectClean=$mode -like '*-ok'
+        if ($expectClean) {
+            if ($fRecv.partialDays.Count -ne 0 -or (Sum-R21Tokens $fRecv) -ne 210600) { throw "W2 E5 positive '$mode' failed" }
+        } else {
+            if (!$fRecv.ContainsKey('gapInfo') -or !$fRecv.gapInfo.ContainsKey('openUntil')) { throw "W2 E5 negative '$mode' failed to stay hard open" }
+        }
+    }
+
+    # W3: Repeated first readings across an empty page.
+    $w3Reset=(New-R21Bjt 12 14 10 0 0).ToUnixTimeSeconds()
+    $w3Hist=@(
+        @{at=(New-R21Bjt 12 8 18 0 0);used=10;reset=$w3Reset;seg='s1'},@{at=(New-R21Bjt 12 8 18 20 0);used=12;reset=$w3Reset;seg='s1'},
+        @{at=(New-R21Bjt 12 11 9 40 0);used=15;reset=$w3Reset;seg='s2'},@{at=(New-R21Bjt 12 11 10 0 0);used=16;reset=$w3Reset;seg='s2'}
+    )
+    $w3Dir=Seed-R21Case 'w3-empty-replay' $w3Hist
+    $s2Id='019a0500-0000-7000-8000-000000000201'
+    $s2P2='019a0500-0000-7000-8000-000000000202'
+    $s2P3='019a0500-0000-7000-8000-000000000203'
+    $s2P4='019a0500-0000-7000-8000-000000000204'
+    $r4At=New-R21Bjt 12 8 18 9 14
+    $e4At=New-R21Bjt 12 11 9 49 50
+    $e3At=New-R21Bjt 12 11 9 53 17
+    $s2p1Text=(@{timestamp=(New-R21Bjt 12 8 18 0 0).ToString('o');type='session_meta';payload=@{id=$s2Id;session_id=$s2Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        ('{"timestamp":"'+$r4At.AddSeconds(-10).ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25019581,"cached_input_tokens":24215808,"output_tokens":149299,"reasoning_output_tokens":0,"total_tokens":25168880},"last_token_usage":{"input_tokens":25019581,"cached_input_tokens":24215808,"output_tokens":149299,"reasoning_output_tokens":0,"total_tokens":25168880}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":10,"window_minutes":10080,"resets_at":'+$w3Reset+'}}}}'+"`n")+
+        ('{"timestamp":"'+$r4At.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25208609,"cached_input_tokens":24404224,"output_tokens":149797,"reasoning_output_tokens":0,"total_tokens":25358406},"last_token_usage":{"input_tokens":189028,"cached_input_tokens":188416,"output_tokens":498,"reasoning_output_tokens":0,"total_tokens":189526}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":11,"window_minutes":10080,"resets_at":'+$w3Reset+'}}}}'+"`n")
+    $s2p1Ord=$s2p1Text.Split("`n").Length - 1; $s2p1Bytes=$utf8NoBom.GetByteCount($s2p1Text)
+    [IO.File]::WriteAllBytes("$w3Dir\home\archived_sessions\rollout-2026-12-08T18-00-00-$s2Id.jsonl.zst",(New-R21ZstRaw $s2p1Text))
+    $s2p2Head=(@{timestamp=$e4At.AddSeconds(-30).ToString('o');type='session_meta';payload=@{id=$s2Id;session_id=$s2Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai';history_mode='paginated';history_base=@{thread_id=$s2Id;end_ordinal_exclusive=$s2p1Ord;end_byte_offset=$s2p1Bytes}}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        '{"type":"response_item","payload":{}}'+"`n"+'{"type":"response_item","payload":{}}'+"`n"+'{"type":"response_item","payload":{}}'+"`n"
+    $s2p2Ord=$s2p1Ord+4; $s2p2Bytes=$utf8NoBom.GetByteCount($s2p2Head)
+    $s2p2Full=$s2p2Head+('{"timestamp":"'+$e4At.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25208609,"cached_input_tokens":24404224,"output_tokens":149797,"reasoning_output_tokens":0,"total_tokens":25358406},"last_token_usage":{"input_tokens":189028,"cached_input_tokens":188416,"output_tokens":498,"reasoning_output_tokens":0,"total_tokens":189526}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":15,"window_minutes":10080,"resets_at":'+$w3Reset+'}}}}'+"`n")
+    [IO.File]::WriteAllText("$w3Dir\home\sessions\rollout-2026-12-11T09-49-00-$s2P2.jsonl",$s2p2Full,$utf8NoBom)
+    $s2p3Text=(@{timestamp=$e3At.AddSeconds(-40).ToString('o');type='session_meta';payload=@{id=$s2Id;session_id=$s2Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai';history_mode='paginated';history_base=@{thread_id=$s2P2;end_ordinal_exclusive=$s2p2Ord;end_byte_offset=$s2p2Bytes}}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        '{"type":"response_item","payload":{}}'+"`n"+'{"type":"response_item","payload":{}}'+"`n"+'{"type":"response_item","payload":{}}'+"`n"
+    $s2p3Ord=$s2p2Ord+4; $s2p3Bytes=$utf8NoBom.GetByteCount($s2p3Text)
+    [IO.File]::WriteAllBytes("$w3Dir\home\archived_sessions\rollout-2026-12-11T09-52-00-$s2P3.jsonl.zst",(New-R21ZstRaw $s2p3Text))
+    $s2p4Text=(@{timestamp=$e3At.AddSeconds(-20).ToString('o');type='session_meta';payload=@{id=$s2Id;session_id=$s2Id;creator_account_id=$identity;account_scoped=$true;model_provider='openai';history_mode='paginated';history_base=@{thread_id=$s2P3;end_ordinal_exclusive=$s2p3Ord;end_byte_offset=$s2p3Bytes}}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        ('{"timestamp":"'+$e3At.ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":25208609,"cached_input_tokens":24404224,"output_tokens":149797,"reasoning_output_tokens":0,"total_tokens":25358406},"last_token_usage":{"input_tokens":189028,"cached_input_tokens":188416,"output_tokens":498,"reasoning_output_tokens":0,"total_tokens":189526}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":16,"window_minutes":10080,"resets_at":'+$w3Reset+'}}}}'+"`n")
+    [IO.File]::WriteAllText("$w3Dir\home\sessions\rollout-2026-12-11T09-53-00-$s2P4.jsonl",$s2p4Text,$utf8NoBom)
+    [IO.File]::WriteAllBytes("$w3Dir\home\archived_sessions\rollout-2026-12-11T09-53-00-$s2P4.jsonl.zst",(New-R21ZstRaw $s2p4Text))
+    # Seed the four legacy receipts in a separate ledger, without page links.
+    # The upgraded worker must retire both replay receipts on the first upload.
+    $w3Old=Seed-R21Case 'w3-legacy-receipts' $w3Hist
+    $i=0
+    foreach ($page in $s2p1Text,$s2p2Full,$s2p3Text,$s2p4Text) {
+        $i++
+        [IO.File]::WriteAllText("$w3Old\home\sessions\legacy-$i.jsonl",$page.Replace('"history_base"','"legacy_base"'),$utf8NoBom)
+    }
+    $receipts=@{}
+    $before=Run-R21Upload $w3Old $acctKey $scanW1 $receipts
+    if ((Sum-R21Tokens $before.snapshot) -ne 25737458 -or $receipts.checkpoint.Length -ne 129) {
+        throw 'W3 legacy fixture must include two separately billed replays'
+    }
+    $after=Run-R21Upload $w3Dir $acctKey $scanW1 $receipts
+    $again=Run-R21Upload $w3Dir $acctKey $scanW1 $receipts
+    if ($after.slots.Count -or $again.slots.Count -or $after.echoes.Length -ne 128 -or
+        $receipts.checkpoint.Length -ne 65 -or $after.hash -cne $again.hash -or $after.echoes -cne $again.echoes) {
+        throw 'W3 replay corrections must cover legacy receipts and survive a worker restart'
+    }
+    $w3Recv=(Wrap-R21V3 $after.snapshot $scanW1).Peer
+    if ((Sum-R21Tokens $w3Recv) -ne 25358406 -or $w3Recv.gapInfo.ContainsKey('openUntil') -or !$w3Recv.gapInfo.ContainsKey('ranges')) {
+        throw "W3 E3/E4 empty-page replay failed: sum=$(Sum-R21Tokens $w3Recv) open=$($w3Recv.gapInfo.openUntil) ranges=$($w3Recv.gapInfo.ranges.Count)"
+    }
+
+    # W4: Cross-account switch between Page 5 and Page 6 keeps bounded gap protecting BOTH A and B (no open prefix, no clearing)!
+    $swHist=@(
+        @{at=(New-R21Bjt 12 15 12 50 0);used=25;reset=$w2Reset;seg='s1'},
+        @{at=(New-R21Bjt 12 15 13 5 0);used=25;reset=$w2Reset;seg='s1'},
+        @{at=(New-R21Bjt 12 15 13 8 0);used=10;reset=($w2Reset+3600);seg='sb';acctHash=$acctHashB},
+        @{at=(New-R21Bjt 12 15 13 9 0);used=10;reset=($w2Reset+3600);seg='sb';acctHash=$acctHashB},
+        @{at=(New-R21Bjt 12 15 13 12 0);used=26;reset=$w2Reset;seg='s2'},
+        @{at=(New-R21Bjt 12 15 13 20 0);used=27;reset=$w2Reset;seg='s2'}
+    )
+    $w4Dir=Seed-R21Case 'w4-acct-switch' $swHist
+    $swP1='019a0500-0000-7000-8000-000000000401'
+    $swP2='019a0500-0000-7000-8000-000000000402'
+    $sw1Text=(@{timestamp=(New-R21Bjt 12 15 13 0 0).ToString('o');type='session_meta';payload=@{id=$swP1;session_id=$swP1;creator_account_id=$identity;account_scoped=$true;model_provider='openai'}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        ('{"timestamp":"'+(New-R21Bjt 12 15 13 3 9).ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":5200},"last_token_usage":{"input_tokens":5000,"cached_input_tokens":1000,"output_tokens":200,"reasoning_output_tokens":0,"total_tokens":5200}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":25,"window_minutes":10080,"resets_at":'+$w2Reset+'}}}}'+"`n")
+    [IO.File]::WriteAllText("$w4Dir\home\sessions\rollout-2026-12-15T13-00-00-$swP1.jsonl",$sw1Text,$utf8NoBom)
+    $sw2Text=(@{timestamp=(New-R21Bjt 12 15 13 13 0).ToString('o');type='session_meta';payload=@{id=$swP1;session_id=$swP1;creator_account_id=$identity;account_scoped=$true;model_provider='openai';history_mode='paginated';history_base=@{thread_id=$swP1;end_ordinal_exclusive=2;end_byte_offset=$utf8NoBom.GetByteCount($sw1Text)}}} | ConvertTo-Json -Depth 6 -Compress)+"`n"+
+        ('{"timestamp":"'+(New-R21Bjt 12 15 13 14 24).ToString('o')+'","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":5800,"cached_input_tokens":1100,"output_tokens":230,"reasoning_output_tokens":0,"total_tokens":6030},"last_token_usage":{"input_tokens":800,"cached_input_tokens":100,"output_tokens":30,"reasoning_output_tokens":0,"total_tokens":830}},"rate_limits":{"limit_id":"codex","plan_type":"pro","primary":{"used_percent":26,"window_minutes":10080,"resets_at":'+$w2Reset+'}}}}'+"`n")
+    [IO.File]::WriteAllText("$w4Dir\home\sessions\rollout-2026-12-15T13-13-00-$swP2.jsonl",$sw2Text,$utf8NoBom)
+    $swUpA=Run-R21Upload $w4Dir $acctKey $scanW1
+    [IO.File]::WriteAllText("$w4Dir\home\auth.json",('{"tokens":{"account_id":"'+$identityB+'","access_token":"r21-tok-b"}}'),$utf8NoBom)
+    $swUpB=Run-R21Upload $w4Dir $acctKeyB $scanW1
+    if ($swUpA.snapshot.gapInfo.ContainsKey('openUntil') -or !$swUpA.snapshot.gapInfo.ContainsKey('ranges') -or
+        $swUpB.snapshot.gapInfo.ContainsKey('openUntil') -or !$swUpB.snapshot.gapInfo.ContainsKey('ranges') -or
+        (Sum-R21Tokens $swUpA.snapshot) -ne 6030 -or (Sum-R21Tokens $swUpB.snapshot) -ne 0) {
+        throw 'W4 cross-account switch between paginated pages must keep bounded range protecting both A and B'
+    }
+    Write-Host 'Worker Rule 21 multi-page 4082-response chain, compressed E5 fork, empty-page E3/E4 replay, v3 gap-only re-upload and negative controls passed'
 }
 try {
     foreach ($i in 1..129) {
@@ -2277,6 +2708,7 @@ try {
     Test-WorkerInitialBalanceCalibration (Join-Path $tmp 'init-cal') $Rule16Helper
     Test-WorkerForkInheritanceAndRecovery (Join-Path $tmp 'fork-rec')
     Test-WorkerPaginatedSegmentReconciliation (Join-Path $tmp 'r19-paginated')
+    Test-WorkerRule21MultiPageAndForkRegressions (Join-Path $tmp 'r21-paginated')
 } finally {
     if ((Resolve-Path -LiteralPath $tmp).Path -eq $tmp -and (Split-Path $tmp -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
         (Split-Path $tmp -Leaf) -like 'card-worker-*') { Remove-Item -LiteralPath $tmp -Recurse -Force }

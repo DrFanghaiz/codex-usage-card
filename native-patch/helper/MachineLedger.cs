@@ -22,7 +22,7 @@ internal static partial class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const int RulesVersion=20;
+        private const int RulesVersion=21;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                     log.LineEnds.InsertRange(0,prefix.LineEnds.Take(prefix.Line-1));
                 }
                 if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
+                if (log.PageId == null && prefix.PageId != null) log.PageId = prefix.PageId;
+                if (prefix.FrameExtVersion > 0 && (log.FrameExtVersion == 0 || prefix.FrameExtVersion < log.FrameExtVersion))
+                    log.FrameExtVersion = prefix.FrameExtVersion;
                 if (log.ForkedFrom == null && prefix.ForkedFrom != null) log.ForkedFrom = prefix.ForkedFrom;
                 if (log.HistoryBaseThread == null && prefix.HistoryBaseThread != null) log.HistoryBaseThread = prefix.HistoryBaseThread;
                 if (log.HistoryBaseSession == null && prefix.HistoryBaseSession != null) log.HistoryBaseSession = prefix.HistoryBaseSession;
@@ -285,15 +288,18 @@ FROM events CROSS JOIN meta"))
                             {
                                 long currentRules = version.Int(0);
                                 if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
-                                if (currentRules<20)
+                                if (currentRules<RulesVersion)
                                 {
                                     cursors.Clear();
                                     // Resume a partially completed upgrade, but never
                                     // mistake a staged legacy frame for a fresh scan.
                                     using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging"))
                                         while (rows.Step())
-                                            if (ReadFrame(rows.Text(0),rows.Blob(5)).LineEnds!=null)
+                                        {
+                                            var staged=ReadFrame(rows.Text(0),rows.Blob(5));
+                                            if (staged.LineEnds!=null && staged.FrameExtVersion>=5)
                                                 cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                                        }
                                 }
                             }
                         var seen=new HashSet<string>();
@@ -547,6 +553,10 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             if (log.Parent != null) link.Run("t" + log.Parent, id);
             if (log.ForkedFrom != null) link.Run("t" + log.ForkedFrom, id);
             if (log.HistoryBaseThread != null) link.Run("t" + log.HistoryBaseThread, id);
+            if (log.PageId != null) link.Run("p" + log.PageId, id);
+            if (log.Parent != null) link.Run("p" + log.Parent, id);
+            if (log.ForkedFrom != null) link.Run("p" + log.ForkedFrom, id);
+            if (log.HistoryBaseThread != null) link.Run("p" + log.HistoryBaseThread, id);
             foreach (var response in log.Entries.Where(e => e.Response != null).Select(e => e.Response).Distinct())
                 link.Run("r" + response, id);
             if (log.BaselineRecords != null)
@@ -611,7 +621,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<20) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
+            if (reproject && prevRules<RulesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -755,7 +765,7 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     ComputeSourceSpan(log,out firstAt,out lastAt);
                     // A staged legacy page can be absent throughout the upgrade.
                     // Keep its receipts, and still rescan if it returns unchanged.
-                    long verify=log.LineEnds==null ? -1 : log.VerifyAfter;
+                    long verify=log.LineEnds==null || log.FrameExtVersion<5 ? -1 : log.VerifyAfter;
                     save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,verify,id,firstAt,lastAt);
                 }
             }
@@ -933,7 +943,8 @@ DELETE FROM scan_errors; DELETE FROM meta;");
 
         private static void ProjectFamily(LedgerDb db,string family,int previousSamples)
         {
-            Merge(new HashSet<string>(Logs.Keys),null,true);
+            var pageReplays=Merge(new HashSet<string>(Logs.Keys),null,true);
+            var replayRoots=new Dictionary<string,Entry>();
             var turns=new Dictionary<string,string>();
             var bounds=new Dictionary<Tuple<string,int>,Tuple<long,long>>();
             var signals=new Dictionary<string,Entry>();
@@ -1021,6 +1032,8 @@ AND ifnull(used,-1)=ifnull(?,-1) AND reset=? AND shortReset=? AND ifnull(balance
                 }
             }
             var scoped=new Dictionary<string,string>();
+            var finalSources=new Dictionary<string,byte>();
+            var emittedSourceUnconfirmed=new HashSet<string>(StringComparer.Ordinal);
             using (var gap=db.Prepare("INSERT INTO gaps VALUES(?,?,?,?,?)"))
             using (var old=db.Prepare(@"SELECT o.owner,o.stamp,o.at,e.family=? AND e.origin=? AND e.reason=? AND e.payload=?
 FROM old_events o JOIN events e ON o.k=e.k WHERE o.k=?"))
@@ -1092,6 +1105,24 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             }
                         }
                     }
+                    // The timeline is ordered. Only retire an old charge after the
+                    // kept event and all earlier source decisions are known. Chain
+                    // several replays to the actual retained receipt, not each other.
+                    PaginatedReconciliationCandidate replay;
+                    Entry kept;
+                    string priorOwner;
+                    if (owner!=null && pageReplays.TryGetValue(e.Key,out replay) && owner==replay.Owner &&
+                        SamePaginatedEntryDetail(e,replay.VerifiedEntry) &&
+                        (replayRoots.TryGetValue(replay.PriorEntry.Key,out kept) ||
+                            Selected.TryGetValue(replay.PriorEntry.Key,out kept) && SamePaginatedEntryDetail(kept,replay.PriorEntry)) &&
+                        scoped.TryGetValue(kept.Key,out priorOwner) && priorOwner==owner &&
+                        PriorUnknownsCleanInProjection(replay.PriorEntry.At,owner,replay.PriorUnknowns,
+                            scoped,finalSources,emittedSourceUnconfirmed,conflict))
+                    {
+                        replayRoots[e.Key]=kept;
+                        RepeatedReadings.Add(new KeyValuePair<Entry,Entry>(e,kept));
+                        continue;
+                    }
                     if (owner==null && source!=OtherOrigin)
                     {
                         string candidate;
@@ -1107,10 +1138,12 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             int pos=log.Snapshots.FindIndex(s=>s.EventKey==e.Key);
                             if (pos>0 && log.Snapshots[pos-1].At<=e.At) issue.Since=log.Snapshots[pos-1].At;
                         }
+                        if (source==UnknownOrigin && !aggregate) emittedSourceUnconfirmed.Add(e.Key);
                         gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : e.At.UtcTicks,
                             e.At.UtcTicks,"?",LedgerBytes(issue:issue));
                     }
                     scoped[e.Key]=owner;
+                    finalSources[e.Key]=source;
                     var payload=LedgerBytes(entry:e);
                     bool existing=old.Bind(family,source,reason,payload,e.Key).Step();
                     var prior=existing ? old.Text(0) : null;
@@ -1145,19 +1178,32 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 foreach (var issue in Issues)
                 {
                     if (ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
+                    var projected = issue;
                     PaginatedReconciliationCandidate paginated;
-                    if (PaginatedReconciliations != null && PaginatedReconciliations.TryGetValue(issue, out paginated) &&
-                        FinalizePaginatedReconciliation(paginated, Selected, scoped, conflict, Issues))
-                        continue;
+                    if (PaginatedReconciliations != null && PaginatedReconciliations.TryGetValue(issue, out paginated))
+                    {
+                        bool contradicted;
+                        if (FinalizePaginatedReconciliation(paginated, Selected, scoped, finalSources, emittedSourceUnconfirmed, conflict, Issues, out contradicted))
+                            continue;
+                        if (contradicted) projected = projected.WithoutSince();
+                    }
+                    else if (BoundedPriorUnknowns != null && projected.Since.HasValue)
+                    {
+                        BoundedPriorUnknownCheck boundCheck;
+                        if (BoundedPriorUnknowns.TryGetValue(issue, out boundCheck) &&
+                            !PriorUnknownsCleanInProjection(boundCheck.PriorAt, boundCheck.ExpectedOwner, boundCheck.PriorUnknowns,
+                                scoped, finalSources, emittedSourceUnconfirmed, conflict))
+                            projected = projected.WithoutSince();
+                    }
                     string owner=null;
                     bool pureOther=false;
-                    if (issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
+                    if (projected.Code!="ACCOUNT_UNCONFIRMED" && projected.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
                     {
                         bool matched=false, pure=true;
                         foreach (var log in Logs.Values)
                         {
-                            if (log.Tail!=null && log.Tail.Key==issue.Key && log.Tail.Code==issue.Code ||
-                                log.Issues.Any(i=>i.Key==issue.Key && i.Code==issue.Code))
+                            if (log.Tail!=null && log.Tail.Key==projected.Key && log.Tail.Code==projected.Code ||
+                                log.Issues.Any(i=>i.Key==projected.Key && i.Code==projected.Code))
                             {
                                 matched=true;
                                 if (!pureOtherLogs.Contains(log)) { pure=false; break; }
@@ -1165,26 +1211,25 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         }
                         if (matched && pure) { owner="!"; pureOther=true; }
                     }
-                    if (!pureOther && scoped.TryGetValue(issue.Key,out owner) && owner!=null)
+                    if (!pureOther && scoped.TryGetValue(projected.Key,out owner) && owner!=null)
                     {
                         // Ownership of the final response alone does not prove the missing
                         // baseline or range before issue.At belonged solely to that account.
                         // Keep scope=NULL so all possible accounts stay protected unless
                         // continuous uninterrupted authentication covers [Since, At].
-                        if (issue.NeedsBaseline || issue.Before)
+                        if (projected.NeedsBaseline || projected.Before)
                         {
                             Log issueLog;
-                            bool soleOwner = issue.Since.HasValue && issue.At != default(DateTimeOffset) &&
-                                facts.TryGetValue(issue.Key, out issueLog) && issueLog.AccountKey == owner &&
-                                !PageContradictsAccount(issueLog, owner, issue.At) &&
-                                ActiveLedgerOwner(issue.Since.Value.UtcTicks, true) == owner &&
-                                ActiveLedgerOwner(issue.At.UtcTicks, true) == owner &&
-                                ObservationRun(issue.Since.Value.UtcTicks, owner) == ObservationRun(issue.At.UtcTicks, owner) &&
-                                !HasObservationConflictBetween(issue.Since.Value.UtcTicks, issue.At.UtcTicks);
+                            bool soleOwner = projected.Since.HasValue && projected.At != default(DateTimeOffset) &&
+                                facts.TryGetValue(projected.Key, out issueLog) && issueLog.AccountKey == owner &&
+                                !PageContradictsAccount(issueLog, owner, projected.At) &&
+                                ActiveLedgerOwner(projected.Since.Value.UtcTicks, true) == owner &&
+                                ActiveLedgerOwner(projected.At.UtcTicks, true) == owner &&
+                                ObservationRun(projected.Since.Value.UtcTicks, owner) == ObservationRun(projected.At.UtcTicks, owner) &&
+                                !HasObservationConflictBetween(projected.Since.Value.UtcTicks, projected.At.UtcTicks);
                             if (!soleOwner) owner = null;
                         }
                     }
-                    var projected = issue;
                     if (projected.InitialBalance)
                     {
                         bool ok = !pureOther && !conflict.Contains(projected.Key) &&

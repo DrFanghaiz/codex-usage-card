@@ -2292,7 +2292,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.9";
+    internal const string ProductVersion = "3.7.10";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -3906,6 +3906,14 @@ internal static class CodexNativeQuotaPatch
                 copy.InitialBalance = false;
                 return copy;
             }
+            public Issue WithoutSince()
+            {
+                if (!Since.HasValue) return this;
+                var copy = (Issue)MemberwiseClone();
+                copy.Since = null;
+                copy.InitialBalance = false;
+                return copy;
+            }
             public Issue WithInitialBalance(bool initial)
             {
                 if (InitialBalance == initial) return this;
@@ -3934,7 +3942,8 @@ internal static class CodexNativeQuotaPatch
             public long VerifyAfter;
             public string PendingFrame;
             public DateTime Written, Created;
-            public string Model = "unknown", Provider, Session, Thread, Parent, ForkedFrom, HistoryBaseThread, HistoryBaseSession, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
+            public string Model = "unknown", Provider, Session, Thread, PageId, Parent, ForkedFrom, HistoryBaseThread, HistoryBaseSession, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
+            public byte FrameExtVersion;
             public int HistoryStart;
             public long? HistoryEndOrdinal, HistoryEndOffset;
             public bool ReplayLegacyPrefix;
@@ -3982,12 +3991,12 @@ internal static class CodexNativeQuotaPatch
 
             // This view lives only for one fork. Keep the original page intact for
             // accounting, duplicate detection and other forks at different positions.
-            public Log InheritedPrefix(Log child)
+            public Log InheritedPrefix(Log child, int cut)
             {
-                long? row = child.HistoryEndOrdinal, bytes = child.HistoryEndOffset;
                 var forkAt = child.MetadataAt.Value;
-                if (row > Line || bytes > Offset ||
-                    row.HasValue && bytes.HasValue && (row == Line) != (bytes == Offset)) return null;
+                var bytes = child.HistoryEndOffset;
+                if (cut <= 0 && (child.HistoryEndOrdinal.HasValue || bytes.HasValue)) return null;
+                long? localRow = cut > 0 ? (long?)cut : null;
 
                 var prefix = (Log)MemberwiseClone();
                 prefix.Snapshots = new List<Snapshot>();
@@ -3997,10 +4006,10 @@ internal static class CodexNativeQuotaPatch
                 {
                     // Both coordinates describe the same cut. In particular, an
                     // exact row match cannot end one byte into the following row.
-                    if (row.HasValue && s.Line <= 0 || bytes.HasValue && s.EndOffset <= 0) return null;
-                    if (row.HasValue && bytes.HasValue &&
-                        Math.Sign(s.Line - row.Value) != Math.Sign(s.EndOffset - bytes.Value)) return null;
-                    if (s.Line > row || s.EndOffset > bytes)
+                    if (localRow.HasValue && s.Line <= 0 || bytes.HasValue && s.EndOffset <= 0) return null;
+                    if (localRow.HasValue && bytes.HasValue &&
+                        Math.Sign(s.Line - localRow.Value) != Math.Sign(s.EndOffset - bytes.Value)) return null;
+                    if (s.Line > localRow || s.EndOffset > bytes)
                     {
                         if (s.EventKey != null) excludedKeys.Add(s.EventKey);
                         excludedTimes.Add(s.At.UtcTicks);
@@ -4008,7 +4017,7 @@ internal static class CodexNativeQuotaPatch
                     }
                     if (s.At >= forkAt)
                     {
-                        if (row.HasValue || bytes.HasValue) return null;
+                        if (localRow.HasValue || bytes.HasValue) return null;
                         continue;
                     }
                     prefix.Snapshots.Add(s);
@@ -4021,7 +4030,7 @@ internal static class CodexNativeQuotaPatch
                 }
                 prefix.Entries = Entries.FindAll(e => e.At < forkAt && e.ObservedAt < forkAt.UtcTicks &&
                     !excludedKeys.Contains(e.Key) && !excludedTimes.Contains(e.ObservedAt));
-                prefix.Issues = Issues.FindAll(i => i.At < forkAt && !(i.Line > row));
+                prefix.Issues = Issues.FindAll(i => i.At < forkAt && !(i.Line > localRow));
                 if (WeeklySamples != null)
                     prefix.WeeklySamples = WeeklySamples.FindAll(s => s.UtcTicks < forkAt.UtcTicks && !excludedTimes.Contains(s.UtcTicks));
                 return prefix;
@@ -5079,6 +5088,7 @@ internal static class CodexNativeQuotaPatch
         private static List<KeyValuePair<Entry,Entry>> Reclassified;
         private static List<KeyValuePair<Entry,Entry>> RepeatedReadings;
         private static Dictionary<Issue, PaginatedReconciliationCandidate> PaginatedReconciliations;
+        private static Dictionary<Issue, BoundedPriorUnknownCheck> BoundedPriorUnknowns;
         private static HashSet<string> reassigned, pendingStamps;
         private static SyncEvidence Evidence;
         private static int BucketStart, BucketEnd;
@@ -5103,6 +5113,7 @@ internal static class CodexNativeQuotaPatch
             Reclassified = null;
             RepeatedReadings = null;
             PaginatedReconciliations = null;
+            BoundedPriorUnknowns = null;
             Evidence = null;
             BucketRows = null;
             BucketBoundaries = null;
@@ -6053,26 +6064,30 @@ internal static class CodexNativeQuotaPatch
                 if (page.Thread == log.Thread && !IsPureOtherPage(page)) return false;
             return true;
         }
-        private static bool PageHasNonOfficialBefore(Log page, DateTimeOffset through, bool otherOnly = false)
+        private static bool PageHasNonOfficialBefore(Log page, DateTimeOffset through, bool otherOnly = false, int? cutLine = null)
         {
             if (!String.IsNullOrEmpty(page.Provider) && page.Provider != "openai") return true;
             for (int i = 0; i < page.Entries.Count; i++)
             {
                 var entry = page.Entries[i];
-                if (entry.At <= through && (otherOnly ? entry.Origin == OtherOrigin : entry.Origin != OfficialOrigin)) return true;
+                if (entry.At <= through && (otherOnly ? entry.Origin == OtherOrigin : entry.Origin != OfficialOrigin) &&
+                    (!cutLine.HasValue || EntryInCutPrefix(page, entry, cutLine.Value))) return true;
             }
             for (int i = 0; i < page.Snapshots.Count; i++)
             {
                 var snap = page.Snapshots[i];
-                if (snap.At <= through && snap.ZeroOrigin == OtherOrigin) return true;
+                if (snap.At <= through && snap.ZeroOrigin == OtherOrigin &&
+                    (!cutLine.HasValue || snap.Line <= 0 || snap.Line <= cutLine.Value)) return true;
             }
             for (int i = 0; i < page.Issues.Count; i++)
             {
                 var issue = page.Issues[i];
-                if (issue.Excluded && (issue.At == default(DateTimeOffset) || issue.At <= through)) return true;
+                if (issue.Excluded && (issue.At == default(DateTimeOffset) || issue.At <= through) &&
+                    (!cutLine.HasValue || issue.Line <= 0 || issue.Line <= cutLine.Value)) return true;
             }
             return false;
         }
+
         private static bool SnapshotWritten(Snapshot s, bool isLast, out long written)
         {
             written = 0;
@@ -6808,13 +6823,45 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
+        private sealed class BoundedPriorUnknownCheck
+        {
+            public DateTimeOffset PriorAt;
+            public string ExpectedOwner;
+            public List<Entry> PriorUnknowns;
+        }
+
         private sealed class PaginatedReconciliationCandidate
         {
             public Issue Pending;
             public Entry VerifiedEntry, PriorEntry;
             public Snapshot PriorSnapshot;
             public string Owner;
+            public List<Entry> PriorUnknowns;
         }
+
+        private static readonly Regex RolloutFilenamePattern = new Regex(
+            @"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}-?\d{2})?-([A-Za-z0-9-]{1,80})$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex BareUuidPattern = new Regex(
+            @"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+        private static string RolloutPageId(string path)
+        {
+            if (String.IsNullOrEmpty(path)) return null;
+            var name = Path.GetFileName(path);
+            if (String.IsNullOrEmpty(name)) return null;
+            string stem;
+            if (name.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase)) stem = name.Substring(0, name.Length - 10);
+            else if (name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) stem = name.Substring(0, name.Length - 6);
+            else return null;
+            var match = RolloutFilenamePattern.Match(stem);
+            if (match.Success) return match.Groups[1].Value;
+            if (BareUuidPattern.IsMatch(stem)) return stem;
+            return null;
+        }
+
+        private struct PageOrdinalInfo { public bool Valid, VerifiedRoot; public long Start; }
 
         private static string PhysicalSourceId(Log page)
         {
@@ -6822,6 +6869,123 @@ internal static class CodexNativeQuotaPatch
             if (!page.FileId.StartsWith("g:", StringComparison.Ordinal)) return page.FileId;
             var parts = page.FileId.Split(':');
             return parts.Length >= 3 ? parts[1] : page.FileId;
+        }
+
+        private static bool SamePhysicalPage(Log a, Log b)
+        {
+            if (a == null || b == null) return false;
+            if (a == b) return true;
+            string sa = PhysicalSourceId(a), sb = PhysicalSourceId(b);
+            if (sa != null && sa == sb) return true;
+            return a.PageId != null && b.PageId != null && a.PageId == b.PageId;
+        }
+
+        private static long CutEndOffset(Log page, int cut)
+        {
+            if (page == null || cut <= 0) return -1;
+            if (page.LineEnds != null) return cut <= page.LineEnds.Count ? page.LineEnds[cut - 1] : -1;
+            var snap = page.Snapshots.Find(s => s.Line == cut);
+            return snap != null && snap.EndOffset > 0 ? snap.EndOffset : -1;
+        }
+
+        private static bool MatchesHistoryBasePage(Log candidate, Log child)
+        {
+            if (candidate == null || child == null || candidate == child || child.HistoryBaseThread == null) return false;
+            if (candidate.PageId != null && child.PageId != null && candidate.PageId == child.PageId) return false;
+            if (candidate.PageId != null) return candidate.PageId == child.HistoryBaseThread;
+            return candidate.Thread == child.HistoryBaseThread;
+        }
+
+        private static bool EntryInCutPrefix(Log page, Entry entry, int cutLine)
+        {
+            if (cutLine <= 0) return true;
+            if (entry.Key != null && entry.Key.StartsWith("compaction/", StringComparison.Ordinal))
+            {
+                if (!String.IsNullOrEmpty(entry.Response))
+                {
+                    bool sawLine = false;
+                    for (int i = 0; i < page.TurnRecords.Count; i++)
+                    {
+                        var r = page.TurnRecords[i];
+                        if (r.Response != entry.Response || r.Line <= 0) continue;
+                        sawLine = true;
+                        if (r.Line <= cutLine) return true;
+                    }
+                    if (sawLine) return false;
+                }
+                return true;
+            }
+            for (int i = 0; i < page.Snapshots.Count; i++)
+            {
+                var s = page.Snapshots[i];
+                if (s.EventKey == entry.Key)
+                    return s.Line <= 0 || s.Line <= cutLine;
+            }
+            return true;
+        }
+
+        private static bool TryCollectIsolatedPriorUnknowns(IEnumerable<Log> pages, Dictionary<Log, int> chainCuts,
+            DateTimeOffset anchorAt, DateTimeOffset through, out List<Entry> unknowns)
+        {
+            unknowns = new List<Entry>();
+            var seenKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var p in pages)
+            {
+                int? cut = null;
+                if (chainCuts != null)
+                {
+                    foreach (var pair in chainCuts)
+                        if (SamePhysicalPage(p, pair.Key)) { cut = pair.Value; break; }
+                }
+                for (int i = 0; i < p.Entries.Count; i++)
+                {
+                    var e = p.Entries[i];
+                    if (e.Origin != UnknownOrigin || e.At > through) continue;
+                    if (cut.HasValue && !EntryInCutPrefix(p, e, cut.Value)) continue;
+                    if (e.At == default(DateTimeOffset) || e.At >= anchorAt || !e.HasBaseline ||
+                        (e.LastKey != null && e.LastKey != e.Usage.Key))
+                        return false;
+                    if (seenKeys.Add(e.Key)) unknowns.Add(e);
+                }
+                for (int i = 0; i < p.Issues.Count; i++)
+                {
+                    var iss = p.Issues[i];
+                    if (iss.Code != "SOURCE_UNCONFIRMED") continue;
+                    if (cut.HasValue && iss.Line > 0 && iss.Line > cut.Value) continue;
+                    if (iss.At != default(DateTimeOffset) && iss.At > through) continue;
+                    if (iss.At == default(DateTimeOffset) || iss.At >= anchorAt || iss.Before) return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool PriorUnknownsCleanInProjection(DateTimeOffset priorAt, string expectedOwner, List<Entry> unknowns,
+            Dictionary<string, string> scoped, Dictionary<string, byte> finalSources, HashSet<string> emittedSourceUnconfirmed,
+            HashSet<string> conflict)
+        {
+            if (unknowns == null || unknowns.Count == 0) return true;
+            for (int i = 0; i < unknowns.Count; i++)
+            {
+                var u = unknowns[i];
+                if (u == null || u.At == default(DateTimeOffset) || u.At >= priorAt || conflict.Contains(u.Key))
+                    return false;
+                byte src;
+                if (!finalSources.TryGetValue(u.Key, out src) || src == OtherOrigin)
+                    return false;
+                string uOwner;
+                scoped.TryGetValue(u.Key, out uOwner);
+                if (src == OfficialOrigin)
+                {
+                    if (uOwner == null || (expectedOwner != null && uOwner != expectedOwner))
+                        return false;
+                }
+                else
+                {
+                    if (uOwner != null || !emittedSourceUnconfirmed.Contains(u.Key))
+                        return false;
+                }
+            }
+            return true;
         }
 
         // Verify that every authenticated observation spanning [startTicks, endTicks]
@@ -6858,38 +7022,236 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
-        // Resolve the two coordinates against the same physical page. They may
-        // end between readings. Never search backwards for a convenient total.
-        private static int PaginationCut(Log page, Log child)
+        // Resolve the two coordinates against the same physical page using verified
+        // cumulative ordinals (or legacy local ordinals) and decompressed LineEnds.
+        private static int PaginationCutWithStart(Log page, Log child, PageOrdinalInfo ord)
         {
-            var row=child.HistoryEndOrdinal;
-            var bytes=child.HistoryEndOffset;
-            if (row>page.Line || page.Line<=0 || !row.HasValue && !bytes.HasValue) return 0;
-            if (!bytes.HasValue) return (int)row.Value;
-            if (page.LineEnds!=null)
+            var row = child.HistoryEndOrdinal;
+            var bytes = child.HistoryEndOffset;
+            if (page.Line <= 0 || !row.HasValue && !bytes.HasValue) return 0;
+            long start = ord.Valid ? ord.Start : 0;
+            if (page.LineEnds != null && page.LineEnds.Count != page.Line) return 0;
+            if (!bytes.HasValue)
             {
-                int line=page.LineEnds.BinarySearch(bytes.Value)+1;
-                return line>0 && (!row.HasValue || line==row.Value) ? line : 0;
+                if (row.Value <= 0) return 0;
+                if (start <= 0) return row.Value <= page.Line ? (int)row.Value : 0;
+                bool localFit = row.Value <= page.Line;
+                bool globalFit = ord.Valid && ord.VerifiedRoot && row.Value > start && row.Value - start <= page.Line;
+                if (localFit == globalFit) return 0;
+                return globalFit ? (int)(row.Value - start) : (int)row.Value;
             }
-            // Old offline frames only know token line ends and the page end.
-            if (bytes==page.Offset && (!row.HasValue || row==page.Line)) return page.Line;
-            var exact=page.Snapshots.Find(s=>s.EndOffset==bytes && (!row.HasValue || s.Line==row));
-            return exact==null ? 0 : exact.Line;
+            int byteLine;
+            if (page.LineEnds != null)
+                byteLine = page.LineEnds.BinarySearch(bytes.Value) + 1;
+            else
+            {
+                // Older offline frames can vouch for a recorded logical token
+                // boundary, never for a compressed file length.
+                var exact = page.Snapshots.Find(s => s.EndOffset == bytes.Value);
+                byteLine = exact == null ? 0 : exact.Line;
+            }
+            if (byteLine <= 0 || byteLine > page.Line) return 0;
+            if (!row.HasValue || row.Value == byteLine || start > 0 && row.Value - start == byteLine)
+                return byteLine;
+            return 0;
         }
 
-        private static Snapshot PaginationAnchor(Log page, Log child)
+        private static PageOrdinalInfo ResolvePageStartOrdinal(Log page, ILookup<string, Log> byThread,
+            ILookup<string, Log> byPageId, Dictionary<Log, PageOrdinalInfo> cache, HashSet<Log> visiting)
         {
-            int cut=PaginationCut(page,child);
-            if (cut<=0) return null;
-            Snapshot anchor=null;
+            PageOrdinalInfo cached;
+            if (cache.TryGetValue(page, out cached)) return cached;
+            if (page.LineageConflict)
+                return cache[page] = new PageOrdinalInfo { Valid = false };
+            if (page.HistoryBaseThread == null)
+                return cache[page] = new PageOrdinalInfo { Valid = true, VerifiedRoot = true, Start = 0 };
+            if (!page.HistoryEndOrdinal.HasValue || page.HistoryEndOrdinal.Value <= 0)
+                return cache[page] = new PageOrdinalInfo { Valid = false };
+            if (!visiting.Add(page))
+                return new PageOrdinalInfo { Valid = false };
+            try
+            {
+                bool isFork = page.ForkedFrom != null || page.Parent != null;
+                var target = page.HistoryBaseThread;
+                var pool = byPageId[target].Any() ? byPageId[target] : byThread[target];
+                string expectedSession = page.HistoryBaseSession ?? page.Session;
+                var eligible = new List<Log>();
+                foreach (var cand in pool)
+                {
+                    if (cand == page || cand.LineageConflict || !MatchesHistoryBasePage(cand, page)) continue;
+                    if (!isFork)
+                    {
+                        if (cand.Thread != page.Thread || cand.Session != expectedSession) continue;
+                    }
+                    else if (page.HistoryBaseSession != null && cand.Session != page.HistoryBaseSession) continue;
+                    eligible.Add(cand);
+                }
+                if (eligible.Count == 0)
+                    return cache[page] = new PageOrdinalInfo { Valid = true, VerifiedRoot = false, Start = page.HistoryEndOrdinal.Value };
+                Log matched = null;
+                int matchedCut = 0;
+                long matchedEndByte = -1;
+                PageOrdinalInfo matchedOrd = default(PageOrdinalInfo);
+                foreach (var cand in eligible)
+                {
+                    var candOrd = ResolvePageStartOrdinal(cand, byThread, byPageId, cache, visiting);
+                    int cut = PaginationCutWithStart(cand, page, candOrd);
+                    if (cut <= 0) continue;
+                    long endByte = CutEndOffset(cand, cut);
+                    if (matched != null)
+                    {
+                        if (!SamePhysicalPage(matched, cand) || cut != matchedCut || endByte != matchedEndByte)
+                            return cache[page] = new PageOrdinalInfo { Valid = false };
+                        if (candOrd.VerifiedRoot && !matchedOrd.VerifiedRoot) { matched = cand; matchedOrd = candOrd; }
+                        continue;
+                    }
+                    matched = cand;
+                    matchedCut = cut;
+                    matchedEndByte = endByte;
+                    matchedOrd = candOrd;
+                }
+                if (matched == null)
+                    return cache[page] = new PageOrdinalInfo { Valid = false };
+                bool isGlobal = matchedOrd.Valid && matchedOrd.Start + matchedCut == page.HistoryEndOrdinal.Value;
+                if (!isGlobal)
+                    return cache[page] = new PageOrdinalInfo { Valid = false };
+                return cache[page] = new PageOrdinalInfo { Valid = true, VerifiedRoot = matchedOrd.VerifiedRoot, Start = page.HistoryEndOrdinal.Value };
+            }
+            finally { visiting.Remove(page); }
+        }
+
+        private static bool TryPaginationAnchorAtCut(Log page, int cut, out Snapshot anchor, out bool hasAnyBeforeCut)
+        {
+            anchor = null;
+            hasAnyBeforeCut = false;
+            if (cut <= 0) return false;
             foreach (var s in page.Snapshots)
             {
-                if (s.Line<=0 && cut!=page.Line) return null;
-                if (s.Line>cut) break;
-                if (anchor!=null && s.At<anchor.At) return null;
-                anchor=s;
+                if (s.Line <= 0 && cut != page.Line) return false;
+                if (s.Line > cut) break;
+                hasAnyBeforeCut = true;
+                if (anchor != null && s.At < anchor.At) return false;
+                anchor = s;
             }
-            return anchor;
+            return true;
+        }
+
+        private static bool IsEmptyPrefixClean(Log page, int cut, DateTimeOffset childFirstAt)
+        {
+            if (page.LineageConflict || page.PrefixCorrupt || page.Tail != null) return false;
+            if (PageHasNonOfficialBefore(page, childFirstAt, true, cut)) return false;
+            for (int i = 0; i < page.TurnRecords.Count; i++)
+                if (page.TurnRecords[i].Line <= 0 || page.TurnRecords[i].Line <= cut) return false;
+            for (int i = 0; i < page.TurnIssues.Count; i++)
+                if (page.TurnIssues[i].Line <= 0 || page.TurnIssues[i].Line <= cut) return false;
+            for (int i = 0; i < page.Issues.Count; i++)
+            {
+                var iss = page.Issues[i];
+                if (iss.At == default(DateTimeOffset) || iss.Line <= 0 || iss.Line <= cut) return false;
+            }
+            return true;
+        }
+
+        private static void ResolvePaginationPredecessor(Log child, DateTimeOffset childFirstAt,
+            List<Log> initialCandidates, ILookup<string, Log> byThread, ILookup<string, Log> byPageId,
+            Dictionary<Log, PageOrdinalInfo> ordinalCache,
+            out Log anchorPage, out Snapshot anchor, out int anchorCut,
+            out Dictionary<Log, int> chainCuts, out bool ambiguous)
+        {
+            anchorPage = null;
+            anchor = null;
+            anchorCut = 0;
+            chainCuts = new Dictionary<Log, int>();
+            ambiguous = false;
+            var visited = new HashSet<Log> { child };
+            var current = child;
+            while (true)
+            {
+                string expectedSession = current.HistoryBaseSession ?? current.Session;
+                IEnumerable<Log> pool;
+                if (current == child) pool = initialCandidates;
+                else
+                {
+                    var byId = byPageId[current.HistoryBaseThread];
+                    pool = byId.Any() ? byId : byThread[current.HistoryBaseThread];
+                }
+                var matches = new List<Tuple<Log, int, long>>();
+                foreach (var page in pool)
+                {
+                    if (page == current || page.Thread != current.Thread || page.Session != expectedSession ||
+                        !MatchesHistoryBasePage(page, current))
+                        continue;
+                    var ord = ResolvePageStartOrdinal(page, byThread, byPageId, ordinalCache, new HashSet<Log>());
+                    int cut = PaginationCutWithStart(page, current, ord);
+                    if (cut <= 0)
+                    {
+                        // A named parent copy with a contradictory coordinate
+                        // cannot be silently discarded in favor of another copy.
+                        if (page.PageId == current.HistoryBaseThread) { ambiguous = true; return; }
+                        continue;
+                    }
+                    matches.Add(Tuple.Create(page, cut, CutEndOffset(page, cut)));
+                }
+                if (matches.Count == 0) return;
+                var best = matches[0];
+                for (int i = 1; i < matches.Count; i++)
+                {
+                    if (matches[i].Item1.LineEnds != null && best.Item1.LineEnds == null)
+                        best = matches[i];
+                }
+                Snapshot bestAnchor;
+                bool bestHasSnap;
+                if (!TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
+                {
+                    ambiguous = true;
+                    return;
+                }
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    var m = matches[i];
+                    if (m.Item1 == best.Item1) continue;
+                    Snapshot mAnchor;
+                    bool mHasSnap;
+                    if (!SamePhysicalPage(best.Item1, m.Item1) || m.Item2 != best.Item2 || m.Item3 != best.Item3 ||
+                        !TryPaginationAnchorAtCut(m.Item1, m.Item2, out mAnchor, out mHasSnap) ||
+                        mHasSnap != bestHasSnap ||
+                        (bestHasSnap && (mAnchor == null || bestAnchor == null || mAnchor.EventKey != bestAnchor.EventKey)))
+                    {
+                        ambiguous = true;
+                        return;
+                    }
+                    if (m.Item1.HistoryBaseThread != best.Item1.HistoryBaseThread ||
+                        m.Item1.HistoryBaseSession != best.Item1.HistoryBaseSession ||
+                        m.Item1.HistoryEndOrdinal != best.Item1.HistoryEndOrdinal ||
+                        m.Item1.HistoryEndOffset != best.Item1.HistoryEndOffset ||
+                        !bestHasSnap && !IsEmptyPrefixClean(m.Item1, m.Item2, childFirstAt))
+                    {
+                        ambiguous = true;
+                        return;
+                    }
+                }
+                if (bestHasSnap)
+                {
+                    if (bestAnchor == null || bestAnchor.At >= childFirstAt || visited.Contains(best.Item1)) return;
+                    chainCuts[best.Item1] = best.Item2;
+                    anchorPage = best.Item1;
+                    anchor = bestAnchor;
+                    anchorCut = best.Item2;
+                    return;
+                }
+                // Empty intermediate page before the cut: verify cleanliness and walk backward.
+                if (!IsEmptyPrefixClean(best.Item1, best.Item2, childFirstAt) ||
+                    best.Item1.HistoryBaseThread == null ||
+                    (!best.Item1.HistoryEndOrdinal.HasValue && !best.Item1.HistoryEndOffset.HasValue))
+                    return;
+                if (!visited.Add(best.Item1))
+                {
+                    ambiguous = true;
+                    return;
+                }
+                chainCuts[best.Item1] = best.Item2;
+                current = best.Item1;
+            }
         }
 
         private static bool SamePaginatedEntryDetail(Entry a, Entry b)
@@ -6997,7 +7359,8 @@ internal static class CodexNativeQuotaPatch
 
         private static PaginatedReconciliationCandidate TryBuildPaginatedReconciliationCandidate(
             Log log, Issue pending, Snapshot first, Counts firstCounts, Entry verifiedEntry, Counts baseline,
-            Log priorPage, Snapshot prior, Counts priorCounts, string owner,
+            Log priorPage, Snapshot prior, Counts priorCounts, int anchorCut, Dictionary<Log, int> chainCuts,
+            List<Entry> priorUnknowns, string owner,
             List<Log> allSessionPages, IEnumerable<Log> threadPages, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
             ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
@@ -7012,7 +7375,7 @@ internal static class CodexNativeQuotaPatch
                 baseline.Total <= 0 || baseline.Cached > baseline.Input ||
                 log.Provider != "openai" || log.AccountKey != owner || pending.Session != log.Session ||
                 first.Thread != log.Thread || first.Session != log.Session ||
-                log.HistoryBaseThread != log.Thread ||
+                log.HistoryBaseThread == null || anchorCut <= 0 || chainCuts == null || !chainCuts.ContainsKey(priorPage) ||
                 (log.Tail != null && (log.Tail.At == default(DateTimeOffset) || log.Tail.At <= pending.At)))
                 return null;
 
@@ -7052,17 +7415,19 @@ internal static class CodexNativeQuotaPatch
             if (prior.At >= pending.At || !prior.ConfirmedConsumption ||
                 !priorPage.MetadataAt.HasValue || priorPage.MetadataAt.Value > prior.At ||
                 priorPage.Provider != "openai" || priorPage.AccountKey != owner ||
-                priorPage.Thread != log.Thread || priorPage.Session != expectedPriorSession ||
+                priorPage.Thread != log.Thread || (chainCuts.Count == 1 && priorPage.Session != expectedPriorSession) ||
                 priorPage.Subagent || priorPage.Parent != null || priorPage.ForkedFrom != null ||
                 priorPage.LineageConflict || priorPage.PrefixCorrupt || priorPage.Tail != null ||
-                PageHasNonOfficialBefore(priorPage, DateTimeOffset.MaxValue) ||
-                PageContradictsAccount(priorPage, owner, DateTimeOffset.MaxValue))
+                PageHasNonOfficialBefore(priorPage, pending.At, true, anchorCut) ||
+                PageContradictsAccount(priorPage, owner, pending.At))
                 return null;
             for (int i = 0; i < priorPage.Issues.Count; i++)
             {
-                var code = priorPage.Issues[i].Code;
-                if (code == "INVALID_TIMESTAMP" || code == "INVALID_TOKEN_EVENT" ||
-                    code == "COUNTER_RESET" || code == "MALFORMED_LINE")
+                var iss = priorPage.Issues[i];
+                var code = iss.Code;
+                if ((code == "INVALID_TIMESTAMP" || code == "INVALID_TOKEN_EVENT" ||
+                     code == "COUNTER_RESET" || code == "MALFORMED_LINE") &&
+                    (iss.Line <= 0 || iss.Line <= anchorCut || iss.At == default(DateTimeOffset) || iss.At <= pending.At))
                     return null;
             }
             var priorEntry = SnapshotEntry(priorPage, prior);
@@ -7070,19 +7435,26 @@ internal static class CodexNativeQuotaPatch
                 priorEntry.LastKey == null || priorEntry.LastKey != priorEntry.Usage.Key ||
                 !IsDirectTrustedAnchor(priorPage, prior, null, true, OfficialOrigin))
                 return null;
-            if (PaginationAnchor(priorPage,log)!=prior)
+            Snapshot recheckedAnchor;
+            bool recheckedHasSnap;
+            if (!TryPaginationAnchorAtCut(priorPage, anchorCut, out recheckedAnchor, out recheckedHasSnap) ||
+                !recheckedHasSnap || recheckedAnchor != prior)
                 return null;
 
-            string priorSource = PhysicalSourceId(priorPage);
+            long priorCutByte = CutEndOffset(priorPage, anchorCut);
             var sessionSet = new HashSet<Log>(allSessionPages);
             foreach (var p in allSessionPages)
             {
                 if (p.LineageConflict || p.PrefixCorrupt || p.Tail != null)
                     return null;
                 if (p == priorPage) continue;
-                bool isSamePhysicalPrior = priorSource != null && priorSource == PhysicalSourceId(p);
+                bool isSamePhysicalPrior = SamePhysicalPage(p, priorPage);
+                int pCut = 0;
+                foreach (var pair in chainCuts)
+                    if (SamePhysicalPage(p, pair.Key)) { pCut = pair.Value; break; }
                 foreach (var s in p.Snapshots)
                 {
+                    if (pCut > 0 && s.Line > pCut) continue;
                     if (s.At < pending.At)
                     {
                         var sc = Entry.Counter(s.Key);
@@ -7090,16 +7462,20 @@ internal static class CodexNativeQuotaPatch
                         if (s.At > prior.At) return null;
                         if (s.At == prior.At || sc.SameTokens(baseline))
                         {
+                            Snapshot copyAnchor;
+                            bool copyHasSnap;
                             if (!isSamePhysicalPrior || s.At != prior.At ||
-                                p.Line != priorPage.Line || p.Offset != priorPage.Offset ||
+                                p.Line < anchorCut || CutEndOffset(p, anchorCut) != priorCutByte ||
                                 !SamePaginatedSnapshotCopy(p, s, priorPage, prior, priorEntry) ||
-                                PaginationAnchor(p,log)!=s)
+                                !TryPaginationAnchorAtCut(p, anchorCut, out copyAnchor, out copyHasSnap) ||
+                                !copyHasSnap || copyAnchor != s)
                                 return null;
                         }
                     }
                     else if (s.At == pending.At)
                     {
                         if (p.Snapshots.Count == 0 || p.Snapshots[0] != s ||
+                            (p.PageId != null && log.PageId != null && p.PageId != log.PageId) ||
                             !SamePaginatedSnapshotCopy(p, s, log, first, verifiedEntry))
                             return null;
                     }
@@ -7110,6 +7486,12 @@ internal static class CodexNativeQuotaPatch
                 foreach (var other in threadPages)
                 {
                     if (other == log || sessionSet.Contains(other)) continue;
+                    // Rotating the session selects the prior session for the proof.
+                    // An equivalent copy of the new page is not another predecessor.
+                    if (log.HistoryBaseSession!=null && log.HistoryBaseSession!=log.Session &&
+                        SamePhysicalPage(other,log) && !other.LineageConflict && !other.PrefixCorrupt && other.Tail==null &&
+                        other.Snapshots.Count>0 && SamePaginatedSnapshotCopy(other,other.Snapshots[0],log,first,verifiedEntry))
+                        continue;
                     if (other.Entries.Any(e => e.Key == first.EventKey) ||
                         other.Snapshots.Any(s => s.EventKey == first.EventKey))
                         return null;
@@ -7125,7 +7507,7 @@ internal static class CodexNativeQuotaPatch
             if (ResponseHasConflict(verifiedEntry, log, true, 0, first.Line>0 ? first.Line : log.Line,
                 allSessionPages, pending.At, prior, responseEntries, prefixes))
                 return null;
-            if (ResponseHasConflict(priorEntry, priorPage, false, afterLine, PaginationCut(priorPage,log),
+            if (ResponseHasConflict(priorEntry, priorPage, false, afterLine, anchorCut,
                 null, pending.At, first, responseEntries, prefixes))
                 return null;
 
@@ -7134,17 +7516,26 @@ internal static class CodexNativeQuotaPatch
                 VerifiedEntry = verifiedEntry,
                 PriorEntry = priorEntry,
                 PriorSnapshot = prior,
-                Owner = owner
+                Owner = owner,
+                PriorUnknowns = priorUnknowns != null && priorUnknowns.Count > 0 ? priorUnknowns : null
             };
         }
 
         private static bool FinalizePaginatedReconciliation(PaginatedReconciliationCandidate cand,
-            Dictionary<string, Entry> selected, Dictionary<string, string> scoped, HashSet<string> conflict,
-            List<Issue> queryIssues)
+            Dictionary<string, Entry> selected, Dictionary<string, string> scoped,
+            Dictionary<string, byte> finalSources, HashSet<string> emittedSourceUnconfirmed,
+            HashSet<string> conflict, List<Issue> queryIssues, out bool contradicted)
         {
+            contradicted = false;
             if (cand == null || cand.Pending == null || cand.VerifiedEntry == null ||
                 cand.PriorSnapshot == null || cand.PriorEntry == null || String.IsNullOrEmpty(cand.Owner))
                 return false;
+            if (!PriorUnknownsCleanInProjection(cand.PriorSnapshot.At, cand.Owner, cand.PriorUnknowns,
+                scoped, finalSources, emittedSourceUnconfirmed, conflict))
+            {
+                contradicted = true;
+                return false;
+            }
             if (conflict.Contains(cand.Pending.Key) || conflict.Contains(cand.PriorSnapshot.EventKey))
                 return false;
             Entry childSel, priorSel;
@@ -7171,7 +7562,7 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
-        private static void Merge(HashSet<string> present, string accountKey, bool machine=false)
+        private static Dictionary<string,PaginatedReconciliationCandidate> Merge(HashSet<string> present, string accountKey, bool machine=false)
         {
             var queryIssues = new List<Issue>();
             var logs = new List<Log>(present.Count);
@@ -7189,7 +7580,7 @@ internal static class CodexNativeQuotaPatch
                 var log = original.ResolveCompressions(queryIssues);
                 if (accountKey != null && (log.AccountKey == null || split!=null))
                 {
-                    var scoped = new Log { Thread = log.Thread, Session = log.Session, AccountKey = accountKey, Provider = log.Provider,
+                    var scoped = new Log { Thread = log.Thread, PageId = log.PageId, Session = log.Session, AccountKey = accountKey, Provider = log.Provider,
                         Parent = log.Parent, Subagent = log.Subagent, ForkedFrom = log.ForkedFrom,
                         HistoryBaseThread = log.HistoryBaseThread, HistoryBaseSession = log.HistoryBaseSession,
                         HistoryEndOrdinal = log.HistoryEndOrdinal, HistoryEndOffset = log.HistoryEndOffset,
@@ -7254,6 +7645,8 @@ internal static class CodexNativeQuotaPatch
                 entryCount += log.Entries.Count;
             }
             var byThread = logs.Where(l=>l.Thread!=null).ToLookup(l=>l.Thread, StringComparer.Ordinal);
+            var byPageId = logs.Where(l=>l.PageId!=null).ToLookup(l=>l.PageId, StringComparer.Ordinal);
+            var pageOrdinalCache = new Dictionary<Log, PageOrdinalInfo>();
             var shared = byThread
                 .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries = null;
@@ -7280,9 +7673,11 @@ internal static class CodexNativeQuotaPatch
             // supporting page must not leave a certified entry in the file index.
             var verified = new HashSet<Entry>();
             var overlaps = new HashSet<Entry>();
+            var pageReplays = new Dictionary<string,PaginatedReconciliationCandidate>(StringComparer.Ordinal);
             var pageOwners = new Dictionary<Issue,Log>();
             var forkCandidates = new List<ForkInheritanceCandidate>();
             var paginatedCandidates = machine ? new Dictionary<Issue, PaginatedReconciliationCandidate>() : null;
+            var boundedUnknowns = machine ? new Dictionary<Issue, BoundedPriorUnknownCheck>() : null;
             foreach (var log in logs)
             foreach (var issue in log.Issues)
             {
@@ -7306,10 +7701,10 @@ internal static class CodexNativeQuotaPatch
                     if (issue.Session!=null && log.Thread!=null && !log.LineageConflict)
                     {
                         allSessionPages=byThread[log.Thread].Where(p=>p!=log && p.Session==issue.Session).ToList();
-                        // A copied fork starts at the same reading, not at a predecessor.
+                        // A copied fork or rotated-session page starts at the same reading, not at a predecessor.
                         // Check each copy against the parent separately. Never let an
                         // inconsistent declaration fall back to an ordinary opening balance.
-                        if (machine && log.ForkedFrom!=null)
+                        if (machine && (log.ForkedFrom!=null || log.HistoryBaseSession!=null && log.HistoryBaseSession!=issue.Session))
                         {
                             for (int k=allSessionPages.Count-1;k>=0;k--)
                             {
@@ -7319,6 +7714,7 @@ internal static class CodexNativeQuotaPatch
                                 var other=copy.Snapshots[0];
                                 var copiedEntry=SnapshotEntry(copy,other);
                                 if (copy.LineageConflict || copy.PrefixCorrupt || copy.MetadataAt!=log.MetadataAt ||
+                                    (copy.PageId!=null && log.PageId!=null && copy.PageId!=log.PageId) ||
                                     copy.ForkedFrom!=log.ForkedFrom || copy.HistoryBaseThread!=log.HistoryBaseThread ||
                                     copy.HistoryBaseSession!=log.HistoryBaseSession || copy.HistoryEndOrdinal!=log.HistoryEndOrdinal ||
                                     copy.HistoryEndOffset!=log.HistoryEndOffset || !SameBaselineAccount(log,copy,true,accountKey) ||
@@ -7338,22 +7734,28 @@ internal static class CodexNativeQuotaPatch
                         var target=log.HistoryBaseThread ?? log.ForkedFrom ?? log.Parent;
                         if (!rejectedAncestor && target!=null && first.HistoryKey==null &&
                             (target!=log.Thread || log.HistoryBaseSession!=null && log.HistoryBaseSession!=issue.Session) &&
-                            !allSessionPages.Any(p=>p.Snapshots.Any(s=>s.At<=first.At) || p.Issues.Count!=0))
+                            !allSessionPages.Any(p=>p.Snapshots.Any(s=>s.At<=first.At) ||
+                                p.Issues.Any(i=>i.At==default(DateTimeOffset) || i.At<=first.At)))
                         {
-                            var candidates=byThread[target].Where(p=>p!=log &&
+                            var targetPool = byPageId[target].Any() ? byPageId[target] : byThread[target];
+                            var candidates=targetPool.Where(p=>p!=log &&
                                 (log.HistoryBaseSession==null || p.Session==log.HistoryBaseSession)).ToList();
                             fork=log.Parent!=null || log.ForkedFrom!=null;
                             if (candidates.Count>0 && candidates[0].Session!=null &&
                                 candidates.All(p=>p.Session==candidates[0].Session && !p.LineageConflict &&
                                     p.Parent!=log.Thread && p.ForkedFrom!=log.Thread &&
-                                    (target==log.Thread || p.HistoryBaseThread!=log.Thread)) &&
+                                    (log.PageId==null || p.HistoryBaseThread!=log.PageId) &&
+                                    (target==log.Thread || p.Thread==log.Thread || p.HistoryBaseThread!=log.Thread)) &&
                                 (!fork || log.MetadataAt.HasValue && log.MetadataAt.Value<=first.At && baseline!=null) &&
                                 (verifiedEntry==null || verifiedEntry.Response==null ||
                                     !candidates.Any(p=>p.Entries.Any(e=>e.Response==verifiedEntry.Response) ||
                                         p.TurnRecords.Any(r=>r.Response==verifiedEntry.Response) ||
                                         (p.BaselineRecords!=null && p.BaselineRecords.Any(r=>r.Response==verifiedEntry.Response)))))
                             {
-                                if (fork) candidates=candidates.ConvertAll(p=>p.InheritedPrefix(log));
+                                if (fork) candidates=candidates.ConvertAll(p=>{
+                                    var ord=ResolvePageStartOrdinal(p,byThread,byPageId,pageOrdinalCache,new HashSet<Log>());
+                                    return p.InheritedPrefix(log,PaginationCutWithStart(p,log,ord));
+                                });
                                 if (candidates.Contains(null))
                                 {
                                     rejectedAncestor=true;
@@ -7367,7 +7769,7 @@ internal static class CodexNativeQuotaPatch
                             }
                             else
                             {
-                                if (candidates.Count>0 || fork && byThread[target].Any(p=>p!=log)) rejectedAncestor=true;
+                                if (candidates.Count>0 || fork && (byPageId[target].Any() || byThread[target].Any(p=>p!=log))) rejectedAncestor=true;
                                 fork=false;
                             }
                         }
@@ -7401,25 +7803,21 @@ internal static class CodexNativeQuotaPatch
                         log.HistoryBaseThread!=null && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue);
                     Log predecessor=null;
                     Snapshot cutAnchor=null;
+                    int anchorCut=0;
+                    Dictionary<Log, int> chainCuts=null;
                     if (positioned)
                     {
+                        bool ambiguousPred;
                         // Locate the cut before comparing amounts. A real residual
                         // must never be compared with the independent suffix.
-                        foreach (var page in allSessionPages)
+                        ResolvePaginationPredecessor(log, issue.At, allSessionPages, byThread, byPageId, pageOrdinalCache,
+                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out ambiguousPred);
+                        if (ambiguousPred) rejectedAncestor = true;
+                        if (predecessor != null && !allSessionPages.Contains(predecessor))
                         {
-                            if (page.Thread!=log.HistoryBaseThread || page.Session!=(log.HistoryBaseSession ?? log.Session)) continue;
-                            var anchor=PaginationAnchor(page,log);
-                            if (anchor==null || anchor.At>=issue.At) continue;
-                            if (predecessor!=null && (PhysicalSourceId(predecessor)!=PhysicalSourceId(page) ||
-                                cutAnchor.EventKey!=anchor.EventKey))
-                            {
-                                rejectedAncestor=true;
-                                predecessor=null;
-                                cutAnchor=null;
-                                break;
-                            }
-                            predecessor=page;
-                            cutAnchor=anchor;
+                            allSessionPages = new List<Log>(allSessionPages);
+                            foreach (var cp in chainCuts.Keys)
+                                if (cp != log && !allSessionPages.Contains(cp)) allSessionPages.Add(cp);
                         }
                     }
                     foreach (var page in allSessionPages)
@@ -7487,6 +7885,8 @@ internal static class CodexNativeQuotaPatch
                     }
 
                     // Positive baseline proof and gap bounding stay strictly isolated by source.
+                    // Explicit API/other-provider records veto unconditionally; isolated, localized
+                    // UnknownOrigin entries strictly before the trusted anchor are verified later in ProjectFamily.
                     bool pureOther=machine && firstOrigin==OtherOrigin && IsPureOtherPage(log) &&
                         allSessionPages.All(p=>p.Provider==log.Provider && IsPureOtherPage(p));
                     List<Log> pages;
@@ -7494,7 +7894,11 @@ internal static class CodexNativeQuotaPatch
                     {
                         if (pureOther) pages=allSessionPages;
                         else if (firstOrigin==OfficialOrigin && !PageHasNonOfficialBefore(log,issue.At) &&
-                            !allSessionPages.Any(p=>PageHasNonOfficialBefore(p,issue.At)))
+                            !allSessionPages.Any(p=>{
+                                int? pCut=null;
+                                if (chainCuts!=null) foreach (var pair in chainCuts) if (SamePhysicalPage(p,pair.Key)) { pCut=pair.Value; break; }
+                                return PageHasNonOfficialBefore(p,issue.At,true,pCut);
+                            }))
                             pages=allSessionPages.Where(p=>SameBaselineAccount(log,p,machine,accountKey)).ToList();
                         else pages=new List<Log>();
                     }
@@ -7594,7 +7998,29 @@ internal static class CodexNativeQuotaPatch
                     }
                     bool authChainValid = chainValid && prior!=null && priorAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
                     bool timeChainValid = chainValid && prior!=null && timeAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
+                    List<Entry> priorUnknowns = null;
+                    bool hasPriorUnknown = false;
                     string paginationOwner = null;
+                    string consistentBoundOwner = null;
+                    bool allowIsolatedPriorUnknown = positioned && !fork && predecessor != null && prior == cutAnchor &&
+                        !log.PrefixCorrupt && !allSessionPages.Any(p => p.PrefixCorrupt);
+                    if ((authChainValid || timeChainValid) && machine && !pureOther)
+                    {
+                        if (!TryCollectIsolatedPriorUnknowns(allSessionPages, chainCuts, prior.At, issue.At, out priorUnknowns))
+                        {
+                            authChainValid = false;
+                            timeChainValid = false;
+                        }
+                        else
+                        {
+                            hasPriorUnknown = priorUnknowns.Count > 0;
+                            if (hasPriorUnknown && !allowIsolatedPriorUnknown)
+                            {
+                                authChainValid = false;
+                                timeChainValid = false;
+                            }
+                        }
+                    }
                     if ((authChainValid || timeChainValid) && machine && !pureOther)
                     {
                         if (authChainValid)
@@ -7607,12 +8033,13 @@ internal static class CodexNativeQuotaPatch
                             // A zero-last compaction has no billable child entry
                             // to finalize. Only an exact, continuously authenticated
                             // cut with no intervening response can prove it.
-                            bool zeroAtCut=positioned && !rejectedAncestor && prior==cutAnchor &&
+                            bool zeroAtCut=positioned && !rejectedAncestor && !hasPriorUnknown && prior==cutAnchor &&
                                 first.ZeroOrigin==OfficialOrigin && entry==null && priorCounts.SameTokens(firstCounts) &&
                                 !lastBadAt.HasValue && !log.PrefixCorrupt && !priorPage.PrefixCorrupt &&
-                                !log.TurnRecords.Any(r=>r.Line<=first.Line) && !log.TurnIssues.Any(q=>q.Line<=first.Line) &&
-                                !priorPage.TurnRecords.Any(r=>r.Line<=0 || r.Line>prior.Line && r.Line<=PaginationCut(priorPage,log));
-                            if (!endpointsVerified || positioned && !zeroAtCut ||
+                                !log.TurnRecords.Any(r=>r.Line<=0 || first.Line<=0 || r.Line<=first.Line) &&
+                                !log.TurnIssues.Any(q=>q.Line<=0 || first.Line<=0 || q.Line<=first.Line) &&
+                                !priorPage.TurnRecords.Any(r=>r.Line<=0 || r.Line>prior.Line && r.Line<=anchorCut);
+                            if (!endpointsVerified || positioned && !zeroAtCut || hasPriorUnknown ||
                                 ObservationRun(prior.At.UtcTicks,owner)!=ObservationRun(issue.At.UtcTicks,owner))
                             {
                                 if (endpointsVerified) paginationOwner = owner;
@@ -7622,8 +8049,7 @@ internal static class CodexNativeQuotaPatch
                         if (!authChainValid && timeChainValid)
                         {
                             var checkFrom = timeAnchorStart.HasValue && timeAnchorStart.Value < prior.At ? timeAnchorStart.Value : prior.At;
-                            string consistentOwner;
-                            if (!BaselineTimeBoundConsistent(log, allSessionPages, checkFrom, issue.At, out consistentOwner))
+                            if (!BaselineTimeBoundConsistent(log, allSessionPages, checkFrom, issue.At, out consistentBoundOwner))
                                 timeChainValid=false;
                         }
                     }
@@ -7654,6 +8080,42 @@ internal static class CodexNativeQuotaPatch
                                     // but cannot establish a reliable time boundary.
                                     if (baseline.Cached<=baseline.Input) pending=issue.WithSince(prior.At);
                                 }
+                                // A uniquely located paginated cut whose opening reading repeats the exact
+                                // prior cumulative total and last_token_usage without any new response record
+                                // must not bill the already-counted response again, while keeping conservative
+                                // bounded gap protection from prior.At.
+                                else if (paginationOwner!=null && positioned && !rejectedAncestor && predecessor!=null && prior==cutAnchor &&
+                                    SameOwnerAcrossSegmentBreaks(prior.At.UtcTicks,issue.At.UtcTicks,paginationOwner) &&
+                                    !lastBadAt.HasValue && verifiedEntry!=null && verifiedEntry.Origin==OfficialOrigin &&
+                                    verifiedEntry.Response==null && verifiedEntry.LastKey!=null && verifiedEntry.LastKey==verifiedEntry.Usage.Key &&
+                                    growth.Total==0 && firstCounts.SameTokens(priorCounts) &&
+                                    !log.LineageConflict && !log.PrefixCorrupt && !priorPage.LineageConflict && !priorPage.PrefixCorrupt &&
+                                    !log.TurnRecords.Any(r=>r.Line<=0 || first.Line<=0 || r.Line<=first.Line) &&
+                                    !log.TurnIssues.Any(q=>q.Line<=0 || first.Line<=0 || q.Line<=first.Line) &&
+                                    !priorPage.TurnRecords.Any(r=>r.Line<=0 || r.Line>prior.Line && r.Line<=anchorCut) &&
+                                    !priorPage.TurnIssues.Any(q=>q.Line<=0 || q.Line>prior.Line && q.Line<=anchorCut) &&
+                                    WrittenCompatible(prior,first,null,firstCounts,priorCounts))
+                                {
+                                    var priorEnt = SnapshotEntry(priorPage, prior);
+                                    bool replayCopiesOk = priorEnt != null && priorEnt.Origin == OfficialOrigin &&
+                                        priorEnt.LastKey == verifiedEntry.LastKey && priorEnt.Usage.SameTokens(verifiedEntry.Usage) &&
+                                        allSessionPages.All(p => p == priorPage || !SamePhysicalPage(p,priorPage) ||
+                                            p.Snapshots.Any(s => s.Line == prior.Line && SamePaginatedSnapshotCopy(p,s,priorPage,prior,priorEnt))) &&
+                                        allSessionPages.All(p => !p.Snapshots.Any(s => s.At == issue.At) ||
+                                            (p.Snapshots.Count > 0 && p.Snapshots[0].At == issue.At &&
+                                             (p.PageId == null || log.PageId == null || p.PageId == log.PageId) &&
+                                             SamePaginatedSnapshotCopy(p, p.Snapshots[0], log, first, verifiedEntry)));
+                                    if (replayCopiesOk)
+                                    {
+                                        // Keep both records until selection. An overlap veto alone
+                                        // would strand the old upload's receipt during an upgrade.
+                                        pageReplays[verifiedEntry.Key] = new PaginatedReconciliationCandidate {
+                                            VerifiedEntry=verifiedEntry, PriorEntry=priorEnt,
+                                            Owner=paginationOwner, PriorUnknowns=priorUnknowns
+                                        };
+                                        if (baseline.Cached <= baseline.Input) pending = issue.WithSince(prior.At);
+                                    }
+                                }
                             }
                             else if (!issue.Missing.HasValue && (growth.Total>0 ||
                                 priorCounts.SameTokens(firstCounts) && SnapshotConfirmed(priorPage,prior,machine,firstOrigin)))
@@ -7678,13 +8140,24 @@ internal static class CodexNativeQuotaPatch
                         if (since.HasValue && (!pending.Since.HasValue || since<pending.Since)) pending=issue.WithSince(since.Value);
                     }
                     if (paginationOwner != null && !fork && !rejectedAncestor && !lastBadAt.HasValue &&
+                        predecessor != null && prior == cutAnchor &&
                         pages.Count == allSessionPages.Count && verifiedEntry != null && !overlaps.Contains(verifiedEntry) &&
                         pending.Since == prior.At)
                     {
                         var candidate = TryBuildPaginatedReconciliationCandidate(log, pending, first, firstCounts,
-                            verifiedEntry, baseline, priorPage, prior, priorCounts, paginationOwner,
+                            verifiedEntry, baseline, priorPage, prior, priorCounts, anchorCut, chainCuts,
+                            priorUnknowns, paginationOwner,
                             allSessionPages, byThread[log.Thread], responseEntries, prefixes);
                         if (candidate != null) paginatedCandidates[pending] = candidate;
+                    }
+                    if (machine && hasPriorUnknown && pending.Since.HasValue &&
+                        (paginatedCandidates == null || !paginatedCandidates.ContainsKey(pending)))
+                    {
+                        boundedUnknowns[pending] = new BoundedPriorUnknownCheck {
+                            PriorAt = prior.At,
+                            ExpectedOwner = consistentBoundOwner ?? paginationOwner ?? log.AccountKey,
+                            PriorUnknowns = priorUnknowns
+                        };
                     }
                     }
                     if (log.BaselineRecords != null && log.BaselineRecords.Count > 0 && baseline != null && !overlaps.Contains(entry))
@@ -7698,7 +8171,7 @@ internal static class CodexNativeQuotaPatch
                         }
                         if (since.HasValue && !pending.Since.HasValue) pending = pending.WithSince(since.Value);
                     }
-                    if (!pending.Since.HasValue)
+                    if (!pending.Since.HasValue || (machine && fork && inheritedPage && firstOrigin == OfficialOrigin))
                     {
                         bool hasBadOnLog = log.Tail != null && (log.Tail.At == default(DateTimeOffset) || log.Tail.At <= issue.At);
                         if (!hasBadOnLog)
@@ -7707,9 +8180,9 @@ internal static class CodexNativeQuotaPatch
                                      bad.Code == "COUNTER_RESET" || bad.Code == "MALFORMED_LINE") &&
                                     (bad.Line > 0 && bad.Line < issue.Line || bad.At == default(DateTimeOffset) || bad.At <= issue.At))
                                 { hasBadOnLog = true; break; }
-                        bool initialCandidate = !rejectedAncestor &&
+                        bool structuralCandidate = !rejectedAncestor &&
                             pending.Code == "BASELINE_MISSING" && pending.Before && pending.NeedsBaseline &&
-                            !pending.Excluded && !pending.Since.HasValue &&
+                            !pending.Excluded &&
                             firstCounts != null && baseline != null && baseline.Total > 0 && baseline.Cached <= baseline.Input &&
                             pending.Missing.HasValue && pending.Missing.Value == baseline.Total &&
                             !first.Startup && first.HistoryKey == null &&
@@ -7717,12 +8190,13 @@ internal static class CodexNativeQuotaPatch
                             !log.LineageConflict && !log.PrefixCorrupt && log.BaselineRecords == null &&
                             !splitPages.Contains(log) && !hasBadOnLog && !hasUntimedBad && !lastBadAt.HasValue &&
                             sessionMonotonic && !PageHasNonOfficialBefore(log, issue.At);
-                        if (initialCandidate && machine && fork && inheritedPage && firstOrigin == OfficialOrigin)
+                        if (structuralCandidate && machine && fork && inheritedPage && firstOrigin == OfficialOrigin)
                         {
                             var candidate = TryBuildForkInheritanceCandidate(log, pending, first, firstCounts, entry,
                                 verifiedEntry, baseline, accountKey, allSessionPages, sessionTimeline, overlaps, responseEntries);
                             if (candidate != null) forkCandidates.Add(candidate);
                         }
+                        bool initialCandidate = structuralCandidate && !pending.Since.HasValue;
                         bool pureInitial = initialCandidate && !inheritedPage && sessionPrior == null &&
                             (allSessionPages == null || !allSessionPages.Any(p => p.LineageConflict || p.PrefixCorrupt || PageHasNonOfficialBefore(p, issue.At) ||
                                 p.Snapshots.Any(s => s.At >= issue.At && (Entry.Counter(s.Key) == null || Entry.Counter(s.Key).Minus(firstCounts) == null))));
@@ -7844,7 +8318,7 @@ internal static class CodexNativeQuotaPatch
                 {
                     var e=item.Event;
                     var delta=item.End.Minus(previous);
-                    if (delta!=null && delta.Total==0)
+                    if (delta!=null && delta.Total==0 && !pageReplays.ContainsKey(e.Key))
                     {
                         // A sparse copy may treat the later reading of the same
                         // cumulative counters as a new request. Keep the first
@@ -7876,7 +8350,7 @@ internal static class CodexNativeQuotaPatch
                             continue;
                         }
                     }
-                    else if (delta!=null && (!e.HasBaseline || !e.Usage.SameTokens(delta)) &&
+                    else if (delta!=null && delta.Total>0 && (!e.HasBaseline || !e.Usage.SameTokens(delta)) &&
                         spans.Any(s=>s.At>=e.At && previous.Minus(s.Start)!=null && s.End.Minus(item.End)!=null))
                         selected[item.Key]=e.WithRange(delta);
                     priorKey=item.Key;
@@ -7975,12 +8449,14 @@ internal static class CodexNativeQuotaPatch
             Evidence=null;
             Selected = selected; History = history; Inherited = inherited; Issues = queryIssues;
             PaginatedReconciliations = paginatedCandidates != null && paginatedCandidates.Count > 0 ? paginatedCandidates : null;
+            BoundedPriorUnknowns = boundedUnknowns != null && boundedUnknowns.Count > 0 ? boundedUnknowns : null;
             Timeline = selected.Values.ToArray();
             SortTimeline();
             BucketRows = null;
             BucketBoundaries = null;
             MergedVersion = ScanVersion;
             MergedAccountKey = accountKey;
+            return pageReplays;
         }
         private static void SortTimeline()
         {
@@ -8066,7 +8542,7 @@ internal static class CodexNativeQuotaPatch
                 PendingRecord = log.PendingRecord, PendingUsesTurnTier = log.PendingUsesTurnTier, RecordLine = log.RecordLine, Compacted = log.Compacted,
                 CompleteTokenTail = log.CompleteTokenTail, Subagent = log.Subagent, HistoryStart = log.HistoryStart,
                 SeenCounts = log.SeenCounts, NewRequestSeen = log.NewRequestSeen, MetadataAt = log.MetadataAt,
-                Model = log.Model, Session = log.Session, Thread = log.Thread, Parent = log.Parent,
+                Model = log.Model, Session = log.Session, Thread = log.Thread, PageId = log.PageId, Parent = log.Parent,
                 RootTurn = log.RootTurn, CurrentTurn = log.CurrentTurn, InTurn = log.InTurn, TurnSawToken = log.TurnSawToken
             };
         }
@@ -8932,11 +9408,13 @@ internal static class CodexNativeQuotaPatch
                     bool hasLineage = !suffix && (log.ForkedFrom != null || log.HistoryBaseThread != null ||
                         log.HistoryBaseSession != null || log.LineageConflict);
                     bool positions = LedgerFrame && log.LineEnds != null;
-                    bool extended = positions || pending && log.PendingUsesTurnTier;
+                    bool hasPageId = LedgerFrame && !suffix && log.PageId != null;
+                    bool v5 = hasPageId || positions && log.FrameExtVersion >= 5;
+                    bool extended = v5 || positions || pending && log.PendingUsesTurnTier;
                     if (extended || records != null || log.PrefixCorrupt || responseTimes || hasLineage || log.Snapshots.Count>snapStart)
                     {
                         writer.Write(-1L);
-                        writer.Write((byte)(extended ? 4 : 3));
+                        writer.Write((byte)(v5 ? 5 : extended ? 4 : 3));
                         writer.Write(log.PrefixCorrupt);
                         Items(records ?? new List<PrefixRecord>(), Field);
                         writer.Write(zeroOrigins.Count);
@@ -8972,6 +9450,11 @@ internal static class CodexNativeQuotaPatch
                             for (int i = suffix ? log.BaseRecords : 0; i < log.TurnRecords.Count; i++)
                                 Field(ref log.TurnRecords[i].Line);
                         }
+                        if (v5)
+                        {
+                            string pageId = suffix ? null : log.PageId;
+                            Field(ref pageId);
+                        }
                     }
                 }
                 else if (reader.BaseStream.Position < reader.BaseStream.Length)
@@ -8984,7 +9467,8 @@ internal static class CodexNativeQuotaPatch
                         if (end == -1L)
                         {
                             byte extVersion = reader.ReadByte();
-                            if (extVersion < 2 || extVersion > 4) throw new InvalidDataException();
+                            if (extVersion < 2 || extVersion > 5) throw new InvalidDataException();
+                            log.FrameExtVersion = extVersion;
                             log.PrefixCorrupt = reader.ReadBoolean();
                             var records = new List<PrefixRecord>();
                             Items(records, Field);
@@ -9026,10 +9510,16 @@ internal static class CodexNativeQuotaPatch
                             if (extVersion >= 4)
                             {
                                 if (pending) Field(ref log.PendingUsesTurnTier);
-                                if (!reader.ReadBoolean()) break;
-                                log.LineEnds = new List<long>();
-                                Items<long>(log.LineEnds, Field);
-                                foreach (var record in log.TurnRecords) Field(ref record.Line);
+                                if (reader.ReadBoolean())
+                                {
+                                    log.LineEnds = new List<long>();
+                                    Items<long>(log.LineEnds, Field);
+                                    foreach (var record in log.TurnRecords) Field(ref record.Line);
+                                }
+                            }
+                            if (extVersion >= 5)
+                            {
+                                Field(ref log.PageId);
                             }
                             break;
                         }
@@ -9414,7 +9904,7 @@ internal static class CodexNativeQuotaPatch
                     log.VerifyAfter = 0;
                     log.Length = 0;
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.PageId = RolloutPageId(path); log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                     log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                     log.WeeklySamples = null;
                     log.TierChanges = null;
@@ -9432,6 +9922,8 @@ internal static class CodexNativeQuotaPatch
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
+                if (log.PageId == null) log.PageId = RolloutPageId(path);
+                if (log.Neutral) log.FrameExtVersion = 5;
                 if (log.Neutral && log.Line==0) log.LineEnds=new List<long>();
                 log.Tail = null;
                 var previousLength = log.Length;
@@ -10283,7 +10775,7 @@ internal static class CodexNativeQuotaPatch
                     !(responseUsage.Usage.WriteKnown && current.WriteKnown && responseUsage.Usage.Written != current.Written);
                 // The response may be the only source of the opening cache-write
                 // count. Keep it on the snapshot for reconciliation, not on the bill.
-                if (firstCountInFile && paired && log.HistoryBaseThread != null && log.HistoryBaseThread == log.Thread &&
+                if (firstCountInFile && paired && log.HistoryBaseThread != null && !log.LineageConflict &&
                     !snapshot.LastWritten.HasValue && responseUsage.Usage.WriteKnown)
                     snapshot.LastWritten = responseUsage.Usage.Written;
                 bool aggregate = hasBaseline && current != null && !current.SameTokens(delta);
@@ -10738,7 +11230,7 @@ internal static class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const int RulesVersion=20;
+        private const int RulesVersion=21;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -10847,6 +11339,9 @@ CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER,
                     log.LineEnds.InsertRange(0,prefix.LineEnds.Take(prefix.Line-1));
                 }
                 if (log.BaselineRecords == null && prefix.BaselineRecords != null) log.BaselineRecords = prefix.BaselineRecords;
+                if (log.PageId == null && prefix.PageId != null) log.PageId = prefix.PageId;
+                if (prefix.FrameExtVersion > 0 && (log.FrameExtVersion == 0 || prefix.FrameExtVersion < log.FrameExtVersion))
+                    log.FrameExtVersion = prefix.FrameExtVersion;
                 if (log.ForkedFrom == null && prefix.ForkedFrom != null) log.ForkedFrom = prefix.ForkedFrom;
                 if (log.HistoryBaseThread == null && prefix.HistoryBaseThread != null) log.HistoryBaseThread = prefix.HistoryBaseThread;
                 if (log.HistoryBaseSession == null && prefix.HistoryBaseSession != null) log.HistoryBaseSession = prefix.HistoryBaseSession;
@@ -11001,15 +11496,18 @@ FROM events CROSS JOIN meta"))
                             {
                                 long currentRules = version.Int(0);
                                 if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
-                                if (currentRules<20)
+                                if (currentRules<RulesVersion)
                                 {
                                     cursors.Clear();
                                     // Resume a partially completed upgrade, but never
                                     // mistake a staged legacy frame for a fresh scan.
                                     using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging"))
                                         while (rows.Step())
-                                            if (ReadFrame(rows.Text(0),rows.Blob(5)).LineEnds!=null)
+                                        {
+                                            var staged=ReadFrame(rows.Text(0),rows.Blob(5));
+                                            if (staged.LineEnds!=null && staged.FrameExtVersion>=5)
                                                 cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                                        }
                                 }
                             }
                         var seen=new HashSet<string>();
@@ -11263,6 +11761,10 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             if (log.Parent != null) link.Run("t" + log.Parent, id);
             if (log.ForkedFrom != null) link.Run("t" + log.ForkedFrom, id);
             if (log.HistoryBaseThread != null) link.Run("t" + log.HistoryBaseThread, id);
+            if (log.PageId != null) link.Run("p" + log.PageId, id);
+            if (log.Parent != null) link.Run("p" + log.Parent, id);
+            if (log.ForkedFrom != null) link.Run("p" + log.ForkedFrom, id);
+            if (log.HistoryBaseThread != null) link.Run("p" + log.HistoryBaseThread, id);
             foreach (var response in log.Entries.Where(e => e.Response != null).Select(e => e.Response).Distinct())
                 link.Run("r" + response, id);
             if (log.BaselineRecords != null)
@@ -11327,7 +11829,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<20) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
+            if (reproject && prevRules<RulesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -11471,7 +11973,7 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     ComputeSourceSpan(log,out firstAt,out lastAt);
                     // A staged legacy page can be absent throughout the upgrade.
                     // Keep its receipts, and still rescan if it returns unchanged.
-                    long verify=log.LineEnds==null ? -1 : log.VerifyAfter;
+                    long verify=log.LineEnds==null || log.FrameExtVersion<5 ? -1 : log.VerifyAfter;
                     save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,verify,id,firstAt,lastAt);
                 }
             }
@@ -11649,7 +12151,8 @@ DELETE FROM scan_errors; DELETE FROM meta;");
 
         private static void ProjectFamily(LedgerDb db,string family,int previousSamples)
         {
-            Merge(new HashSet<string>(Logs.Keys),null,true);
+            var pageReplays=Merge(new HashSet<string>(Logs.Keys),null,true);
+            var replayRoots=new Dictionary<string,Entry>();
             var turns=new Dictionary<string,string>();
             var bounds=new Dictionary<Tuple<string,int>,Tuple<long,long>>();
             var signals=new Dictionary<string,Entry>();
@@ -11737,6 +12240,8 @@ AND ifnull(used,-1)=ifnull(?,-1) AND reset=? AND shortReset=? AND ifnull(balance
                 }
             }
             var scoped=new Dictionary<string,string>();
+            var finalSources=new Dictionary<string,byte>();
+            var emittedSourceUnconfirmed=new HashSet<string>(StringComparer.Ordinal);
             using (var gap=db.Prepare("INSERT INTO gaps VALUES(?,?,?,?,?)"))
             using (var old=db.Prepare(@"SELECT o.owner,o.stamp,o.at,e.family=? AND e.origin=? AND e.reason=? AND e.payload=?
 FROM old_events o JOIN events e ON o.k=e.k WHERE o.k=?"))
@@ -11808,6 +12313,24 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             }
                         }
                     }
+                    // The timeline is ordered. Only retire an old charge after the
+                    // kept event and all earlier source decisions are known. Chain
+                    // several replays to the actual retained receipt, not each other.
+                    PaginatedReconciliationCandidate replay;
+                    Entry kept;
+                    string priorOwner;
+                    if (owner!=null && pageReplays.TryGetValue(e.Key,out replay) && owner==replay.Owner &&
+                        SamePaginatedEntryDetail(e,replay.VerifiedEntry) &&
+                        (replayRoots.TryGetValue(replay.PriorEntry.Key,out kept) ||
+                            Selected.TryGetValue(replay.PriorEntry.Key,out kept) && SamePaginatedEntryDetail(kept,replay.PriorEntry)) &&
+                        scoped.TryGetValue(kept.Key,out priorOwner) && priorOwner==owner &&
+                        PriorUnknownsCleanInProjection(replay.PriorEntry.At,owner,replay.PriorUnknowns,
+                            scoped,finalSources,emittedSourceUnconfirmed,conflict))
+                    {
+                        replayRoots[e.Key]=kept;
+                        RepeatedReadings.Add(new KeyValuePair<Entry,Entry>(e,kept));
+                        continue;
+                    }
                     if (owner==null && source!=OtherOrigin)
                     {
                         string candidate;
@@ -11823,10 +12346,12 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             int pos=log.Snapshots.FindIndex(s=>s.EventKey==e.Key);
                             if (pos>0 && log.Snapshots[pos-1].At<=e.At) issue.Since=log.Snapshots[pos-1].At;
                         }
+                        if (source==UnknownOrigin && !aggregate) emittedSourceUnconfirmed.Add(e.Key);
                         gap.Run(family,issue.Since.HasValue ? issue.Since.Value.UtcTicks : issue.Before ? 0 : e.At.UtcTicks,
                             e.At.UtcTicks,"?",LedgerBytes(issue:issue));
                     }
                     scoped[e.Key]=owner;
+                    finalSources[e.Key]=source;
                     var payload=LedgerBytes(entry:e);
                     bool existing=old.Bind(family,source,reason,payload,e.Key).Step();
                     var prior=existing ? old.Text(0) : null;
@@ -11861,19 +12386,32 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 foreach (var issue in Issues)
                 {
                     if (ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
+                    var projected = issue;
                     PaginatedReconciliationCandidate paginated;
-                    if (PaginatedReconciliations != null && PaginatedReconciliations.TryGetValue(issue, out paginated) &&
-                        FinalizePaginatedReconciliation(paginated, Selected, scoped, conflict, Issues))
-                        continue;
+                    if (PaginatedReconciliations != null && PaginatedReconciliations.TryGetValue(issue, out paginated))
+                    {
+                        bool contradicted;
+                        if (FinalizePaginatedReconciliation(paginated, Selected, scoped, finalSources, emittedSourceUnconfirmed, conflict, Issues, out contradicted))
+                            continue;
+                        if (contradicted) projected = projected.WithoutSince();
+                    }
+                    else if (BoundedPriorUnknowns != null && projected.Since.HasValue)
+                    {
+                        BoundedPriorUnknownCheck boundCheck;
+                        if (BoundedPriorUnknowns.TryGetValue(issue, out boundCheck) &&
+                            !PriorUnknownsCleanInProjection(boundCheck.PriorAt, boundCheck.ExpectedOwner, boundCheck.PriorUnknowns,
+                                scoped, finalSources, emittedSourceUnconfirmed, conflict))
+                            projected = projected.WithoutSince();
+                    }
                     string owner=null;
                     bool pureOther=false;
-                    if (issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
+                    if (projected.Code!="ACCOUNT_UNCONFIRMED" && projected.Code!="SOURCE_UNCONFIRMED" && pureOtherLogs.Count>0)
                     {
                         bool matched=false, pure=true;
                         foreach (var log in Logs.Values)
                         {
-                            if (log.Tail!=null && log.Tail.Key==issue.Key && log.Tail.Code==issue.Code ||
-                                log.Issues.Any(i=>i.Key==issue.Key && i.Code==issue.Code))
+                            if (log.Tail!=null && log.Tail.Key==projected.Key && log.Tail.Code==projected.Code ||
+                                log.Issues.Any(i=>i.Key==projected.Key && i.Code==projected.Code))
                             {
                                 matched=true;
                                 if (!pureOtherLogs.Contains(log)) { pure=false; break; }
@@ -11881,26 +12419,25 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         }
                         if (matched && pure) { owner="!"; pureOther=true; }
                     }
-                    if (!pureOther && scoped.TryGetValue(issue.Key,out owner) && owner!=null)
+                    if (!pureOther && scoped.TryGetValue(projected.Key,out owner) && owner!=null)
                     {
                         // Ownership of the final response alone does not prove the missing
                         // baseline or range before issue.At belonged solely to that account.
                         // Keep scope=NULL so all possible accounts stay protected unless
                         // continuous uninterrupted authentication covers [Since, At].
-                        if (issue.NeedsBaseline || issue.Before)
+                        if (projected.NeedsBaseline || projected.Before)
                         {
                             Log issueLog;
-                            bool soleOwner = issue.Since.HasValue && issue.At != default(DateTimeOffset) &&
-                                facts.TryGetValue(issue.Key, out issueLog) && issueLog.AccountKey == owner &&
-                                !PageContradictsAccount(issueLog, owner, issue.At) &&
-                                ActiveLedgerOwner(issue.Since.Value.UtcTicks, true) == owner &&
-                                ActiveLedgerOwner(issue.At.UtcTicks, true) == owner &&
-                                ObservationRun(issue.Since.Value.UtcTicks, owner) == ObservationRun(issue.At.UtcTicks, owner) &&
-                                !HasObservationConflictBetween(issue.Since.Value.UtcTicks, issue.At.UtcTicks);
+                            bool soleOwner = projected.Since.HasValue && projected.At != default(DateTimeOffset) &&
+                                facts.TryGetValue(projected.Key, out issueLog) && issueLog.AccountKey == owner &&
+                                !PageContradictsAccount(issueLog, owner, projected.At) &&
+                                ActiveLedgerOwner(projected.Since.Value.UtcTicks, true) == owner &&
+                                ActiveLedgerOwner(projected.At.UtcTicks, true) == owner &&
+                                ObservationRun(projected.Since.Value.UtcTicks, owner) == ObservationRun(projected.At.UtcTicks, owner) &&
+                                !HasObservationConflictBetween(projected.Since.Value.UtcTicks, projected.At.UtcTicks);
                             if (!soleOwner) owner = null;
                         }
                     }
-                    var projected = issue;
                     if (projected.InitialBalance)
                     {
                         bool ok = !pureOther && !conflict.Contains(projected.Key) &&
