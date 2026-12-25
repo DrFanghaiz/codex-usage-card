@@ -150,7 +150,7 @@ if ($Purge) {
     }
   }
   foreach ($name in @('account-usage-history','account-reference-plans','account-calibration','sync-cache')) { Remove-CodexDataTree (Join-Path $installDirectory $name) }
-  foreach ($name in @('local-usage-index.v1.bin','local-usage-index.local.v1.bin','sync-config.json','network-settings.json','api-proxy.dat','startup.log','modeldial-state.json','release-state.json','self-update-status.json')) {
+  foreach ($name in @('local-usage-index.v1.bin','local-usage-index.local.v1.bin','sync-config.json','network-settings.json','update-settings.json','update-settings.state.json','api-proxy.dat','startup.log','modeldial-state.json','release-state.json','self-update-status.json')) {
     $path = Join-Path $installDirectory $name
     if (Test-CodexShortcutReparsePath $path) { throw 'A retained data file is linked.' }
     if ([IO.File]::Exists($path)) { Remove-Item -LiteralPath $path -Force }

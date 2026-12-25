@@ -5,6 +5,35 @@ export const releaseVersion = value => {
   const parts=value.split(".").map(Number);return parts.every(part=>part<=2147483647)?parts:null;
 };
 
+export const builtinUpdateProxies = ["gh-proxy.com", "gh-proxy.org", "ghfast.top"];
+
+export const normalizeCustomUpdateProxy = raw => {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value || value.length > 256 || /[?#\\]/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) return null;
+  if (value.split("/").slice(0, 3).some(part => part.includes("@"))) return null;
+  try {
+    const uri = new URL(value);
+    if (uri.protocol !== "https:" || !uri.hostname || uri.hostname.startsWith("[") || uri.username || uri.password) return null;
+    return value.replace(/\/+$/, "");
+  } catch { return null; }
+};
+
+export const normalizeUpdateSettings = raw => {
+  if (!raw || typeof raw !== "object") {
+    return {route: "auto", proxy: builtinUpdateProxies[0], customProxy: null, revision: 0, warningCode: null, fallbackDirect: false, trustedFallback: false};
+  }
+  const route = ["auto", "direct", "proxy"].includes(raw.route) ? raw.route : "direct";
+  const customProxy = normalizeCustomUpdateProxy(raw.customProxy);
+  let proxy = raw.proxy === "custom" || builtinUpdateProxies.includes(raw.proxy) ? raw.proxy : builtinUpdateProxies[0];
+  if (proxy === "custom" && !customProxy) proxy = builtinUpdateProxies[0];
+  const revision = Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0;
+  const warningCode = typeof raw.warningCode === "string" && raw.warningCode ? raw.warningCode : null;
+  const fallbackDirect = raw.fallbackDirect === true;
+  const trustedFallback = raw.trustedFallback === true;
+  return {route, proxy, customProxy, revision, warningCode, fallbackDirect, trustedFallback};
+};
+
 export function createRelease(ui) {
   const {uiRevision, requestEpoch} = ui;
   const {words} = ui.config;
@@ -55,6 +84,56 @@ export function createRelease(ui) {
   };
   let dismissedFailureAt=0;
   let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
+  let selfUpdateStatusRequest=null, selfUpdateStatusTimer=null;
+  let updateSettings = normalizeUpdateSettings(globalThis.__codexQuotaUpdateSettings);
+  let updateSettingsRequest = null;
+  const updateSettingsQueue = [];
+  const syncUpdateSettingsUI = (feedbackText = "", source = "broadcast") => {
+    document.getElementById("cq-settings")?.cqSyncUpdateSettings?.(updateSettings, feedbackText, source);
+  };
+  const applyUpdateSettings = (data, source) => {
+    if (!data || typeof data !== "object" || data.errorCode) return false;
+    const next = normalizeUpdateSettings(data);
+    if (updateSettings.revision > 0 && (next.revision === 0 || next.revision < updateSettings.revision)) return false;
+    if (next.revision > 0 && next.revision === updateSettings.revision && source !== "reply" &&
+        next.warningCode === updateSettings.warningCode && next.fallbackDirect === updateSettings.fallbackDirect &&
+        next.trustedFallback === updateSettings.trustedFallback) return false;
+    updateSettings = next;
+    globalThis.__codexQuotaUpdateSettings = updateSettings;
+    syncUpdateSettingsUI("", source);
+    return true;
+  };
+  const flushUpdateSettingsQueue = () => {
+    if (ui.disposed || updateSettingsRequest || !updateSettingsQueue.length) return;
+    const item = updateSettingsQueue.shift();
+    const id = `update-settings-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
+    const timer = setTimeout(() => {
+      if (updateSettingsRequest?.id !== id) return;
+      updateSettingsRequest = null;
+      item.onResult?.({errorCode: "UPDATE_SETTINGS_UNAVAILABLE"});
+      flushUpdateSettingsQueue();
+    }, 10000);
+    updateSettingsRequest = {id, onResult: item.onResult, timer};
+    console.info("__codexQuotaUpdateSettingsRequest__", id, JSON.stringify(item.patch));
+  };
+  const saveUpdateSettings = (patch, onResult) => {
+    if (ui.disposed) return;
+    updateSettingsQueue.push({patch, onResult});
+    flushUpdateSettingsQueue();
+  };
+  globalThis.__codexQuotaUpdateSettingsReply = (data, id) => {
+    if (ui.disposed || !updateSettingsRequest || updateSettingsRequest.id !== id) return;
+    const {onResult, timer} = updateSettingsRequest;
+    clearTimeout(timer);
+    updateSettingsRequest = null;
+    if (data && !data.errorCode) applyUpdateSettings(data, "reply");
+    onResult?.(data || {errorCode: "UPDATE_SETTINGS_UNAVAILABLE"});
+    flushUpdateSettingsQueue();
+  };
+  globalThis.__codexQuotaUpdateSettingsChanged = data => {
+    if (ui.disposed || !data || data.errorCode) return;
+    applyUpdateSettings(data, "broadcast");
+  };
   const selfUpdateSeenKey="codex-usage-card.self-update-seen.v1";
   try { globalThis.__codexQuotaSelfUpdateSeen=localStorage.getItem(selfUpdateSeenKey) || globalThis.__codexQuotaSelfUpdateSeen; } catch {}
   const dismissSeenUpdate = () => {
@@ -69,35 +148,92 @@ export function createRelease(ui) {
     selfUpdate?.errorCode==="SELF_UPDATE_UNCONFIRMED_RELEASE" ? null :
     selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion :
     hasNewRelease() ? releaseState.latestVersion : null;
+  const requestSelfUpdateStatus = () => {
+    if (ui.disposed || selfUpdateStatusRequest) return;
+    const id = `self-update-status-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
+    const timer = setTimeout(() => {
+      if (selfUpdateStatusRequest?.id !== id) return;
+      selfUpdateStatusRequest = null;
+      // A lost CDP reply says nothing about the background task.
+      scheduleSelfUpdateStatusPoll();
+    }, 10000);
+    selfUpdateStatusRequest = {id, timer, snapshot: selfUpdate};
+    console.info("__codexQuotaSelfUpdateStatusRequest__", id);
+  };
+  const scheduleSelfUpdateStatusPoll = () => {
+    clearTimeout(selfUpdateStatusTimer);
+    selfUpdateStatusTimer = null;
+    if (ui.disposed || document.visibilityState !== "visible" || !selfUpdate?.stage || selfUpdateStatusRequest) return;
+    selfUpdateStatusTimer = setTimeout(() => requestSelfUpdateStatus(), 2000);
+  };
   const watchSelfUpdate = () => {
     clearTimeout(selfUpdateDeadline);
+    if (!selfUpdate?.stage) return;
     selfUpdateDeadline=setTimeout(()=>{
-      selfUpdateId=null;
-      selfUpdate={targetVersion:selfUpdate.targetVersion,status:"failed",errorCode:"SELF_UPDATE_TIMEOUT",completedAt:new Date().toISOString()};
-      syncReleaseUI();scheduleReleaseCheck();
+      requestSelfUpdateStatus();
     }, {checking:55000,downloading:135000,verifying:45000,installing:300000}[selfUpdate.stage]);
   };
-  const restoreSelfUpdate = data => {
-    if(selfUpdateId || !releaseVersion(data?.targetVersion))return;
-    if(Object.hasOwn(selfUpdateStages,data.status)) {
-      if(data.targetVersion===installedVersion()) {
-        if(selfUpdate?.stage) { clearTimeout(selfUpdateDeadline); selfUpdate=null; }
-        return;
+  const applySelfUpdateSnapshot = (data, {fromDirect = false, fromStatusQuery = false} = {}) => {
+    if (!data || typeof data !== "object" || !releaseVersion(data.targetVersion)) return false;
+    const sameTask = !selfUpdate?.taskId || !data.taskId || data.taskId === selfUpdate.taskId;
+    // seq is monotonic across tasks for the life of this Helper.
+    if (Number.isSafeInteger(data.seq) && Number.isSafeInteger(selfUpdate?.seq) && data.seq <= selfUpdate.seq) return false;
+    const stageKey = Object.hasOwn(selfUpdateStages, data.stage) ? data.stage :
+      Object.hasOwn(selfUpdateStages, data.status) ? data.status : null;
+    if (stageKey) {
+      if (data.taskId && data.taskId === selfUpdate?.taskId && selfUpdate.completedAt && selfUpdate.errorCode !== "SELF_UPDATE_IN_PROGRESS") return false;
+      if (data.targetVersion === installedVersion()) {
+        if (selfUpdate?.stage) { clearTimeout(selfUpdateDeadline); clearTimeout(selfUpdateStatusTimer); selfUpdateId = null; selfUpdate = null; }
+        return true;
       }
-      const changed=selfUpdate?.stage!==data.status || selfUpdate?.targetVersion!==data.targetVersion;
-      selfUpdate={...data,stage:data.status};
-      if(changed) watchSelfUpdate();
-      return;
+      const prevStage = selfUpdate?.stage || null;
+      const stageChanged = !prevStage || stageKey !== prevStage || data.targetVersion !== selfUpdate.targetVersion || !sameTask;
+      if (sameTask && prevStage && stageKey !== prevStage && updateSteps.indexOf(stageKey) < updateSteps.indexOf(prevStage)) return false;
+      const floor = selfUpdateStages[stageKey].progress;
+      const prevAttempt = Number.isSafeInteger(selfUpdate?.attempt) ? selfUpdate.attempt : 1;
+      const nextAttempt = Number.isSafeInteger(data.attempt) ? data.attempt : prevAttempt;
+      const switchedAttempt = !stageChanged && stageKey === "downloading" && nextAttempt > prevAttempt;
+      if (!stageChanged && !switchedAttempt && Number.isSafeInteger(data.receivedBytes) && Number.isSafeInteger(selfUpdate?.receivedBytes) &&
+          data.receivedBytes < selfUpdate.receivedBytes) return false;
+      const rawProgress = Number.isInteger(data.progress) ? Math.min(100, data.progress) : 0;
+      const progress = stageChanged || switchedAttempt
+        ? Math.max(floor, rawProgress)
+        : Math.max(floor, selfUpdate?.progress ?? 0, rawProgress);
+      const next = stageChanged || switchedAttempt ? {...data, stage: stageKey, status: stageKey, progress} : {...selfUpdate, ...data, stage: stageKey, status: stageKey, progress};
+      if (switchedAttempt) {
+        next.attempt = nextAttempt;
+        if (!Number.isSafeInteger(data.receivedBytes)) delete next.receivedBytes;
+        if (!(data.totalBytes > 0)) delete next.totalBytes;
+      }
+      selfUpdate = next;
+      if (stageChanged || fromStatusQuery) watchSelfUpdate();
+      return true;
     }
-    if(!releaseDate(data.completedAt) || !["succeeded","failed"].includes(data.status))return;
-    if(data.status==="failed" && Date.parse(data.completedAt)<=dismissedFailureAt)return;
-    const age=Date.now()-Date.parse(data.completedAt);
-    if(age < -60000 || age > (data.status==="succeeded" ? 600000 : 86400000) ||
-      (selfUpdate?.completedAt && Date.parse(selfUpdate.completedAt)>=Date.parse(data.completedAt)))return;
-    if(data.status==="succeeded" && (data.targetVersion!==installedVersion() ||
-      globalThis.__codexQuotaSelfUpdateSeen===data.completedAt))return;
-    clearTimeout(selfUpdateDeadline);
-    selfUpdate={...data,stage:null};
+    if (data.status === "failed" || data.status === "succeeded") {
+      if (!fromDirect) {
+        if (!releaseDate(data.completedAt)) return false;
+        if (data.status === "failed" && Date.parse(data.completedAt) <= dismissedFailureAt) return false;
+        const age = Date.now() - Date.parse(data.completedAt);
+        if (age < -60000 || age > (data.status === "succeeded" ? 600000 : 86400000) ||
+            (selfUpdate?.completedAt && Date.parse(selfUpdate.completedAt) >= Date.parse(data.completedAt))) return false;
+        if (data.status === "succeeded" && (data.targetVersion !== installedVersion() ||
+            globalThis.__codexQuotaSelfUpdateSeen === data.completedAt)) return false;
+      }
+      clearTimeout(selfUpdateDeadline);
+      clearTimeout(selfUpdateStatusTimer);
+      selfUpdateId = null;
+      if (data.status === "succeeded" && releaseState) {
+        releaseState = {...releaseState, currentVersion: data.targetVersion};
+        globalThis.__codexQuotaReleasePayload = releaseState;
+      }
+      selfUpdate = {...data, stage: null};
+      return true;
+    }
+    return false;
+  };
+  const restoreSelfUpdate = data => {
+    if (selfUpdateId) return;
+    applySelfUpdateSnapshot(data, {fromDirect: false});
   };
 
   const syncReleaseUI = () => {
@@ -195,8 +331,11 @@ export function createRelease(ui) {
   const scheduleReleaseCheck = () => {
     clearTimeout(releaseTimer);releaseTimer=null;
     if(ui.disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId)return;
-    releaseTimer=setTimeout(()=>requestReleaseCheck(),selfUpdate?.stage ? 2000 :
-      Math.min(releaseCheckIntervalMs,Math.max(0,releaseDue-Date.now())));
+    if (selfUpdate?.stage) {
+      scheduleSelfUpdateStatusPoll();
+      return;
+    }
+    releaseTimer=setTimeout(()=>requestReleaseCheck(),Math.min(releaseCheckIntervalMs,Math.max(0,releaseDue-Date.now())));
   };
   const requestReleaseCheck = (force=false) => {
     if(ui.disposed || document.visibilityState!=="visible" || releaseRequest || selfUpdateId || force && selfUpdate?.stage)return;
@@ -232,42 +371,72 @@ export function createRelease(ui) {
       dismissedFailureAt=Date.parse(selfUpdate.completedAt) || Date.now();
       selfUpdate=null;
     }
+    if (data.updateSettings && typeof data.updateSettings === "object") {
+      applyUpdateSettings(data.updateSettings, "background");
+    }
     restoreSelfUpdate(data.selfUpdate);
     syncReleaseUI();scheduleReleaseCheck();
   };
   const requestSelfUpdate = event => {
     const targetVersion=selfUpdateTarget();
     if(!event.isTrusted || ui.disposed || !targetVersion || selfUpdate?.stage || releaseRequest)return;
-    clearTimeout(releaseTimer);clearTimeout(selfUpdateNotice);selfUpdateNotice=null;
+    clearTimeout(releaseTimer);clearTimeout(selfUpdateStatusTimer);clearTimeout(selfUpdateNotice);selfUpdateNotice=null;
     selfUpdateId=`update-${requestEpoch}-${uiRevision}-${++releaseSequence}`;
     const retry=selfUpdate?.status==="failed" && selfUpdate.targetVersion===targetVersion;
-    selfUpdate={stage:"checking",targetVersion};
+    selfUpdate={stage:"checking",status:"checking",targetVersion};
     watchSelfUpdate();syncReleaseUI();
     console.info("__codexQuotaSelfUpdateRequest__",selfUpdateId,targetVersion,...(retry ? ["retry"] : []));
   };
   globalThis.__codexQuotaUpdateSelfUpdate = (data,id) => {
     if(ui.disposed || !selfUpdateId || id!==selfUpdateId || data?.targetVersion!==selfUpdate?.targetVersion)return;
-    if(Object.hasOwn(selfUpdateStages,data.stage)) {
-      const changed=data.stage!==selfUpdate.stage;
-      if(changed && updateSteps.indexOf(data.stage)<updateSteps.indexOf(selfUpdate.stage))return;
-      const floor=selfUpdateStages[data.stage].progress;
-      const progress=Math.max(floor,selfUpdate.progress ?? 0,Number.isInteger(data.progress) ? Math.min(100,data.progress) : 0);
-      if(!changed && data.receivedBytes<selfUpdate.receivedBytes)return;
-      selfUpdate=changed ? {...data,progress} : {...selfUpdate,...data,progress};
-      if(changed)watchSelfUpdate();
-    } else if(data.status==="failed" || data.status==="succeeded") {
-      clearTimeout(selfUpdateDeadline);selfUpdateId=null;
-      if(data.status==="succeeded" && releaseState) {
-        releaseState={...releaseState,currentVersion:data.targetVersion};
-        globalThis.__codexQuotaReleasePayload=releaseState;
-      }
-      selfUpdate={...data,stage:null};
-    } else return;
+    // A second click gets an unsequenced busy reply, not the running task's result.
+    if (data.errorCode === "SELF_UPDATE_IN_PROGRESS" && !Number.isSafeInteger(data.seq)) {
+      selfUpdateId = null;
+      selfUpdate = {...selfUpdate, taskId: data.taskId};
+      requestSelfUpdateStatus();
+      return;
+    }
+    if (!applySelfUpdateSnapshot(data, {fromDirect: true})) return;
     syncReleaseUI();scheduleReleaseCheck();
+  };
+  globalThis.__codexQuotaSelfUpdateStatusReply = (data, id) => {
+    if (ui.disposed || !selfUpdateStatusRequest || selfUpdateStatusRequest.id !== id) return;
+    const {timer, snapshot} = selfUpdateStatusRequest;
+    clearTimeout(timer);
+    selfUpdateStatusRequest = null;
+    if (snapshot !== selfUpdate) {
+      scheduleSelfUpdateStatusPoll();
+      return;
+    }
+    if (data && typeof data === "object" && applySelfUpdateSnapshot(data, {fromDirect: data.status === "succeeded" || data.status === "failed", fromStatusQuery: true})) {
+      syncReleaseUI();
+      if (selfUpdate?.stage) scheduleSelfUpdateStatusPoll();
+      else scheduleReleaseCheck();
+      return;
+    }
+    // Identical or out-of-order snapshots are normal. Only an explicit absence
+    // for the still-current snapshot confirms the task disappeared.
+    if (data === null && selfUpdate?.stage) {
+      clearTimeout(selfUpdateDeadline);
+      clearTimeout(selfUpdateStatusTimer);
+      selfUpdateId = null;
+      selfUpdate = {targetVersion: selfUpdate.targetVersion, status: "failed", errorCode: "SELF_UPDATE_TIMEOUT", completedAt: new Date().toISOString()};
+      syncReleaseUI();
+      scheduleReleaseCheck();
+    } else {
+      scheduleSelfUpdateStatusPoll();
+    }
+  };
+  globalThis.__codexQuotaSelfUpdateStatusChanged = data => {
+    if (ui.disposed || !data || typeof data !== "object") return;
+    if (selfUpdateId && data.taskId && data.taskId !== selfUpdate?.taskId) return;
+    if (!applySelfUpdateSnapshot(data, {fromDirect: false})) return;
+    syncReleaseUI();
+    scheduleReleaseCheck();
   };
   restoreSelfUpdate(globalThis.__codexQuotaSelfUpdateStatus);
   const releaseVisibility = () => {
-    if(document.visibilityState!=="visible"){clearTimeout(releaseTimer);releaseTimer=null;return;}
+    if(document.visibilityState!=="visible"){clearTimeout(releaseTimer);releaseTimer=null;clearTimeout(selfUpdateStatusTimer);selfUpdateStatusTimer=null;return;}
     syncReleaseUI();scheduleReleaseCheck();
   };
   const releaseStorage = event => {if(event.key===releaseSeenKey || event.key===null){releaseSeen=highestSeenRelease(releaseSeen,event.newValue);syncReleaseUI();}};
@@ -275,15 +444,24 @@ export function createRelease(ui) {
   window.addEventListener("storage",releaseStorage);
   globalThis.__codexQuotaReleaseCleanup = () => {
     clearTimeout(releaseTimer);clearTimeout(releaseDeadline);releaseRequest=null;
-    clearTimeout(selfUpdateDeadline);clearTimeout(selfUpdateNotice);selfUpdateId=null;
+    clearTimeout(selfUpdateDeadline);clearTimeout(selfUpdateNotice);clearTimeout(selfUpdateStatusTimer);selfUpdateId=null;
+    if (selfUpdateStatusRequest) { clearTimeout(selfUpdateStatusRequest.timer); selfUpdateStatusRequest = null; }
+    if (updateSettingsRequest) { clearTimeout(updateSettingsRequest.timer); updateSettingsRequest = null; }
+    updateSettingsQueue.length = 0;
     document.removeEventListener("visibilitychange",releaseVisibility);window.removeEventListener("storage",releaseStorage);
     delete globalThis.__codexQuotaUpdateRelease;
     delete globalThis.__codexQuotaUpdateSelfUpdate;
+    delete globalThis.__codexQuotaSelfUpdateStatusReply;
+    delete globalThis.__codexQuotaSelfUpdateStatusChanged;
+    delete globalThis.__codexQuotaUpdateSettingsReply;
+    delete globalThis.__codexQuotaUpdateSettingsChanged;
   };
 
   return {
     hasNewRelease, selfUpdateStages, updateSteps, dismissSeenUpdate, syncReleaseUI,
-    scheduleReleaseCheck, requestReleaseCheck, requestSelfUpdate,
+    scheduleReleaseCheck, requestReleaseCheck, requestSelfUpdate, saveUpdateSettings,
+    get updateSettings() { return updateSettings; },
+    get hasPendingUpdateSettings() { return Boolean(updateSettingsRequest || updateSettingsQueue.length); },
     get selfUpdate() { return selfUpdate; },
   };
 }

@@ -58,7 +58,10 @@ export function createOfficialQuota(ui) {
     }
     if (document.visibilityState !== "visible" || status.parentElement.closest("[hidden],[inert]") || !status.closest(":popover-open")) return;
     const reason = globalThis.__codexQuotaOfficialRetryReason;
-    const label = reason === "server" ? words("官方要求等待", "Server cooldown") : reason === "network" ? words("网络故障", "Network error") : words("官方额度暂不可用", "Official quota unavailable");
+    const code = quotaErrorCode();
+    const label = code === "NETWORK_CONFIG_INVALID"
+      ? words("网络代理配置无效或不兼容（不支持 IPv6 字面地址），请运行 configure_network.ps1 更换或切回系统网络", "Network proxy config invalid or unsupported (IPv6 literals disallowed); run configure_network.ps1 to update")
+      : reason === "server" ? words("官方要求等待", "Server cooldown") : reason === "network" ? words("网络故障", "Network error") : words("官方额度暂不可用", "Official quota unavailable");
     const duration = seconds < 60 ? words(`${seconds} 秒`, `${seconds}s`) : words(`${Math.ceil(seconds/60)} 分钟`, `${Math.ceil(seconds/60)} min`);
     const text=words(`${label} · ${duration}后重试`, `${label} · Retry in ${duration}`);
     if(status.hidden) settingsLayout(status.parentElement, () => { status.textContent=text; status.hidden=false; });

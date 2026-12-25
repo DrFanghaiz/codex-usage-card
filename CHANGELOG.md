@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.11 下载线路和更新校验（必更）
+
+新增自动、仅 GitHub 和加速代理三种下载线路。加强安装包校验，修复多窗口设置互相覆盖和慢速下载误报失败的问题。旧 IPv6 中继配置支持离线退组。详见 [v3.7.11 发布记录](docs/releases/v3.7.11.md)。
+
 ## v3.7.10 长会话分页与滑动校准（必更）
 
 修复跨页行号和文件标识不一致导致历史用量无法连续核对的问题，避免重复统计新页开头的旧用量。成员完成重扫后，即使用量总数不变，也会同步修正后的缺口信息。详见 [v3.7.10 发布记录](docs/releases/v3.7.10.md)。

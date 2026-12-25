@@ -13,6 +13,12 @@
 - 首次累计前超过 512 笔时，跨 Worker 重启检查完整链和跨批重复响应。让同路径日志被覆盖，再让旧页改名返回，核对原时段用量不丢不重。同一笔更正分别直接写入、先清空和先写文件头，中间都要扫描核对，最终只计更正值，保留其余时段。切号再切回要分别读取两个账号的缺口和用量。同步附件超限时，让两种格式各保留一个同日独有槽，核对本机和接收端都没有漏掉。
 - 升级账本规则时，同时验证旧库重算和故障回滚。让新版在临时目录实际写库后再触发安装失败，检查旧版能打开恢复的库、保留 WAL 中已提交的数据并补入新日志。不能只核对程序文件。
 - 异步刷新要覆盖两种完成顺序、切换账号或档位、相同输入重复执行。用可控的暂停点检查首屏和成员数据何时可见，检查重复请求是否触发完整重算。只验证最终画面会漏掉等待和重复工作。
+- 改动更新配置、线路选择、自更新或网络/中继地址校验时，必须覆盖以下自动回归并避免靠人工复核：
+  - **共享回归**：同时运行 `api_mode_regressions`（验证休眠与旧会话无意外配置写入）、`release_update_regressions`、`self_update_regressions`、`network_helper_regressions`、`network_configuration_regressions`、`usage_sync_regressions`、`test:runtime` 与 `test:doc-links`。
+  - **升级兼容**：验证首次安装/升级初始化与已初始化持久化标记；模拟 v3.7.10 旧 IPv6 中继配置升级，确认启用和停用成员均可离线退组并保留原身份路径、交接/历史及 pending 证明，退组写失败保留可重试状态，可重新加入合法组且重入不重计；旧显式 IPv6 网络代理与旧中继需明确提示不兼容且不静默改写网络配置；旧 `release-state.json` 缺少 `archiveSha256` 时须先重新拉取精确授权版本。
+  - **禁止代理请求数为零**：显式选择「仅 GitHub」（`direct`）在配置占用、损坏、超大、未知版本、消失及进程重启后均不得回退为 `auto`，且向第三方加速站发出的请求数必须严格为 0；GitHub 发布元信息与 `install.ps1` 严格直连 GitHub（含 raw/API 回环互备），第三方代理不得收到安装脚本请求；旧 IPv6 中继不得产生任何 IPv6 网络请求。
+  - **异步乱序与并发**：用可控暂停点和 Playwright 验证配置短锁不阻塞网络检查、页面仅提交变更字段（代理与自定义地址同提）、窗口内顺序保存、按 revision 拦截乱序回执与广播、后台检查不清空草稿、发起窗口关闭仍向其他窗口广播；自更新覆盖后台统一状态与唯一 `taskId`、136 秒仍在下载时主动查状态而非误判失败、状态查询不触发检查或安装、切线重试字节进度重置、窗口重开与重复点击。
+  - **全量发布验收**：改动后先执行 `./scripts/sync_and_verify.ps1` 更新镜像，发布前须全量通过 `./scripts/test_all.ps1`（零失败、零跳过，含 Markdown 相对链接检查），标必更前由 `scripts/require_update.ps1` 核验对应 tag 的安装脚本 `$releaseTag`、`$expectedSha256`、GitHub API 资产摘要与实际 ZIP 摘要三者一致。
 - 复核委派结果时，主代理独立检查最终差异，重跑原始失败场景，检查对相邻套餐和同步的影响。把真实账号实测、隔离测试和静态推断分开报告。
 
 ## Windows 验证入口
@@ -20,7 +26,7 @@
 改动源码后运行 `./scripts/sync_and_verify.ps1` 更新仓库镜像。共享路径的本地回归可在 PowerShell 7 执行以下命令，另加受影响的专项套件。
 
 ```powershell
-./scripts/test_all.ps1 -Only 'helper:sync_and_verify','test:runtime','api_mode_regressions','ledger_host_login_transitions','ledger_rollback_regressions','machine_ledger_regressions','usage_worker_regressions','calibration_concurrency_regressions','usage_sync_regressions','modeldial_reference_regressions','reference_plan_regressions','local_usage_regressions','recent_usage_regressions','cycle_recovery_regressions','billing_phase_refresh_regressions'
+./scripts/test_all.ps1 -Only 'helper:sync_and_verify','test:runtime','test:doc-links','api_mode_regressions','release_update_regressions','self_update_regressions','network_helper_regressions','network_configuration_regressions','ledger_host_login_transitions','ledger_rollback_regressions','machine_ledger_regressions','usage_worker_regressions','calibration_concurrency_regressions','usage_sync_regressions','modeldial_reference_regressions','reference_plan_regressions','local_usage_regressions','recent_usage_regressions','cycle_recovery_regressions','billing_phase_refresh_regressions'
 ```
 
 `npm run test:ci` 单独运行不覆盖 Windows Worker 或浏览器。新增的 `tests/*_regressions.ps1` 须在 `scripts/test_all.ps1` 注册，浏览器用例放在 `tests/runtime/*.test.cjs`。报告失败和跳过项，未运行的检查不能计入通过。

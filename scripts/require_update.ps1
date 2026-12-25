@@ -22,6 +22,56 @@ if (($ExistingTag -and $ExistingTag -cne $tag) -or $tag -cnotmatch '\Av(?:0|[1-9
 $uploaded = @($release.assets | Where-Object state -CEQ 'uploaded' | ForEach-Object { $_.name })
 if ($uploaded -cnotcontains 'codex-usage-card.skill.zip') { throw 'The release package is missing.' }
 if ($ExistingTag -and $uploaded -cnotcontains $marker) { throw 'Only a previously marked release may be restored.' }
+
+# Verify three-way integrity before marking required:
+# 1) GitHub release asset API sha256 digest
+# 2) Tag install.ps1 $releaseTag and $expectedSha256 pins
+# 3) Actual downloaded codex-usage-card.skill.zip SHA-256
+$zipAssets = @($release.assets | Where-Object { $_.state -ceq 'uploaded' -and $_.name -ceq 'codex-usage-card.skill.zip' })
+if ($zipAssets.Count -ne 1) { throw 'Expected exactly one uploaded codex-usage-card.skill.zip asset.' }
+$rawDigest = [string]$zipAssets[0].digest
+if ($rawDigest -cnotmatch '\Asha256:([0-9a-fA-F]{64})\z') {
+  throw 'The release archive asset is missing a valid GitHub API sha256 digest.'
+}
+$apiSha256 = $Matches[1].ToUpperInvariant()
+
+$installerLines = & gh api "repos/$repo/contents/install.ps1?ref=$tag" -H 'Accept: application/vnd.github.raw+json'
+if ($LASTEXITCODE -ne 0) { throw "Could not read install.ps1 for tag $tag." }
+$installerScript = if ($installerLines -is [array]) { $installerLines -join "`n" } else { [string]$installerLines }
+$tagMatches = [regex]::Matches($installerScript, '^[ \t]*\$releaseTag[ \t]*=.*$', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Multiline)
+$pinMatches = [regex]::Matches($installerScript, '^[ \t]*\$expectedSha256[ \t]*=.*$', [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Multiline)
+if ($tagMatches.Count -ne 1 -or $pinMatches.Count -ne 1) {
+  throw "install.ps1 at tag $tag must contain exactly one `$releaseTag and one `$expectedSha256 pin."
+}
+$tagVal = [regex]::Match($tagMatches[0].Value, '=[ \t]*([''"])([^''"\r\n]+)\1[ \t]*\r?$')
+$pinVal = [regex]::Match($pinMatches[0].Value, '=[ \t]*([''"])([0-9a-fA-F]{64})\1[ \t]*\r?$')
+if (-not $tagVal.Success -or $tagVal.Groups[2].Value -cne $tag) {
+  throw "install.ps1 `$releaseTag pin does not match $tag."
+}
+if (-not $pinVal.Success) {
+  throw "install.ps1 `$expectedSha256 pin at tag $tag is invalid."
+}
+$scriptSha256 = $pinVal.Groups[2].Value.ToUpperInvariant()
+if ($scriptSha256 -cne $apiSha256) {
+  throw "install.ps1 `$expectedSha256 ($scriptSha256) disagrees with GitHub API archive digest ($apiSha256)."
+}
+
+$verifyStage = Join-Path ([IO.Path]::GetTempPath()) ('codex-usage-card-verify-' + [guid]::NewGuid().ToString('N'))
+$downloadedZip = Join-Path $verifyStage 'codex-usage-card.skill.zip'
+[IO.Directory]::CreateDirectory($verifyStage) | Out-Null
+try {
+  & gh release download $tag --repo $repo --pattern 'codex-usage-card.skill.zip' --dir $verifyStage
+  if ($LASTEXITCODE -ne 0) { throw "Could not download codex-usage-card.skill.zip for tag $tag." }
+  if (-not [IO.File]::Exists($downloadedZip)) { throw 'Downloaded release package was not found.' }
+  $actualSha256 = (Get-FileHash -LiteralPath $downloadedZip -Algorithm SHA256).Hash.ToUpperInvariant()
+  if ($actualSha256 -cne $scriptSha256 -or $actualSha256 -cne $apiSha256) {
+    throw "Downloaded release archive SHA-256 ($actualSha256) disagrees with pinned digest ($scriptSha256)."
+  }
+} finally {
+  [IO.File]::Delete($downloadedZip)
+  [IO.Directory]::Delete($verifyStage)
+}
+
 $tags = & gh release list --repo $repo --limit 1000 --json tagName --jq '.[].tagName'
 if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the minimum-version policy.' }
 if (-not $PSCmdlet.ShouldProcess($releaseUrl, "Set the minimum required version to $tag")) { return }

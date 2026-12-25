@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.10";
+    internal const string ProductVersion = "3.7.11";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -94,10 +94,10 @@ internal static partial class CodexNativeQuotaPatch
     // One loop per Helper process, independent of desktop windows, usage sleep and account changes.
     private static Task RunUpdateChecksAsync(string root)
     {
-        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync());
+        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync(root));
     }
 
-    private static async Task RunPublicHintsAsync()
+    private static async Task RunPublicHintsAsync(string root)
     {
         await Task.Delay(TimeSpan.FromSeconds(30));
         while (true)
@@ -105,12 +105,12 @@ internal static partial class CodexNativeQuotaPatch
             try
             {
                 if (System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
-                    NotifyUpdateHint(ReleaseUpdates.PublicHint());
+                    NotifyUpdateHint(ReleaseUpdates.PublicHint(root));
             }
             catch (WebException error)
             {
                 if (error.Response != null) error.Response.Dispose();
-                // The hourly GitHub check is independent of relay availability.
+                // The hourly GitHub check is independent of public marker availability.
             }
             catch (Exception error)
             {
@@ -156,6 +156,10 @@ internal static partial class CodexNativeQuotaPatch
         ModelDialReferences.Warm(baseDir);
         ModelDialReferences.OnFirstSuccess = () => OnModelDialFirstSuccess(baseDir);
         OnPlanConfirmed = SchedulePreviewPreload;
+        SelfUpdates.OnStatusChanged = status => {
+            var sessions = ActivePageSessions;
+            if (sessions != null) sessions.SelfUpdateStatusChanged(status);
+        };
         OnLoginChanged = () => {
             LastPlan = null;
             UsageSync.InvalidateActivePreview();

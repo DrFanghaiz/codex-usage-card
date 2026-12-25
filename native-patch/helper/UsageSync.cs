@@ -81,11 +81,30 @@ internal static partial class CodexNativeQuotaPatch
             Uri uri;
             if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
                 raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+                uri.Host.Length == 0 || uri.HostNameType == UriHostNameType.IPv6 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
+                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
+                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
+                throw new SyncError("SYNC_RELAY_URL_INVALID");
+            return raw.TrimEnd('/');
+        }
+        // Separate local identity normalization for legacy v3.7.10 configs (including IPv6 literals)
+        // so leaving a legacy group preserves its original local retirement/handoff/held/pending paths
+        // without ever permitting network requests to IPv6 literals.
+        internal static string LegacyRelayUrl(string raw)
+        {
+            Uri uri;
+            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
+                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
                 uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
                 !(uri.Scheme == "https" || (uri.Scheme == "http" &&
                     Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
                 throw new SyncError("SYNC_RELAY_URL_INVALID");
             return raw.TrimEnd('/');
+        }
+        private static bool IsSupportedRelayUrl(string raw)
+        {
+            try { RelayUrl(raw); return true; }
+            catch (SyncError) { return false; }
         }
         private static string B64(byte[] value) { return Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static byte[] Un64(string value)
@@ -754,7 +773,7 @@ internal static partial class CodexNativeQuotaPatch
         // committed in that slot. No host ID, member token or matching by nickname.
         private static string RetirementPath(string root,string account,Map cfg)
         {
-            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupsUrl(cfg)))+".json");
+            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentityUrl(cfg)))+".json");
         }
         // Before the first join request reaches the relay, only this Windows
         // profile can link the old slot to a reinstall. Keep just its proofs,
@@ -763,7 +782,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             var home=Path.GetFullPath(logs).TrimEnd('\\','/').ToUpperInvariant();
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupsUrl(cfg)+"|"+home))+".json");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|"+home))+".json");
         }
         private static void SaveHandoff(string logs,string account,Map cfg,Map proofs)
         {
@@ -781,7 +800,7 @@ internal static partial class CodexNativeQuotaPatch
         private static string ClaimPath(string account,Map cfg)
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupsUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
         }
         private static string RetirementProof(Map cfg)
         {
@@ -887,14 +906,16 @@ internal static partial class CodexNativeQuotaPatch
             peers.RemoveAll(p=>retired.ContainsKey(Str(p,"memberId")));
             cache["retiredTags"]=retired;
         }
-        internal static void ReplacePeers(string root,string account,Map cache,Map[] next,DateTimeOffset now)
+        internal static bool ReplacePeers(string root,string account,Map cache,Map[] next,DateTimeOffset now)
         {
             // Do not reprice past account deltas from a smaller set of device logs.
             var present=new HashSet<string>(next.Select(p=>Str(p,"memberId")));
             var retired=Field(cache,"retiredTags") as Map;
-            if (Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null))
+            var changed=Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null);
+            if (changed)
                 Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
             cache["peers"]=next;
+            return changed;
         }
         private static bool BillingIncomplete(Map cache)
         {
@@ -1115,6 +1136,8 @@ internal static partial class CodexNativeQuotaPatch
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
+            if (cfg != null && !IsSupportedRelayUrl(Str(cfg, "relayUrl")))
+                result["relayIncompatible"] = true;
             if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
             {
                 var account=AccountHash(accountKey);
@@ -1146,6 +1169,12 @@ internal static partial class CodexNativeQuotaPatch
             var group = Str(cfg, "groupId");
             if (!SafeId(group)) throw new InvalidDataException();
             return RelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
+        }
+        private static string GroupIdentityUrl(Map cfg)
+        {
+            var group = Str(cfg, "groupId");
+            if (!SafeId(group)) throw new InvalidDataException();
+            return LegacyRelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
         }
         private static void CheckLogin(Func<bool> active)
         {
@@ -1239,8 +1268,31 @@ internal static partial class CodexNativeQuotaPatch
                                     if (cache.ContainsKey(name)) held[name]=cache[name];
                                 Write(HeldPath(root,logs,account,cfg),held);
                             }
-                            ReplacePeers(root,account,cache,new Map[0],DateTimeOffset.UtcNow);
-                            SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account);
+                            // Readers must see either the old group or the completed leave. Delete
+                            // the cache last so a failed write never destroys the only usable copy.
+                            lock (StoreGate)
+                            {
+                                var membership=Path.Combine(root,"account-calibration",account,"membership.json");
+                                var prior=Peers(cache).Any() && File.Exists(membership) ? File.ReadAllText(membership,Utf8) : null;
+                                var changed=false;
+                                SaveConfig(root,account,null);
+                                try
+                                {
+                                    changed=ReplacePeers(root,account,new Map(cache),new Map[0],DateTimeOffset.UtcNow);
+                                    SaveCache(path,null);
+                                }
+                                catch
+                                {
+                                    SaveConfig(root,account,cfg);
+                                    if (changed)
+                                    {
+                                        if (prior==null) File.Delete(membership);
+                                        else WriteText(membership,prior);
+                                    }
+                                    throw;
+                                }
+                            }
+                            cfg = cache = null; Reschedule(account);
                         }
                         else if (action == "set_estimate_mode")
                         {

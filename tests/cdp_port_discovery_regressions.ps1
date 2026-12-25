@@ -52,9 +52,9 @@ public static class CdpPortDiscoveryRegressions
         Data.Add(new FixtureRow(101, 0, "127.0.0.1", "0.0.0.0", 0, null));
         Data.Add(new FixtureRow(101, 0, "127.0.0.1", "::", 0, 3111));
         var result = FindUnreportedPorts(new HashSet<int> { 101, 102 });
-        if (!result.SetEquals(new[] { "127.0.0.1:3101", "[::1]:3102", "127.0.0.1:3104", "[::1]:3110" })) throw new Exception("Wrong CIM candidates");
+        if (!result.SetEquals(new[] { "127.0.0.1:3101", "127.0.0.1:3104" })) throw new Exception("Wrong CIM candidates");
         if (FindUnreportedPorts(new HashSet<int>()).Count != 0) throw new Exception("Unowned ports must not be used");
-        Console.WriteLine("PASS state-0 and Listen discovery preserve owned loopback addresses and valid ports");
+        Console.WriteLine("PASS state-0 and Listen discovery preserve owned IPv4 loopback addresses and ignore IPv6");
     }
 __METHOD__
 }

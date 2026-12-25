@@ -4070,9 +4070,9 @@ $code += @'
         Check(sameScan.ContainsKey("scanClaim") && UsageSync.Coverage(sameScan)==scanned-20,
             "A receipt for the uploaded scan cannot recover sender clock lead");
         Crypto(account); Console.WriteLine("PASS authenticated encryption, independent wire format, input bounds");
-        foreach(var relay in new[]{"https://example.test/base/","http://localhost:555","http://[::1]:555/",url})
+        foreach(var relay in new[]{"https://example.test/base/","http://localhost:555",url})
             Check(UsageSync.RelayUrl(relay)==relay.TrimEnd('/'),"Allowed relay URL");
-        foreach(var relay in new[]{"http://example.test","https://user@host","https://user:pass@host","https://host/?","https://host/#fragment","file:///foo",new string('x',257)})
+        foreach(var relay in new[]{"http://[::1]:555/","https://[::1]:555/","http://example.test","https://user@host","https://user:pass@host","https://host/?","https://host/#fragment","file:///foo",new string('x',257)})
             Act("A","create_group",new Map{{"relayUrl",relay}},error:"SYNC_RELAY_URL_INVALID");
         Check(!(bool)Act("A","status")["configured"],"Fresh account unconfigured");
         Act("A","status",key:"",error:"SYNC_ACCOUNT_REQUIRED");
@@ -4531,11 +4531,116 @@ $code += @'
             !upgraded.ContainsKey("localIncomplete") && !upgraded.ContainsKey("syncDetail") && Act("tierUpgrade","status")["lastError"]==null,
             "Matching tierless events restore legacy sync and establish a checkpoint");
         PendingUploadChecks();
+        LegacyIpv6LeaveAndRejoinChecks(url, admin);
         LedgerMigrationChecks();
         LedgerGroupChecks();
         MixedLedgerSlotChecks();
         StructuredGapAndAccuracyChecks(baseRoot);
         Console.WriteLine("Usage sync regressions: "+checks+" checks passed, 0 failed.");
+    }
+
+    static void LegacyIpv6LeaveAndRejoinChecks(string validRelayUrl, string adminSecret)
+    {
+        // v3.7.10 simulated upgrade: enabled & disabled legacy IPv6 groups must report relayIncompatible,
+        // send 0 requests to IPv6, leave cleanly preserving exact v3.7.10 local identity paths/handoff/held/pending,
+        // preserve retryable state on write failure, and allow joining a valid IPv4/hostname group without double-counting.
+        Func<string, string> b64Digest = text => B64(UsageSync.DigestBlob(text));
+        foreach (var testCase in new[] {
+            new { Name = "ipv6-http-enabled", Relay = "http://[::1]:8787", Enabled = true },
+            new { Name = "ipv6-https-disabled", Relay = "https://[2001:db8::1]/relay", Enabled = false }
+        })
+        {
+            var root = Directory.CreateDirectory(Path.Combine(baseRoot, testCase.Name)).FullName;
+            var logs = Directory.CreateDirectory(Path.Combine(root, "logs")).FullName;
+            var home = Path.GetFullPath(logs).TrimEnd('\\', '/').ToUpperInvariant();
+            var groupId = "legacy-group-" + testCase.Name;
+            var memberId = "legacy-member-1";
+            var tokenProtected = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes("legacy-tok"), null, DataProtectionScope.CurrentUser));
+            var keyProtected = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(B64(Enumerable.Range(0, 32).Select(i => (byte)i).ToArray())), null, DataProtectionScope.CurrentUser));
+            var legacyCfg = new Map {
+                { "role", "member" }, { "relayUrl", testCase.Relay }, { "groupId", groupId }, { "memberId", memberId },
+                { "nickname", "LegacyDev" }, { "enabled", testCase.Enabled }, { "shareSamples", true },
+                { "syncIntervalMinutes", 5 }, { "memberTokenProtected", tokenProtected }, { "groupKeyProtected", keyProtected }
+            };
+            File.WriteAllText(Path.Combine(root, "sync-config.json"),
+                Json.Serialize(new Map { { "version", 1 }, { "accounts", new Map { { account, legacyCfg } } } }), new UTF8Encoding(false));
+            var cacheDir = Directory.CreateDirectory(Path.Combine(root, "sync-cache")).FullName;
+            var cachePath = Path.Combine(cacheDir, account + ".json");
+            File.WriteAllText(cachePath, Json.Serialize(new Map {
+                { "groupId", groupId }, { "memberId", memberId }, { "heldDays", new[] { "2026-12-20" } }, { "heldSlots", new long[] { 1766188800L } },
+                { "peers", new[] { new Map { { "memberId", "prior" }, { "nickname", "Other" }, { "relayUpdatedAt", null } } } }
+            }), new UTF8Encoding(false));
+
+            // Exact v3.7.10 identity paths for the legacy IPv6 URL
+            var legacyGroupUrl = testCase.Relay.TrimEnd('/') + "/v1/groups/" + groupId;
+            var expectedRetiredPath = Path.Combine(root, "sync-retired", account, b64Digest(legacyGroupUrl) + ".json");
+            var expectedHandoffBase = b64Digest(account + "|" + legacyGroupUrl + "|" + home);
+            var expectedHandoffPath = Path.Combine(baseRoot, "CodexUsageCard-Handoffs", expectedHandoffBase + ".json");
+            var expectedHeldPath = Path.Combine(root, "sync-retired", account, expectedHandoffBase + ".held");
+            var expectedClaimPath = Path.Combine(baseRoot, "CodexUsageCard-Handoffs", b64Digest(account + "|" + legacyGroupUrl + "|invite|" + memberId) + ".pending");
+            Directory.CreateDirectory(Path.GetDirectoryName(expectedClaimPath));
+            File.WriteAllText(expectedClaimPath, "{\"receipt\":\"0000000000.pending-proof\"}", new UTF8Encoding(false));
+
+            var statusBefore = UsageSync.Handle(root, logs, keyA, new Map { { "action", "status" } }, () => true);
+            Check((bool)statusBefore["ok"] && (bool)statusBefore["configured"] && object.Equals(statusBefore["relayIncompatible"], true),
+                testCase.Name + " status reports incompatible legacy IPv6 relay");
+
+            var reqBefore = requests;
+            if (testCase.Enabled)
+            {
+                var syncFail = UsageSync.Handle(root, logs, keyA, new Map { { "action", "sync_now" } }, () => true);
+                Check(!(bool)syncFail["ok"] && (string)syncFail["errorCode"] == "SYNC_RELAY_URL_INVALID" && requests == reqBefore,
+                    testCase.Name + " sync_now rejects IPv6 with 0 network requests");
+            }
+
+            // Permit initial reads but block replacement of each file at the actual commit point.
+            var membershipPath = Path.Combine(root, "account-calibration", account, "membership.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(membershipPath));
+            File.WriteAllText(membershipPath, "{\"changedAt\":1}");
+            foreach (var blocked in new[] { Path.Combine(root, "sync-config.json"), membershipPath, cachePath })
+            {
+                using (var held = File.Open(blocked, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    var failedLeave = UsageSync.Handle(root, logs, keyA, new Map { { "action", "leave_group" } }, () => true);
+                    Check(!(bool)failedLeave["ok"], testCase.Name + " leave_group reports failure on " + Path.GetFileName(blocked));
+                }
+                var afterFailure = UsageSync.Handle(root, logs, keyA, new Map { { "action", "status" } }, () => true);
+                Check((bool)afterFailure["configured"] && File.Exists(cachePath) && File.ReadAllText(membershipPath) == "{\"changedAt\":1}",
+                    testCase.Name + " leave failure preserves membership, cache and config for " + Path.GetFileName(blocked));
+            }
+
+            // Retry leave_group after lock released -> succeeds with 0 network requests and exact v3.7.10 local paths!
+            var left = UsageSync.Handle(root, logs, keyA, new Map { { "action", "leave_group" } }, () => true);
+            Check((bool)left["ok"] && !(bool)left["configured"] && requests == reqBefore,
+                testCase.Name + " leave_group succeeds offline with 0 network requests: " + Json.Serialize(left));
+            Check(!File.Exists(cachePath) && File.ReadAllText(membershipPath) != "{\"changedAt\":1}",
+                testCase.Name + " successful leave removes stale peers and commits the membership boundary");
+            Check(File.Exists(expectedRetiredPath) && File.Exists(expectedHandoffPath) && File.Exists(expectedHeldPath) && File.Exists(expectedClaimPath),
+                testCase.Name + " leave_group preserves exact v3.7.10 IPv6 retirement, handoff, held and pending files");
+
+            // Can now join a valid IPv4 group and leave+rejoin it cleanly without double-counting!
+            var validOwnerRoot = Directory.CreateDirectory(Path.Combine(baseRoot, testCase.Name + "-owner")).FullName;
+            var validOwnerLogs = Directory.CreateDirectory(Path.Combine(validOwnerRoot, "logs")).FullName;
+            var created = UsageSync.Handle(validOwnerRoot, validOwnerLogs, keyA, new Map {
+                { "action", "create_group" }, { "relayUrl", validRelayUrl }, { "adminSecret", adminSecret }, { "nickname", "Owner" }
+            }, () => true);
+            Check((bool)created["ok"], testCase.Name + " owner creates valid IPv4 group");
+            var inv1 = UsageSync.Handle(validOwnerRoot, validOwnerLogs, keyA, new Map { { "action", "create_invite" }, { "label", "Migrated1" } }, () => true);
+            var joined1 = UsageSync.Handle(root, logs, keyA, new Map { { "action", "join_invite" }, { "inviteCode", inv1["inviteCode"] } }, () => true);
+            Check((bool)joined1["ok"] && (bool)joined1["configured"] && !joined1.ContainsKey("relayIncompatible"),
+                testCase.Name + " former IPv6 member joins valid IPv4 group cleanly");
+            var leftValid = UsageSync.Handle(root, logs, keyA, new Map { { "action", "leave_group" } }, () => true);
+            Check((bool)leftValid["ok"] && !(bool)leftValid["configured"], testCase.Name + " leave valid group before rejoin");
+            var inv2 = UsageSync.Handle(validOwnerRoot, validOwnerLogs, keyA, new Map { { "action", "create_invite" }, { "label", "Migrated2" } }, () => true);
+            var joined2 = UsageSync.Handle(root, logs, keyA, new Map { { "action", "join_invite" }, { "inviteCode", inv2["inviteCode"] } }, () => true);
+            Check((bool)joined2["ok"], testCase.Name + " rejoin valid group succeeds");
+            var ownerSynced = UsageSync.Handle(validOwnerRoot, validOwnerLogs, keyA, new Map { { "action", "sync_now" } }, () => true);
+            Check((bool)ownerSynced["ok"], testCase.Name + " owner sync after rejoin succeeds");
+            var ownerPeers = new UsageSync.PeerView(validOwnerRoot, keyA).Members.ToArray();
+            Check(ownerPeers.Length == 1 && (string)ownerPeers[0]["memberId"] == (string)joined2["memberId"],
+                testCase.Name + " rejoin collapses prior slot without double-counting peer snapshots");
+        }
+        Console.WriteLine("PASS v3.7.10 legacy IPv6 group status/leave/rejoin, write-failure retry and zero IPv6 requests");
     }
 
     static void StructuredGapAndAccuracyChecks(string root)

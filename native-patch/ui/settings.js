@@ -1,4 +1,4 @@
-import { releaseVersion } from "./release.js";
+import { releaseVersion, builtinUpdateProxies, normalizeCustomUpdateProxy } from "./release.js";
 import { moneyText } from "./pricing.js";
 import { compactLocalTokens } from "./config.js";
 
@@ -9,7 +9,7 @@ export function createSettings(ui) {
   const {slideSelection, toolIcon, settingsLayout, animateLocalLayout, animatePane, installLocalDetails,
     stopLocalMotions} = ui.motion;
   const {selfUpdateStages, updateSteps, dismissSeenUpdate, syncReleaseUI, requestReleaseCheck,
-    requestSelfUpdate} = ui.release;
+    requestSelfUpdate, saveUpdateSettings} = ui.release;
   const {createSyncSection} = ui.sync;
 
   let diagnosisRequest = null;
@@ -17,7 +17,7 @@ export function createSettings(ui) {
     AUTH_REQUIRED: words("请重新登录", "Sign in again"),
     RATE_LIMITED: words("服务端限流", "Rate limited"),
     REQUEST_TIMEOUT: words("刷新超时，可重试", "Refresh timed out; retry"),
-    NETWORK_CONFIG_INVALID: words("网络配置无效，请检查设置", "Invalid network configuration; check settings"),
+    NETWORK_CONFIG_INVALID: words("网络代理配置无效或不兼容（不支持 IPv6 字面地址），请运行 configure_network.ps1 更换或切回系统网络", "Invalid or unsupported network proxy (IPv6 literals disallowed); run configure_network.ps1 to update or switch to system network"),
     NETWORK_CONFIG_UNREADABLE: words("无法读取网络配置", "Cannot read network configuration"),
     PROXY_CONNECTION_FAILED: words("无法连接代理，请检查代理服务", "Cannot connect to proxy; check the proxy service"),
     PROXY_AUTH_REQUIRED: words("代理要求身份验证", "Proxy authentication required"),
@@ -51,7 +51,7 @@ export function createSettings(ui) {
       if (typeof value.ProxyEndpoint !== "string") return null;
       try {
         const url = new URL(value.ProxyEndpoint);
-        if (url.protocol !== "http:" || !url.hostname) return null;
+        if (url.protocol !== "http:" || !url.hostname || url.hostname.startsWith("[")) return null;
         endpoint = `${url.protocol}//${url.hostname}:${url.port || "80"}`;
       } catch { return null; }
     }
@@ -452,7 +452,143 @@ export function createSettings(ui) {
     const tools=document.createElement("section");
     tools.className = "cq-more-pane";
     const release = panel.querySelector(".cq-release");
-    tools.append(release, reference, panel.querySelector(".cq-tools"), panel.querySelector("pre"));
+    const updateRouteCard = document.createElement("div");
+    updateRouteCard.className = "cq-update-route";
+    updateRouteCard.setAttribute("role", "group");
+    updateRouteCard.setAttribute("aria-label", words("更新下载线路", "Update download route"));
+    const updateRouteSelect = addChoice(updateRouteCard, "updateRoute", words("下载线路", "Download route"), [
+      ["auto", words("自动（GitHub、加速代理）", "Auto (GitHub, proxy)")],
+      ["direct", words("仅 GitHub", "GitHub only")],
+      ["proxy", words("加速代理", "Mirror proxy")],
+    ]);
+    const updateProxySelect = addChoice(updateRouteCard, "updateProxy", words("加速代理", "Mirror proxy"), [
+      ...builtinUpdateProxies.map(host => [host, host]),
+      ["custom", words("自定义…", "Custom…")],
+    ]);
+    const updateProxyRow = updateProxySelect.closest("label");
+    updateProxyRow.classList.add("cq-setting-subrow");
+    const updateCustomRow = document.createElement("div");
+    updateCustomRow.className = rowClass + " cq-setting-subrow cq-update-custom-row";
+    const updateCustomInput = document.createElement("input");
+    updateCustomInput.type = "url";
+    updateCustomInput.name = "updateCustomProxy";
+    updateCustomInput.placeholder = "https://mirror.example.com";
+    updateCustomInput.spellcheck = false;
+    updateCustomInput.autocomplete = "off";
+    updateCustomInput.setAttribute("aria-label", words("自定义加速代理地址", "Custom mirror proxy URL"));
+    const updateCustomSave = document.createElement("button");
+    updateCustomSave.type = "button";
+    updateCustomSave.className = "cq-update-custom-save";
+    updateCustomSave.textContent = words("保存", "Save");
+    updateCustomRow.append(updateCustomInput, updateCustomSave);
+    const updateRouteHint = document.createElement("p");
+    updateRouteHint.className = "cq-update-route-hint";
+    const updateRouteStatus = document.createElement("p");
+    updateRouteStatus.className = "cq-update-route-status";
+    updateRouteStatus.setAttribute("role", "status");
+    updateRouteCard.append(updateCustomRow, updateRouteHint, updateRouteStatus);
+    let customProxyDraft = false, pendingRoute = null, pendingProxy = null;
+    const warningMessageFor = settings => settings?.fallbackDirect
+      ? words("更新配置异常，已临时仅使用 GitHub，请重新选择线路以恢复。", "Update settings unavailable; using GitHub only until you save a route.")
+      : settings?.trustedFallback
+      ? words("更新配置暂时无法读取，正沿用上次设置。", "Update settings unreadable; keeping the last trusted route.")
+      : "";
+    const renderUpdateRoute = (settings = ui.release.updateSettings, statusText = null) => {
+      const route = pendingRoute ?? settings.route;
+      updateRouteSelect.value = route;
+      const showProxy = route !== "direct";
+      updateProxyRow.hidden = !showProxy;
+      const effectiveProxy = customProxyDraft ? "custom" : (pendingProxy ?? settings.proxy);
+      updateProxySelect.value = effectiveProxy;
+      updateCustomRow.hidden = !showProxy || effectiveProxy !== "custom";
+      if (!customProxyDraft && document.activeElement !== updateCustomInput) {
+        updateCustomInput.value = settings.customProxy || "";
+      }
+      updateRouteHint.textContent = route === "direct"
+        ? words("仅从 GitHub 获取安装包，安装前校验 SHA-256 与版本号。", "Downloads directly from GitHub; SHA-256 and version are verified.")
+        : route === "proxy"
+        ? words("优先使用所选代理，失败时依次尝试其他内置代理。第三方代理可见 IP 和文件；安装前校验 SHA-256 与版本号。", "Uses the selected mirror first, then other built-in mirrors. Third-party proxies see your IP and file; SHA-256 and version are verified.")
+        : words("GitHub 失败时依次尝试所选代理及其他内置代理。第三方代理可见 IP 和文件；安装前校验 SHA-256 与版本号。", "Falls back to the selected and built-in mirrors if GitHub fails. Third-party proxies see your IP and file; SHA-256 and version are verified.");
+      if (statusText !== null) updateRouteStatus.textContent = statusText;
+      else updateRouteStatus.textContent = warningMessageFor(settings);
+    };
+    panel.cqSyncUpdateSettings = (settings, statusText, source = "broadcast") => {
+      if (source !== "background" && !ui.release.hasPendingUpdateSettings) {
+        pendingRoute = null;
+        pendingProxy = null;
+        if (source === "broadcast" && settings.route === "direct") customProxyDraft = false;
+      }
+      const nextStatus = statusText || warningMessageFor(settings);
+      animateLocalLayout(panel, () => renderUpdateRoute(settings, nextStatus));
+    };
+    const updateRouteErrorText = code => code === "UPDATE_PROXY_INVALID"
+      ? words("请输入有效的 https:// 代理地址", "Enter a valid https:// mirror URL")
+      : words("无法保存更新线路设置", "Could not save update route");
+    const commitUpdateRoute = (patch, clearDraft = false) => {
+      updateRouteStatus.textContent = "";
+      saveUpdateSettings(patch, reply => {
+        if (!ui.release.hasPendingUpdateSettings) {
+          pendingRoute = null;
+          pendingProxy = null;
+        }
+        if (reply?.errorCode) {
+          animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, updateRouteErrorText(reply.errorCode)));
+          return;
+        }
+        if (clearDraft) customProxyDraft = false;
+        animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, warningMessageFor(ui.release.updateSettings)));
+      });
+    };
+    updateRouteSelect.onchange = () => {
+      const route = updateRouteSelect.value;
+      if (route === "direct") customProxyDraft = false;
+      pendingRoute = route;
+      animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, ""));
+      commitUpdateRoute({route}, route === "direct");
+    };
+    updateProxySelect.onchange = () => {
+      const proxy = updateProxySelect.value;
+      const current = ui.release.updateSettings;
+      if (proxy === "custom") {
+        customProxyDraft = true;
+        animateLocalLayout(panel, () => renderUpdateRoute(current, ""));
+        if (current.customProxy) {
+          pendingProxy = "custom";
+          commitUpdateRoute({proxy: "custom", customProxy: current.customProxy}, false);
+        } else {
+          updateCustomInput.focus();
+        }
+        return;
+      }
+      customProxyDraft = false;
+      pendingProxy = proxy;
+      animateLocalLayout(panel, () => renderUpdateRoute(current, ""));
+      commitUpdateRoute({proxy}, true);
+    };
+    const submitCustomProxy = () => {
+      const normalized = normalizeCustomUpdateProxy(updateCustomInput.value);
+      if (!normalized) {
+        animateLocalLayout(panel, () => { updateRouteStatus.textContent = updateRouteErrorText("UPDATE_PROXY_INVALID"); });
+        updateCustomInput.focus();
+        return;
+      }
+      updateCustomInput.value = normalized;
+      pendingProxy = "custom";
+      commitUpdateRoute({proxy: "custom", customProxy: normalized}, true);
+    };
+    updateCustomSave.onclick = submitCustomProxy;
+    updateCustomInput.onkeydown = event => {
+      if (event.key === "Enter") { event.preventDefault(); submitCustomProxy(); }
+      else if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        customProxyDraft = false;
+        animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, warningMessageFor(ui.release.updateSettings)));
+        updateProxySelect.focus();
+      }
+    };
+    renderUpdateRoute(ui.release.updateSettings, null);
+    tools.append(release, updateRouteCard, reference, panel.querySelector(".cq-tools"), panel.querySelector("pre"));
     reference.hidden = false;
     displayOptions.prepend(host.cqReferenceRow);
     const quotaRetry = document.createElement("p");

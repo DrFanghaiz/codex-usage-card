@@ -87,6 +87,33 @@ internal static partial class CodexNativeQuotaPatch
             }
         }
 
+        public void UpdateSettingsChanged(Dictionary<string, object> settings)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                var json = Json.Serialize(settings);
+                foreach (var socket in sockets.Values)
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        ")globalThis.__codexQuotaUpdateSettingsChanged?.(" + json + ")"));
+            }
+        }
+
+        public void SelfUpdateStatusChanged(Dictionary<string, object> status)
+        {
+            if (status == null) return;
+            lock (gate)
+            {
+                if (closed) return;
+                var json = Json.Serialize(status);
+                foreach (var socket in sockets.Values)
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        ")globalThis.__codexQuotaSelfUpdateStatusChanged?.(" + json + ")"));
+            }
+        }
+
         public void ReferenceUpdated(string scope, CdpSocket exclude = null)
         {
             lock (gate)
@@ -142,6 +169,7 @@ internal static partial class CodexNativeQuotaPatch
             ";globalThis.__codexQuotaNetworkGeneration=" + Volatile.Read(ref NetworkGeneration).ToString(CultureInfo.InvariantCulture) +
             ";globalThis.__codexQuotaInstalledVersion=" + Json.Serialize(ProductVersion) +
             ";globalThis.__codexQuotaSelfUpdateStatus=" + Json.Serialize(SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory)) +
+            ";globalThis.__codexQuotaUpdateSettings=" + Json.Serialize(ReleaseUpdates.ReadSettings(AppDomain.CurrentDomain.BaseDirectory)) +
             ";if(globalThis.__codexQuotaReleasePayload&&typeof globalThis.__codexQuotaReleasePayload==='object')" +
             "globalThis.__codexQuotaReleasePayload.currentVersion=" + Json.Serialize(ProductVersion) + ";";
         SendCommand(socket, "Page.enable", new Dictionary<string, object>());
@@ -247,8 +275,16 @@ internal static partial class CodexNativeQuotaPatch
                     if (IsRequestFromMainPage(socket, request.ContextId))
                         PublishSelfUpdate(socket, request.Id, request.Argument, request.Retry);
                     break;
+                case "__codexQuotaSelfUpdateStatusRequest__":
+                    if (IsRequestFromMainPage(socket, request.ContextId))
+                        QueuePageReply(socket, reply => PublishSelfUpdateStatus(reply, request.Id));
+                    break;
                 case "__codexQuotaNetworkRequest__":
                     QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
+                case "__codexQuotaUpdateSettingsRequest__":
+                    if (IsRequestFromMainPage(socket, request.ContextId))
+                        PublishUpdateSettings(socket, request.Id, request.Query);
+                    break;
                 case "__codexQuotaSyncRequest__":
                     if (ReadSyncQuery(socket, request))
                         QueuePageReply(socket, reply => PublishSyncSettings(reply, request));
@@ -295,11 +331,13 @@ internal static partial class CodexNativeQuotaPatch
         if (argument == null || StringValue(argument, "type") != "string") return null;
         var name = StringValue(argument, "value");
         var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
-            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
+            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__" ||
+            name == "__codexQuotaUpdateSettingsRequest__";
         var legacy = name == "__codexQuotaOfficialRequest__" || name == "__codexQuotaDoctorRequest__";
         var release = name == "__codexQuotaReleaseRequest__";
         var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
-        if (!usageQuery && !legacy && !release && !selfUpdate && name != "__codexQuotaSyncRequest__") return null;
+        var selfUpdateStatus = name == "__codexQuotaSelfUpdateStatusRequest__";
+        if (!usageQuery && !legacy && !release && !selfUpdate && !selfUpdateStatus && name != "__codexQuotaSyncRequest__") return null;
         if (args.Length == 4 && !selfUpdate) return null;
         if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
         if (args.Length == 2 ? usageQuery || selfUpdate : !(usageQuery || selfUpdate || release)) return null;
@@ -320,7 +358,7 @@ internal static partial class CodexNativeQuotaPatch
             request.Argument = StringValue(option, "value");
             if (release && request.Argument != "force" && request.Argument != "") return null;
         }
-        if (selfUpdate || name == "__codexQuotaSyncRequest__")
+        if (selfUpdate || selfUpdateStatus || name == "__codexQuotaSyncRequest__" || name == "__codexQuotaUpdateSettingsRequest__")
         {
             object context;
             if (!parameters.TryGetValue("executionContextId", out context) || !(context is int) || (int)context <= 0) return null;
@@ -849,6 +887,7 @@ internal static partial class CodexNativeQuotaPatch
             var root = AppDomain.CurrentDomain.BaseDirectory;
             var payload = CheckForUpdates(root, force);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
+            payload["updateSettings"] = ReleaseUpdates.ReadSettings(root);
             if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             try
             {
@@ -862,6 +901,65 @@ internal static partial class CodexNativeQuotaPatch
             }
             catch { /* A page may close while the independent release check is running. */ }
         });
+    }
+
+    private static void PublishUpdateSettings(CdpSocket socket, string requestId, Dictionary<string, object> query)
+    {
+        if (!ValidRequestId(requestId) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        var target = socket.Endpoint;
+        var scope = socket.Scope;
+        var login = socket.Login;
+        Task.Run(() => {
+            if (CurrentLogin != login || login.Dormant) return;
+            var root = AppDomain.CurrentDomain.BaseDirectory;
+            Dictionary<string, object> result;
+            Dictionary<string, object> saved = null;
+            try
+            {
+                if (query == null || query.Count == 0) result = ReleaseUpdates.ReadSettings(root);
+                else
+                {
+                    saved = ReleaseUpdates.SaveSettings(root, query);
+                    result = saved;
+                }
+            }
+            catch (ArgumentException error)
+            {
+                var code = error.Message == "UPDATE_PROXY_INVALID" ? "UPDATE_PROXY_INVALID" : "UPDATE_SETTINGS_INVALID";
+                result = new Dictionary<string, object> { { "errorCode", code } };
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException)
+            {
+                result = new Dictionary<string, object> { { "errorCode", "UPDATE_SETTINGS_UNAVAILABLE" } };
+            }
+            if (CurrentLogin == login && !login.Dormant)
+            {
+                try
+                {
+                    using (var reply = new CdpSocket(target))
+                    {
+                        reply.Connect();
+                        Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                            ")globalThis.__codexQuotaUpdateSettingsReply?.(" + Json.Serialize(result) + "," + Json.Serialize(requestId) + ")");
+                    }
+                }
+                catch { /* The originating window may have closed; still broadcast saved settings. */ }
+            }
+            if (saved != null)
+            {
+                var active = ActivePageSessions;
+                if (active != null) active.UpdateSettingsChanged(saved);
+            }
+        });
+    }
+
+    private static void PublishSelfUpdateStatus(CdpSocket socket, string requestId)
+    {
+        if (!ValidRequestId(requestId) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        var status = SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory);
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+            ")globalThis.__codexQuotaSelfUpdateStatusReply?.(" + Json.Serialize(status) + "," + Json.Serialize(requestId) + ")");
     }
 
     private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version, bool retry)

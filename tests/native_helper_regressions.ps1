@@ -262,8 +262,7 @@ public static class NativeHelperRegressions
     private static class ModelDialReferences { public static bool Paused; public static void Wake() { } }
     private sealed class CodexProcessInfo { public int ProcessId; }
     private static CodexProcessInfo[] FindCodexRootProcesses() { return new[] { new CodexProcessInfo { ProcessId = 42 } }; }
-    private static string TestListener { get { return (TestIPv6 ? "[::1]:" : "127.0.0.1:") + TestPort; } }
-    private static bool TestIPv6;
+    private static string TestListener { get { return "127.0.0.1:" + TestPort; } }
     private static Task<HashSet<string>> FindListeningPortsAsync(HashSet<int> ignored)
     {
         return Task.FromResult(TestUseFallback ? new HashSet<string>() : new HashSet<string> { TestListener });
@@ -452,29 +451,11 @@ public static class NativeHelperRegressions
 
     private static void CheckDiscovery(string mode)
     {
-        TestIPv6 = mode == "ipv6";
-        var listener = new TcpListener(TestIPv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback, 0);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
         var release = new ManualResetEventSlim();
         listener.Start();
         TestPort = ((IPEndPoint)listener.LocalEndpoint).Port;
-        if (TestIPv6)
-        {
-            try
-            {
-                using (var probe = new TcpClient(AddressFamily.InterNetworkV6)) probe.Connect(IPAddress.IPv6Loopback, TestPort);
-                using (listener.AcceptTcpClient()) { }
-            }
-            catch (SocketException error)
-            {
-                listener.Stop();
-                if (error.SocketErrorCode != SocketError.AccessDenied) throw;
-                TestIPv6 = false;
-                release.Dispose();
-                Console.WriteLine("SKIP IPv6 HTTP fixture: Windows denied the IPv6 loopback connection");
-                return;
-            }
-        }
-        TestUseFallback = mode == "fallback" || TestIPv6;
+        TestUseFallback = mode == "fallback";
         var expectSuccess = mode == "success" || mode == "multiple" || TestUseFallback;
         var server = Task.Run(() =>
         {
@@ -525,7 +506,6 @@ public static class NativeHelperRegressions
             catch (SocketException) { }
             release.Dispose();
             TestUseFallback = false;
-            TestIPv6 = false;
         }
     }
 
@@ -884,15 +864,14 @@ public static class NativeHelperRegressions
         CheckDiscovery("success");
         CheckDiscovery("multiple");
         CheckDiscovery("fallback");
-        CheckDiscovery("ipv6");
         Check(IsLocalCdpWebSocket("ws://127.0.0.1:1234/devtools/page/test", 1234) &&
-            IsLocalCdpWebSocket("ws://[::1]:1234/devtools/page/test", 1234) &&
+            !IsLocalCdpWebSocket("ws://[::1]:1234/devtools/page/test", 1234) &&
             !IsLocalCdpWebSocket("ws://127.0.0.1:1235/devtools/page/test", 1234) &&
             !IsLocalCdpWebSocket("ws://localhost:1234/devtools/page/test", 1234) &&
             !IsLocalCdpWebSocket("ws://127.0.0.2:1234/devtools/page/test", 1234) &&
             !IsLocalCdpWebSocket("ws://user@127.0.0.1:1234/devtools/page/test", 1234) &&
             !IsLocalCdpWebSocket("wss://127.0.0.1:1234/devtools/page/test", 1234),
-            "Only the verified loopback endpoint may serve the page WebSocket");
+            "Only the verified IPv4 loopback endpoint may serve the page WebSocket");
         CheckDiscovery("headers");
         CheckDiscovery("body");
         CheckDiscovery("drip");

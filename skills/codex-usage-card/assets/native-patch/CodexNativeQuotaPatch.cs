@@ -1894,7 +1894,7 @@ internal static class CodexNativeQuotaPatch
         IPAddress address;
         return Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == "ws" && uri.Port == port &&
             String.IsNullOrEmpty(uri.UserInfo) && (host == null || uri.DnsSafeHost == host) && IPAddress.TryParse(uri.DnsSafeHost, out address) &&
-            (IPAddress.Loopback.Equals(address) || IPAddress.IPv6Loopback.Equals(address));
+            IPAddress.Loopback.Equals(address);
     }
 
     private static CdpTarget TargetFromEvent(string message, string sourceUrl)
@@ -1960,11 +1960,10 @@ internal static class CodexNativeQuotaPatch
                 if (parts.Length < 5 || parts[0] != "TCP") continue;
                 int pid;
                 if (!Int32.TryParse(parts[4], out pid) || !processIds.Contains(pid)) continue;
-                var match = Regex.Match(parts[1], "^(127\\.0\\.0\\.1|\\[::1\\]):(\\d+)$");
+                var match = Regex.Match(parts[1], "^127\\.0\\.0\\.1:(\\d+)$");
                 int port;
-                if (!match.Success || !Int32.TryParse(match.Groups[2].Value, out port) || port < 1 || port > 65535) continue;
-                var host = match.Groups[1].Value;
-                if (parts[2] == (host == "[::1]" ? "[::]:0" : "0.0.0.0:0")) ports.Add(host + ":" + port);
+                if (!match.Success || !Int32.TryParse(match.Groups[1].Value, out port) || port < 1 || port > 65535) continue;
+                if (parts[2] == "0.0.0.0:0") ports.Add("127.0.0.1:" + port);
             }
             return ports;
         }
@@ -1991,9 +1990,8 @@ internal static class CodexNativeQuotaPatch
                 var state = Convert.ToInt32(row["State"]);
                 if ((state == 0 || state == 2) && Convert.ToInt32(row["RemotePort"]) == 0 &&
                     processIds.Contains(Convert.ToInt32(row["OwningProcess"])) && port > 0 && port <= 65535 &&
-                    (IPAddress.Loopback.Equals(local) && IPAddress.Any.Equals(remote) ||
-                     IPAddress.IPv6Loopback.Equals(local) && IPAddress.IPv6Any.Equals(remote)))
-                    ports.Add((IPAddress.Loopback.Equals(local) ? "127.0.0.1:" : "[::1]:") + port);
+                    IPAddress.Loopback.Equals(local) && IPAddress.Any.Equals(remote))
+                    ports.Add("127.0.0.1:" + port);
             }
         }
         return ports;
@@ -2091,7 +2089,9 @@ internal static class CodexNativeQuotaPatch
         public void Connect()
         {
             var address = IPAddress.Parse(uri.DnsSafeHost);
-            client = new TcpClient(address.AddressFamily);
+            if (!IPAddress.Loopback.Equals(address))
+                throw new InvalidOperationException("Only IPv4 loopback CDP endpoints are supported");
+            client = new TcpClient(AddressFamily.InterNetwork);
             client.ReceiveTimeout = 5000;
             client.SendTimeout = 5000;
             client.Connect(address, uri.Port);
@@ -2292,7 +2292,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.10";
+    internal const string ProductVersion = "3.7.11";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -2371,10 +2371,10 @@ internal static class CodexNativeQuotaPatch
     // One loop per Helper process, independent of desktop windows, usage sleep and account changes.
     private static Task RunUpdateChecksAsync(string root)
     {
-        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync());
+        return Task.WhenAll(RunGithubChecksAsync(root), RunPublicHintsAsync(root));
     }
 
-    private static async Task RunPublicHintsAsync()
+    private static async Task RunPublicHintsAsync(string root)
     {
         await Task.Delay(TimeSpan.FromSeconds(30));
         while (true)
@@ -2382,12 +2382,12 @@ internal static class CodexNativeQuotaPatch
             try
             {
                 if (System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
-                    NotifyUpdateHint(ReleaseUpdates.PublicHint());
+                    NotifyUpdateHint(ReleaseUpdates.PublicHint(root));
             }
             catch (WebException error)
             {
                 if (error.Response != null) error.Response.Dispose();
-                // The hourly GitHub check is independent of relay availability.
+                // The hourly GitHub check is independent of public marker availability.
             }
             catch (Exception error)
             {
@@ -2433,6 +2433,10 @@ internal static class CodexNativeQuotaPatch
         ModelDialReferences.Warm(baseDir);
         ModelDialReferences.OnFirstSuccess = () => OnModelDialFirstSuccess(baseDir);
         OnPlanConfirmed = SchedulePreviewPreload;
+        SelfUpdates.OnStatusChanged = status => {
+            var sessions = ActivePageSessions;
+            if (sessions != null) sessions.SelfUpdateStatusChanged(status);
+        };
         OnLoginChanged = () => {
             LastPlan = null;
             UsageSync.InvalidateActivePreview();
@@ -13803,7 +13807,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         Uri uri;
         // .NET Framework HttpWebRequest supports HTTP proxies (including CONNECT for HTTPS targets), not HTTPS proxies.
         if (String.IsNullOrWhiteSpace(value) || !Uri.TryCreate(value.Trim(), UriKind.Absolute, out uri) ||
-            uri.Scheme != "http" || String.IsNullOrEmpty(uri.Host) || uri.Port <= 0 ||
+            uri.Scheme != "http" || String.IsNullOrEmpty(uri.Host) || uri.HostNameType == UriHostNameType.IPv6 || uri.Port <= 0 ||
             uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0)
             throw new NetworkConfigurationException("NETWORK_CONFIG_INVALID");
         return uri;
@@ -13992,7 +13996,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         Uri uri;
         var rawEndpoint = StringValue(raw, "ProxyEndpoint");
         if (mode == "proxy" && Uri.TryCreate(rawEndpoint, UriKind.Absolute, out uri) && uri.Scheme == "http" &&
-            !String.IsNullOrEmpty(uri.Host) && uri.Port > 0 && uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" &&
+            !String.IsNullOrEmpty(uri.Host) && uri.HostNameType != UriHostNameType.IPv6 && uri.Port > 0 && uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" &&
             uri.Query.Length == 0 && uri.Fragment.Length == 0)
             endpoint = ProxyEndpoint(uri);
         DateTimeOffset date;
@@ -14238,6 +14242,33 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             }
         }
 
+        public void UpdateSettingsChanged(Dictionary<string, object> settings)
+        {
+            lock (gate)
+            {
+                if (closed) return;
+                var json = Json.Serialize(settings);
+                foreach (var socket in sockets.Values)
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        ")globalThis.__codexQuotaUpdateSettingsChanged?.(" + json + ")"));
+            }
+        }
+
+        public void SelfUpdateStatusChanged(Dictionary<string, object> status)
+        {
+            if (status == null) return;
+            lock (gate)
+            {
+                if (closed) return;
+                var json = Json.Serialize(status);
+                foreach (var socket in sockets.Values)
+                    QueuePageReply(socket, reply => Evaluate(reply,
+                        "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+                        ")globalThis.__codexQuotaSelfUpdateStatusChanged?.(" + json + ")"));
+            }
+        }
+
         public void ReferenceUpdated(string scope, CdpSocket exclude = null)
         {
             lock (gate)
@@ -14293,6 +14324,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             ";globalThis.__codexQuotaNetworkGeneration=" + Volatile.Read(ref NetworkGeneration).ToString(CultureInfo.InvariantCulture) +
             ";globalThis.__codexQuotaInstalledVersion=" + Json.Serialize(ProductVersion) +
             ";globalThis.__codexQuotaSelfUpdateStatus=" + Json.Serialize(SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory)) +
+            ";globalThis.__codexQuotaUpdateSettings=" + Json.Serialize(ReleaseUpdates.ReadSettings(AppDomain.CurrentDomain.BaseDirectory)) +
             ";if(globalThis.__codexQuotaReleasePayload&&typeof globalThis.__codexQuotaReleasePayload==='object')" +
             "globalThis.__codexQuotaReleasePayload.currentVersion=" + Json.Serialize(ProductVersion) + ";";
         SendCommand(socket, "Page.enable", new Dictionary<string, object>());
@@ -14398,8 +14430,16 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     if (IsRequestFromMainPage(socket, request.ContextId))
                         PublishSelfUpdate(socket, request.Id, request.Argument, request.Retry);
                     break;
+                case "__codexQuotaSelfUpdateStatusRequest__":
+                    if (IsRequestFromMainPage(socket, request.ContextId))
+                        QueuePageReply(socket, reply => PublishSelfUpdateStatus(reply, request.Id));
+                    break;
                 case "__codexQuotaNetworkRequest__":
                     QueuePageReply(socket, reply => PublishNetworkSettings(reply, request.Id, request.Query)); break;
+                case "__codexQuotaUpdateSettingsRequest__":
+                    if (IsRequestFromMainPage(socket, request.ContextId))
+                        PublishUpdateSettings(socket, request.Id, request.Query);
+                    break;
                 case "__codexQuotaSyncRequest__":
                     if (ReadSyncQuery(socket, request))
                         QueuePageReply(socket, reply => PublishSyncSettings(reply, request));
@@ -14446,11 +14486,13 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         if (argument == null || StringValue(argument, "type") != "string") return null;
         var name = StringValue(argument, "value");
         var usageQuery = name == "__codexQuotaLocalUsageRequest__" || name == "__codexQuotaSparkbarRequest__" ||
-            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__";
+            name == "__codexQuotaTurnUsageRequest__" || name == "__codexQuotaNetworkRequest__" ||
+            name == "__codexQuotaUpdateSettingsRequest__";
         var legacy = name == "__codexQuotaOfficialRequest__" || name == "__codexQuotaDoctorRequest__";
         var release = name == "__codexQuotaReleaseRequest__";
         var selfUpdate = name == "__codexQuotaSelfUpdateRequest__";
-        if (!usageQuery && !legacy && !release && !selfUpdate && name != "__codexQuotaSyncRequest__") return null;
+        var selfUpdateStatus = name == "__codexQuotaSelfUpdateStatusRequest__";
+        if (!usageQuery && !legacy && !release && !selfUpdate && !selfUpdateStatus && name != "__codexQuotaSyncRequest__") return null;
         if (args.Length == 4 && !selfUpdate) return null;
         if (args.Length == 1) return legacy ? new ConsoleRequest { Name = name } : null;
         if (args.Length == 2 ? usageQuery || selfUpdate : !(usageQuery || selfUpdate || release)) return null;
@@ -14471,7 +14513,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             request.Argument = StringValue(option, "value");
             if (release && request.Argument != "force" && request.Argument != "") return null;
         }
-        if (selfUpdate || name == "__codexQuotaSyncRequest__")
+        if (selfUpdate || selfUpdateStatus || name == "__codexQuotaSyncRequest__" || name == "__codexQuotaUpdateSettingsRequest__")
         {
             object context;
             if (!parameters.TryGetValue("executionContextId", out context) || !(context is int) || (int)context <= 0) return null;
@@ -15000,6 +15042,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             var root = AppDomain.CurrentDomain.BaseDirectory;
             var payload = CheckForUpdates(root, force);
             payload["selfUpdate"] = SelfUpdates.ReadStatus(root);
+            payload["updateSettings"] = ReleaseUpdates.ReadSettings(root);
             if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             try
             {
@@ -15013,6 +15056,65 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             }
             catch { /* A page may close while the independent release check is running. */ }
         });
+    }
+
+    private static void PublishUpdateSettings(CdpSocket socket, string requestId, Dictionary<string, object> query)
+    {
+        if (!ValidRequestId(requestId) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        var target = socket.Endpoint;
+        var scope = socket.Scope;
+        var login = socket.Login;
+        Task.Run(() => {
+            if (CurrentLogin != login || login.Dormant) return;
+            var root = AppDomain.CurrentDomain.BaseDirectory;
+            Dictionary<string, object> result;
+            Dictionary<string, object> saved = null;
+            try
+            {
+                if (query == null || query.Count == 0) result = ReleaseUpdates.ReadSettings(root);
+                else
+                {
+                    saved = ReleaseUpdates.SaveSettings(root, query);
+                    result = saved;
+                }
+            }
+            catch (ArgumentException error)
+            {
+                var code = error.Message == "UPDATE_PROXY_INVALID" ? "UPDATE_PROXY_INVALID" : "UPDATE_SETTINGS_INVALID";
+                result = new Dictionary<string, object> { { "errorCode", code } };
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is InvalidOperationException)
+            {
+                result = new Dictionary<string, object> { { "errorCode", "UPDATE_SETTINGS_UNAVAILABLE" } };
+            }
+            if (CurrentLogin == login && !login.Dormant)
+            {
+                try
+                {
+                    using (var reply = new CdpSocket(target))
+                    {
+                        reply.Connect();
+                        Evaluate(reply, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(scope) +
+                            ")globalThis.__codexQuotaUpdateSettingsReply?.(" + Json.Serialize(result) + "," + Json.Serialize(requestId) + ")");
+                    }
+                }
+                catch { /* The originating window may have closed; still broadcast saved settings. */ }
+            }
+            if (saved != null)
+            {
+                var active = ActivePageSessions;
+                if (active != null) active.UpdateSettingsChanged(saved);
+            }
+        });
+    }
+
+    private static void PublishSelfUpdateStatus(CdpSocket socket, string requestId)
+    {
+        if (!ValidRequestId(requestId) || CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        var status = SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory);
+        if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
+        Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
+            ")globalThis.__codexQuotaSelfUpdateStatusReply?.(" + Json.Serialize(status) + "," + Json.Serialize(requestId) + ")");
     }
 
     private static void PublishSelfUpdate(CdpSocket socket, string requestId, string version, bool retry)
@@ -16202,18 +16304,249 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         private const string ReleaseRoot = "https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v";
         private const string Endpoint = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/latest";
         private const string Tags = "https://api.github.com/repos/DrFanghaiz/codex-usage-card/releases/tags/";
+        private const string LatestMarkerUrl = "https://github.com/DrFanghaiz/codex-usage-card/releases/latest/download/" + RequiredUpdateAsset;
+        private const string MinimumMarkerUrl = "https://github.com/DrFanghaiz/codex-usage-card/releases/download/required-policy/" + RequiredUpdateAsset;
+        private const string SettingsName = "update-settings.json";
+        private const string SettingsStateName = "update-settings.state.json";
+        public static readonly string[] BuiltinProxies = { "gh-proxy.com", "gh-proxy.org", "ghfast.top" };
         public static readonly TimeSpan HintInterval = TimeSpan.FromMinutes(5);
+        private const int PublicHintRoundBudgetMs = 12000;
+        private const int PublicHintRequestTimeoutMs = 5000;
         private static string confirmedMinimum;
+        private static string confirmedMinimumDigest;
         private const int MaximumResponse = 262144;
+        private const int MaximumMarkerBytes = 36;
         private const string RequiredUpdateAsset = "codex-usage-card.required-update.txt";
         private const string ArchiveAsset = "codex-usage-card.skill.zip";
         private static readonly object Gate = new object();
+        private static readonly object SettingsGate = new object();
+        private static readonly Dictionary<string, Dictionary<string, object>> SettingsCache =
+            new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
 
         public static bool ValidVersion(string text)
         {
             Version version;
             return text != null && text.Length <= 32 && Regex.IsMatch(text, @"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z") &&
                 Version.TryParse(text, out version) && version.Revision == -1;
+        }
+
+        public static string ValidSha256(string text)
+        {
+            return text != null && Regex.IsMatch(text, @"\A[0-9a-fA-F]{64}\z") ? text.ToUpperInvariant() : null;
+        }
+
+        public static void ResetSettingsCache()
+        {
+            lock (SettingsGate) SettingsCache.Clear();
+        }
+
+        public static string NormalizeCustomProxy(string raw)
+        {
+            if (String.IsNullOrWhiteSpace(raw)) return null;
+            var value = raw.Trim();
+            if (value.Length > 256 || value.IndexOfAny(new[] { '?', '#', '\\' }) >= 0) return null;
+            for (int i = 0; i < value.Length; i++) if (Char.IsControl(value[i])) return null;
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                String.IsNullOrEmpty(uri.IdnHost) || uri.HostNameType == UriHostNameType.IPv6 ||
+                uri.UserInfo.Length != 0 || uri.Port <= 0) return null;
+            var parts = value.Split('/');
+            for (int i = 0; i < parts.Length && i < 3; i++) if (parts[i].IndexOf('@') >= 0) return null;
+            return value.TrimEnd('/');
+        }
+
+        public static Dictionary<string, object> DefaultSettings()
+        {
+            return new Dictionary<string, object> { { "version", 1 }, { "route", "auto" }, { "proxy", BuiltinProxies[0] }, { "customProxy", null }, { "revision", 1L } };
+        }
+
+        private static Dictionary<string, object> ParseSettings(string text)
+        {
+            var saved = Json.DeserializeObject(text) as Dictionary<string, object>;
+            if (saved == null) return null;
+            object raw;
+            if (!saved.TryGetValue("version", out raw) || !Object.Equals(raw, 1)) return null;
+            foreach (var key in saved.Keys)
+                if (key != "version" && key != "route" && key != "proxy" && key != "customProxy" && key != "revision") return null;
+            var route = StringValue(saved, "route");
+            var proxy = StringValue(saved, "proxy");
+            if (route != "auto" && route != "direct" && route != "proxy") return null;
+            if (proxy != "custom" && Array.IndexOf(BuiltinProxies, proxy) < 0) return null;
+            string custom = null;
+            if (saved.TryGetValue("customProxy", out raw) && raw != null)
+            {
+                if (!(raw is string)) return null;
+                if (!String.IsNullOrWhiteSpace((string)raw))
+                {
+                    custom = NormalizeCustomProxy((string)raw);
+                    if (custom == null) return null;
+                }
+            }
+            if (proxy == "custom" && custom == null) return null;
+            saved["customProxy"] = custom;
+            long revision = 1;
+            if (saved.TryGetValue("revision", out raw))
+            {
+                if (!(raw is int || raw is long)) return null;
+                revision = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                if (revision < 1 || revision > 9007199254740991L) return null;
+            }
+            saved["revision"] = revision;
+            return saved;
+        }
+
+        // A marker only records that setup has run. A second copy of the route can lag
+        // a successful opt-out and must never authorize a mirror after a restart.
+        private static void MarkInitialized(string root)
+        {
+            var path = Path.Combine(root, SettingsStateName);
+            if (!File.Exists(path)) Save(path, new Dictionary<string, object> { { "initialized", true } });
+        }
+
+        private static Dictionary<string, object> ReadSettingsLocked(string root, bool initialize)
+        {
+            var path = Path.Combine(root, SettingsName);
+            Dictionary<string, object> last;
+            SettingsCache.TryGetValue(path, out last);
+            var error = "UPDATE_SETTINGS_INVALID";
+            try
+            {
+                Dictionary<string, object> current = null;
+                try
+                {
+                    using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                    {
+                        if (stream.Length <= 4096)
+                            using (var reader = new StreamReader(stream, new UTF8Encoding(false, true), false))
+                                current = ParseSettings(reader.ReadToEnd());
+                    }
+                }
+                catch (FileNotFoundException)
+                {
+                    error = "UPDATE_SETTINGS_MISSING";
+                    if (last == null && !File.Exists(Path.Combine(root, SettingsStateName)))
+                    {
+                        current = DefaultSettings();
+                        if (!initialize) { current["revision"] = 0L; return current; }
+                        MarkInitialized(root);
+                        Save(path, current);
+                    }
+                }
+                if (current != null)
+                {
+                    MarkInitialized(root);
+                    if (last == null || (long)current["revision"] >= (long)last["revision"])
+                    {
+                        SettingsCache[path] = current;
+                        return new Dictionary<string, object>(current);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                if (e is IOException || e is UnauthorizedAccessException || e is System.Security.SecurityException)
+                    error = "UPDATE_SETTINGS_UNREADABLE";
+                else if (!(e is ArgumentException || e is InvalidOperationException || e is FormatException || e is OverflowException)) throw;
+            }
+            var fallback = last == null ? DefaultSettings() : new Dictionary<string, object>(last);
+            if (last == null)
+            {
+                fallback["route"] = "direct";
+                fallback["revision"] = 0L;
+                fallback["fallbackDirect"] = true;
+            }
+            else fallback["trustedFallback"] = true;
+            fallback["warningCode"] = error;
+            return fallback;
+        }
+
+        public static Dictionary<string, object> ReadSettings(string root)
+        {
+            if (String.IsNullOrWhiteSpace(root))
+                return new Dictionary<string, object> { { "route", "direct" }, { "fallbackDirect", true }, { "warningCode", "UPDATE_SETTINGS_UNREADABLE" } };
+            lock (SettingsGate) return ReadSettingsLocked(Path.GetFullPath(root), true);
+        }
+
+        public static Dictionary<string, object> SaveSettings(string root, Dictionary<string, object> query)
+        {
+            if (String.IsNullOrWhiteSpace(root) || query == null) throw new ArgumentException("UPDATE_SETTINGS_INVALID");
+            foreach (var key in query.Keys)
+                if (key != "route" && key != "proxy" && key != "customProxy") throw new ArgumentException("UPDATE_SETTINGS_INVALID");
+            lock (SettingsGate)
+            {
+                root = Path.GetFullPath(root);
+                var current = ReadSettingsLocked(root, false);
+                var route = query.ContainsKey("route") ? StringValue(query, "route") : StringValue(current, "route");
+                if (route != "auto" && route != "direct" && route != "proxy") throw new ArgumentException("UPDATE_SETTINGS_INVALID");
+                var proxy = query.ContainsKey("proxy") ? StringValue(query, "proxy") : StringValue(current, "proxy");
+                if (proxy != "custom" && Array.IndexOf(BuiltinProxies, proxy) < 0) throw new ArgumentException("UPDATE_SETTINGS_INVALID");
+                var custom = current["customProxy"] as string;
+                object raw;
+                if (query.TryGetValue("customProxy", out raw))
+                {
+                    if (raw != null && !(raw is string)) throw new ArgumentException("UPDATE_PROXY_INVALID");
+                    custom = NormalizeCustomProxy((string)raw);
+                    if (custom == null && !String.IsNullOrWhiteSpace((string)raw)) throw new ArgumentException("UPDATE_PROXY_INVALID");
+                }
+                if (proxy == "custom" && custom == null) throw new ArgumentException("UPDATE_PROXY_INVALID");
+                var revision = (long)current["revision"] + 1L;
+                if (revision > 9007199254740991L) throw new ArgumentException("UPDATE_SETTINGS_INVALID");
+                var next = new Dictionary<string, object> {
+                    { "version", 1 }, { "route", route }, { "proxy", proxy }, { "customProxy", custom }, { "revision", revision }
+                };
+                MarkInitialized(root);
+                var path = Path.Combine(root, SettingsName);
+                Save(path, next);
+                SettingsCache[path] = next;
+                return new Dictionary<string, object>(next);
+            }
+        }
+
+        // An in-flight check or download may outlive a change of route in another window.
+        public static bool MirrorsStillAllowed(string root, Dictionary<string, object> original)
+        {
+            var current = ReadSettings(root);
+            var route = StringValue(current, "route");
+            return (route == "auto" || route == "proxy") && route == StringValue(original, "route") &&
+                StringValue(current, "proxy") == StringValue(original, "proxy") &&
+                StringValue(current, "customProxy") == StringValue(original, "customProxy");
+        }
+
+        public static List<Uri> ProxyBases(Dictionary<string, object> settings)
+        {
+            var list = new List<Uri>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var route = settings == null ? "direct" : StringValue(settings, "route");
+            if (route != "auto" && route != "proxy") return list;
+            Action<string> add = raw => {
+                var clean = NormalizeCustomProxy(raw);
+                if (clean != null && seen.Add(clean)) list.Add(new Uri(clean));
+            };
+            var proxy = settings == null ? BuiltinProxies[0] : StringValue(settings, "proxy");
+            if (proxy == "custom") add(StringValue(settings, "customProxy"));
+            else if (Array.IndexOf(BuiltinProxies, proxy) >= 0) add("https://" + proxy);
+            foreach (var preset in BuiltinProxies) add("https://" + preset);
+            return list;
+        }
+
+        public static Uri ProxiedUri(Uri proxyBase, Uri target)
+        {
+            return new Uri(proxyBase.AbsoluteUri.TrimEnd('/') + "/" + target.AbsoluteUri);
+        }
+
+        public static List<KeyValuePair<Uri, Uri>> RouteCandidates(Uri target, Dictionary<string, object> settings, List<Uri> proxyOverrides = null)
+        {
+            var route = settings == null ? "direct" : StringValue(settings, "route");
+            if (route != "auto" && route != "direct" && route != "proxy") route = "direct";
+            var candidates = new List<KeyValuePair<Uri, Uri>>();
+            if (route == "direct" || route == "auto") candidates.Add(new KeyValuePair<Uri, Uri>(target, null));
+            if (route == "auto" || route == "proxy")
+            {
+                var proxies = proxyOverrides ?? ProxyBases(settings);
+                foreach (var proxyBase in proxies)
+                    candidates.Add(new KeyValuePair<Uri, Uri>(ProxiedUri(proxyBase, target), proxyBase));
+            }
+            return candidates;
         }
 
         private static DateTimeOffset? Stamp(object value, DateTimeOffset now)
@@ -16249,6 +16582,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             if (state["lastSuccessAt"] != null && ValidVersion(version) && StringValue(saved, "releaseUrl") == ReleaseRoot + version)
             {
                 state["latestVersion"] = version; state["releaseUrl"] = ReleaseRoot + version;
+                var digest = ValidSha256(StringValue(saved, "archiveSha256"));
+                if (digest != null) state["archiveSha256"] = digest;
             }
             else state["lastSuccessAt"] = null;
             var errorCode = StringValue(saved, "errorCode");
@@ -16285,6 +16620,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 throw new InvalidDataException("Invalid stable release");
             object rawAssets;
             var required = false;
+            string archiveSha256 = null;
+            var archiveDigestInvalid = false;
             if (release.TryGetValue("assets", out rawAssets) && rawAssets is object[])
             {
                 var hasMarker = false;
@@ -16295,12 +16632,30 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     if (asset == null || StringValue(asset, "state") != "uploaded") continue;
                     var name = StringValue(asset, "name");
                     hasMarker |= name == RequiredUpdateAsset;
-                    hasArchive |= name == ArchiveAsset;
+                    if (name == ArchiveAsset)
+                    {
+                        hasArchive = true;
+                        object rawDigestObj;
+                        if (asset.TryGetValue("digest", out rawDigestObj) && rawDigestObj != null)
+                        {
+                            var rawDigest = rawDigestObj as string;
+                            string validDigest = rawDigest != null && rawDigest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                                ? ValidSha256(rawDigest.Substring("sha256:".Length))
+                                : null;
+                            if (validDigest == null) archiveDigestInvalid = true;
+                            else if (archiveSha256 != null && !String.Equals(archiveSha256, validDigest, StringComparison.OrdinalIgnoreCase))
+                                archiveDigestInvalid = true;
+                            else archiveSha256 = validDigest;
+                        }
+                    }
                 }
                 required = hasMarker && hasArchive;
             }
-            return new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version },
+            var parsed = new Dictionary<string, object> { { "latestVersion", version }, { "releaseUrl", ReleaseRoot + version },
                 { "requiredUpdate", required } };
+            if (archiveDigestInvalid) parsed["archiveDigestInvalid"] = true;
+            else if (archiveSha256 != null) parsed["archiveSha256"] = archiveSha256;
+            return parsed;
         }
 
         public static Dictionary<string, object> Fetch()
@@ -16308,28 +16663,182 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             return ReadRelease(Endpoint);
         }
 
-        public static string PublicHint()
+        private static bool TrustedMarkerUri(Uri uri, Uri proxyBase, bool allowLoopback)
         {
-            var data = ReadJson("https://codex-bar-sync-relay.xiangzilu888.workers.dev/v1/update", true);
-            return data == null ? null : StringValue(data, "requiredVersion");
+            if (uri == null || uri.UserInfo.Length != 0 || uri.HostNameType == UriHostNameType.IPv6) return false;
+            if (allowLoopback && uri.IsLoopback)
+            {
+                IPAddress ip;
+                return uri.Scheme == Uri.UriSchemeHttp && IPAddress.TryParse(uri.DnsSafeHost, out ip) && IPAddress.Loopback.Equals(ip);
+            }
+            if (uri.Scheme != Uri.UriSchemeHttps) return false;
+            if (proxyBase != null && String.Equals(uri.GetLeftPart(UriPartial.Authority), proxyBase.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+                return true;
+            var host = uri.IdnHost;
+            return uri.IsDefaultPort && (host == "github.com" || host == "raw.githubusercontent.com" ||
+                host.EndsWith(".githubusercontent.com", StringComparison.Ordinal));
+        }
+
+        private static string ParseMarkerVersion(string text)
+        {
+            if (text == null) return null;
+            var trimmed = text.Trim();
+            if (!Regex.IsMatch(trimmed, @"\Av(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){2}\z")) return null;
+            var version = trimmed.Substring(1);
+            return ValidVersion(version) ? version : null;
+        }
+
+        private static bool TryReadMarker(Uri startUri, Uri proxyBase, IWebProxy webProxy, bool allowLoopback, Func<bool> allowMirror, int timeoutMs, out string version, out bool notFound)
+        {
+            version = null;
+            notFound = false;
+            if (timeoutMs <= 0) return false;
+            var uri = startUri;
+            using (var deadline = new CancellationTokenSource(timeoutMs))
+            {
+                for (int hop = 0; hop <= 5; hop++)
+                {
+                    if (!TrustedMarkerUri(uri, proxyBase, allowLoopback)) return false;
+                    if (proxyBase != null && !allowMirror()) return false;
+                    var request = (HttpWebRequest)WebRequest.Create(uri);
+                    request.Method = "GET";
+                    request.AllowAutoRedirect = false;
+                    request.Proxy = webProxy;
+                    request.Timeout = timeoutMs;
+                    request.ReadWriteTimeout = timeoutMs;
+                    request.UserAgent = "CodexUsageCard";
+                    request.Accept = "text/plain, application/octet-stream";
+                    request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                    try
+                    {
+                        using (deadline.Token.Register(request.Abort))
+                        using (var response = (HttpWebResponse)request.GetResponse())
+                        {
+                            var status = (int)response.StatusCode;
+                            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                            {
+                                var location = response.Headers["Location"];
+                                Uri next;
+                                if (hop >= 5 || String.IsNullOrWhiteSpace(location) || !Uri.TryCreate(uri, location, out next) ||
+                                    !TrustedMarkerUri(next, proxyBase, allowLoopback)) return false;
+                                uri = next;
+                                continue;
+                            }
+                            if (status != 200) return false;
+                            if (String.IsNullOrEmpty(response.ContentEncoding) && response.ContentLength > MaximumMarkerBytes) return false;
+                            using (var stream = response.GetResponseStream())
+                            {
+                                var raw = new byte[MaximumMarkerBytes + 1];
+                                int total = 0, count;
+                                while ((count = stream.Read(raw, total, raw.Length - total)) > 0)
+                                {
+                                    total += count;
+                                    if (total > MaximumMarkerBytes) return false;
+                                }
+                                if (deadline.IsCancellationRequested || total == 0) return false;
+                                string decoded;
+                                try { decoded = new UTF8Encoding(false, true).GetString(raw, 0, total); }
+                                catch (DecoderFallbackException) { return false; }
+                                version = ParseMarkerVersion(decoded);
+                                return version != null;
+                            }
+                        }
+                    }
+                    catch (WebException error)
+                    {
+                        var http = error.Response as HttpWebResponse;
+                        if (http != null)
+                        {
+                            var is404 = http.StatusCode == HttpStatusCode.NotFound;
+                            http.Dispose();
+                            if (is404) { notFound = true; return false; }
+                        }
+                        else if (error.Response != null) error.Response.Dispose();
+                        return false;
+                    }
+                    catch (Exception error)
+                    {
+                        if (!(error is IOException || error is InvalidOperationException || error is ArgumentException)) throw;
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static string PublicHint(string root = null, Uri latestOverride = null, Uri minimumOverride = null, List<Uri> proxyOverrides = null,
+            int roundBudgetMs = PublicHintRoundBudgetMs, int requestTimeoutMs = PublicHintRequestTimeoutMs)
+        {
+            var settings = ReadSettings(root);
+            Func<bool> allowMirror = () => MirrorsStillAllowed(root, settings);
+            var route = StringValue(settings, "route");
+            if (route != "auto" && route != "direct" && route != "proxy") route = "direct";
+            var legs = new List<Uri>();
+            if (route == "direct" || route == "auto") legs.Add(null);
+            if (route == "auto" || route == "proxy")
+            {
+                var proxies = proxyOverrides ?? ProxyBases(settings);
+                foreach (var p in proxies) legs.Add(p);
+            }
+            var latest = latestOverride ?? new Uri(LatestMarkerUrl);
+            var minimum = minimumOverride ?? new Uri(MinimumMarkerUrl);
+            var allowLoopback = latestOverride != null || minimumOverride != null || proxyOverrides != null;
+            var webProxy = SettingsProxy(ReadNetworkSettings(), null);
+            var installed = new Version(ProductVersion);
+            var roundClock = System.Diagnostics.Stopwatch.StartNew();
+            string staleVersion = null;
+            foreach (var proxyBase in legs)
+            {
+                var remaining = roundBudgetMs - (int)roundClock.ElapsedMilliseconds;
+                if (remaining <= 0) break;
+                var latestUri = proxyBase == null ? latest : ProxiedUri(proxyBase, latest);
+                string version;
+                bool notFound;
+                if (TryReadMarker(latestUri, proxyBase, webProxy, allowLoopback, allowMirror, Math.Min(requestTimeoutMs, remaining), out version, out notFound))
+                {
+                    if (new Version(version) > installed) return version;
+                    if (proxyBase == null) return version;
+                    if (staleVersion == null) staleVersion = version;
+                    // A third-party proxy may serve a stale latest marker; check minimum and other allowed proxies.
+                    remaining = roundBudgetMs - (int)roundClock.ElapsedMilliseconds;
+                    if (remaining <= 0) break;
+                    var proxyMinUri = ProxiedUri(proxyBase, minimum);
+                    if (TryReadMarker(proxyMinUri, proxyBase, webProxy, allowLoopback, allowMirror, Math.Min(requestTimeoutMs, remaining), out version, out notFound) &&
+                        new Version(version) > installed)
+                        return version;
+                    continue;
+                }
+                if (notFound)
+                {
+                    remaining = roundBudgetMs - (int)roundClock.ElapsedMilliseconds;
+                    if (remaining <= 0) break;
+                    var minimumUri = proxyBase == null ? minimum : ProxiedUri(proxyBase, minimum);
+                    if (TryReadMarker(minimumUri, proxyBase, webProxy, allowLoopback, allowMirror, Math.Min(requestTimeoutMs, remaining), out version, out notFound))
+                    {
+                        if (new Version(version) > installed) return version;
+                        if (proxyBase == null) return version;
+                        if (staleVersion == null) staleVersion = version;
+                    }
+                    else if (notFound && proxyBase == null)
+                    {
+                        return null;
+                    }
+                }
+            }
+            return staleVersion;
         }
 
         private static Dictionary<string, object> ReadRelease(string url)
-        {
-            return ReadJson(url, false);
-        }
-
-        private static Dictionary<string, object> ReadJson(string url, bool hint)
         {
             var request = (HttpWebRequest)WebRequest.Create(url);
             request.Method = "GET"; request.AllowAutoRedirect = false;
             request.Proxy = SettingsProxy(ReadNetworkSettings(), null);
             request.Timeout = 10000; request.ReadWriteTimeout = 10000;
-            request.UserAgent = hint ? "CodexUsageCard" : "CodexUsageCard/" + ProductVersion;
-            request.Accept = hint ? "application/json" : "application/vnd.github+json";
-            if (!hint) request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
+            request.UserAgent = "CodexUsageCard/" + ProductVersion;
+            request.Accept = "application/vnd.github+json";
+            request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
             request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-            using (var deadline = new CancellationTokenSource(hint ? 5000 : IoDeadlineMilliseconds))
+            using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
             using (deadline.Token.Register(request.Abort))
             {
                 var text = new StringBuilder();
@@ -16342,7 +16851,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         var buffer = new char[4096]; int count;
                         while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
                         {
-                            if (text.Length + count > (hint ? 256 : MaximumResponse)) throw new InvalidDataException("Release response too large");
+                            if (text.Length + count > MaximumResponse) throw new InvalidDataException("Release response too large");
                             text.Append(buffer, 0, count);
                         }
                     }
@@ -16365,25 +16874,63 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
 
         public static bool IsConfirmed(string root, string version)
         {
+            string ignored;
+            return IsConfirmed(root, version, out ignored);
+        }
+
+        public static bool IsConfirmed(string root, string version, out string archiveDigest)
+        {
+            archiveDigest = null;
             lock (Gate)
-                return (confirmedMinimum != null && confirmedMinimum == version) ||
-                    StringValue(Load(Path.Combine(root, "release-state.json"), DateTimeOffset.UtcNow), "latestVersion") == version;
+            {
+                if (confirmedMinimum != null && confirmedMinimum == version)
+                {
+                    archiveDigest = confirmedMinimumDigest;
+                    return true;
+                }
+                var state = Load(Path.Combine(root, "release-state.json"), DateTimeOffset.UtcNow);
+                if (StringValue(state, "latestVersion") == version)
+                {
+                    archiveDigest = ValidSha256(StringValue(state, "archiveSha256"));
+                    return true;
+                }
+                return false;
+            }
         }
 
         public static bool ConfirmRetry(string target, Func<Dictionary<string, object>> fetch,
             Func<string, Dictionary<string, object>> readTag = null)
         {
+            string ignored;
+            return ConfirmRetry(target, fetch, out ignored, readTag);
+        }
+
+        public static bool ConfirmRetry(string target, Func<Dictionary<string, object>> fetch,
+            out string archiveDigest, Func<string, Dictionary<string, object>> readTag = null)
+        {
+            archiveDigest = null;
             var release = Parse(fetch());
             var latest = (string)release["latestVersion"];
-            if (target == latest) return true;
-            return new Version(target) < new Version(latest) && !(bool)release["requiredUpdate"] &&
-                Minimum(latest, readTag ?? ReadRelease) == target;
+            if (target == latest)
+            {
+                archiveDigest = release.ContainsKey("archiveDigestInvalid") ? null : ValidSha256(StringValue(release, "archiveSha256"));
+                return true;
+            }
+            string minimumDigest;
+            if (new Version(target) < new Version(latest) && !(bool)release["requiredUpdate"] &&
+                Minimum(latest, readTag ?? ReadRelease, out minimumDigest) == target)
+            {
+                archiveDigest = minimumDigest;
+                return true;
+            }
+            return false;
         }
 
         // The policy only points to a release. The stable tag itself must still
         // carry both uploaded assets, so removing its marker revokes the order.
-        private static string Minimum(string latest, Func<string, Dictionary<string, object>> read)
+        private static string Minimum(string latest, Func<string, Dictionary<string, object>> read, out string minimumDigest)
         {
+            minimumDigest = null;
             try
             {
                 var policy = read(Tags + "required-policy");
@@ -16400,7 +16947,12 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     if (!ValidVersion(minimum) || new Version(minimum) <= new Version(ProductVersion) ||
                         new Version(minimum) >= new Version(latest)) return null;
                     var target = Parse(read(Tags + tag));
-                    return (string)target["latestVersion"] == minimum && (bool)target["requiredUpdate"] ? minimum : null;
+                    if ((string)target["latestVersion"] == minimum && (bool)target["requiredUpdate"])
+                    {
+                        minimumDigest = target.ContainsKey("archiveDigestInvalid") ? null : ValidSha256(StringValue(target, "archiveSha256"));
+                        return minimum;
+                    }
+                    return null;
                 }
                 return null;
             }
@@ -16431,7 +16983,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 {
                     state = Load(path, now, true);
                     var attempt = Stamp(state["lastAttemptAt"], now);
-                    // Rate-limit all relay hints together across groups, restarts and
+                    // Rate-limit all hints together across groups, restarts and
                     // changing version strings. A newer hint may retry a failed check
                     // once per polling interval. Ordinary checks retain their backoff.
                     var lastHint = Stamp(StringValue(state, "lastHintAt"), now);
@@ -16443,18 +16995,22 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         state["errorCode"] = "UPDATE_CHECK_FAILED";
                         // Persist the attempt before HTTP so restarts respect the release check deadline.
                         Save(path, state);
-                        string version = null, target = null;
+                        string version = null, target = null, minimumDigest = null;
                         try
                         {
                             confirmedMinimum = null;
+                            confirmedMinimumDigest = null;
                             var release = Parse(fetch());
                             // The latest release is independently verified even if policy lookup fails.
                             version = (string)release["latestVersion"];
                             state["latestVersion"] = version;
                             state["releaseUrl"] = release["releaseUrl"];
+                            var digest = ValidSha256(StringValue(release, "archiveSha256"));
+                            if (digest != null) state["archiveSha256"] = digest;
+                            else state.Remove("archiveSha256");
                             state["lastSuccessAt"] = now.ToString("o", CultureInfo.InvariantCulture);
                             if (new Version(version) > new Version(ProductVersion))
-                                target = (bool)release["requiredUpdate"] ? version : Minimum(version, readTag ?? ReadRelease);
+                                target = (bool)release["requiredUpdate"] ? version : Minimum(version, readTag ?? ReadRelease, out minimumDigest);
                             state["errorCode"] = null;
                         }
                         catch (WebException error)
@@ -16480,7 +17036,11 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                             if (version != null || (string)state["errorCode"] == "UPDATE_OFFLINE") Save(path, state);
                         }
                         requiredTarget = target;
-                        if (target != version) confirmedMinimum = target;
+                        if (target != version)
+                        {
+                            confirmedMinimum = target;
+                            confirmedMinimumDigest = minimumDigest;
+                        }
                     }
                     else if (force) state["cachedCheck"] = true;
                 }
@@ -18022,39 +18582,89 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         private const string Repository = "/DrFanghaiz/codex-usage-card";
         private const string ArchiveName = "codex-usage-card.skill.zip";
         private static int running;
-        private static volatile Map requiredStatus;
+        private static readonly object StatusGate = new object();
+        private static Map activeStatus;
+        private static long activeSeq;
+        private static string activeTaskId;
+        public static Action<Map> OnStatusChanged { get; set; }
 
         private sealed class Rejected : Exception
         {
             public Rejected(string code) : base(code) { }
         }
 
+        private static string CurrentTaskId()
+        {
+            lock (StatusGate) return activeTaskId;
+        }
+
+        private static void RecordStatus(Map payload, Action<Map> publish)
+        {
+            Map copy;
+            lock (StatusGate)
+            {
+                activeSeq++;
+                copy = new Map(payload);
+                copy["seq"] = activeSeq;
+                copy["updatedAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+                activeStatus = new Map(copy);
+            }
+            if (publish != null) publish(new Map(copy));
+            var broadcast = OnStatusChanged;
+            if (broadcast != null) broadcast(new Map(copy));
+        }
+
         public static void QueueRequired(string runtime, string target, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null,
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0) return;
-            requiredStatus = Progress(target, "checking");
-            Task.Run(() => RunClaimed(runtime, target, status => requiredStatus = status, fetch, readProxy, install, loopback));
+            var taskId = Guid.NewGuid().ToString("N");
+            lock (StatusGate) { activeTaskId = taskId; }
+            RecordStatus(Progress(target, "checking", taskId: taskId), null);
+            Task.Run(() => RunClaimed(runtime, target, taskId, null, fetch, readProxy, install, loopback, false, proxyOverrides, readTag));
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null, bool retry = false)
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null, bool retry = false,
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0)
             {
-                publish(Failure(target, "SELF_UPDATE_IN_PROGRESS"));
+                publish(Failure(target, "SELF_UPDATE_IN_PROGRESS", CurrentTaskId()));
                 return;
             }
 
-            requiredStatus = null;
-            RunClaimed(runtime, target, publish, fetch, readProxy, install, loopback, retry);
+            var taskId = Guid.NewGuid().ToString("N");
+            lock (StatusGate) { activeTaskId = taskId; }
+            RunClaimed(runtime, target, taskId, publish, fetch, readProxy, install, loopback, retry, proxyOverrides, readTag);
         }
 
-        private static void RunClaimed(string runtime, string target, Action<Map> publish, Func<Map> fetch,
-            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback, bool retry = false)
+        private static string ComputeSha256(string filePath)
+        {
+            using (var hash = SHA256.Create())
+            using (var stream = File.OpenRead(filePath))
+                return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "");
+        }
+
+        private static void DeleteIfExists(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private static void RunClaimed(string runtime, string target, string taskId, Action<Map> publish, Func<Map> fetch,
+            Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback, bool retry = false,
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
         {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
+            Action<Map> emit = payload =>
+            {
+                if (payload != null && !payload.ContainsKey("taskId")) payload["taskId"] = taskId;
+                RecordStatus(payload, publish);
+            };
             try
             {
                 var directory = new DirectoryInfo(runtime.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
@@ -18070,52 +18680,145 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     throw new Rejected("SELF_UPDATE_INVALID_VERSION");
                 if (InstallerRunning()) throw new Rejected("SELF_UPDATE_IN_PROGRESS");
 
-                publish(Progress(target, "checking"));
+                emit(Progress(target, "checking", taskId: taskId));
+                string apiDigest = null;
                 try
                 {
-                    bool confirmed = retry ? ReleaseUpdates.ConfirmRetry(target, fetch) :
-                        ReleaseUpdates.IsConfirmed(runtime, target) || StringValue(ReleaseUpdates.Parse(fetch()), "latestVersion") == target;
+                    bool confirmed;
+                    if (retry) confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, readTag);
+                    else if (ReleaseUpdates.IsConfirmed(runtime, target, out apiDigest) &&
+                        !String.IsNullOrEmpty(ReleaseUpdates.ValidSha256(apiDigest)))
+                        confirmed = true;
+                    else
+                        confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, readTag);
                     if (!confirmed) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
                 }
                 catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
+                apiDigest = ReleaseUpdates.ValidSha256(apiDigest);
+                if (String.IsNullOrEmpty(apiDigest)) throw new Rejected("SELF_UPDATE_HASH_MISMATCH");
 
                 var proxy = readProxy();
+                var updateSettings = ReleaseUpdates.ReadSettings(runtime);
+                var route = StringValue(updateSettings, "route");
                 staging = Path.Combine(Path.GetTempPath(), StagingPrefix + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(staging);
                 var installer = Path.Combine(staging, "install.ps1");
                 var archive = Path.Combine(staging, ArchiveName);
-                publish(Progress(target, "downloading"));
-                Download(new Uri("https://raw.githubusercontent.com" + Repository + "/v" + target + "/install.ps1"), installer,
-                    256 * 1024, IoDeadlineMilliseconds, 0, proxy, loopback);
-                var script = File.ReadAllText(installer, Encoding.UTF8);
-                var digest = Pin(script, "expectedSha256");
-                if (Pin(script, "releaseTag") != "v" + target || digest == null || !Regex.IsMatch(digest, @"\A[0-9a-fA-F]{64}\z"))
-                    throw new Rejected("SELF_UPDATE_INVALID_INSTALLER");
+                emit(Progress(target, "downloading", taskId: taskId, attempt: 1));
 
-                Download(new Uri("https://github.com" + Repository + "/releases/download/v" + target + "/" + ArchiveName), archive,
-                    50 * 1024 * 1024, 90000, 5, proxy, loopback, (received, total, finished) =>
+                // Never execute an installer script fetched through an untrusted third-party proxy.
+                // Fetch install.ps1 directly from GitHub (raw.githubusercontent.com or api.github.com).
+                var rawInstallerUri = new Uri("https://raw.githubusercontent.com" + Repository + "/v" + target + "/install.ps1");
+                var apiInstallerUri = new Uri("https://api.github.com/repos" + Repository + "/contents/install.ps1?ref=v" + target);
+                var firstIsApi = route == "proxy";
+                var firstUri = firstIsApi ? apiInstallerUri : rawInstallerUri;
+                var secondUri = firstIsApi ? rawInstallerUri : apiInstallerUri;
+                var secondIsApi = !firstIsApi;
+                try
+                {
+                    Download(firstUri, installer, 256 * 1024, IoDeadlineMilliseconds, 0, proxy, loopback,
+                        accept: firstIsApi ? "application/vnd.github.raw+json" : null, allowApi: firstIsApi);
+                }
+                catch (Exception firstError) when (firstError is WebException || firstError is IOException ||
+                    (firstError is Rejected && firstError.Message == "SELF_UPDATE_DOWNLOAD_FAILED"))
+                {
+                    var webErr = firstError as WebException;
+                    if (webErr != null && webErr.Response != null) webErr.Response.Dispose();
+                    DeleteIfExists(installer);
+                    Download(secondUri, installer, 256 * 1024, IoDeadlineMilliseconds, 0, proxy, loopback,
+                        accept: secondIsApi ? "application/vnd.github.raw+json" : null, allowApi: secondIsApi);
+                }
+
+                var script = File.ReadAllText(installer, Encoding.UTF8);
+                var digest = ReleaseUpdates.ValidSha256(Pin(script, "expectedSha256"));
+                if (Pin(script, "releaseTag") != "v" + target || digest == null)
+                    throw new Rejected("SELF_UPDATE_INVALID_INSTALLER");
+                if (!String.Equals(digest, apiDigest, StringComparison.OrdinalIgnoreCase))
+                    throw new Rejected("SELF_UPDATE_HASH_MISMATCH");
+
+                var archiveTarget = new Uri("https://github.com" + Repository + "/releases/download/v" + target + "/" + ArchiveName);
+                var candidates = loopback != null && proxyOverrides == null
+                    ? new System.Collections.Generic.List<System.Collections.Generic.KeyValuePair<Uri, Uri>> {
+                        new System.Collections.Generic.KeyValuePair<Uri, Uri>(archiveTarget, null)
+                      }
+                    : ReleaseUpdates.RouteCandidates(archiveTarget, updateSettings, proxyOverrides);
+                if (candidates.Count == 0)
+                    candidates.Add(new System.Collections.Generic.KeyValuePair<Uri, Uri>(archiveTarget, null));
+
+                Func<bool> allowMirror = () => ReleaseUpdates.MirrorsStillAllowed(runtime, updateSettings);
+                if (candidates.Count == 1)
+                {
+                    var only = candidates[0];
+                    Action<long, long, bool> progressReport = (received, total, finished) =>
                     {
                         var percent = finished ? 75 : total > 0 ? 15 + (int)(60 * received / total) : 15;
-                        publish(Progress(target, "downloading", percent, received, total));
-                    });
-                publish(Progress(target, "verifying"));
-                using (var hash = SHA256.Create())
-                using (var stream = File.OpenRead(archive))
-                    if (!String.Equals(BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", ""), digest, StringComparison.OrdinalIgnoreCase))
+                        emit(Progress(target, "downloading", percent, received, total, taskId, 1));
+                    };
+                    Download(only.Key, archive, 50 * 1024 * 1024, 90000, 5, proxy, loopback, progressReport, proxyBase: only.Value, allowMirror: allowMirror);
+                    emit(Progress(target, "verifying", taskId: taskId));
+                    if (!String.Equals(ComputeSha256(archive), digest, StringComparison.OrdinalIgnoreCase))
                         throw new Rejected("SELF_UPDATE_HASH_MISMATCH");
+                }
+                else
+                {
+                    Exception lastError = null;
+                    var sawHashMismatch = false;
+                    var verified = false;
+                    var budget = Stopwatch.StartNew();
+                    const int totalBudgetMs = 115000;
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        var remaining = totalBudgetMs - (int)budget.ElapsedMilliseconds;
+                        if (remaining <= 2000) break;
+                        var candidate = candidates[i];
+                        var attempt = i + 1;
+                        var isLast = i == candidates.Count - 1;
+                        var attemptTimeout = isLast ? Math.Min(remaining, 90000) : Math.Min(remaining, 35000);
+                        DeleteIfExists(archive);
+                        if (i > 0) emit(Progress(target, "downloading", 12, 0, 0, taskId, attempt));
+                        Action<long, long, bool> progressReport = (received, total, finished) =>
+                        {
+                            var percent = finished ? 75 : total > 0 ? 15 + (int)(60 * received / total) : 15;
+                            emit(Progress(target, "downloading", percent, received, total, taskId, attempt));
+                        };
+                        try
+                        {
+                            Download(candidate.Key, archive, 50 * 1024 * 1024, attemptTimeout, 5, proxy, loopback, progressReport, proxyBase: candidate.Value, allowMirror: allowMirror);
+                            if (String.Equals(ComputeSha256(archive), digest, StringComparison.OrdinalIgnoreCase))
+                            {
+                                emit(Progress(target, "verifying", taskId: taskId));
+                                verified = true;
+                                break;
+                            }
+                            sawHashMismatch = true;
+                            lastError = new Rejected("SELF_UPDATE_HASH_MISMATCH");
+                        }
+                        catch (Exception error) when (error is Rejected || error is WebException || error is IOException)
+                        {
+                            var webErr = error as WebException;
+                            if (webErr != null && webErr.Response != null) webErr.Response.Dispose();
+                            lastError = error;
+                        }
+                    }
+                    if (!verified)
+                    {
+                        if (sawHashMismatch) throw new Rejected("SELF_UPDATE_HASH_MISMATCH");
+                        throw lastError ?? new Rejected("SELF_UPDATE_DOWNLOAD_FAILED");
+                    }
+                }
 
                 failureCode = "SELF_UPDATE_INSTALL_FAILED";
-                publish(Progress(target, "installing"));
-                install(staging, root.FullName, target, publish);
+                emit(Progress(target, "installing", taskId: taskId));
+                install(staging, root.FullName, target, emit);
             }
-            catch (Rejected error) { publish(Failure(target, error.Message)); }
+            catch (Rejected error) { emit(Failure(target, error.Message, taskId)); }
             catch (Exception error) when (error is WebException || error is IOException || error is UnauthorizedAccessException ||
                 error is CryptographicException || error is NetworkConfigurationException || error is System.Security.SecurityException ||
                 error is ArgumentException || error is FormatException || error is InvalidOperationException)
             {
                 var webError = error as WebException;
                 if (webError != null && webError.Response != null) webError.Response.Dispose();
-                publish(Failure(target, failureCode));
+                emit(Failure(target, failureCode, taskId));
             }
             finally
             {
@@ -18134,7 +18837,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
 
         private static bool Trusted(Uri uri, Uri loopback)
         {
-            if (uri.UserInfo.Length != 0) return false;
+            if (uri.UserInfo.Length != 0 || uri.HostNameType == UriHostNameType.IPv6) return false;
             if (loopback != null)
                 return uri.IsLoopback && uri.GetLeftPart(UriPartial.Authority) == loopback.GetLeftPart(UriPartial.Authority);
             var host = uri.IdnHost;
@@ -18142,19 +18845,43 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 (host == "github.com" || host == "raw.githubusercontent.com" || host.EndsWith(".githubusercontent.com", StringComparison.Ordinal));
         }
 
-        private static void Download(Uri uri, string path, int limit, int timeout, int redirects, IWebProxy proxy, Uri loopback,
-            Action<long, long, bool> report = null)
+        private static bool TrustedDownload(Uri uri, Uri proxyBase, Uri loopback, bool allowApi)
         {
-            if (loopback != null) uri = new Uri(loopback, uri.PathAndQuery);
+            if (uri.UserInfo.Length != 0 || uri.HostNameType == UriHostNameType.IPv6) return false;
+            if (loopback != null)
+            {
+                if (proxyBase != null && proxyBase.IsLoopback &&
+                    String.Equals(uri.GetLeftPart(UriPartial.Authority), proxyBase.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return Trusted(uri, loopback);
+            }
+            if (uri.Scheme != Uri.UriSchemeHttps) return false;
+            if (proxyBase != null)
+            {
+                if (String.Equals(uri.GetLeftPart(UriPartial.Authority), proxyBase.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return Trusted(uri, null);
+            }
+            if (allowApi && uri.IsDefaultPort && uri.IdnHost == "api.github.com") return true;
+            return Trusted(uri, null);
+        }
+
+        private static void Download(Uri uri, string path, int limit, int timeout, int redirects, IWebProxy proxy, Uri loopback,
+            Action<long, long, bool> report = null, Uri proxyBase = null, string accept = null, bool allowApi = false, Func<bool> allowMirror = null)
+        {
+            if (loopback != null && proxyBase == null) uri = new Uri(loopback, uri.PathAndQuery);
             using (var deadline = new CancellationTokenSource(timeout))
             {
                 for (int hop = 0; ; hop++)
                 {
-                    if (!Trusted(uri, loopback)) throw new Rejected("SELF_UPDATE_UNTRUSTED_HOST");
+                    if (!TrustedDownload(uri, proxyBase, loopback, allowApi)) throw new Rejected("SELF_UPDATE_UNTRUSTED_HOST");
+                    if (proxyBase != null && (allowMirror == null || !allowMirror())) throw new Rejected("SELF_UPDATE_DOWNLOAD_FAILED");
                     var request = (HttpWebRequest)WebRequest.Create(uri);
                     request.AllowAutoRedirect = false;
                     request.Proxy = proxy;
                     request.UserAgent = "CodexUsageCard/" + ProductVersion;
+                    if (!String.IsNullOrEmpty(accept)) request.Accept = accept;
+                    if (allowApi) request.Headers["X-GitHub-Api-Version"] = "2022-11-28";
                     request.Timeout = IoDeadlineMilliseconds;
                     request.ReadWriteTimeout = IoDeadlineMilliseconds;
                     using (deadline.Token.Register(request.Abort))
@@ -18165,7 +18892,8 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         {
                             var location = response.Headers["Location"];
                             Uri next;
-                            if (String.IsNullOrWhiteSpace(location) || !Uri.TryCreate(uri, location, out next) || !Trusted(next, loopback))
+                            if (String.IsNullOrWhiteSpace(location) || !Uri.TryCreate(uri, location, out next) ||
+                                !TrustedDownload(next, proxyBase, loopback, allowApi))
                                 throw new Rejected("SELF_UPDATE_UNTRUSTED_HOST");
                             if (hop >= redirects) throw new Rejected(redirects == 0 ? "SELF_UPDATE_INVALID_INSTALLER" : "SELF_UPDATE_DOWNLOAD_FAILED");
                             uri = next;
@@ -18211,25 +18939,28 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             return true;
         }
 
-        private static Map Progress(string target, string stage, int? progress = null, long? receivedBytes = null, long totalBytes = 0)
+        private static Map Progress(string target, string stage, int? progress = null, long? receivedBytes = null, long totalBytes = 0,
+            string taskId = null, int? attempt = null)
         {
             var percent = progress ?? (stage == "checking" ? 8 : stage == "downloading" ? 12 : stage == "verifying" ? 82 : 90);
             var payload = new Map { { "status", stage }, { "stage", stage }, { "targetVersion", target }, { "progress", percent } };
+            if (!String.IsNullOrEmpty(taskId)) payload["taskId"] = taskId;
+            if (attempt.HasValue && attempt.Value > 0) payload["attempt"] = attempt.Value;
             if (receivedBytes.HasValue) payload["receivedBytes"] = receivedBytes.Value;
             if (totalBytes > 0) payload["totalBytes"] = totalBytes;
             return payload;
         }
 
-        private static Map Failure(string target, string code)
+        private static Map Failure(string target, string code, string taskId = null)
         {
-            return new Map { { "status", "failed" }, { "targetVersion", target }, { "errorCode", code },
+            var payload = new Map { { "status", "failed" }, { "targetVersion", target }, { "errorCode", code },
                 { "completedAt", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture) } };
+            if (!String.IsNullOrEmpty(taskId)) payload["taskId"] = taskId;
+            return payload;
         }
 
-        public static Map ReadStatus(string runtime, bool includeRequired = true)
+        private static Map ReadDiskStatus(string runtime)
         {
-            var pending = requiredStatus;
-            if (includeRequired && pending != null) return pending;
             var path = Path.Combine(runtime, StatusName);
             try
             {
@@ -18243,14 +18974,17 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 if (saved == null) return null;
                 var target = StringValue(saved, "targetVersion");
                 var status = StringValue(saved, "status");
+                var taskId = StringValue(saved, "taskId");
                 if (!ReleaseUpdates.ValidVersion(target)) return null;
                 DateTimeOffset completed;
                 var timestamp = StringValue(saved, status == "installing" ? "startedAt" : "completedAt");
                 if (!DateTimeOffset.TryParseExact(timestamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out completed)) return null;
-                if (status == "installing" && (Volatile.Read(ref running) != 0 || InstallerRunning())) return Progress(target, "installing");
+                if (status == "installing" && (Volatile.Read(ref running) != 0 || InstallerRunning()))
+                    return Progress(target, "installing", taskId: taskId);
                 if (status != "succeeded" && status != "failed" && status != "installing") return null;
                 var result = new Map { { "status", status == "succeeded" ? status : "failed" }, { "targetVersion", target },
                     { "completedAt", timestamp }, { "errorCode", status == "succeeded" ? null : "SELF_UPDATE_INSTALL_FAILED" } };
+                if (!String.IsNullOrEmpty(taskId)) result["taskId"] = taskId;
                 if (status == "succeeded") result["progress"] = 100;
                 return result;
             }
@@ -18258,20 +18992,50 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 error is ArgumentException || error is InvalidOperationException) { return null; }
         }
 
+        public static Map ReadStatus(string runtime, bool includeRequired = true)
+        {
+            Map pending = null;
+            if (includeRequired)
+            {
+                lock (StatusGate) if (activeStatus != null) pending = new Map(activeStatus);
+            }
+            var disk = ReadDiskStatus(runtime);
+            if (!includeRequired) return disk;
+            if (pending == null) return disk;
+            if (disk == null) return pending;
+            var diskStatus = StringValue(disk, "status");
+            DateTimeOffset diskAt, memAt;
+            var diskStamp = StringValue(disk, "completedAt");
+            // The installer may leave its previous result on disk during the next download.
+            // StringValue returns an empty string for absent fields in the real Helper.
+            var memStamp = StringValue(pending, pending.ContainsKey("completedAt") ? "completedAt" : "updatedAt");
+            var diskTask = StringValue(disk, "taskId");
+            if (!String.IsNullOrEmpty(diskTask) && diskTask != StringValue(pending, "taskId")) return pending;
+            if ((diskStatus == "succeeded" || diskStatus == "failed") &&
+                DateTimeOffset.TryParseExact(diskStamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out diskAt) &&
+                (!DateTimeOffset.TryParseExact(memStamp, "o", CultureInfo.InvariantCulture, DateTimeStyles.None, out memAt) || diskAt >= memAt))
+                return disk;
+            if (Volatile.Read(ref running) != 0) return pending;
+            if (diskStatus == "installing") return disk;
+            return pending;
+        }
+
         public static void Launch(string staging, string root, string target, Action<Map> publish)
         {
             var runtime = Path.Combine(root, "native-patch");
             var path = Path.Combine(runtime, StatusName);
             var runner = Path.Combine(staging, "run-update.ps1");
+            var taskId = CurrentTaskId();
             try
             {
                 using (var self = Process.GetCurrentProcess())
                     File.WriteAllText(runner, "$installRoot = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" +
                         Convert.ToBase64String(Encoding.UTF8.GetBytes(root)) + "'))\r\n$target = '" + target +
+                        "'\r\n$taskId = '" + (taskId ?? "") +
                         "'\r\n$ownerId = " + self.Id.ToString(CultureInfo.InvariantCulture) +
                         "\r\n$ownerTicks = " + self.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture) + "\r\n" + Runner,
                         new UTF8Encoding(true));
-                var pending = Progress(target, "installing");
+                var pending = Progress(target, "installing", taskId: taskId);
                 pending.Remove("progress"); // Persist the original handoff schema.
                 pending["startedAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                 ReleaseUpdates.Save(path, pending);
@@ -18296,7 +19060,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             {
                 // The terminal code deliberately excludes script output, which can contain paths and proxy settings.
             }
-            var failed = Failure(target, "SELF_UPDATE_INSTALL_FAILED");
+            var failed = Failure(target, "SELF_UPDATE_INSTALL_FAILED", taskId);
             failed["message"] = "Installation failed.";
             ReleaseUpdates.Save(path, failed);
             publish(failed);
@@ -18349,6 +19113,7 @@ try {
         status = $status; targetVersion = $target; completedAt = [DateTimeOffset]::UtcNow.ToString('o')
         errorCode = $errorCode; message = $message
       }
+      if ($taskId) { $result.taskId = $taskId }
       $temporary = $statusPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
       try {
         [IO.File]::WriteAllText($temporary, ($result | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
@@ -18730,11 +19495,30 @@ try {
             Uri uri;
             if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
                 raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+                uri.Host.Length == 0 || uri.HostNameType == UriHostNameType.IPv6 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
+                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
+                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
+                throw new SyncError("SYNC_RELAY_URL_INVALID");
+            return raw.TrimEnd('/');
+        }
+        // Separate local identity normalization for legacy v3.7.10 configs (including IPv6 literals)
+        // so leaving a legacy group preserves its original local retirement/handoff/held/pending paths
+        // without ever permitting network requests to IPv6 literals.
+        internal static string LegacyRelayUrl(string raw)
+        {
+            Uri uri;
+            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
+                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
                 uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
                 !(uri.Scheme == "https" || (uri.Scheme == "http" &&
                     Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
                 throw new SyncError("SYNC_RELAY_URL_INVALID");
             return raw.TrimEnd('/');
+        }
+        private static bool IsSupportedRelayUrl(string raw)
+        {
+            try { RelayUrl(raw); return true; }
+            catch (SyncError) { return false; }
         }
         private static string B64(byte[] value) { return Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static byte[] Un64(string value)
@@ -19403,7 +20187,7 @@ try {
         // committed in that slot. No host ID, member token or matching by nickname.
         private static string RetirementPath(string root,string account,Map cfg)
         {
-            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupsUrl(cfg)))+".json");
+            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentityUrl(cfg)))+".json");
         }
         // Before the first join request reaches the relay, only this Windows
         // profile can link the old slot to a reinstall. Keep just its proofs,
@@ -19412,7 +20196,7 @@ try {
         {
             var home=Path.GetFullPath(logs).TrimEnd('\\','/').ToUpperInvariant();
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupsUrl(cfg)+"|"+home))+".json");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|"+home))+".json");
         }
         private static void SaveHandoff(string logs,string account,Map cfg,Map proofs)
         {
@@ -19430,7 +20214,7 @@ try {
         private static string ClaimPath(string account,Map cfg)
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupsUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
         }
         private static string RetirementProof(Map cfg)
         {
@@ -19536,14 +20320,16 @@ try {
             peers.RemoveAll(p=>retired.ContainsKey(Str(p,"memberId")));
             cache["retiredTags"]=retired;
         }
-        internal static void ReplacePeers(string root,string account,Map cache,Map[] next,DateTimeOffset now)
+        internal static bool ReplacePeers(string root,string account,Map cache,Map[] next,DateTimeOffset now)
         {
             // Do not reprice past account deltas from a smaller set of device logs.
             var present=new HashSet<string>(next.Select(p=>Str(p,"memberId")));
             var retired=Field(cache,"retiredTags") as Map;
-            if (Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null))
+            var changed=Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null);
+            if (changed)
                 Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
             cache["peers"]=next;
+            return changed;
         }
         private static bool BillingIncomplete(Map cache)
         {
@@ -19764,6 +20550,8 @@ try {
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
+            if (cfg != null && !IsSupportedRelayUrl(Str(cfg, "relayUrl")))
+                result["relayIncompatible"] = true;
             if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
             {
                 var account=AccountHash(accountKey);
@@ -19795,6 +20583,12 @@ try {
             var group = Str(cfg, "groupId");
             if (!SafeId(group)) throw new InvalidDataException();
             return RelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
+        }
+        private static string GroupIdentityUrl(Map cfg)
+        {
+            var group = Str(cfg, "groupId");
+            if (!SafeId(group)) throw new InvalidDataException();
+            return LegacyRelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
         }
         private static void CheckLogin(Func<bool> active)
         {
@@ -19888,8 +20682,31 @@ try {
                                     if (cache.ContainsKey(name)) held[name]=cache[name];
                                 Write(HeldPath(root,logs,account,cfg),held);
                             }
-                            ReplacePeers(root,account,cache,new Map[0],DateTimeOffset.UtcNow);
-                            SaveCache(path, null); SaveConfig(root, account, null); cfg = cache = null; Reschedule(account);
+                            // Readers must see either the old group or the completed leave. Delete
+                            // the cache last so a failed write never destroys the only usable copy.
+                            lock (StoreGate)
+                            {
+                                var membership=Path.Combine(root,"account-calibration",account,"membership.json");
+                                var prior=Peers(cache).Any() && File.Exists(membership) ? File.ReadAllText(membership,Utf8) : null;
+                                var changed=false;
+                                SaveConfig(root,account,null);
+                                try
+                                {
+                                    changed=ReplacePeers(root,account,new Map(cache),new Map[0],DateTimeOffset.UtcNow);
+                                    SaveCache(path,null);
+                                }
+                                catch
+                                {
+                                    SaveConfig(root,account,cfg);
+                                    if (changed)
+                                    {
+                                        if (prior==null) File.Delete(membership);
+                                        else WriteText(membership,prior);
+                                    }
+                                    throw;
+                                }
+                            }
+                            cfg = cache = null; Reschedule(account);
                         }
                         else if (action == "set_estimate_mode")
                         {

@@ -100,16 +100,19 @@ public static class NetworkHelperRegressions
             Check(EnvironmentReads == 0 && (string)CurrentNetworkDiagnosis["ProxySource"] == "default", "Explicit file ignores every legacy source");
             Check(CurrentNetworkDiagnosis["ProxyEndpoint"] == null && ((string)CurrentNetworkDiagnosis["NetworkCheckedAt"]).EndsWith("Z"), "System mode has safe UTC metadata without proxy probing");
 
-            WriteSettings("proxy", "explicit", "http://test%40name:secret%3Avalue@[::1]:7890/");
+            WriteSettings("proxy", "explicit", "http://test%40name:secret%3Avalue@127.0.0.1:7890/");
             var proxy = (WebProxy)QuotaProxy();
             var credentials = (NetworkCredential)proxy.Credentials;
-            Check(proxy.Address == new Uri("http://[::1]:7890") && credentials.UserName == "test@name" && credentials.Password == "secret:value", "Proxy credentials are decoded separately from its address");
-            Check(new Uri((string)CurrentNetworkDiagnosis["ProxyEndpoint"]) == new Uri("http://[::1]:7890"), "IPv6 endpoint retains its port without credentials");
+            Check(proxy.Address == new Uri("http://127.0.0.1:7890") && credentials.UserName == "test@name" && credentials.Password == "secret:value", "Proxy credentials are decoded separately from its address");
+            Check(new Uri((string)CurrentNetworkDiagnosis["ProxyEndpoint"]) == new Uri("http://127.0.0.1:7890"), "IPv4 endpoint retains its port without credentials");
             Check(!File.ReadAllText(SettingsPath).Contains("secret") && !Json.Serialize(CurrentNetworkDiagnosis).Contains("secret"), "Proxy credentials stay encrypted and out of diagnosis");
             var existing = File.ReadAllText(SettingsPath);
-            var gui = new Dictionary<string,object> { { "mode", "proxy" }, { "endpoint", "http://[::1]:7890" } };
-            Check(new Uri((string)ChangeNetworkSettings(gui)["ProxyEndpoint"]) == new Uri("http://[::1]:7890") && File.ReadAllText(SettingsPath) == existing,
+            var gui = new Dictionary<string,object> { { "mode", "proxy" }, { "endpoint", "http://127.0.0.1:7890" } };
+            Check(new Uri((string)ChangeNetworkSettings(gui)["ProxyEndpoint"]) == new Uri("http://127.0.0.1:7890") && File.ReadAllText(SettingsPath) == existing,
                 "Saving an existing endpoint preserves its protected authentication");
+            gui["endpoint"] = "http://[::1]:7890";
+            try { ChangeNetworkSettings(gui); throw new Exception("IPv6 GUI URL must be rejected"); }
+            catch (NetworkConfigurationException) { }
             gui["endpoint"] = "http://fake:wrong@127.0.0.1:8100";
             try { ChangeNetworkSettings(gui); throw new Exception("Credential-bearing GUI URL must be rejected"); }
             catch (NetworkConfigurationException) { }
@@ -142,7 +145,7 @@ public static class NetworkHelperRegressions
             Check(Object.ReferenceEquals(QuotaProxy(), TestSystemProxy) && (string)CurrentNetworkDiagnosis["ProxySource"] == "legacy-default", "Absent legacy sources migrate to Windows default");
             Check(File.Exists(SettingsPath), "System migration is persisted too");
 
-            foreach (var invalid in new[] { "https://127.0.0.1:7890", "socks5://127.0.0.1:7890", "http://host:0", "http://host/path", "http://host/?token=secret", "http://host/#secret", "missing-scheme", "" })
+            foreach (var invalid in new[] { "http://[::1]:7890", "https://127.0.0.1:7890", "socks5://127.0.0.1:7890", "http://host:0", "http://host/path", "http://host/?token=secret", "http://host/#secret", "missing-scheme", "" })
             {
                 WriteSettings("proxy", "explicit", invalid);
                 ExpectConfigError("NETWORK_CONFIG_INVALID");
@@ -186,7 +189,7 @@ public static class NetworkHelperRegressions
             var safe = SanitizeNetworkDiagnosis(diagnostic);
             Check(safe["ProxyEndpoint"] == null && safe["LastRequestError"] == null && safe["NetworkCheckedAt"] == null, "System diagnosis removes endpoint and rejects arbitrary errors/non-UTC time");
             diagnostic["NetworkMode"] = "proxy";
-            foreach (var endpoint in new[] { "http://user:secret@host:80", "http://host/path", "http://host/?secret", "https://host:80", "http://host/#secret" })
+            foreach (var endpoint in new[] { "http://[::1]:7890", "http://user:secret@host:80", "http://host/path", "http://host/?secret", "https://host:80", "http://host/#secret" })
             {
                 diagnostic["ProxyEndpoint"] = endpoint;
                 Check(SanitizeNetworkDiagnosis(diagnostic)["ProxyEndpoint"] == null, "Diagnostic endpoint is strictly redacted");

@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.10，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.11，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.10/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.11/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -107,10 +107,11 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - **局部作用域注入 UI**：界面由 Tailwind（`cq:` 前缀、无全局 Preflight）、Lucide 图标与 Motion/WAAPI 构建为单文件零依赖脚本 `native_patch.js`，继承宿主自定义主题、强调色与字体，绝不修改或隐藏官方额度入口。
 - **本机统计与参考周额度估算**：
   - 仅在本地读取 `sessions` 与 `archived_sessions` 日志并按累计增量与子代理继承指纹去重，会话正文与原始日志绝不上传；支持按当前登录账号隔离统计、逐条回复与对话累计用量估算、按日与模型下钻以及摘要复制 / CSV / JSON 导出。
-  - 周额度估算采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)（Plus 自动匹配，Pro `$100 / $200 / $500` 按账号保存在本机），分别计算 Token 与 API 等值双口径范围；无直接基准的模型按明确标注的间接锚点换算，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)。
+  - 周额度估算默认优先使用本机与同步组的滑动校准基准，样本不足或冷启动时采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)（Plus 自动匹配，Pro `$100 / $200 / $500` 按账号保存在本机；组主也可切换全组使用 ModelDial 参考），无直接基准的模型按明确标注的间接锚点换算，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)。
   - 账号实测仅记录桌面或后台的官方成功响应至安装目录 `native-patch/account-usage-history/<匿名账号摘要>/UTC日期.jsonl`，支持周自动重置、官方提前重置与同周期重置卡自动切段，时钟回拨自动另起一段。
 - **端到端加密合用同步与在线状态**：同一账号成员可通过管理员邀请码加入合用组，仅同步加密的当前账号用量汇总与设备在线状态；支持后台定时同步与成员横条模型分段展示。
 - **网络连接与代理**：额度请求由独立 Helper 发出（不共享 Electron 网络会话），支持系统网络与 DPAPI 加密的 HTTP 代理（HTTPS 目标走 CONNECT），可在设置页切换或使用 `scripts/configure_network.ps1` 管理。
+  手动填写的网络代理、同步中继和自定义加速地址请使用域名或 IPv4 地址。域名解析和系统代理仍由 Windows 管理。若旧同步组使用 IPv6 字面地址，可以离线退组再用新地址加入。
 - **安全与权限边界**：不读取、记录或上传 API Key；不修改或读取 `WindowsApps` 内的 Codex 安装目录；部署与自动恢复严格核验精确进程身份，保护已打开的 Codex 会话。
 
 - T3 Code、Codex CLI 等写入受支持目录的 OpenAI 会话，即使首行缺少 `account_scoped`，也可按 `creator_account_id` 归属。明确标记为 `false`、标记异常或创建者冲突时不计入账号。每笔用量仍须有官方订阅来源证据。旧索引会自动重建一次。
@@ -143,7 +144,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.10'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.11'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
@@ -171,11 +172,11 @@ npm run test:release-pins
 
 完整维护流程、安全红线与历史设计归档见 [`skills/codex-usage-card/SKILL.md`](skills/codex-usage-card/SKILL.md)、[`DESIGN.md`](DESIGN.md) 与 [`docs/archive/`](docs/archive/)。
 
-统计页包含每日堆叠柱状图：暖赭＝非缓存输入、鼠尾草绿＝缓存输入、灰蓝＝输出；深色使用对应浅色。图表跟随当前日期范围，长区间分页，每根柱子始终代表一天。点击或方向键选择日期，查看该日 token 和 API 等值；直接读取已返回日桶，不触发新请求。区间与日桶复用同一日志去重和汇总；无记录与不完整日期分别标示，不能当成已确认消费零。区间输入、输出和缓存计数保留在可展开的“用量明细”中。
+统计页包含每日堆叠柱状图：默认柔和语义配色下，石板灰＝非缓存输入、绿色＝缓存输入、蓝色＝输出（深色主题使用对应亮色，可在「设置 → 通用」切换中性单色或色觉友好配色）。图表跟随当前日期范围，长区间分页，每根柱子始终代表一天。点击或方向键选择日期，查看该日 token 和 API 等值；直接读取已返回日桶，不触发新请求。区间与日桶复用同一日志去重和汇总；无记录与不完整日期分别标示，不能当成已确认消费零。区间输入、输出和缓存计数保留在可展开的“用量明细”中。
 
 统计页内的选中标记、柱形切换和明细展开使用 140–240ms 的轻量动效，读数即时更新。连续点击承接当前可见状态；明细展开保持卡片底边与收起按钮位置，短窗口保留滚动位置。动画使用现有 Motion／WAAPI，尊重减少动态效果，并在返回、关闭和重注入时清理。
 
-切换范围时，读取提示在标题标记内显示，不新增状态行高度。自选日期使用与宿主配色一致的内部日历，支持手输 `YYYY-MM-DD`、月份切换、方向键及 Escape；只允许真实且不晚于今天的日期，查询时校验起止顺序。点选日期不扫描日志，点击“查询”才提交。
+切换范围时，读取提示在标题标记内显示，不新增状态行高度。自选日期使用与宿主配色一致的内部日历，支持手输 `YYYY-MM-DD`、月份切换、方向键及 Escape；只允许真实且不晚于今天的日期，查询时校验起止顺序。点选日期不扫描日志，点击“应用”才提交。
 
 </details>
 
@@ -190,7 +191,9 @@ npm run test:release-pins
 ./scripts/require_update.ps1
 ```
 
-v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。支持后台检查的新版 Helper 在启动约 15 秒后读取检查记录，无需打开 Codex 或登录账号。正常每小时检查一次，与窗口共享检查记录。无可用网络或连接失败时约 15 分钟后重试。普通更新仅提示，必更版本自动安装。v3.2.28 及更早版本仍需打开 Codex 检查更新或手动升级一次。旧版客户端仍可通过卡片手动升级。
+v3.2.23 及以上客户端在下一次成功检查时自动下载、校验并安装。支持后台检查的新版 Helper 在启动约 15 秒后读取检查记录，无需打开 Codex 或登录账号。后台每 5 分钟匿名检查 GitHub 公开必更标记，开启定时同步时也会随心跳接收提示。常规 GitHub 检查每小时一次，与窗口共享检查记录，连接失败时约 15 分钟后重试。普通更新仅提示，必更版本自动安装。v3.2.28 及更早版本仍需打开 Codex 检查更新或手动升级一次。旧版客户端仍可通过卡片手动升级。
+
+「设置 → 更多 → 下载线路」控制公开必更标记和安装包的下载。选「仅 GitHub」后，助手不再向第三方加速站发起新请求。已初始化的配置读取失败时，助手沿用本进程上次确认的设置，重启后没有可信设置时只访问 GitHub。发布信息与安装脚本始终从 GitHub 获取。只有脚本版本匹配，且脚本指定的 SHA-256、GitHub 发布资产摘要和实际下载文件的摘要一致时，助手才会启动安装。
 
 维护脚本还会把最低必更版本写入独立预发布 `required-policy` 的同名附件。支持此策略的客户端在出现更高的普通版本后，仍只自动安装尚未达到的最低版本，并核验对应正式版仍有标记和安装包。旧客户端只识别最新正式版的附件。已有必更版本可用 `./scripts/require_update.ps1 -ExistingTag v3.4.0` 补建指针，不会标记后续普通版本。
 

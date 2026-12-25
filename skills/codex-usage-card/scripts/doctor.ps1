@@ -36,7 +36,8 @@ function Select-NetworkDiagnosis($Current, $Candidate) {
       $endpointUri = $null
       if ($Candidate.ProxyEndpoint -isnot [string] -or
           -not [Uri]::TryCreate($Candidate.ProxyEndpoint, [UriKind]::Absolute, [ref]$endpointUri) -or
-          $endpointUri.Scheme -cne 'http' -or [string]::IsNullOrEmpty($endpointUri.Host)) { return $Current }
+          $endpointUri.Scheme -cne 'http' -or [string]::IsNullOrEmpty($endpointUri.Host) -or
+          $endpointUri.HostNameType -eq [UriHostNameType]::IPv6) { return $Current }
       $endpoint = '{0}://{1}:{2}' -f $endpointUri.Scheme, $endpointUri.Host, $endpointUri.Port
     }
   }
@@ -64,7 +65,6 @@ function Get-CodexUnreportedPorts([int[]]$ProcessIds) {
     if (-not [Net.IPAddress]::TryParse([string]$row.LocalAddress, [ref]$localAddress) -or
         -not [Net.IPAddress]::TryParse([string]$row.RemoteAddress, [ref]$remoteAddress)) { continue }
     if ($localAddress.Equals([Net.IPAddress]::Loopback) -and $remoteAddress.Equals([Net.IPAddress]::Any)) { "127.0.0.1:${localPort}" }
-    elseif ($localAddress.Equals([Net.IPAddress]::IPv6Loopback) -and $remoteAddress.Equals([Net.IPAddress]::IPv6Any)) { "[::1]:${localPort}" }
   }
 }
 
@@ -73,7 +73,7 @@ function Test-CodexLoopbackWebSocket([string]$Url, [int]$Port, [string]$Expected
   $address = $null
   [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -and $uri.Scheme -ceq 'ws' -and
     [Net.IPAddress]::TryParse($uri.DnsSafeHost, [ref]$address) -and
-    ($address.Equals([Net.IPAddress]::Loopback) -or $address.Equals([Net.IPAddress]::IPv6Loopback)) -and
+    $address.Equals([Net.IPAddress]::Loopback) -and
     $uri.Port -eq $Port -and (-not $ExpectedHost -or $uri.DnsSafeHost -eq $ExpectedHost) -and [string]::IsNullOrEmpty($uri.UserInfo)
 }
 
@@ -278,10 +278,9 @@ if (-not $codexInspectionFailed -and -not $codexRunning) {
         $ports = @($stdout.GetAwaiter().GetResult() -split '\r?\n' | ForEach-Object {
           $parts = $_.Trim() -split '\s+'
           if ($parts.Count -ge 5 -and $parts[0] -eq 'TCP' -and $parts[4] -match '^\d+$' -and
-              [int]$parts[4] -in $codexProcessIds -and $parts[1] -match '^(127\.0\.0\.1|\[::1\]):(\d{1,5})$' -and
-              [int]$Matches[2] -ge 1 -and [int]$Matches[2] -le 65535) {
-            $remote = if ($Matches[1] -eq '[::1]') { '[::]:0' } else { '0.0.0.0:0' }
-            if ($parts[2] -eq $remote) { $parts[1] }
+              [int]$parts[4] -in $codexProcessIds -and $parts[1] -match '^127\.0\.0\.1:(\d{1,5})$' -and
+              [int]$Matches[1] -ge 1 -and [int]$Matches[1] -le 65535) {
+            if ($parts[2] -eq '0.0.0.0:0') { $parts[1] }
           }
         } | Select-Object -Unique)
       } finally { $netstat.Dispose() }

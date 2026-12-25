@@ -70,6 +70,8 @@ public static class ApiModeRegressions
     private static int LocalUsageReleases;
     private static int WorkerScanCalls;
     private static int ModelDialRefreshCalls;
+    private static int UpdateSettingsSaveCalls;
+    private static bool AllowUpdateSettingsWrite;
     private static bool DebuggableCodexRunning;
     private static List<CdpTarget> SyntheticTargets = new List<CdpTarget>();
     private static HashSet<string> FailingEndpoints = new HashSet<string>(StringComparer.Ordinal);
@@ -195,14 +197,28 @@ public static class ApiModeRegressions
     private static class ReleaseUpdates
     {
         public static bool ValidVersion(string version) { return !String.IsNullOrEmpty(version); }
-        public static Map Fetch(string url) { return new Map(); }
+        public static Map Fetch() { return new Map(); }
+        public static Map ReadSettings(string root)
+        {
+            return new Map { { "version", 1 }, { "route", "auto" }, { "proxy", "gh-proxy.com" }, { "customProxy", null }, { "revision", 1L } };
+        }
+        public static Map SaveSettings(string root, Map query)
+        {
+            Interlocked.Increment(ref UpdateSettingsSaveCalls);
+            if (!AllowUpdateSettingsWrite)
+                throw new InvalidOperationException("Unexpected update settings write in API mode regression");
+            return new Map { { "version", 1 }, { "route", StringValue(query, "route") ?? "direct" }, { "proxy", "gh-proxy.com" }, { "customProxy", null }, { "revision", 2L } };
+        }
     }
 
     private static class SelfUpdates
     {
+        public static Action<Map> OnStatusChanged { get; set; }
         public static Map ReadStatus(string root) { return null; }
-        public static void Run(string root, string version, Action<Map> emit, Func<string, Map> fetch, Func<IWebProxy> proxy, Action<string> launch, bool retry = false) { }
-        public static void Launch(string path) { }
+        public static void Run(string root, string version, Action<Map> emit, Func<Map> fetch, Func<IWebProxy> proxy,
+            Action<string, string, string, Action<Map>> launch, Uri loopback = null, bool retry = false,
+            List<Uri> proxyOverrides = null, Func<string, Map> readTag = null) { }
+        public static void Launch(string staging, string root, string target, Action<Map> publish) { }
     }
 
     private static Map CheckForUpdates(string root, bool force, bool hinted = false)
@@ -476,6 +492,32 @@ public static class ApiModeRegressions
             Check(SpinWait.SpinUntil(() => LastPlan != null && LastPlan["scope"] == activeLogin.Scope && LastPlan["plan"] == "pro", 3000),
                 "Active official session populates LastPlan");
 
+            // Originating window closes during PublishUpdateSettings -> remaining window MUST still receive broadcast!
+            using (var sessions = new PageSessions())
+            {
+                ActivePageSessions = sessions;
+                ClearEvaluations();
+                FailingEndpoints.Clear();
+                sessions.Start(new CdpTarget { WebSocketDebuggerUrl = "ws://127.0.0.1:9222/devtools/page/origin-closed" }, false);
+                sessions.Start(new CdpTarget { WebSocketDebuggerUrl = "ws://127.0.0.1:9222/devtools/page/peer-open" }, false);
+                Check(SpinWait.SpinUntil(() => InstalledEndpoints.Contains("ws://127.0.0.1:9222/devtools/page/peer-open"), 3000),
+                    "Peer window connected for broadcast check");
+                FailingEndpoints.Add("ws://127.0.0.1:9222/devtools/page/origin-closed");
+                ClearEvaluations();
+                AllowUpdateSettingsWrite = true;
+                using (var closedOrigin = new CdpSocket("ws://127.0.0.1:9222/devtools/page/origin-closed"))
+                {
+                    PublishUpdateSettings(closedOrigin, "upd-close-1", new Map { { "route", "direct" } });
+                    Check(SpinWait.SpinUntil(() => {
+                        lock (SocketLogGate) return EvaluatedExpressions.Any(e => e.Item1.EndsWith("/peer-open") && e.Item2.Contains("__codexQuotaUpdateSettingsChanged"));
+                    }, 3000), "Broadcast must reach remaining open windows even when originating window closes");
+                }
+                AllowUpdateSettingsWrite = false;
+                UpdateSettingsSaveCalls = 0;
+                FailingEndpoints.Clear();
+                ActivePageSessions = null;
+            }
+
             // Trigger switch via CC Switch proxy takeover while watchers are live
             var invalidatesBefore = InvalidatePreviewCalls;
             using (var loginWatch = WatchLoginConfiguration(() => activeStop.TrySetResult(true), true))
@@ -593,13 +635,15 @@ public static class ApiModeRegressions
                 PublishNetworkSettings(staleSocket, "stale-5", new Map());
                 PublishRelease(staleSocket, "stale-6", false);
                 PublishSelfUpdate(staleSocket, "stale-7", "3.8.0", false);
+                PublishSelfUpdateStatus(staleSocket, "stale-7b");
+                PublishUpdateSettings(staleSocket, "stale-7c", new Map { { "route", "direct" } });
                 PublishDiagnosis(staleSocket, "stale-8");
                 InstallForCurrentAndFuturePages(staleSocket);
                 Thread.Sleep(150);
                 Check(EvaluatedExpressions.Count == 0 && InstalledEndpoints.Count == 0,
                     "Stale socket callbacks after switching to API mode must not evaluate or inject into page");
-                Check(LocalUsageReadCalls == readsBefore && SyncHandleCalls == syncBefore && ModelDialRefreshCalls == refBefore,
-                    "Stale callbacks after switching to API mode must not scan logs, handle sync, or fetch ModelDial");
+                Check(LocalUsageReadCalls == readsBefore && SyncHandleCalls == syncBefore && ModelDialRefreshCalls == refBefore && UpdateSettingsSaveCalls == 0,
+                    "Stale callbacks after switching to API mode must not scan logs, handle sync, fetch ModelDial, or write update settings");
 
                 // 4c. Dormant socket itself must also refuse all work
                 using (var dormantSocket = new CdpSocket("ws://127.0.0.1:9222/devtools/page/dormant"))
@@ -609,10 +653,12 @@ public static class ApiModeRegressions
                     PublishLocalUsage(dormantSocket, "dorm-2", new Map { { "start", "2026-12-20" }, { "end", "2026-12-22" } });
                     PublishTurnUsage(dormantSocket, "dorm-3", new Map { { "turnIds", new object[] { "t1" } } });
                     PublishSyncSettings(dormantSocket, new ConsoleRequest { Id = "dorm-4", Query = new Map() });
+                    PublishUpdateSettings(dormantSocket, "dorm-5", new Map { { "route", "direct" } });
+                    PublishSelfUpdateStatus(dormantSocket, "dorm-6");
                     InstallForCurrentAndFuturePages(dormantSocket);
                     Thread.Sleep(150);
-                    Check(EvaluatedExpressions.Count == 0 && LocalUsageReadCalls == readsBefore && SyncHandleCalls == syncBefore,
-                        "Dormant session must suppress all page publishes, scans, and injections");
+                    Check(EvaluatedExpressions.Count == 0 && LocalUsageReadCalls == readsBefore && SyncHandleCalls == syncBefore && UpdateSettingsSaveCalls == 0,
+                        "Dormant session must suppress all page publishes, scans, injections, and settings writes");
                 }
             }
 

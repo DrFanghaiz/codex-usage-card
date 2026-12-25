@@ -124,22 +124,32 @@ test('maintenance forces a check, handles update stages and retries, then shows 
   }finally{await close(page);}
 });
 
-test('publisher-required update progress arrives through the release check without a click', async () => {
+test('publisher-required update progress arrives through release check and polls passive status without triggering extra checks', async () => {
  const page = await pageFor();
  try {
+  await page.evaluate(() => {
+    const info = console.info;
+    globalThis.__selfUpdateStatusArgs = [];
+    console.info = (...args) => {
+      if (args[0] === '__codexQuotaSelfUpdateStatusRequest__') __selfUpdateStatusArgs.push(args.slice(1));
+      info.apply(console, args);
+    };
+  });
   const first = await releaseProbe(page);
   const release = releasePayload();
   const targetVersion = release.latestVersion;
-  await replyRelease(page, {...release, selfUpdate:{status:'downloading', targetVersion, progress:24}}, first);
+  await replyRelease(page, {...release, selfUpdate:{taskId:'req-1', seq:1, status:'downloading', targetVersion, progress:24}}, first);
   await openMaintenance(page);
   const progress = page.getByRole('progressbar');
   assert.equal(await progress.getAttribute('aria-valuenow'), '24');
-  await page.waitForFunction(() => __releaseRequests.length > 1);
-  const next = await page.evaluate(() => __releaseRequests.at(-1));
-  assert.deepEqual(await page.evaluate(() => __releaseArgs.at(-1)), [next]);
-  await replyRelease(page, {...release, selfUpdate:{status:'verifying', targetVersion, progress:82}}, next);
+  await page.waitForFunction(() => __selfUpdateStatusArgs.length >= 1);
+  const nextStatusId = await page.evaluate(() => __selfUpdateStatusArgs.at(-1)[0]);
+  await page.evaluate(({nextStatusId, targetVersion}) =>
+    __codexQuotaSelfUpdateStatusReply({taskId:'req-1', seq:2, status:'verifying', stage:'verifying', targetVersion, progress:82}, nextStatusId),
+    {nextStatusId, targetVersion});
   assert.equal(await progress.getAttribute('aria-valuenow'), '82');
-  assert.equal(await page.evaluate(() => __selfUpdateArgs.length), 0);
+  assert.equal(await page.evaluate(() => __releaseRequests.length), 1, 'Passive status poll must not trigger release checks');
+  assert.equal(await page.evaluate(() => __selfUpdateArgs.length), 0, 'Passive status poll must not trigger self-update');
  } finally { await close(page); }
 });
 
@@ -194,9 +204,17 @@ test('settings gear is concentric at the 16px tool center',async()=>{
  }finally{await close(page);}
 });
 
-test('download reports do not extend the stage deadline and success clears after three seconds',async()=>{
+test('download stage watchdog queries passive status before timing out and success clears after three seconds',async()=>{
  const page=await pageFor();try{
   await page.clock.install();
+  await page.evaluate(()=>{
+    const info=console.info;
+    globalThis.__selfUpdateStatusArgs=[];
+    console.info=(...args)=>{
+      if(args[0]==='__codexQuotaSelfUpdateStatusRequest__')__selfUpdateStatusArgs.push(args.slice(1));
+      info.apply(console,args);
+    };
+  });
   const data=releasePayload(),id=await releaseProbe(page);
   await replyRelease(page,data,id);
   await openMaintenance(page);
@@ -208,6 +226,12 @@ test('download reports do not extend the stage deadline and success clears after
   await respond({stage:'downloading',progress:44,receivedBytes:1000});
   assert.equal(await progress.isVisible(),true);
   await page.clock.fastForward(6000);
+  // At 136s page queries passive status instead of failing immediately.
+  assert.equal(await progress.isVisible(),true);
+  assert.ok(await page.evaluate(()=>__selfUpdateStatusArgs.length)>=1);
+  // If Helper confirms no active update (null), then UI transitions to retryable timeout.
+  const statusId=await page.evaluate(()=>__selfUpdateStatusArgs.at(-1)[0]);
+  await page.evaluate(statusId=>__codexQuotaSelfUpdateStatusReply(null,statusId),statusId);
   assert.equal(await progress.isVisible(),false);
   assert.equal(await update.innerText(),'重试更新');
   await update.click();
@@ -629,5 +653,281 @@ test('retry keeps the failed minimum and waits for a fresh check after revocatio
     await page.locator('.cq-check-release').click();
     await replyRelease(page,{...data,selfUpdate:previous},await page.evaluate(()=>__releaseRequests.at(-1)));
     assert.equal(await button.innerText(),'立即更新');
+  } finally {await close(page);}
+});
+
+test('update download route and mirror proxy controls save, validate custom URLs and fit narrow popovers',async()=>{
+  const page=await pageFor(officialPayload(),{width:252,height:720});
+  try {
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.__updateSettingsArgs=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaUpdateSettingsRequest__')__updateSettingsArgs.push(args.slice(1));
+        info.apply(console,args);
+      };
+    });
+    await openMaintenance(page);
+    const route=page.locator('[name=updateRoute]'), proxy=page.locator('[name=updateProxy]');
+    const custom=page.locator('[name=updateCustomProxy]'), save=page.locator('.cq-update-custom-save');
+    const status=page.locator('.cq-update-route-status');
+    assert.equal(await route.inputValue(),'auto');
+    assert.equal(await proxy.isVisible(),true);
+    assert.equal(await proxy.inputValue(),'gh-proxy.com');
+    assert.equal(await custom.isVisible(),false);
+    assert.ok(await page.locator('.cq-update-route').evaluate(el=>el.scrollWidth<=el.clientWidth));
+
+    await route.selectOption('direct');
+    let [reqId, raw]=await page.evaluate(()=>__updateSettingsArgs.at(-1));
+    assert.deepEqual(JSON.parse(raw),{route:'direct'});
+    await page.evaluate(({reqId})=>__codexQuotaUpdateSettingsReply({route:'direct',proxy:'gh-proxy.com',customProxy:null,revision:2},reqId),{reqId});
+    assert.equal(await proxy.isVisible(),false);
+
+    await route.selectOption('proxy');
+    [reqId, raw]=await page.evaluate(()=>__updateSettingsArgs.at(-1));
+    assert.deepEqual(JSON.parse(raw),{route:'proxy'});
+    await page.evaluate(({reqId})=>__codexQuotaUpdateSettingsReply({route:'proxy',proxy:'gh-proxy.com',customProxy:null,revision:3},reqId),{reqId});
+    assert.equal(await proxy.isVisible(),true);
+
+    await proxy.selectOption('custom');
+    assert.equal(await custom.isVisible(),true);
+    await custom.fill('http://insecure.example');
+    await save.click();
+    assert.match(await status.innerText(),/https:\/\//);
+    await custom.fill('https://[::1]:8443');
+    await save.click();
+    assert.match(await status.innerText(),/https:\/\//);
+
+    await custom.fill('https://mirror.example.com/gh/');
+    await custom.press('Enter');
+    [reqId, raw]=await page.evaluate(()=>__updateSettingsArgs.at(-1));
+    assert.deepEqual(JSON.parse(raw),{proxy:'custom',customProxy:'https://mirror.example.com/gh'});
+    await page.evaluate(({reqId})=>__codexQuotaUpdateSettingsReply({route:'proxy',proxy:'custom',customProxy:'https://mirror.example.com/gh',revision:4},reqId),{reqId});
+    assert.equal(await status.innerText(),'');
+    assert.equal(await custom.inputValue(),'https://mirror.example.com/gh');
+
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'auto',proxy:'gh-proxy.org',customProxy:'https://mirror.example.com/gh',revision:5}));
+    assert.equal(await route.inputValue(),'auto');
+    assert.equal(await proxy.inputValue(),'gh-proxy.org');
+    assert.equal(await custom.isVisible(),false);
+  } finally {await close(page);}
+});
+
+test('update settings queue sequential patches, ignore stale revisions, preserve drafts during background checks and show fallback warnings',async()=>{
+  const page=await pageFor(officialPayload(),{width:252,height:720});
+  try {
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.__updateSettingsArgs=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaUpdateSettingsRequest__')__updateSettingsArgs.push(args.slice(1));
+        info.apply(console,args);
+      };
+    });
+    const relId=await releaseProbe(page);
+    await replyRelease(page,{...releasePayload(),updateSettings:{route:'auto',proxy:'gh-proxy.com',customProxy:null,revision:1}},relId);
+    await openMaintenance(page);
+    const route=page.locator('[name=updateRoute]'), proxy=page.locator('[name=updateProxy]');
+    const custom=page.locator('[name=updateCustomProxy]'), status=page.locator('.cq-update-route-status');
+
+    // Select proxy, then before reply arrives select custom, type URL and press Enter.
+    await route.selectOption('proxy');
+    assert.equal(await page.evaluate(()=>__updateSettingsArgs.length),1);
+    let [id1, raw1]=await page.evaluate(()=>__updateSettingsArgs[0]);
+    assert.deepEqual(JSON.parse(raw1),{route:'proxy'});
+
+    await proxy.selectOption('custom');
+    await custom.fill('https://mirror.example.com/custom');
+    // Background release check arrives while typing custom proxy draft -> MUST NOT clear draft!
+    await page.evaluate(()=>__codexQuotaUpdateRelease({
+      currentVersion:'2.7.0',latestVersion:'2.8.0',
+      releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.8.0',
+      lastSuccessAt:new Date().toISOString(),lastAttemptAt:new Date().toISOString(),
+      nextCheckAt:new Date(Date.now()+86400000).toISOString(),errorCode:null,
+      updateSettings:{route:'auto',proxy:'gh-proxy.com',customProxy:null,revision:1}
+    },globalThis.__releaseRequests.at(-1)));
+    assert.equal(await custom.isVisible(),true);
+    assert.equal(await custom.inputValue(),'https://mirror.example.com/custom');
+
+    await custom.press('Enter');
+    // Second patch waits sequentially until first reply finishes!
+    assert.equal(await page.evaluate(()=>__updateSettingsArgs.length),1);
+    await page.evaluate(({id1})=>__codexQuotaUpdateSettingsReply({route:'proxy',proxy:'gh-proxy.com',customProxy:null,revision:2},id1),{id1});
+    assert.equal(await page.evaluate(()=>__updateSettingsArgs.length),2);
+    let [id2, raw2]=await page.evaluate(()=>__updateSettingsArgs[1]);
+    assert.deepEqual(JSON.parse(raw2),{proxy:'custom',customProxy:'https://mirror.example.com/custom'});
+    await page.evaluate(({id2})=>__codexQuotaUpdateSettingsReply({route:'proxy',proxy:'custom',customProxy:'https://mirror.example.com/custom',revision:3},id2),{id2});
+
+    // Save direct (rev 4), then receive late stale broadcast (rev 2, proxy) -> MUST stay direct!
+    await route.selectOption('direct');
+    let [id3, raw3]=await page.evaluate(()=>__updateSettingsArgs[2]);
+    assert.deepEqual(JSON.parse(raw3),{route:'direct'});
+    await page.evaluate(({id3})=>__codexQuotaUpdateSettingsReply({route:'direct',proxy:'custom',customProxy:'https://mirror.example.com/custom',revision:4},id3),{id3});
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'proxy',proxy:'gh-proxy.com',customProxy:null,revision:2}));
+    assert.equal(await route.inputValue(),'direct');
+
+    // Degraded fallbackDirect warning notice appears explicitly and clears on recovery save
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'direct',proxy:'gh-proxy.com',customProxy:null,revision:5,warningCode:'UPDATE_SETTINGS_INVALID',fallbackDirect:true}));
+    assert.match(await status.innerText(),/GitHub/);
+  } finally {await close(page);}
+});
+
+test('self-update queries passive status past 135s without false failure, handles route-switch byte reset and ignores duplicate clicks',async()=>{
+  const page=await pageFor();
+  try {
+    await page.clock.install();
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.__selfUpdateStatusArgs=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaSelfUpdateStatusRequest__')__selfUpdateStatusArgs.push(args.slice(1));
+        info.apply(console,args);
+      };
+    });
+    const data=releasePayload(), id=await releaseProbe(page);
+    await replyRelease(page,data,id);
+    await openMaintenance(page);
+    const updateBtn=page.locator('.cq-self-update'), progress=page.locator('.cq-self-update-progress');
+    const releaseCountBefore=await page.evaluate(()=>__releaseRequests.length);
+    await updateBtn.click();
+    const [reqId]=await page.evaluate(()=>__selfUpdateArgs.at(-1));
+    await page.evaluate(({reqId,target})=>__codexQuotaUpdateSelfUpdate({taskId:'task-1',seq:1,attempt:1,targetVersion:target,stage:'downloading',progress:50,receivedBytes:184*1024,totalBytes:312*1024},reqId),{reqId,target:data.latestVersion});
+    assert.match(await progress.locator('.cq-self-update-bytes').innerText(),/184 KB/);
+
+    // Route-switch retry (attempt 2) resets receivedBytes cleanly instead of freezing
+    await page.evaluate(({reqId,target})=>__codexQuotaUpdateSelfUpdate({taskId:'task-1',seq:2,attempt:2,targetVersion:target,stage:'downloading',progress:18,receivedBytes:16*1024,totalBytes:312*1024},reqId),{reqId,target:data.latestVersion});
+    assert.match(await progress.locator('.cq-self-update-bytes').innerText(),/16 KB/);
+
+    // Advance past 135s -> page queries passive status instead of failing at 136s!
+    await page.clock.fastForward(136000);
+    assert.ok(await page.evaluate(()=>__selfUpdateStatusArgs.length)>=1,'Timeout must trigger passive status query');
+    const [statusReqId]=await page.evaluate(()=>__selfUpdateStatusArgs.at(-1));
+    await page.evaluate(({statusReqId,target})=>__codexQuotaSelfUpdateStatusReply({taskId:'task-1',seq:3,attempt:2,targetVersion:target,status:'downloading',stage:'downloading',progress:68,receivedBytes:240*1024,totalBytes:312*1024},statusReqId),{statusReqId,target:data.latestVersion});
+    assert.equal(await progress.isVisible(),true,'Still downloading at 136s must not falsely show retry');
+    assert.match(await progress.locator('.cq-self-update-bytes').innerText(),/240 KB/);
+    assert.equal(await page.evaluate(()=>__releaseRequests.length),releaseCountBefore,'Status query must never trigger a release check');
+    assert.equal(await page.evaluate(()=>__selfUpdateArgs.length),1,'Status query must never trigger a new install');
+
+    // Complete via passive status reply
+    await page.clock.fastForward(2500);
+    const [statusReqId2]=await page.evaluate(()=>__selfUpdateStatusArgs.at(-1));
+    await page.evaluate(({statusReqId2,target})=>__codexQuotaSelfUpdateStatusReply({taskId:'task-1',seq:4,targetVersion:target,status:'succeeded',progress:100,completedAt:new Date().toISOString()},statusReqId2),{statusReqId2,target:data.latestVersion});
+    assert.equal(await progress.locator('.cq-self-update-percent').innerText(),'100%');
+  } finally {await close(page);}
+});
+
+test('unchanged download status, delayed replies and lost status probes cannot declare the task failed',async()=>{
+  const page=await pageFor();
+  try {
+    await page.clock.install();
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.probes=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaSelfUpdateStatusRequest__') probes.push(args[1]);
+        info.apply(console,args);
+      };
+    });
+    const data=releasePayload(), id=await releaseProbe(page);
+    await replyRelease(page,data,id);
+    await openMaintenance(page);
+    await page.locator('.cq-self-update').click();
+    const progress=page.locator('.cq-self-update-progress');
+    const snapshot={targetVersion:data.latestVersion,taskId:'current',seq:4,stage:'downloading',status:'downloading',progress:49};
+    await page.evaluate(s=>__codexQuotaUpdateSelfUpdate(s,__selfUpdateArgs.at(-1)[0]),snapshot);
+    await page.clock.fastForward(136000);
+    assert.ok(await page.evaluate(()=>probes.length));
+    await page.evaluate(s=>__codexQuotaSelfUpdateStatusReply(s,probes.at(-1)),snapshot);
+    assert.equal(await progress.isVisible(),true,'No new bytes still means active');
+    await page.clock.fastForward(2500);
+    assert.ok(await page.evaluate(()=>probes.length>=2));
+    await page.evaluate(s=>{
+      __codexQuotaSelfUpdateStatusChanged({...s,seq:5,status:'verifying',stage:'verifying',progress:82});
+      __codexQuotaSelfUpdateStatusReply(s,probes.at(-1));
+    },snapshot);
+    await page.clock.fastForward(46000);
+    await page.clock.fastForward(11000);
+    assert.match(await progress.innerText(),/校验/);
+    await page.evaluate(s=>__codexQuotaSelfUpdateStatusChanged({targetVersion:s.targetVersion,taskId:s.taskId,seq:6,status:'failed',errorCode:'SELF_UPDATE_HASH_MISMATCH',completedAt:new Date().toISOString()}),snapshot);
+    assert.equal(await progress.isVisible(),false);
+    assert.equal(await page.evaluate(()=>__selfUpdateArgs.length),1);
+  } finally {await close(page);}
+});
+
+test('a simultaneous click attaches to the other window even when the first status reply is lost',async()=>{
+  const page=await pageFor();
+  try {
+    const data=releasePayload();
+    await replyRelease(page,data,await releaseProbe(page));
+    await openMaintenance(page);
+    await page.clock.install();
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.probes=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaSelfUpdateStatusRequest__') probes.push(args[1]);
+        info.apply(console,args);
+      };
+    });
+    await page.locator('.cq-self-update').click();
+    const progress=page.locator('.cq-self-update-progress');
+    const task={targetVersion:data.latestVersion,taskId:'other-window'};
+    await page.evaluate(t=>__codexQuotaUpdateSelfUpdate({...t,status:'failed',errorCode:'SELF_UPDATE_IN_PROGRESS',
+      completedAt:new Date().toISOString()},__selfUpdateArgs.at(-1)[0]),task);
+    await page.clock.fastForward(11000);
+    assert.equal(await progress.isVisible(),true,'An active task must not show Retry');
+    await page.clock.fastForward(2500);
+    assert.ok(await page.evaluate(()=>probes.length>=2));
+    await page.evaluate(t=>__codexQuotaSelfUpdateStatusReply({...t,status:'downloading',stage:'downloading',seq:8,progress:69},probes.at(-1)),task);
+    assert.equal(await progress.locator('.cq-self-update-percent').innerText(),'69%');
+    assert.equal(await page.evaluate(()=>__selfUpdateArgs.length),1);
+  } finally {await close(page);}
+});
+
+test('window reopen resumes manual update via background status and shows legacy IPv6 notices',async()=>{
+  const page=await pageFor();
+  try {
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.__selfUpdateStatusArgs=[];
+      console.info=(...args)=>{
+        if(args[0]==='__codexQuotaSelfUpdateStatusRequest__')__selfUpdateStatusArgs.push(args.slice(1));
+        info.apply(console,args);
+      };
+      __codexQuotaSelfUpdateStatus={taskId:'task-reopen',seq:2,attempt:1,targetVersion:'2.8.0',status:'downloading',stage:'downloading',progress:42,receivedBytes:120*1024,totalBytes:300*1024};
+      __codexQuotaReleasePayload={currentVersion:'2.7.0',latestVersion:'2.8.0',releaseUrl:'https://github.com/DrFanghaiz/codex-usage-card/releases/tag/v2.8.0',lastSuccessAt:new Date().toISOString(),lastAttemptAt:new Date().toISOString(),nextCheckAt:new Date(Date.now()+86400000).toISOString(),errorCode:null};
+    });
+    await page.evaluate(source);await settle(page);
+    await openMaintenance(page);
+    const progress=page.locator('.cq-self-update-progress');
+    assert.equal(await progress.isVisible(),true);
+    assert.equal(await progress.locator('.cq-self-update-percent').innerText(),'42%');
+
+    // Legacy explicit IPv6 proxy diagnosis & retry banner prompt configure_network.ps1
+    const retryAt=new Date(Date.now()+120000).toISOString();
+    await update(page,{errorCode:'NETWORK_CONFIG_INVALID',retryReason:'network',networkGeneration:0,retryAt});
+    assert.match(await page.locator('#cq-quota-retry').innerText(),/configure_network\.ps1/);
+
+    // Legacy IPv6 sync relay shows clear incompatible warning and opens Leave Group controls
+    await page.evaluate(()=>{
+      const debug=console.debug;
+      globalThis.__syncReqIds=[];
+      console.debug=(...args)=>{
+        if(args[0]==='__codexQuotaSyncRequest__')__syncReqIds.push(args[1]);
+        debug.apply(console,args);
+      };
+    });
+    await page.locator('[data-settings=sync]').click();
+    await page.waitForFunction(()=>__syncReqIds.length>=1);
+    const syncId=await page.evaluate(()=>__syncReqIds.at(-1));
+    await page.evaluate(syncId=>__codexQuotaUpdateSync({
+      ok:true,action:'status',configured:true,enabled:false,role:'member',
+      relayUrl:'http://[::1]:8787',relayIncompatible:true,groupId:'g1',memberId:'m1',nickname:'Old',
+      shareSamples:true,syncIntervalMinutes:5,lastSyncAt:null,lastError:null,syncDetail:null,
+      historyError:null,billingOmitted:false,members:[{memberId:'m1',nickname:'Old',isLocal:true}]
+    },syncId),syncId);
+    await settle(page);
+    assert.match(await page.locator('.cq-sync [data-cq-warning]').innerText(),/IPv6/);
+    assert.equal(await page.locator('.cq-sync-leave').isVisible(),true);
   } finally {await close(page);}
 });

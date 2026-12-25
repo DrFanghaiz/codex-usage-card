@@ -49,7 +49,7 @@ export function createSyncSettings(ui) {
       case "SYNC_ACCOUNT_REQUIRED": return words("请先登录 ChatGPT 账号", "Sign in to ChatGPT first");
       case "SYNC_ACCOUNT_MISMATCH": return words("与当前账号不匹配", "Wrong ChatGPT account");
       case "SYNC_INVITE_INVALID": return words("邀请码无效", "Invalid invite code");
-      case "SYNC_RELAY_URL_INVALID": return words("请输入 HTTPS 地址", "Use an HTTPS URL");
+      case "SYNC_RELAY_URL_INVALID": return words("中继地址无效或不兼容（不支持 IPv6 字面地址）", "Invalid or unsupported relay URL (IPv6 literals disallowed)");
       case "SYNC_AUTH_FAILED": return words("密钥无效或已移出", "Invalid key or removed");
       case "SYNC_MEMBER_LIMIT": return words("成员数已达上限", "Member limit reached");
       case "SYNC_DISABLED": return words("同步已关闭", "Sync is off");
@@ -240,7 +240,9 @@ export function createSyncSettings(ui) {
       };
       refresh(bottom, words("立即同步", "Sync"), "sync_now", false);
       const history = historyWarning(data.historyError);
-      if (data.enabled && !data.lastError && history) add(controls, "p", history).setAttribute("data-cq-warning", "");
+      if (data.relayIncompatible)
+        add(controls, "p", words("当前旧中继地址不兼容（不支持 IPv6 字面地址），请退出同步组后更换有效中继地址。", "This legacy relay URL is unsupported (IPv6 literals are disallowed). Leave the group and rejoin with a supported relay URL.")).setAttribute("data-cq-warning", "");
+      else if (data.enabled && !data.lastError && history) add(controls, "p", history).setAttribute("data-cq-warning", "");
       else if (data.enabled && !data.lastError && data.billingOmitted)
         add(controls, "p", words("计费时段同步不完整", "Billing periods partially synced")).setAttribute("data-cq-warning", "");
       if (data.lastError !== "SYNC_AUTH_FAILED") {
@@ -369,7 +371,7 @@ export function createSyncSettings(ui) {
       }
       const more = add(controls, "details");
       more.className = "cq-sync-more";
-      more.open = moreOpen || false;
+      more.open = Boolean(moreOpen || data.relayIncompatible);
       add(more, "summary", words("同步选项", "Sync options")).append(toolIcon("chevron","cq-local-detail-arrow"));
       const nickRow = add(more, "label", words("我的昵称", "Nickname"));
       nickRow.className = "cq-setting-row";

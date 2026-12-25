@@ -20,7 +20,7 @@
 #cq-settings h3 {
   min-height:0; margin:2px 0 -3px; padding:0 4px; color:var(--p-ink-2); font-size:10px; font-weight:600; line-height:1.4;
 }
-#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton) {
+#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-tools,.cq-reference-links,.cq-network-card,.cq-update-route,.cq-budget,.cq-local-reference,.cq-sync-more,.cq-sync-card,.cq-sync-admin-card,.cq-sync-form-card,.cq-sync-skeleton) {
   background:var(--p-surface); border-radius:11px; overflow:hidden;
 }
 #cq-settings :is(.cq-setting-row,.cq-tools button,.cq-tools a,.cq-reference-links > *,.cq-budget > summary,.cq-local-reference > summary,.cq-sync-more > summary) {
@@ -43,12 +43,32 @@
 }
 #codex-quota-popover #cq-settings .cq-setting-row input[type=color].cq-accent-picker::-webkit-color-swatch-wrapper { padding:0; }
 #codex-quota-popover #cq-settings .cq-setting-row input[type=color].cq-accent-picker::-webkit-color-swatch { border:0; border-radius:50%; }
-#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) {
+#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-update-route,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden]) {
   position:relative; border-top:0;
 }
-#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
+#cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-update-route,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
   content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); pointer-events:none;
 }
+#cq-settings .cq-update-route select { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#cq-settings .cq-update-custom-row { display:flex; align-items:center; gap:6px; padding:4px 10px 6px; cursor:default; }
+#codex-quota-popover #cq-settings .cq-update-custom-row input[name=updateCustomProxy] {
+  flex:1 1 auto; min-width:0; max-width:none; margin-inline-end:0; height:24px; min-height:24px;
+  padding:0 6px; border:1px solid var(--p-line); border-radius:6px; background:var(--p-bg);
+  color:var(--p-ink); text-align:start; font-size:10px;
+}
+#cq-settings .cq-update-custom-save {
+  flex:none; min-height:24px; height:24px; padding:0 8px; border:1px solid var(--p-line);
+  border-radius:6px; background:var(--p-bg); color:var(--p-ink); font-size:10px; font-weight:600; white-space:nowrap;
+}
+#cq-settings .cq-update-custom-save:hover { background:var(--p-surface-hover); }
+#cq-settings .cq-update-route .cq-update-route-hint {
+  margin:0; padding:4px 10px 7px; font-size:10px; line-height:1.4; color:var(--p-ink-3); text-wrap:pretty;
+}
+#cq-settings .cq-update-route .cq-update-route-status {
+  margin:0; padding:0 10px 7px; font-size:10px; line-height:1.4; color:var(--cq-warning); overflow-wrap:anywhere;
+}
+#cq-settings .cq-update-route .cq-update-route-status:empty { display:none; }
+#cq-settings .cq-update-route > :is(.cq-update-route-hint,.cq-update-route-status)::before { display:none; }
 #cq-settings :is(.cq-budget,.cq-reference-links > .cq-local-reference) { margin:0; }
 #cq-settings .cq-budget[open] > summary > span:nth-child(2) { visibility:hidden; }
 #cq-settings .cq-reference-links > .cq-local-reference { padding:0; border-radius:0; background:none; }

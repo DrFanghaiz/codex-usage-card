@@ -123,6 +123,10 @@ try {
       $global:LASTEXITCODE = 0
       & npm run test:release-pins
     }
+    Invoke-Suite 'test:doc-links' {
+      $global:LASTEXITCODE = 0
+      & npm run test:doc-links
+    }
     Invoke-Suite 'test:sync-relay' {
       $global:LASTEXITCODE = 0
       & npm run test:sync-relay

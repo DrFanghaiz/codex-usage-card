@@ -6,6 +6,8 @@ native-patch/api-proxy.dat
 native-patch/network-settings.json
 native-patch/release-state.json*
 native-patch/self-update-status.json*
+native-patch/update-settings.json*
+native-patch/update-settings.state.json*
 native-patch/modeldial-state.json*
 native-patch/account-usage-history/
 account-reference-plans/
@@ -32,3 +34,4 @@ sync-cache/
 sync-relay/wrangler.local.toml
 local-usage-index.v1.bin
 local-usage-index.v1.bin.*.tmp
+docs/machine-usage-ledger*.md

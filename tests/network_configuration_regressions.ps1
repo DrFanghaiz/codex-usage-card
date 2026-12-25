@@ -67,10 +67,8 @@ Expect-Failure { & $configure -InstallRoot $testRoot -Mode System -ProxyUri $fix
 Assert ((Config-Text) -ceq $proxyText) 'Rejected System/ProxyUri combination changed the existing file.'
 $passed++
 
-$result = & $configure -InstallRoot $testRoot -Mode Proxy -ProxyUri 'http://[::1]:61823'
-$ipv6Endpoint = [Uri]$result.ProxyEndpoint
-Assert ($ipv6Endpoint.IsLoopback -and $ipv6Endpoint.Port -eq 61823 -and $result.ProxyEndpoint -cmatch '\Ahttp://\[[0-9a-f:]+\]:61823\z') 'IPv6 proxy endpoint lost its brackets or port.'
-Assert ([IO.File]::ReadAllText($result.BackupPath) -ceq $proxyText) 'Proxy update did not back up the prior encrypted configuration.'
+Expect-Failure { & $configure -InstallRoot $testRoot -Mode Proxy -ProxyUri 'http://[::1]:61823' }
+Assert ((Config-Text) -ceq $proxyText) 'Rejected IPv6 proxy changed the existing file.'
 $passed++
 
 $previousText = Config-Text

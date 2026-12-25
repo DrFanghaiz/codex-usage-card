@@ -375,7 +375,7 @@ internal static partial class CodexNativeQuotaPatch
         Uri uri;
         // .NET Framework HttpWebRequest supports HTTP proxies (including CONNECT for HTTPS targets), not HTTPS proxies.
         if (String.IsNullOrWhiteSpace(value) || !Uri.TryCreate(value.Trim(), UriKind.Absolute, out uri) ||
-            uri.Scheme != "http" || String.IsNullOrEmpty(uri.Host) || uri.Port <= 0 ||
+            uri.Scheme != "http" || String.IsNullOrEmpty(uri.Host) || uri.HostNameType == UriHostNameType.IPv6 || uri.Port <= 0 ||
             uri.AbsolutePath != "/" || uri.Query.Length != 0 || uri.Fragment.Length != 0)
             throw new NetworkConfigurationException("NETWORK_CONFIG_INVALID");
         return uri;
@@ -564,7 +564,7 @@ internal static partial class CodexNativeQuotaPatch
         Uri uri;
         var rawEndpoint = StringValue(raw, "ProxyEndpoint");
         if (mode == "proxy" && Uri.TryCreate(rawEndpoint, UriKind.Absolute, out uri) && uri.Scheme == "http" &&
-            !String.IsNullOrEmpty(uri.Host) && uri.Port > 0 && uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" &&
+            !String.IsNullOrEmpty(uri.Host) && uri.HostNameType != UriHostNameType.IPv6 && uri.Port > 0 && uri.UserInfo.Length == 0 && uri.AbsolutePath == "/" &&
             uri.Query.Length == 0 && uri.Fragment.Length == 0)
             endpoint = ProxyEndpoint(uri);
         DateTimeOffset date;

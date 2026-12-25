@@ -195,7 +195,7 @@ function Get-CimInstance { param($Namespace,$ClassName,$Filter,$ErrorAction) $ro
 ConvertTo-Json -Compress -InputObject $ports
 '''
                 result = subprocess.run([shell, '-NoProfile', '-Command', command], capture_output=True, text=True, check=True, timeout=15)
-                self.assertEqual(json.loads(result.stdout), ['127.0.0.1:58353', '[::1]:58354', '[::1]:58361', '127.0.0.1:58358'])
+                self.assertEqual(json.loads(result.stdout), ['127.0.0.1:58353', '127.0.0.1:58358'])
                 failed = prefix + '''
 function Get-CimInstance { throw 'unavailable' }
 [int[]]$ports = @(@(1234) + @(Get-CodexUnreportedPorts @(42)) | Select-Object -Unique)
@@ -313,9 +313,8 @@ ConvertTo-Json -Compress -Depth 4 -InputObject $results
         self.assertEqual(values[3], values[0], 'invalid records must not replace the latest verified record')
         self.assertEqual(values[4]['NetworkMode'], 'unknown')
         self.assertIsNone(values[4]['NetworkCheckedAt'])
-        ipv6 = urlsplit(values[5]['ProxyEndpoint'])
-        self.assertEqual(str(ipaddress.ip_address(ipv6.hostname)), '::1')
-        self.assertEqual(ipv6.port, 7897)
+        self.assertEqual(values[5]['NetworkMode'], 'unknown')
+        self.assertIsNone(values[5]['ProxyEndpoint'])
         self.assertEqual(values[6]['ProxyEndpoint'], 'http://proxy.test:80')
         self.assertEqual(values[7]['NetworkMode'], 'proxy')
         self.assertIsNone(values[7]['ProxyEndpoint'])

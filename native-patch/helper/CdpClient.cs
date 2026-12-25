@@ -89,7 +89,7 @@ internal static partial class CodexNativeQuotaPatch
         IPAddress address;
         return Uri.TryCreate(value, UriKind.Absolute, out uri) && uri.Scheme == "ws" && uri.Port == port &&
             String.IsNullOrEmpty(uri.UserInfo) && (host == null || uri.DnsSafeHost == host) && IPAddress.TryParse(uri.DnsSafeHost, out address) &&
-            (IPAddress.Loopback.Equals(address) || IPAddress.IPv6Loopback.Equals(address));
+            IPAddress.Loopback.Equals(address);
     }
 
     private static CdpTarget TargetFromEvent(string message, string sourceUrl)
@@ -155,11 +155,10 @@ internal static partial class CodexNativeQuotaPatch
                 if (parts.Length < 5 || parts[0] != "TCP") continue;
                 int pid;
                 if (!Int32.TryParse(parts[4], out pid) || !processIds.Contains(pid)) continue;
-                var match = Regex.Match(parts[1], "^(127\\.0\\.0\\.1|\\[::1\\]):(\\d+)$");
+                var match = Regex.Match(parts[1], "^127\\.0\\.0\\.1:(\\d+)$");
                 int port;
-                if (!match.Success || !Int32.TryParse(match.Groups[2].Value, out port) || port < 1 || port > 65535) continue;
-                var host = match.Groups[1].Value;
-                if (parts[2] == (host == "[::1]" ? "[::]:0" : "0.0.0.0:0")) ports.Add(host + ":" + port);
+                if (!match.Success || !Int32.TryParse(match.Groups[1].Value, out port) || port < 1 || port > 65535) continue;
+                if (parts[2] == "0.0.0.0:0") ports.Add("127.0.0.1:" + port);
             }
             return ports;
         }
@@ -186,9 +185,8 @@ internal static partial class CodexNativeQuotaPatch
                 var state = Convert.ToInt32(row["State"]);
                 if ((state == 0 || state == 2) && Convert.ToInt32(row["RemotePort"]) == 0 &&
                     processIds.Contains(Convert.ToInt32(row["OwningProcess"])) && port > 0 && port <= 65535 &&
-                    (IPAddress.Loopback.Equals(local) && IPAddress.Any.Equals(remote) ||
-                     IPAddress.IPv6Loopback.Equals(local) && IPAddress.IPv6Any.Equals(remote)))
-                    ports.Add((IPAddress.Loopback.Equals(local) ? "127.0.0.1:" : "[::1]:") + port);
+                    IPAddress.Loopback.Equals(local) && IPAddress.Any.Equals(remote))
+                    ports.Add("127.0.0.1:" + port);
             }
         }
         return ports;
@@ -286,7 +284,9 @@ internal static partial class CodexNativeQuotaPatch
         public void Connect()
         {
             var address = IPAddress.Parse(uri.DnsSafeHost);
-            client = new TcpClient(address.AddressFamily);
+            if (!IPAddress.Loopback.Equals(address))
+                throw new InvalidOperationException("Only IPv4 loopback CDP endpoints are supported");
+            client = new TcpClient(AddressFamily.InterNetwork);
             client.ReceiveTimeout = 5000;
             client.SendTimeout = 5000;
             client.Connect(address, uri.Port);

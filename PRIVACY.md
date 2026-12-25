@@ -14,7 +14,7 @@ Codex Usage Card 是第三方 Windows 工具。后台助手在本机统计用量
 | --- | --- |
 | 官方额度 | 使用受支持的官方登录时，助手向 ChatGPT 的额度接口发送当前登录的访问令牌和账号 ID，以查询剩余额度。参见 [OpenAI 隐私政策](https://openai.com/policies/privacy-policy/)。 |
 | 额度估算 | 助手从 [ModelDial](https://modeldial.com/subscriptions?period=week&view=insights) 获取公开参考数据，在本机计算估算值。请求不附带你的用量或登录凭据。 |
-| 安装和更新 | 助手通过 [Cloudflare](https://www.cloudflare.com/privacypolicy/) 托管的项目中继查询必更版本，并从 [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) 获取发布信息、安装脚本和发布包。即使未加入同步组，助手也会检查更新并自动安装经校验的必更版本。查询必更版本无需提交成员信息。 |
+| 安装和更新 | 助手直接向 [GitHub](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement) 查询发布信息与安装脚本，并按「设置 → 更多 → 下载线路」拉取公开必更标记和发布包。默认自动线路在 GitHub 连接失败时会依次尝试内置或你配置的第三方加速代理（`gh-proxy.com`、`gh-proxy.org`、`ghfast.top` 或自定义 HTTPS 代理），也可切为「仅 GitHub」。使用第三方加速代理时，代理运营方可看到本机 IP 地址及所请求的公开文件；发布确认、安装脚本与 SHA-256 校验均以 GitHub 直连结果为准。即使未加入同步组，助手也会检查更新并自动安装经校验的必更版本，查询更新无需提交账号或成员信息。 |
 | 可选的多人同步 | 创建或加入同步组后，成员通过组指定的中继交换加密用量汇总、额度采样和在线状态。组内成员可以查看共享统计。中继可见账号哈希、成员标签、时间戳、版本、同步状态、内容哈希和密文大小。请先确认中继运营方及其隐私政策。 |
 
 ## 停止共享与清理数据

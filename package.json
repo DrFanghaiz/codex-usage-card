@@ -8,9 +8,10 @@
     "build:check": "node scripts/build_ui.mjs --check",
     "test:mirrors": "node tests/mirror_sync_check.mjs",
     "test:release-pins": "node tests/release_pin_check.mjs",
+    "test:doc-links": "node tests/doc_links_check.mjs",
     "test:sync-relay": "node --test tests/sync_relay.test.mjs tests/update_policy.test.mjs",
     "test:runtime": "node tests/run_runtime_tests.mjs",
-    "test:ci": "npm run build:helper-source:check && npm run build:check && npm run test:mirrors && npm run test:release-pins && npm run test:sync-relay"
+    "test:ci": "npm run build:helper-source:check && npm run build:check && npm run test:mirrors && npm run test:release-pins && npm run test:doc-links && npm run test:sync-relay"
   },
   "devDependencies": {
     "@tailwindcss/cli": "4.3.3",

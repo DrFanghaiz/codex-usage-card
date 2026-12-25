@@ -35,8 +35,8 @@ $endpoint = $null
 if ($Mode -eq 'Proxy') {
   $uri = $null
   if ([String]::IsNullOrWhiteSpace($ProxyUri) -or -not [Uri]::TryCreate($ProxyUri, [UriKind]::Absolute, [ref]$uri) -or
-      $uri.Scheme -ne 'http' -or -not $uri.Host -or $uri.Port -le 0 -or $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment) {
-    throw 'Specify an http:// proxy URI without a path, query or fragment. HTTPS destinations still use an encrypted CONNECT tunnel.'
+      $uri.Scheme -ne 'http' -or -not $uri.Host -or $uri.HostNameType -eq [UriHostNameType]::IPv6 -or $uri.Port -le 0 -or $uri.AbsolutePath -ne '/' -or $uri.Query -or $uri.Fragment) {
+    throw 'Specify an IPv4 or hostname http:// proxy URI without a path, query or fragment. HTTPS destinations still use an encrypted CONNECT tunnel.'
   }
   if ($Credential) {
     if ($uri.UserInfo) { throw 'Use a proxy address without credentials when passing -Credential.' }
@@ -53,7 +53,6 @@ if ($Mode -eq 'Proxy') {
     } finally { [Array]::Clear($plain, 0, $plain.Length) }
   }
   $endpoint = '{0}://{1}:{2}' -f $uri.Scheme, $uri.DnsSafeHost, $uri.Port
-  if ($uri.HostNameType -eq [UriHostNameType]::IPv6) { $endpoint = '{0}://[{1}]:{2}' -f $uri.Scheme, $uri.DnsSafeHost.Trim('[',']'), $uri.Port }
 } elseif ($PSBoundParameters.ContainsKey('ProxyUri') -or $Credential) {
   throw 'System mode does not accept proxy settings.'
 }
