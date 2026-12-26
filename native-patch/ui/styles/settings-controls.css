@@ -9,8 +9,10 @@
 #cq-settings h3 { margin: 0 0 8px; font-size: 11px; line-height: 16px; font-weight: 500; color: var(--cq-muted); }
 #cq-settings .cq-setting-row { display: flex; align-items: center; justify-content: space-between; box-sizing: border-box; min-height: 32px; padding: 8px 0; gap: 8px; font-size: 12px; line-height: 16px; cursor: pointer; }
 #cq-settings :is(input,select) { min-width: 0; accent-color: var(--cq-ink); }
-#cq-settings .cq-threshold-field { position: relative; display: flex; align-items: center; flex: none; width: 72px; }
-#cq-settings .cq-threshold-field > span { position: absolute; right: 8px; pointer-events: none; font-size: 11px; }
+#cq-settings .cq-threshold-field { display: inline-flex; align-items: center; flex: none; margin-inline-start: auto; }
+#cq-settings .cq-value-row { flex-wrap: wrap; row-gap: 0; }
+#cq-settings .cq-field-error { flex-basis: 100%; color: var(--cq-warning); padding-block: 0 6px; }
+#cq-settings .cq-field-error:empty { display: none; }
 #cq-settings input:not([type=checkbox]) { width: 100%; height: 24px; padding: 0 20px 0 8px; border: 1px solid var(--cq-border); border-radius: 4px; background: color-mix(in srgb, var(--cq-ink) 3%, transparent); color: var(--cq-ink); font-size: 11px; font-variant-numeric: tabular-nums; }
 #cq-settings .cq-switch { position: relative; display: inline-flex; flex: none; width: 32px; height: 18px; }
 #cq-settings .cq-switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }

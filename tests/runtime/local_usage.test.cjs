@@ -4,7 +4,7 @@ const {readFileSync} = require('node:fs');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const {
-  source, officialPayload, settle, cssColors, open, collapse, close, geometry, assertMotionClean,
+  source, officialPayload, update, settle, cssColors, open, collapse, close, geometry, fullyVisible, assertMotionClean,
   localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage, fillInterval, applyCustom,
   customDailyRange, dailyChartPayload, pageFor, sharedPages,
 } = createRuntimeFixture();
@@ -14,7 +14,7 @@ test('preview grid separates the primary estimate, account readout and visible u
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);const data=localUsagePayload(range);
   await updateLocalUsage(page,data,id);
   assert.equal(await page.locator('.cq-local-tabs,[role=tablist],.cq-local-page,.cq-local-dates').count(),0);
-  assert.equal(await page.locator('[data-period]').count(),4);assert.match(await page.locator('.cq-range-dates').innerText(),/^今日 · /);
+  assert.equal(await page.locator('[data-period]').count(),4);assert.match(await page.locator('.cq-range-dates').innerText(),/^今日\s*\d\d:\d\d–\d\d:\d\d$/);
   assert.doesNotMatch(await page.locator('.cq-range-dates').innerText(),/周额度估算/);
   assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/2/);
   assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'27,921,500 token');
@@ -157,7 +157,7 @@ test('the last ten minutes roll across midnight and the displayed result opens i
   assert.equal(await form.locator('[name=intervalStart]').evaluate(el=>el===document.activeElement),true);
   await page.locator('[data-period=custom]').click();
   assert.equal(await edit.getAttribute('aria-expanded'),'false');
-  assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'true');
+  assert.equal(await page.locator('[data-period=hour]').getAttribute('aria-pressed'),'true','closing the draft restores the time period on screen');
   assert.equal((await localUsageRequest(page)).id,loading.id);
   await edit.click();
   await form.locator('[type=submit]').click();
@@ -168,6 +168,7 @@ test('the last ten minutes roll across midnight and the displayed result opens i
   for(const name of ['intervalStart','intervalEnd']) {
     assert.equal(Date.parse(applied.range[name]),Math.floor(Date.parse(refreshed.range[name])/1000)*1000);
   }
+  await updateLocalUsage(page,localUsagePayload(applied.range),applied.id);
   const marker=await page.locator('.cq-local-period-marker').boundingBox();
   const active=await page.locator('[data-period=custom]').boundingBox();
   assert.ok(Math.abs(marker.x-active.x)<1 && Math.abs(marker.width-active.width)<1);
@@ -205,9 +206,12 @@ test('custom editor hides results until Apply and Escape restores the applied ra
   await custom.click();
   await fillInterval(form,'2026-10-01 08:13:21','2026-10-05 17:18:19');await form.locator('[data-date-field=intervalStart]').click();assert.equal(await page.locator('.cq-local-calendar').isVisible(),true);await page.keyboard.press('Escape');assert.equal(await page.locator('.cq-local-calendar').isVisible(),false);assert.equal(await form.locator('[name=intervalStartTime]').inputValue(),'08:13:21');
   await form.locator('[type=submit]').click();request=await localUsageRequest(page);assert.equal(await form.isVisible(),false);assert.equal(request.range.start,'2026-10-01');assert.equal(request.range.end,'2026-10-05');assert.equal(request.range.intervalStart,'2026-10-01T00:13:21.000Z');
-  assert.equal(await custom.getAttribute('aria-pressed'),'true');
-  assert.equal(await result.isVisible(),false,'the previous range stays hidden during a different custom query');
+  assert.equal(await custom.getAttribute('aria-pressed'),'false');
+  assert.equal(await custom.getAttribute('aria-busy'),'true');
+  assert.equal(await result.isVisible(),true,'the previous range keeps its label until the new query succeeds');
+  assert.equal(await page.locator('.cq-local-interval-range').getAttribute('title'),original);
   await updateLocalUsage(page,localUsagePayload(request.range),request.id);assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/2026-10-01/);
+  assert.equal(await custom.getAttribute('aria-pressed'),'true');
   assert.equal(await result.isVisible(),true);
   assert.equal(await page.locator('.cq-local-chart-scale').isVisible(),true);
  }finally{await close(page);}
@@ -220,7 +224,7 @@ test('invalid drafts and stale or mismatched precise replies cannot replace appl
   for(const [start,end]of[['2026-10-05 00:00:00','2026-10-01 00:00:00'],['2026-02-30 00:00:00','2026-10-01 00:00:00'],['2030-01-01 00:00:00','2030-01-02 00:00:00']]){await fillInterval(form,start,end);await form.locator('[type=submit]').click();assert.equal((await localUsageRequest(page)).id,old.id);}
   await fillInterval(form,'2026-10-01 08:00:00','2026-10-02 09:00:00');await form.locator('[type=submit]').click();const current=await localUsageRequest(page);
   await updateLocalUsage(page,localUsagePayload(old.range),old.id);assert.equal(await page.locator('.cq-local-result').getAttribute('aria-busy'),'true');assert.equal(await page.locator('.cq-local-total strong').textContent(),value);
-  const bad=localUsagePayload(current.range);bad.interval.end=old.range.intervalEnd;await updateLocalUsage(page,bad,current.id);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+  const bad=localUsagePayload(current.range);bad.interval.end=old.range.intervalEnd;await updateLocalUsage(page,bad,current.id);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);assert.match(await page.locator('.cq-local-read-error').innerText(),/读取失败/);
  }finally{await close(page);}
 });
 
@@ -230,7 +234,7 @@ test('primary estimates, totals and daily bars use the exact interval rather tha
   data.models=[{model:'gpt-6.1-sol',inputTokens:990000000,cachedInputTokens:0,outputTokens:10000000,totalTokens:1000000000}];data.daily=[{date:range.end,models:data.models,eventCount:2,partial:true,issues:data.issues}];
   await updateLocalUsage(page,data,id);assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'3,300,000 token');await page.locator('.cq-local-chart-nav button').first().click();assert.equal(await page.locator('.cq-local-day[data-date="2026-10-02"]').count(),1);
   const current=await page.locator('.cq-local-total strong').textContent();const broken=dailyChartPayload(range);broken.interval.local.daily[0].models=[{...broken.interval.local.daily[0].models[0],outputTokens:1,totalTokens:1000001}];
-  await updateLocalUsage(page,broken,id);assert.equal(await page.locator('.cq-local-total strong').textContent(),current);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+  await updateLocalUsage(page,broken,id);assert.equal(await page.locator('.cq-local-total strong').textContent(),current);assert.match(await page.locator('.cq-local-read-error').innerText(),/读取失败/);
  }finally{await close(page);}
 });
 
@@ -243,6 +247,208 @@ test('first read shows a skeleton, retry is explicit and later loading retains t
  }finally{await close(page);}
 });
 
+test('a period switch commits the label, members and exact interval together, even after a timeout', async () => {
+  const page = await pageFor({...officialPayload(),planName:'pro'},{width:1100,height:704},{timezoneId:'Asia/Shanghai'});
+  try {
+    await page.evaluate(()=>{__codexQuotaSessionScope='group';__codexQuotaReferencePlan='pro200'});
+    await page.evaluate(source);
+    await page.clock.install({time:new Date('2026-12-26T17:18:42+08:00')});
+    await page.evaluate(() => {
+      const info = console.info;
+      window.ticks = [];
+      console.info = (...args) => {
+        if (args[0] === '__codexQuotaLocalUsageRequest__' && args[1].startsWith('members-'))
+          ticks.push({range:JSON.parse(args[2]),id:args[1]});
+        info(...args);
+      };
+    });
+    await showLocalUsage(page);
+    const today = await localUsageRequest(page);
+    const sample = n => ({model:'gpt-6-astra',inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n});
+    const data = localUsagePayload(today.range,{models:[sample(1000)],eventCount:1});
+    data.interval.group = {enabled:true, combined:{models:[sample(10000)],eventCount:10},
+      members:Array.from({length:10},(_,i)=>({nickname:'设备'+i,memberId:'m'+i,isLocal:i===0,presence:'online',models:data.models,eventCount:1}))};
+    await updateLocalUsage(page,data,today.id);
+    const stamp = page.locator('.cq-local-result-stamp');
+    const prior = await stamp.getAttribute('data-updated-at');
+    const selected = page.locator('[data-period][aria-pressed=true]');
+    for (const expand of [false,true]) {
+      if (expand) {
+        await page.locator('.cq-group-usage > summary').click();
+        await page.locator('.cq-group-more').click();
+        await page.locator('.cq-local-body').evaluate(n=>n.scrollTop=n.scrollHeight);
+      }
+      await page.locator('[data-period=week]').press('Enter');
+      const pending = await localUsageRequest(page);
+      assert.equal(pending.range.period,'cycle');
+      assert.equal(await selected.getAttribute('data-period'),'today');
+      assert.match(await page.locator('.cq-range-dates').innerText(),/^今日/);
+      assert.equal(await stamp.getAttribute('data-updated-at'),prior);
+      await updateLocalUsage(page,{errorCode:'TIMEOUT'},pending.id);
+      assert.equal(await selected.getAttribute('data-period'),'today');
+      assert.equal(await stamp.getAttribute('data-updated-at'),prior);
+      assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'1,000 token');
+      assert.deepEqual(await page.evaluate(()=>__codexQuotaLocalUsageRange),today.range);
+      const error = page.locator('.cq-local-read-error');
+      assert.match(await error.innerText(),/本周期.*超时/);
+      assert.equal(await error.evaluate(fullyVisible),true);
+      assert.equal(await page.locator('.cq-group-usage').evaluate(n=>n.open),expand);
+    }
+    await page.clock.fastForward(60001);
+    const tick = await page.evaluate(()=>ticks.at(-1));
+    assert.deepEqual(tick.range,{...today.range,cacheOnly:true,membersOpen:true});
+    await page.locator('.cq-local-read-error button').press('Enter');
+    const retry = await localUsageRequest(page);
+    assert.equal(retry.range.period,'cycle');
+    await updateLocalUsage(page,{refreshInterval:true},tick.id);
+    assert.equal((await localUsageRequest(page)).id,retry.id);
+    const startAt = '2026-12-23T01:00:00.000Z';
+    const actual = {...retry.range,start:'2026-12-23',intervalStart:startAt};
+    const cycle = {startAt,kind:'weekly'};
+    await updateLocalUsage(page,localUsagePayload(actual,{cycle,models:[sample(2000)]}),retry.id);
+    assert.equal(await selected.getAttribute('data-period'),'week');
+    assert.match(await page.locator('.cq-range-dates').innerText(),/12\.23–12\.26/);
+    assert.equal(await page.locator('.cq-local-read-error').isVisible(),false);
+    assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'2,000 token');
+    // The Helper republishes the same request after local evidence or the peer snapshot changes.
+    await updateLocalUsage(page,localUsagePayload(actual,{cycle,models:[sample(3000)]}),retry.id);
+    assert.equal(await page.locator('.cq-local-total strong').getAttribute('title'),'3,000 token');
+    await updateLocalUsage(page,data,today.id);
+    assert.deepEqual(await page.evaluate(()=>__codexQuotaLocalUsageRange),actual);
+    await page.clock.fastForward(60001);
+    assert.deepEqual(await page.evaluate(()=>ticks.at(-1).range),{...actual,cacheOnly:true,membersOpen:false});
+  } finally {await close(page);}
+});
+
+test('an expired first delivery cannot switch the reading after a real timer and a cancelled edit', async () => {
+  const page = await pageFor(officialPayload(),{width:390,height:720},{timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-12-26T17:18:42+08:00')});
+    await showLocalUsage(page);
+    const today = await localUsageRequest(page);
+    await updateLocalUsage(page,localUsagePayload(today.range),today.id);
+    const week = page.locator('[data-period=week]');
+    await week.click();
+    const pending = await localUsageRequest(page);
+    await page.locator('[data-period=custom]').click();
+    await page.locator('.cq-interval-cancel').click();
+    assert.equal(await week.getAttribute('aria-busy'),'true');
+    await page.clock.fastForward(60001);
+    assert.match(await page.locator('.cq-local-read-error').innerText(),/本周期.*超时/);
+    assert.equal(await week.getAttribute('aria-busy'),null);
+    await updateLocalUsage(page,localUsagePayload(pending.range),pending.id);
+    assert.equal(await page.locator('[data-period=today]').getAttribute('aria-pressed'),'true');
+    assert.deepEqual((await localUsageRequest(page)).range,today.range);
+    assert.equal(await page.locator('.cq-local-read-error button').isVisible(),true);
+  } finally {await close(page);}
+});
+
+test('a weekly reset while changing from custom to cycle discards the old cycle and its late correction', async () => {
+  const original = officialPayload();
+  const page = await pageFor(original,{width:390,height:720},{timezoneId:'Asia/Shanghai'});
+  try {
+    await showLocalUsage(page);
+    const custom = await applyCustom(page);
+    await updateLocalUsage(page,localUsagePayload(custom.range),custom.id);
+    await page.locator('[data-period=week]').click();
+    const stale = await localUsageRequest(page);
+    const resetAt = stale.range.cycleResetAt+604800;
+    await update(page,{...original,windows:[original.windows[0],{label:'Weekly',usedPercent:0,resetAt}]});
+    await updateLocalUsage(page,localUsagePayload(stale.range),stale.id);
+    const fresh = await localUsageRequest(page);
+    assert.notEqual(fresh.id,stale.id);
+    assert.equal(fresh.range.cycleResetAt,resetAt);
+    assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
+    await updateLocalUsage(page,localUsagePayload(fresh.range),fresh.id);
+    await updateLocalUsage(page,localUsagePayload(stale.range),stale.id);
+    assert.equal(await page.locator('[data-period=week]').getAttribute('aria-pressed'),'true');
+    assert.deepEqual((await localUsageRequest(page)).range,fresh.range);
+  } finally {await close(page);}
+});
+
+test('a plan change cannot reveal stale readings on Cancel or while waiting for a different period',async()=>{
+  const plus=officialPayload(), pro={...plus,planName:'pro'};
+  const page=await pageFor(plus);
+  try{
+    await showLocalUsage(page);
+    const first=await localUsageRequest(page);
+    await updateLocalUsage(page,localUsagePayload(first.range),first.id);
+    await page.locator('[data-period=custom]').click();
+    await update(page,pro);
+    await page.locator('.cq-interval-cancel').click();
+    const current=await localUsageRequest(page);
+    assert.notEqual(current.id,first.id);
+    assert.equal(await page.locator('.cq-local-total').count(),0);
+    await updateLocalUsage(page,localUsagePayload(current.range),current.id);
+    await page.locator('[data-period=week]').click();
+    const pending=await localUsageRequest(page);
+    await update(page,plus);
+    assert.equal((await localUsageRequest(page)).id,pending.id,'the pending request completes before re-reading');
+    assert.equal(await page.locator('.cq-local-total').count(),0);
+    assert.equal(await page.locator('.cq-local-skeleton').isVisible(),true);
+    await updateLocalUsage(page,localUsagePayload(pending.range),pending.id);
+    const next=await localUsageRequest(page);
+    assert.notEqual(next.id,pending.id);
+    assert.equal(next.range.period,'cycle');
+    await updateLocalUsage(page,{errorCode:'TIMEOUT'},next.id);
+    assert.equal(await page.locator('.cq-local-placeholder').isVisible(),true);
+    assert.equal(await page.locator('.cq-local-total').count(),0);
+  }finally{await close(page);}
+});
+
+test('a failed custom query can be retried exactly without replacing the prior interval or an open draft', async () => {
+  const page = await pageFor(officialPayload(),{width:390,height:720},{timezoneId:'Asia/Shanghai'});
+  try {
+    await showLocalUsage(page);
+    const first = await localUsageRequest(page);
+    await updateLocalUsage(page,localUsagePayload(first.range,{partial:true}),first.id);
+    const custom = await applyCustom(page,'2026-10-02 08:20:00','2026-10-03 09:20:00');
+    await updateLocalUsage(page,{errorCode:'INVALID_RANGE'},custom.id);
+    assert.equal(await page.locator('[data-period=today]').getAttribute('aria-pressed'),'true');
+    assert.match(await page.locator('.cq-local-status').innerText(),/统计不完整/);
+    assert.match(await page.locator('.cq-local-read-error').innerText(),/自选.*无效/);
+    await page.locator('.cq-local-read-error button').click();
+    const retry = await localUsageRequest(page);
+    assert.deepEqual(retry.range,custom.range);
+    assert.notEqual(retry.id,custom.id);
+    await page.locator('[data-period=custom]').click();
+    const form = page.locator('.cq-interval-controls');
+    await form.locator('[name=intervalStart]').fill('2026-10-04');
+    await updateLocalUsage(page,{errorCode:'TIMEOUT'},custom.id);
+    await updateLocalUsage(page,localUsagePayload(retry.range),retry.id);
+    assert.equal(await form.locator('[name=intervalStart]').inputValue(),'2026-10-04');
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
+    assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/2026-10-02/);
+    assert.equal(await page.locator('.cq-local-read-error').isVisible(),false);
+    await page.locator('[data-period=week]').click();
+    const week = await localUsageRequest(page);
+    await updateLocalUsage(page,{errorCode:'TIMEOUT'},week.id);
+    await page.locator('.cq-local-refresh').click();
+    assert.deepEqual((await localUsageRequest(page)).range,custom.range);
+  } finally {await close(page);}
+});
+
+test('refreshing a ten minute reading leaves the range, primary value and timestamp in place', async () => {
+  const page = await pageFor(officialPayload(),{width:252,height:800},{timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-12-26T17:18:42+08:00')});
+    await showLocalUsage(page);
+    await page.locator('[data-period=hour]').click();
+    const {range,id} = await localUsageRequest(page);
+    const data = localUsagePayload(range);
+    data.interval.account = {status:'ok',usedPercent:11.82,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    await updateLocalUsage(page,data,id);
+    const layout = () => page.locator('.cq-range-dates,.cq-local-primary-estimate,.cq-local-result-stamp').evaluateAll(nodes=>
+      nodes.map(n=>[n.innerText,n.getBoundingClientRect().toJSON()]));
+    const before = await layout();
+    await page.locator('.cq-local-refresh').click();
+    await settle(page);
+    assert.equal(await page.locator('.cq-local-refresh').getAttribute('aria-busy'),'true');
+    assert.deepEqual(await layout(),before);
+  } finally {await close(page);}
+});
+
 test('daily selection and keyboard navigation do not replace whole-range totals or issue another request',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await applyCustom(page);await updateLocalUsage(page,dailyChartPayload(range),id);const before=await page.locator('.cq-local-total strong').getAttribute('title');
@@ -253,6 +459,55 @@ test('daily selection and keyboard navigation do not replace whole-range totals 
   await page.keyboard.press('ArrowRight');assert.equal(await page.locator('.cq-local-day[data-date="2026-10-02"]').getAttribute('aria-pressed'),'true');assert.equal((await localUsageRequest(page)).id,id);
   await page.locator('.cq-local-day[data-date="2026-10-04"]').click();assert.match(await page.locator('.cq-local-day-detail').innerText(),/暂不可用/);
  }finally{await close(page);}
+});
+
+test('a second delivery keeps the inspected day, page and focused disclosure in a long chart',async()=>{
+  const page=await pageFor();
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await applyCustom(page);
+    const data=dailyChartPayload(range);
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-local-chart-nav button').first().click();
+    await page.locator('.cq-local-day[data-date="2026-10-02"]').press('Enter');
+    const heading=page.locator('.cq-local-day-models > summary');
+    await heading.press('Enter');
+    await updateLocalUsage(page,data,id);
+    assert.equal(await page.locator('.cq-local-day[aria-pressed=true]').getAttribute('data-date'),'2026-10-02');
+    assert.equal(await heading.evaluate(n=>n===document.activeElement && n.parentElement.open),true);
+    await page.locator('[data-period=today]').click();
+    const next=await localUsageRequest(page);
+    await updateLocalUsage(page,localUsagePayload(next.range),next.id);
+    assert.equal(await page.locator('.cq-local-daily').count(),0);
+  } finally {await close(page);}
+});
+
+test('narrow English date presets and large API amounts stay readable as whole units',async()=>{
+  const page=await pageFor(officialPayload(),{width:252,height:780},{locale:'en-US',timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-12-26T17:18:42+08:00')});
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const data=localUsagePayload(range,{models:[{model:'gpt-6-astra',inputTokens:1000000000,cachedInputTokens:0,outputTokens:900000000,totalTokens:1900000000,cacheWriteInputTokens:0,cacheWriteKnown:true}]});
+    data.interval.account={status:'partial',usedPercent:99.99,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+    await updateLocalUsage(page,data,id);
+    const lines = node => {
+      const range=document.createRange();
+      range.selectNodeContents(node);
+      return new Set([...range.getClientRects()].filter(r=>r.width>1).map(r=>Math.round(r.bottom))).size;
+    };
+    const price=page.locator('.cq-local-cost > span').first();
+    assert.match(await price.textContent(),/^≈ \$[\d,]+\.\d\d$/);
+    assert.equal(await price.evaluate(lines),1,'a currency amount must not strand its approximation sign');
+    assert.equal(await price.evaluate(fullyVisible),true);
+    await page.locator('[data-period=custom]').click();
+    const yesterday=page.locator('[data-interval-preset=yesterday]');
+    assert.equal(await yesterday.innerText(),'Yesterday');
+    assert.equal(await yesterday.evaluate(lines),1);
+    await yesterday.press('Enter');
+    assert.equal(await yesterday.getAttribute('aria-pressed'),'true');
+    assert.equal(await yesterday.evaluate(n=>n.scrollWidth<=n.clientWidth+1),true);
+  } finally {await close(page);}
 });
 
 test('daily models and report downloads use the applied interval data without another query',async()=>{
@@ -343,7 +598,7 @@ test('empty, partial and tiny local usage remain distinct and session reset reje
   assert.equal(await page.locator('.cq-local-summary-details').count(),0);
   assert.doesNotMatch(await page.locator('.cq-local-result').innerText(),/未计价|总 token/);
   await updateLocalUsage(page,localUsagePayload(range,{partial:true}),id);assert.match(await page.locator('.cq-local-status').innerText(),/统计不完整/);
-  await updateLocalUsage(page,{errorCode:'LOCAL_USAGE_UNAVAILABLE'},id);assert.equal(await page.locator('.cq-local-status').innerText(),'读取失败，显示上次结果');assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/2/);
+  await updateLocalUsage(page,{errorCode:'LOCAL_USAGE_UNAVAILABLE'},id);assert.match(await page.locator('.cq-local-read-error').innerText(),/读取失败，显示上次结果/);assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/2/);
   await updateLocalUsage(page,localUsagePayload(range,{models:[{model:'gpt-6-astra',inputTokens:1,cachedInputTokens:0,outputTokens:0,totalTokens:1}]}),id);assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/<0\.01/);
   await page.evaluate(()=>__codexQuotaResetSession());assert.equal(await page.locator('#cq-local-usage').count(),0);await updateLocalUsage(page,localUsagePayload(range),id);assert.equal(await page.locator('#cq-local-usage').count(),0);
  }finally{await close(page);}
@@ -456,7 +711,7 @@ test('local refresh keeps prior results and never emits an extra official quota 
     assert.equal(await page.locator('.cq-local-refresh').isDisabled(),true);
     await updateLocalUsage(page,{errorCode:'TIMEOUT'},refresh.id);
     assert.equal(await page.locator('.cq-local-refresh').isDisabled(),false);assert.equal(await page.locator('.cq-local-total strong').textContent(),value);
-    assert.equal(await page.locator('.cq-local-status').innerText(),'读取失败，显示上次结果');
+    assert.match(await page.locator('.cq-local-read-error').innerText(),/今日读取超时，显示上次结果/);
     assert.equal(await page.evaluate(()=>__officialTests.length),0);
   }finally{await close(page);}
 });
@@ -533,6 +788,40 @@ test('statistics time zone sets day and week boundaries and handles DST in custo
   assert.equal(rebucketed.range.timeZone,'UTC');
   assert.equal(rebucketed.range.intervalStart,fall.range.intervalStart);
   assert.equal(rebucketed.range.intervalEnd,fall.range.intervalEnd);
+  await page.keyboard.press('Escape');
+  await updateLocalUsage(page,localUsagePayload(fall.range),fall.id);
+  await updateLocalUsage(page,{errorCode:'TIMEOUT'},rebucketed.id);
+  assert.equal(await page.locator('.cq-local-total').count(),0,'old-zone totals are not reused');
+  assert.equal(await page.locator('.cq-local-footer').isVisible(),false);
+  await page.locator('.cq-local-placeholder').getByRole('button',{name:'重试',exact:true}).click();
+  const retry=await localUsageRequest(page);
+  assert.deepEqual(retry.range,rebucketed.range);
+  await updateLocalUsage(page,localUsagePayload(retry.range),retry.id);
+  assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/UTC/);
+ }finally{await context.close();}
+});
+
+test('the clock preference updates the applied range and sampling times in place without another read',async()=>{
+ const {context,pages:[page]}=await sharedPages(1,{timezoneId:'Asia/Shanghai',locale:'en-US'});
+ try{
+  await page.clock.setFixedTime(new Date('2026-12-26T09:18:42Z'));
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const data=localUsagePayload(range);
+  data.interval.account={status:'partial',usedPercent:1.8,sampledStartAt:'2026-12-26T06:21:42Z',sampledEndAt:range.intervalEnd};
+  await updateLocalUsage(page,data,id);
+  await page.locator('.cq-account-sampling > summary').click();
+  const stamp=await page.locator('.cq-local-result-stamp').getAttribute('data-updated-at');
+  for(const use12 of [true,false]){
+   await page.locator('.cq-settings-button').click();
+   await page.locator('[data-settings=display]').click();
+   await page.locator('input[name=hour12]').setChecked(use12);
+   await page.keyboard.press('Escape');
+   assert.match(await page.locator('.cq-range-dates').innerText(),use12?/5:18\s*PM/:/17:18/);
+   assert.match(await page.locator('.cq-account-coverage').innerText(),use12?/2:21:42\s*PM/:/14:21:42/);
+   assert.equal(await page.locator('.cq-local-result-stamp').getAttribute('data-updated-at'),stamp);
+   assert.equal((await localUsageRequest(page)).id,id);
+  }
  }finally{await context.close();}
 });
 
@@ -568,7 +857,7 @@ test('cycle period sends reset context and renders reset-anchored cycle days cle
   const cycleRange={...req.range,start:'2026-11-03',intervalStart:cycleStart};
   const payload=localUsagePayload(cycleRange,{cycle:{startAt:cycleStart,resetAt,kind:'in_cycle'}});
   await updateLocalUsage(page,payload,req.id);
-  assert.match(await page.locator('.cq-range-dates').innerText(),/^本周期 · 11\.03–11\.05$/);
+  assert.match(await page.locator('.cq-range-dates').innerText(),/^本周期\s*11\.03–11\.05$/);
   assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/周期内重置/);
   assert.equal(await page.locator('.cq-local-day').count(),3);
   await page.locator('.cq-local-highlights').click();

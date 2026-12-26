@@ -98,34 +98,58 @@ export function createOfficialLayout(ui) {
     return {placement: "rail", host: rail, avatar, stack, profile, official};
   };
   const setStyleIfChanged = (node, prop, value) => { if (node.style[prop] !== value) node.style[prop] = value; };
+  // DOMRects use viewport coordinates. Fixed popovers inherit the host's CSS zoom.
+  const popoverBounds = popup => {
+    const scale = popup.currentCSSZoom || popup.getBoundingClientRect().width / parseFloat(getComputedStyle(popup).width) || 1;
+    const edge = 12 / scale;
+    return {scale, edge, right:innerWidth / scale - edge, bottom:innerHeight / scale - edge};
+  };
+  const fitPane = (body, availableHeight) => {
+    // Reserve space for a reading (80px) or a wrapped confirmation (120px). Keep the
+    // existing scrollport, tab order and controls when an edge stops being pinned.
+    const host = body.parentElement, header = host.querySelector("header"), tabs = header.nextElementSibling;
+    const room = availableHeight - 46 - (tabs.offsetHeight || 28); // border, title and one or two rows of tabs
+    const footer = host.querySelector(".cq-local-footer");
+    const scrollFooter = footer && room < 80 + (footer.offsetHeight || 27);
+    if (footer && body.contains(footer) !== scrollFooter) {
+      if (scrollFooter) body.append(footer);
+      else body.after(footer);
+    }
+    const scrollHeader = room < (footer ? 80 : 120);
+    if (body.contains(header) === scrollHeader) return;
+    const parent = scrollHeader ? body : host, before = scrollHeader ? body.firstChild : body;
+    const focused = document.activeElement;
+    for (const node of [header, tabs]) {
+      if (parent.moveBefore) parent.moveBefore(node, before);
+      else parent.insertBefore(node, before);
+    }
+    if (header.contains(focused) || tabs.contains(focused)) focused.focus({preventScroll:true});
+  };
   const positionPopover = () => {
     const popup = quotaShell?.popup, trigger = quotaShell?.trigger;
-    if (ui.motion.paneMotion || ui.motion.localLayout || !popup?.matches(":popover-open") || !visible(trigger)) { syncInlineAlert(); return; }
+    // Resizing can push the footer button offscreen while its open popup still has focus.
+    if (ui.motion.paneMotion || ui.motion.localLayout || !popup?.matches(":popover-open") || !trigger.getClientRects().length) { syncInlineAlert(); return; }
     const rect = trigger.getBoundingClientRect();
     const footer = anchors?.placement === "footer";
     const targetWidth = (footer ? localPopoverMinWidth : Math.max(localPopoverMinWidth, profileMenuWidth)) + "px";
     setStyleIfChanged(popup, "width", targetWidth);
-    let scale = popup.currentCSSZoom;
-    if (!scale) {
-      setStyleIfChanged(popup, "maxWidth", "none");
-      const cssWidth = parseFloat(getComputedStyle(popup).width);
-      scale = cssWidth && popup.getBoundingClientRect().width / cssWidth || 1;
-    }
+    const {scale, edge, right, bottom} = popoverBounds(popup);
     const anchorScale = trigger.currentCSSZoom || (trigger.offsetWidth && rect.width / trigger.offsetWidth) || scale;
-    setStyleIfChanged(popup, "maxWidth", Math.max(0, (innerWidth - 24) / scale) + "px");
+    setStyleIfChanged(popup, "maxWidth", Math.max(0, right - edge) + "px");
     popup.querySelector(".cq-group-usage[open]")?.cqFitLegend?.();
-    const bottom = footer ? rect.top - 8 * Math.max(anchorScale, scale) : Math.min(innerHeight - 12, rect.bottom);
-    const availableHeight = Math.max(0, (footer ? bottom - 12 : innerHeight - 24) / scale);
+    const anchorBottom = Math.min(bottom, (footer ? rect.top - 8 * Math.max(anchorScale, scale) : rect.bottom) / scale);
+    const availableHeight = Math.max(0, (footer ? anchorBottom : bottom) - edge);
     setStyleIfChanged(popup, "maxHeight", availableHeight + "px");
     const availStr = availableHeight + "px";
     if (popup.style.getPropertyValue("--cq-available-height") !== availStr) popup.style.setProperty("--cq-available-height", availStr);
+    for (const body of popup.querySelectorAll(".cq-local-body,.cq-settings-body")) fitPane(body, availableHeight);
     const popupRect = popup.getBoundingClientRect();
     const width = popupRect.width;
     const preferredLeft = footer
       ? Math.max(anchors.host.getBoundingClientRect().left + 10 * anchorScale, rect.right + 8 * anchorScale - width)
       : rect.right + 4 * anchorScale;
-    setStyleIfChanged(popup, "left", Math.max(12, Math.min(innerWidth - width - 12, preferredLeft)) / scale + "px");
-    setStyleIfChanged(popup, "top", Math.max(12, bottom - popupRect.height) / scale + "px");
+    setStyleIfChanged(popup, "left", Math.max(edge, Math.min(right - width / scale, preferredLeft / scale)) + "px");
+    setStyleIfChanged(popup, "top", Math.max(edge, anchorBottom - popupRect.height / scale) + "px");
     if (popup.style.getPropertyValue("--cq-control-right") !== "8px") popup.style.setProperty("--cq-control-right", "8px");
     document.getElementById("cq-local-usage")?.cqSyncFooterScroll?.();
     syncReleaseUI(); syncInlineAlert();
@@ -421,7 +445,7 @@ export function createOfficialLayout(ui) {
         animatePopover(false);
         hideRefreshMessage();
         if (ui.usage.sparkbar.requestedPlan !== undefined && ui.usage.sparkbar.requestedPlan !== sparkbarPlanKey()) warmSparkbar();
-        popup.querySelectorAll(".cq-local-refresh > svg,.cq-range-spinner").forEach(stopMotion);
+        popup.querySelectorAll(".cq-local-refresh > svg").forEach(stopMotion);
         if (escapeClose) trigger.focus({preventScroll: true});
         escapeClose = false;
       }
@@ -590,7 +614,7 @@ export function createOfficialLayout(ui) {
   };
 
   return {
-    applyHostTheme, getHostTheme, visible, installLayout, positionPopover, themeAttributes,
+    applyHostTheme, getHostTheme, visible, installLayout, positionPopover, popoverBounds, themeAttributes,
     invalidateHostTheme, observeOfficialCards,
     get quotaShell() { return quotaShell; },
     get anchors() { return anchors; },

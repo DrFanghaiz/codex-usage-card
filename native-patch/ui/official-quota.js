@@ -225,7 +225,7 @@ export function createOfficialQuota(ui) {
       if (changedPlan) ui.turns.resetTurnUsage();
       const local = document.getElementById("cq-local-usage");
       const result = local?.querySelector(".cq-local-result");
-      if (result && local.cqPeriod !== "custom") {
+      if (result && (local.cqPendingUsage?.period ?? local.cqPeriod) !== "custom") {
         const capped = windows => windows.filter(w => w.usedPercent === 100).map(w => w.label).sort().join(",");
         const limits = capped(data.windows);
         const prevWindows = previous?.windows || [];
@@ -240,6 +240,8 @@ export function createOfficialQuota(ui) {
       const panelVisible = Boolean(result && !local.hidden && !result.hidden && local.closest(":popover-open"));
       const settings = document.getElementById("cq-settings");
       const settingsVisible = Boolean(settings && !settings.hidden && settings.closest(":popover-open"));
+      if (result?.dataset.loaded && ui.usage.readingUsage && ui.usage.localUsagePlanStale)
+        ui.usage.showPendingUsage(local);
       if (result && !ui.usage.readingUsage &&
           ((local.cqBillingDirty && local.cqPeriod !== "custom" && panelVisible) ||
            (ui.usage.localUsagePlanStale && (panelVisible || settingsVisible))))

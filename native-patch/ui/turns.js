@@ -4,7 +4,7 @@ import { compactLocalTokens, validLocalModels } from "./config.js";
 export function createTurns(ui) {
   const {localOnly, requestEpoch} = ui;
   const {isChinese, words, validLocalIssues} = ui.config;
-  const {applyHostTheme, getHostTheme, themeAttributes} = ui.layout;
+  const {applyHostTheme, getHostTheme, popoverBounds, themeAttributes} = ui.layout;
   const {toolIcon} = ui.motion;
   const {apiPricing, localQuotaEstimate, localEstimateText, usageReferenceBaselines, turnPlan} = ui.pricing;
   const {openSettings} = ui.settings;
@@ -50,6 +50,27 @@ export function createTurns(ui) {
     conversationText.textContent=summary || conversationLabel;
     conversationTrigger.setAttribute("aria-label",summary ? `${conversationName} · ${summary}` : conversationName);
   };
+  const positionConversation = () => {
+    if (!conversationOutput.matches(":popover-open")) return;
+    const {scale, edge, right, bottom} = popoverBounds(conversationOutput);
+    const rect = conversationTrigger.getBoundingClientRect();
+    // Select the roomier side independently of wrapping and scrollbar width.
+    const above = rect.top + rect.bottom > innerHeight;
+    const inset = Math.max(edge, (above ? innerHeight - rect.top : rect.bottom) / scale + 6);
+    const room = Math.max(0, bottom - inset);
+    conversationOutput.style.setProperty("--cq-edge", edge + "px");
+    conversationOutput.toggleAttribute("data-cq-short", room < 160);
+    conversationOutput.toggleAttribute("data-cq-above", above);
+    conversationOutput.style.maxHeight = room + "px";
+    if (!CSS.supports("top: anchor(bottom)")) {
+      const left = Math.min(rect.left / scale, right - conversationOutput.getBoundingClientRect().width / scale);
+      conversationOutput.style.left = Math.max(edge, left) + "px";
+      conversationOutput.style.top = above ? "auto" : inset + "px";
+      conversationOutput.style.bottom = above ? inset + "px" : "auto";
+    }
+    const tabIndex = conversationOutput.scrollHeight > conversationOutput.clientHeight ? 0 : -1;
+    if (conversationOutput.tabIndex !== tabIndex) conversationOutput.tabIndex = tabIndex;
+  };
   const resetConversationUsage = () => {
     conversationRead=null;
     if (conversationOutput.matches(':popover-open')) conversationOutput.hidePopover();
@@ -90,11 +111,7 @@ export function createTurns(ui) {
         applyHostTheme(conversationOutput, getHostTheme());
         document.body.append(conversationOutput);
       }
-      if (conversationOutput.matches(":popover-open") && !CSS.supports("top: anchor(bottom)")) {
-        const rect=conversationTrigger.getBoundingClientRect();
-        conversationOutput.style.top=`${rect.bottom}px`;
-        conversationOutput.style.left=`${Math.max(12,Math.min(rect.left,innerWidth-conversationOutput.offsetWidth-12))}px`;
-      }
+      positionConversation();
     }
   };
   const resetTurnUsage = () => {
@@ -237,7 +254,12 @@ export function createTurns(ui) {
       row.className=className;
       if (className) row.title=turnDescription;
       name.textContent=label;
-      number.textContent=value;
+      // A range may wrap at the dash, never between a value and its sign or unit.
+      for (const part of value.split(/(?<=–)/)) {
+        const group=document.createElement("span");
+        group.textContent=part;
+        number.append(group);
+      }
       row.append(name,number);
       readings.append(row);
     }
@@ -254,6 +276,7 @@ export function createTurns(ui) {
       conversationOutput.append(note);
     }
     setConversationSummary(range && !data.partial && !estimate.partial ? words("周等值 ","Weekly equiv. ")+range : `${tokenText} token`);
+    positionConversation();
   };
   const scanTurns = () => {
     if (!turnInstalled || document.visibilityState === 'hidden') return;
@@ -376,12 +399,20 @@ export function createTurns(ui) {
     conversationOutput.setAttribute("popover","auto");
     conversationOutput.setAttribute("role","status");
     resetConversationUsage();
+    const popupResize = new ResizeObserver(positionConversation);
     conversationOutput.addEventListener("toggle",({newState})=>{
       if(!turnInstalled) return;
       const open=newState==="open";
       conversationTrigger.setAttribute("aria-expanded",String(open));
-      if(open)requestConversationUsage();
-      else if(conversationRead)conversationRead.queued=false;
+      if (open) {
+        requestConversationUsage();
+        positionConversation();
+        popupResize.observe(conversationTrigger);
+        popupResize.observe(conversationOutput);
+      } else {
+        popupResize.disconnect();
+        if (conversationRead) conversationRead.queued=false;
+      }
     });
     turnTextObserver = new MutationObserver(() => scheduleTurnScan());
     turnObserver = new MutationObserver(records => {
@@ -399,12 +430,13 @@ export function createTurns(ui) {
       }
     });
     turnObserver.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['data-content-search-turn-key']});
-    turnThemeObserver = new MutationObserver(() => scheduleTurnScan());
+    const onTurnEnvironmentChange = () => { positionConversation(); scheduleTurnScan(); };
+    turnThemeObserver = new MutationObserver(onTurnEnvironmentChange);
     turnThemeObserver.observe(document.documentElement,{attributes:true,attributeFilter:themeAttributes});
     turnThemeObserver.observe(document.body,{attributes:true,attributeFilter:themeAttributes});
-    const onTurnEnvironmentChange = () => scheduleTurnScan();
     const turnColorScheme = matchMedia('(prefers-color-scheme: dark)');
     const onTurnScroll = event => {
+      if (event.target === document || event.target.contains?.(conversationTrigger)) positionConversation();
       if (event.target === document || turnTextTargets.some(button=>event.target.contains?.(button))) scheduleTurnScan();
     };
     turnColorScheme.addEventListener('change', onTurnEnvironmentChange);
@@ -413,6 +445,7 @@ export function createTurns(ui) {
     document.addEventListener('visibilitychange', onTurnEnvironmentChange);
     globalThis.__codexQuotaTurnUsageCleanup = () => {
       turnInstalled = false;
+      popupResize.disconnect();
       turnObserver.disconnect(); turnTextObserver.disconnect(); turnTextTargets = []; observedTitle = undefined; turnThemeObserver.disconnect();
       turnColorScheme.removeEventListener('change', onTurnEnvironmentChange);
       document.removeEventListener('scroll', onTurnScroll, true);

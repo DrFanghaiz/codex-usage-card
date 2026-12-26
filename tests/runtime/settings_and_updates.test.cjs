@@ -3,7 +3,7 @@ const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const {
-  source, shell, officialPayload, setup, settle, open, update, close, geometry, finishAnimations,
+  source, shell, officialPayload, setup, settle, open, update, close, geometry, fullyVisible, finishAnimations,
   localUsagePayload, localUsageRequest, showLocalUsage, updateLocalUsage, openReferences,
   releasePayload, releaseProbe, replyRelease, pageFor, sharedPages,
 } = createRuntimeFixture();
@@ -333,6 +333,125 @@ test('late notification permission cannot override a newer toggle or resurrect a
 
 
 
+test('saved quota thresholds remain readable with the percent unit and invalid edits stay local',async()=>{
+  for(const [width,locale,colorScheme] of [[276,'zh-CN','light'],[252,'en-US','dark']]){
+    const {context,pages:[page]}=await sharedPages(1,{viewport:{width,height:540},locale,colorScheme});
+    try {
+      await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();
+      await page.locator('[data-settings=alerts]').click();
+      await page.locator('[name=alerts]').check();
+      const input=page.locator('[name=thresholds]');
+      const saved=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')).thresholds);
+      for(const [value,expected] of [['95,75,50,25','95,75,50,25'],['20,10','20,10'],[' 99 ， 77, 55 ,33 ','99,77,55,33']]){
+        await input.fill(value);await input.press('Tab');
+        await page.locator('[data-settings=display]').click();await page.locator('[data-settings=alerts]').click();
+        assert.equal(await saved(),expected);
+        assert.equal(await input.inputValue(),expected);
+        assert.ok(await input.evaluate(fullyVisible));
+        assert.ok(await input.evaluate(el=>{
+          const box=el.getBoundingClientRect(),unit=el.nextElementSibling.getBoundingClientRect();
+          const row=el.closest('label').getBoundingClientRect();
+          return el.scrollWidth<=el.clientWidth+1 && box.right<=unit.left && unit.right<=row.right &&
+            el.nextElementSibling.textContent==='%' && el.closest('label').scrollWidth<=el.closest('label').clientWidth+1;
+        }),locale+' '+expected+' and % must fit without scrolling or overlap');
+      }
+      await input.fill('15,0,5');await input.press('Enter');
+      assert.equal(await input.evaluate(el=>el===document.activeElement),true);
+      assert.equal(await saved(),'99,77,55,33');
+      assert.equal(await input.getAttribute('aria-invalid'),'true');
+      assert.ok(await input.evaluate(el=>{
+        const error=document.getElementById(el.getAttribute('aria-describedby'));
+        return error?.checkVisibility() && /1–99/.test(error.textContent);
+      }));
+      await input.press('Tab');
+      assert.equal(await input.getAttribute('aria-invalid'),'true');
+      await input.fill('10,5');await input.press('Tab');
+      assert.equal(await saved(),'10,5');
+      assert.notEqual(await input.getAttribute('aria-invalid'),'true');
+    } finally {await context.close();}
+  }
+});
+
+test('budget distinguishes missing and zero limits from active limits at narrow widths',async()=>{
+  const {context,pages:[page]}=await sharedPages(1,{viewport:{width:252,height:540}});
+  try {
+    await update(page,officialPayload());await open(page);await page.locator('.cq-settings-button').click();
+    await page.locator('[data-settings=alerts]').click();
+    const summary=page.locator('.cq-budget summary'),limit=page.locator('[name=budgetLimit]');
+    assert.match(await summary.innerText(),/关闭/);
+    await summary.click();await page.locator('[name=budgetPeriod]').selectOption('today');
+    for(const value of ['','300000','0','1000000000000000']){
+      if(value==='1000000000000000')await page.locator('[name=budgetUnit]').selectOption('api');
+      await limit.fill(value);await limit.press('Tab');
+      await summary.click();
+      const caption=await summary.innerText();
+      if(!Number(value)) {
+        assert.match(caption,/未设上限/);
+        assert.equal(await limit.getAttribute('placeholder'),'输入上限');
+      } else if(value==='300000')assert.match(caption,/每日[\s\S]*300K tokens/);
+      else assert.match(caption,/每日[\s\S]*1,000,000,000,000,000\.00/);
+      assert.ok(await summary.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.firstElementChild.offsetHeight<25));
+      await summary.click();
+      assert.equal(await limit.inputValue(),Number(value)?value:'');
+      assert.ok(await limit.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      assert.equal(await page.locator('[name=system]').isVisible(),Boolean(Number(value)));
+    }
+    await page.evaluate(()=>Object.assign(document.body.style,{zoom:'1.5',width:innerWidth/1.5+'px',height:innerHeight/1.5+'px'}));
+    await settle(page);
+    assert.ok(await limit.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'16 digits fit at 150% zoom');
+    await summary.click();
+    assert.ok(await summary.evaluate(el=>el.scrollWidth<=el.clientWidth+1 && el.offsetHeight<55),'long amount fits below the period');
+    await summary.click();
+    await limit.fill('-2');await limit.press('Enter');
+    assert.equal(await limit.getAttribute('aria-invalid'),'true');
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')).budgetLimit),1e15);
+    await limit.fill('10');await limit.press('Enter');
+    assert.notEqual(await limit.getAttribute('aria-invalid'),'true');
+    assert.equal(await page.evaluate(()=>JSON.parse(localStorage.getItem('codex-usage-card.settings.v2')).budgetLimit),10);
+  } finally {await context.close();}
+});
+
+test('diagnostic copy reports failures at the button and ignores replies for obsolete reports',async()=>{
+  const page=await pageFor(officialPayload(),{width:390,height:420});
+  try {
+    await page.evaluate(()=>{
+      const debug=console.debug;
+      console.debug=(event,id,...rest)=>{if(event==='__codexQuotaDoctorRequest__')globalThis.doctorId=id;debug(event,id,...rest);};
+      globalThis.copies=[];
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+        writeText:text=>new Promise((resolve,reject)=>copies.push({text,resolve,reject})),
+      }});
+    });
+    await openMaintenance(page);
+    const run=async()=>{
+      await page.locator('.cq-doctor').click();
+      await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:true,Calibration:[{Plan:'Pro',
+        Models:Array.from({length:5},(_,i)=>({Model:'gpt-6.'+i,Recent:20,History:60,ModelDial:20,ValidDays:20,FitDays:17})),
+        Rejections:{partial:4}}]},doctorId));
+      await settle(page);
+    };
+    const copy=page.locator('.cq-copy'),failure=page.getByText(/复制失败/);
+    await run();
+    await copy.evaluate(el=>el.scrollIntoView({block:'end'}));
+    await copy.press('Enter');
+    assert.equal(await page.evaluate(()=>copies[0].text),await page.locator('#cq-diagnosis').textContent());
+    await page.evaluate(()=>copies[0].reject());await settle(page);
+    assert.ok(await failure.evaluate(fullyVisible) && await copy.evaluate(fullyVisible),
+      'failure and copy button must be visible together without manual scrolling');
+    assert.equal(await failure.getAttribute('role'),'status');
+    assert.ok(await copy.evaluate(el=>document.activeElement===el));
+    await copy.press('Enter');await copy.press('Enter');
+    await page.evaluate(()=>copies[2].resolve());await page.evaluate(()=>copies[1].reject());await settle(page);
+    assert.ok(await page.getByText('已复制',{exact:true}).evaluate(fullyVisible));
+    await copy.press('Enter');await run();
+    await page.evaluate(()=>copies[3].resolve());await settle(page);
+    assert.doesNotMatch(await page.locator('#cq-settings').innerText(),/已复制|复制失败/);
+    await copy.press('Enter');await page.locator('[data-settings=display]').click();
+    await page.evaluate(()=>copies[4].reject());await settle(page);
+    assert.doesNotMatch(await page.locator('#cq-settings').innerText(),/已复制|复制失败/);
+  } finally {await close(page);}
+});
+
 test('self-drawn switches expose only relevant controls and survive host reset and synced preferences',async()=>{
   const {context,pages:[page,other]}=await sharedPages(2);try{
     await page.addStyleTag({content:'input[type=checkbox]{appearance:none;background:transparent;border:0}'});
@@ -656,6 +775,30 @@ test('retry keeps the failed minimum and waits for a fresh check after revocatio
   } finally {await close(page);}
 });
 
+test('at 125% zoom narrow settings tabs, update captions and mirror names fit their rows',async()=>{
+  const page=await pageFor(officialPayload(),{width:252,height:410},{locale:'en-US'});
+  try {
+    await page.evaluate(()=>Object.assign(document.body.style,{zoom:'1.25',width:innerWidth/1.25+'px',height:innerHeight/1.25+'px'}));
+    await openMaintenance(page);
+    const labels=page.locator('.cq-settings-tabs button, .cq-update-route label, .cq-update-route select, .cq-release-link span');
+    assert.deepEqual(await labels.evaluateAll(els=>els.filter(el=>el.checkVisibility() && el.scrollWidth>el.clientWidth+1)
+      .map(el=>el.name||el.innerText)),[]);
+    await page.locator('[name=updateProxy]').click();
+    const option=page.getByRole('option',{name:'gh-proxy.com',exact:true});
+    assert.ok(await option.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return rect.width>0 && rect.left>=-1 && rect.right<=innerWidth+1 && el.scrollWidth<=el.clientWidth+1;
+    }));
+    await page.keyboard.press('Escape');
+    assert.ok(await page.locator('[name=updateProxy]').evaluate(el=>el===document.activeElement));
+    await page.locator('[data-settings=display]').click();
+    assert.ok(await page.locator('[name=turnBadges]').evaluate(el=>{
+      const row=el.closest('label').getBoundingClientRect();
+      return el.getBoundingClientRect().right>=row.right-16;
+    }),'wrapped labels keep switches aligned with other controls');
+  }finally{await close(page);}
+});
+
 test('update download route and mirror proxy controls save, validate custom URLs and fit narrow popovers',async()=>{
   const page=await pageFor(officialPayload(),{width:252,height:720});
   try {
@@ -672,6 +815,12 @@ test('update download route and mirror proxy controls save, validate custom URLs
     const custom=page.locator('[name=updateCustomProxy]'), save=page.locator('.cq-update-custom-save');
     const status=page.locator('.cq-update-route-status');
     assert.equal(await route.inputValue(),'auto');
+    assert.deepEqual(await route.locator('option').allTextContents(),['自动','仅 GitHub','加速代理']);
+    assert.ok(await route.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await route.click();
+    assert.ok(await route.locator('option').evaluateAll(options=>options.every(el=>el.scrollWidth<=el.clientWidth+1)));
+    await page.keyboard.press('Escape');
+    assert.match(await page.locator('.cq-update-route-hint').innerText(),/GitHub.*代理.*IP.*SHA-256.*版本/);
     assert.equal(await proxy.isVisible(),true);
     assert.equal(await proxy.inputValue(),'gh-proxy.com');
     assert.equal(await custom.isVisible(),false);

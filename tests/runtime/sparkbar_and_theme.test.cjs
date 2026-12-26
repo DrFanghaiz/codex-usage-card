@@ -450,6 +450,37 @@ function contrastRatio(foreground,background) {
   return Math.max(ratio,1/ratio);
 }
 
+test('small usage labels stay legible on both the panel and its tinted surfaces',async()=>{
+  for(const dark of [false,true]){
+    const page=await sparkbarPage({footer:true,dark,colorScheme:dark?'dark':'light'});
+    try{
+      await showLocalUsage(page);
+      const {range,id}=await localUsageRequest(page);
+      const data=localUsagePayload(range);
+      data.reference.basis='cycle';
+      await updateLocalUsage(page,data,id);
+      await page.locator('.cq-local-usage-details > summary').click();
+      const colors=await page.locator('.cq-kpi-label,.cq-weekly-basis,.cq-local-result-stamp,.cq-comp-vol').evaluateAll(nodes=>{
+        // Compose the translucent card and each inset over the fixture background.
+        const ctx=document.createElement('canvas').getContext('2d',{willReadFrequently:true});
+        const rgb=()=>Array.from(ctx.getImageData(0,0,1,1).data).slice(0,3).join(',');
+        const paint=color=>{ctx.fillStyle=color;ctx.fillRect(0,0,1,1);};
+        return nodes.map(node=>{
+          const layers=[];
+          for(let el=node;el;el=el.parentElement) layers.push(getComputedStyle(el).backgroundColor);
+          ctx.clearRect(0,0,1,1);
+          layers.reverse().forEach(paint);
+          const background=rgb();
+          paint(getComputedStyle(node).color);
+          return [node.className,background,rgb()];
+        });
+      });
+      assert.equal(new Set(colors.map(([name])=>name)).size,4);
+      for(const [name,bg,fg] of colors) assert.ok(contrastRatio(fg,bg)>=4.5,JSON.stringify({dark,name,bg,fg}));
+    }finally{await close(page);}
+  }
+});
+
 test('warm custom theme colors and fonts follow the host across the usage widget',async()=>{
  const page=await sparkbarPage({footer:true});try{
   await page.addStyleTag({content:`

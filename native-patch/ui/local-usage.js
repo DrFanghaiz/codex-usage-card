@@ -17,11 +17,16 @@ export function createLocalUsage(ui) {
   const {hasNewRelease, syncReleaseUI} = ui.release;
   const {openSettings} = ui.settings;
 
-  let localUsageTimer, localUsageRequestId, localUsageRequestScope, localUsageRequestPlan, localUsageSequence = 0;
+  // The Helper may send a cached result and a later correction under the same request ID.
+  // Keep the requested interval for validation, separate from the resolved interval on screen.
+  let localUsageTimer, usageRequest, displayedUsage, localUsageSequence = 0;
   let sparkbar, sparkbarRequestId, sparkbarRange, sparkbarResetScope, turnReferenceKey;
   const sparkbarOfficialPlan = () => globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() || "";
   const sparkbarPlanKey = () => localOnly ? "" : `${sparkbarOfficialPlan()}:${turnPlan()}`;
-  const localUsagePlanStale = () => !localOnly && localUsageRequestPlan !== undefined && localUsageRequestPlan !== sparkbarPlanKey();
+  const localUsagePlanStale = () => Boolean(usageRequest && usageRequest.plan !== sparkbarPlanKey());
+  const currentDisplay = () => displayedUsage && displayedUsage.scope === globalThis.__codexQuotaSessionScope &&
+    displayedUsage.plan === sparkbarPlanKey() && displayedUsage.zone === usageZoneId() &&
+    (displayedUsage.range.timeZone || "") === ui.config.preferences.timeZone;
   const sparkbarDays = () => {
     const scope = globalThis.__codexQuotaSessionScope, timeZone = usageZoneId();
     if (!sparkbar || sparkbar.scope !== scope || sparkbar.timeZone !== timeZone || sparkbar.preference !== ui.config.preferences.timeZone) {
@@ -117,7 +122,7 @@ export function createLocalUsage(ui) {
     renderSparkbar();
     if (!sparkbar?.scope || sparkbar.scope === sparkbarResetScope || document.visibilityState !== "visible" ||
         !ui.layout.visible(ui.layout.quotaShell?.trigger) || ui.layout.quotaShell.trigger.matches('[aria-expanded="true"]') ||
-        (localUsageTimer && localUsageRequestScope === sparkbar.scope)) return;
+        (localUsageTimer && usageRequest?.scope === sparkbar.scope)) return;
     const dates = sparkbarDays();
     const today = dates.at(-1), now = Date.now(), plan = sparkbarPlanKey();
     if (sparkbar.requestedAt !== null && now - sparkbar.requestedAt < 60000 &&
@@ -138,16 +143,13 @@ export function createLocalUsage(ui) {
     ui.layout.quotaShell?.trigger.focus({preventScroll:true});
   };
   const syncLocalRefresh = panel => {
-    const button=panel.querySelector(".cq-local-refresh"), glyphs=[button.firstElementChild,...panel.querySelectorAll('.cq-range-spinner')];
+    const button=panel.querySelector(".cq-local-refresh"), glyph=button.firstElementChild;
     const busy=panel.querySelector(".cq-local-result").getAttribute("aria-busy")==="true";
     button.disabled=busy || !panel.querySelector(".cq-interval-controls").hidden;
     button.setAttribute("aria-busy",String(busy));
-    for(const glyph of glyphs) {
-      if(busy && ui.layout.quotaShell?.trigger.getAttribute("aria-expanded")==="true" && !reducedMotion.matches && document.visibilityState==="visible" && glyph.getClientRects().length) {
-        if(!motions.has(glyph))move(glyph,{transform:["rotate(0deg)","rotate(360deg)"]},{duration:.9,ease:"linear",repeat:Infinity},()=>glyph.style.removeProperty("transform"));
-      } else if (glyph!==button.firstElementChild || motions.get(glyph)?.looping ||
-          !ui.layout.quotaShell?.trigger.matches('[aria-expanded="true"]') || reducedMotion.matches) stopMotion(glyph);
-    }
+    if(busy && ui.layout.quotaShell?.trigger.getAttribute("aria-expanded")==="true" && !reducedMotion.matches && document.visibilityState==="visible" && glyph.getClientRects().length) {
+      if(!motions.has(glyph))move(glyph,{transform:["rotate(0deg)","rotate(360deg)"]},{duration:.9,ease:"linear",repeat:Infinity},()=>glyph.style.removeProperty("transform"));
+    } else if (motions.get(glyph)?.looping || !ui.layout.quotaShell?.trigger.matches('[aria-expanded="true"]') || reducedMotion.matches) stopMotion(glyph);
   };
   globalThis.__codexQuotaLocalUsageCleanup = () => {
     clearTimeout(localUsageTimer);
@@ -191,82 +193,81 @@ export function createLocalUsage(ui) {
     memberTimer = setTimeout(() => {
       scheduleMembers();
       const panel = visibleUsagePanel();
-      if (!panel || localUsageTimer || localUsageRequestScope !== globalThis.__codexQuotaSessionScope || !globalThis.__codexQuotaLocalUsageRange) return;
-      const range = {...globalThis.__codexQuotaLocalUsageRange, cacheOnly:true, membersOpen:Boolean(visibleMembers())};
-      delete range.saveReferencePlan;
-      delete range.refreshReference;
-      delete range.skipSync;
+      if (!panel || localUsageTimer || !currentDisplay()) return;
+      const range = {...displayedUsage.range, cacheOnly:true, membersOpen:Boolean(visibleMembers())};
       memberRequestId = `members-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
       console.info("__codexQuotaLocalUsageRequest__", memberRequestId, JSON.stringify(range));
     }, 60000);
   };
   document.addEventListener("visibilitychange", scheduleMembers);
-  const sendInterval = range => {
-    localUsageRequestId = `local-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
-    const id = localUsageRequestId;
-    localUsageTimer = setTimeout(() => globalThis.__codexQuotaUpdateLocalUsage?.({errorCode: "TIMEOUT"}, id), 60000);
-    console.info("__codexQuotaLocalUsageRequest__", id, JSON.stringify(range));
-  };
-  const buildLocalUsageRange = (panel, {saveReferencePlan = false, refreshReference = false, skipSync = false} = {}) => {
-    if(panel.cqPeriod!=="custom") {
+  const buildLocalUsageRange = (panel, period, interval, {saveReferencePlan, refreshReference, skipSync}) => {
+    if(period!=="custom") {
       const end=new Date(), today=localDayIndex(localDate(end));
       const weekday=new Date(today*86400000).getUTCDay();
-      const start=panel.cqPeriod==="hour" ? new Date(end.getTime()-600000) :
-        localDayStart(panel.cqPeriod==="week" ? today-(weekday+6)%7 : today);
-      panel.cqAppliedInterval={intervalStart:start.toISOString(),intervalEnd:end.toISOString()};
+      const start=period==="hour" ? new Date(end.getTime()-600000) :
+        localDayStart(period==="week" ? today-(weekday+6)%7 : today);
+      interval={intervalStart:start.toISOString(),intervalEnd:end.toISOString()};
     }
-    const interval=panel.cqAppliedInterval;
     const start=localDate(new Date(interval.intervalStart)),end=localDate(new Date(interval.intervalEnd));
-    const weeklyResetAt = !localOnly && panel.cqPeriod === "week"
+    const weeklyResetAt = !localOnly && period === "week"
       ? globalThis.__codexQuotaOfficialPayload?.windows?.find(w => w?.label === "Weekly")?.resetAt : null;
-    return {start, end, ...interval,
-      ...(panel.cqPeriod === "custom" ? {period:"custom"} : {}),
-      ...(panel.cqPeriod === "week" && !localOnly ? {period:"cycle", ...(Number.isFinite(weeklyResetAt) && weeklyResetAt > 0 ? {cycleResetAt:weeklyResetAt} : {})} : {}),
+    return {start, end, intervalStart:interval.intervalStart, intervalEnd:interval.intervalEnd,
+      ...(period === "custom" ? {period:"custom"} : {}),
+      ...(period === "week" && !localOnly ? {period:"cycle", ...(Number.isFinite(weeklyResetAt) && weeklyResetAt > 0 ? {cycleResetAt:weeklyResetAt} : {})} : {}),
       ...(ui.config.preferences.timeZone ? {timeZone:ui.config.preferences.timeZone} : {}),
       referencePlan:saveReferencePlan ? panel.cqReferenceRow.querySelector("select").value : turnPlan(),
       ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
       ...(refreshReference ? {refreshReference:true} : {}),
       ...(skipSync ? {skipSync:true} : {})};
   };
-  const refreshForEvidence = panel => {
-    panel.cqBillingDirty = false;
-    panel.cqReferenceDirty = false;
-    clearTimeout(localUsageTimer);
-    localUsageRequestScope = globalThis.__codexQuotaSessionScope;
-    localUsageRequestPlan = sparkbarPlanKey();
-    globalThis.__codexQuotaLocalUsageRange = buildLocalUsageRange(panel, {skipSync:true});
-    sendInterval(globalThis.__codexQuotaLocalUsageRange);
+  const clearDisplayedUsage = panel => {
+    displayedUsage = null;
+    const result = panel.querySelector(".cq-local-result");
+    stopLocalMotions(result);
+    result.replaceChildren();
+    delete result.dataset.loaded;
+    delete panel.cqLastReadAt;
+    delete panel.cqClearMembers;
+    delete panel.cqUpdateMembers;
+    panel.querySelector(".cq-local-footer").hidden = true;
+    const stamp = panel.querySelector(".cq-local-result-stamp");
+    delete stamp.dataset.updatedAt;
+    delete stamp.dataset.appliedInterval;
+    stamp.textContent = stamp.title = "";
+    panel.querySelector(".cq-local-refresh").title = words("刷新本机日志", "Refresh local logs");
+    const status = panel.querySelector(".cq-local-status");
+    status.textContent = status.title = "";
   };
-  const requestLocalUsage = (panel, change = () => {}, saveReferencePlan = false, refreshReference = false) => {
+  const showPendingUsage = (panel, select = false) => {
+    const {period} = usageRequest;
+    if (displayedUsage && !currentDisplay()) clearDisplayedUsage(panel);
+    animateLocalLayout(panel,()=>{
+      panel.querySelector(".cq-local-read-error").hidden=true;
+      panel.querySelector(".cq-local-result").setAttribute("aria-busy", "true");
+      if (select) panel.cqSetIntervalEditor(false);
+      else panel.cqSyncPeriod();
+      if (!displayedUsage) showLocalPlaceholder(panel,true);
+      const target=panel.querySelector(`[data-period="${period}"]`);
+      panel.querySelector(".cq-local-estimate-tag").textContent=words(`正在读取${target.textContent}用量`, `Reading usage · ${target.textContent}`);
+      syncLocalRefresh(panel);
+    });
+  };
+  const requestLocalUsage = (panel, options = {}) => {
+    const {period = panel.cqPeriod, interval = panel.cqAppliedInterval, refreshReference, skipSync} = options;
     memberRequestId = null;
     panel.cqBillingDirty = false;
     panel.cqReferenceDirty = false;
     panel.cqCloseCalendar?.(false);
     clearTimeout(localUsageTimer);
     sparkbarRequestId = null;
-    localUsageRequestScope = globalThis.__codexQuotaSessionScope;
-    localUsageRequestPlan = sparkbarPlanKey();
-    globalThis.__codexQuotaLocalUsageRange = buildLocalUsageRange(panel, {saveReferencePlan, refreshReference});
-    const interval = panel.cqAppliedInterval;
-    const result = panel.querySelector(".cq-local-result");
-    // A reference retry must leave the last local reading and range controls usable.
-    if (!refreshReference) animateLocalLayout(panel,()=>{
-      change();
-      if (!result.dataset.loaded) showLocalPlaceholder(panel,true);
-      const replacingRange = Boolean(result.dataset.loaded) && panel.cqPeriod === "custom" &&
-        panel.querySelector(".cq-local-result-stamp").dataset.appliedInterval !== `${interval.intervalStart} — ${interval.intervalEnd} · ${usageZoneId()}`;
-      panel.toggleAttribute("data-cq-range-pending",replacingRange);
-      const footer=panel.querySelector(".cq-local-footer");
-      if (footer && (!result.dataset.loaded || replacingRange)) footer.hidden=true;
-      result.setAttribute("aria-busy", "true");
-      const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("读取中…", "Reading…");query.setAttribute("aria-busy","true");
-      panel.querySelector(".cq-local-estimate-tag").textContent=words("读取中", "Reading");
-      syncLocalRefresh(panel);
-      panel.querySelector(".cq-local-status").toggleAttribute("data-cq-quiet",!replacingRange);
-      panel.querySelector(".cq-local-status").removeAttribute("data-cq-warning");
-      panel.querySelector(".cq-local-status").textContent = words("正在读取本机日志…", "Reading local logs…");
-    });
-    sendInterval(globalThis.__codexQuotaLocalUsageRange);
+    const id = `local-${uiRevision}-${++localUsageSequence}-${Date.now()}`;
+    const range = buildLocalUsageRange(panel, period, interval, options);
+    usageRequest = {id, period, range, scope:globalThis.__codexQuotaSessionScope, plan:sparkbarPlanKey(), zone:usageZoneId()};
+    globalThis.__codexQuotaLocalUsageRange = {...range};
+    localUsageTimer = setTimeout(() => globalThis.__codexQuotaUpdateLocalUsage?.({errorCode:"TIMEOUT"}, id), 60000);
+    // Evidence checks and reference retries leave an existing reading interactive.
+    if ((!refreshReference && !skipSync) || !currentDisplay()) showPendingUsage(panel,options.select);
+    console.info("__codexQuotaLocalUsageRequest__", id, JSON.stringify(range));
   };
   globalThis.__codexQuotaReferenceUpdated = () => {
     if (ui.disposed) return;
@@ -291,7 +292,7 @@ export function createLocalUsage(ui) {
   globalThis.__codexQuotaUpdateLocalUsage = (reply, requestId) => {
     if (memberRequestId && requestId === memberRequestId) {
       memberRequestId = null;
-      if (localUsageRequestScope !== globalThis.__codexQuotaSessionScope) return;
+      if (!currentDisplay()) return;
       if (reply?.unchanged === true) return;
       const panel = visibleUsagePanel();
       if (reply?.refreshInterval === true) {
@@ -305,7 +306,7 @@ export function createLocalUsage(ui) {
           return;
         }
         // Recompute with new local or synced evidence; auto periods roll forward while custom stays fixed.
-        refreshForEvidence(panel);
+        requestLocalUsage(panel,{skipSync:true});
       } else if (reply?.interval) {
         const fold = visibleMembers();
         if (fold) fold.closest("#cq-local-usage").cqUpdateMembers(fold, reply.interval);
@@ -325,22 +326,23 @@ export function createLocalUsage(ui) {
       return;
     }
     const panel = document.getElementById("cq-local-usage");
-    if (!panel || requestId !== localUsageRequestId || localUsageRequestScope !== globalThis.__codexQuotaSessionScope) return;
+    if (!panel || !usageRequest || usageRequest.closed || requestId !== usageRequest.id || usageRequest.scope !== globalThis.__codexQuotaSessionScope) return;
+    const {period,range,scope,zone} = usageRequest;
     clearTimeout(localUsageTimer);
     localUsageTimer = null;
     const result = panel.querySelector(".cq-local-result"), status = panel.querySelector(".cq-local-status");
-    const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
-    const range = globalThis.__codexQuotaLocalUsageRange;
-    if (!localOnly && (range?.saveReferencePlan || typeof reply?.persistedReferencePlan === "string")) {
+    const error = panel.querySelector(".cq-local-read-error");
+    panel.querySelector('[data-period][aria-busy]')?.removeAttribute("aria-busy");
+    panel.querySelector(".cq-local-estimate-tag").textContent="";
+    if (!localOnly && !localUsagePlanStale() && (range.saveReferencePlan || typeof reply?.persistedReferencePlan === "string")) {
       const current = turnPlan();
       const failed = reply?.referencePlanSaveError || reply?.referencePlanSaved === false;
       const saved = !failed && (reply?.referencePlanSaved === true || !reply?.errorCode && reply?.interval?.local);
       const confirmed = reply?.persistedReferencePlan ?? (saved ? range.referencePlan : current);
-      const stale = localUsagePlanStale();
       ui.pricing.selectPlan(confirmed);
       panel.cqReferenceRow.querySelector("select").value = ui.pricing.localReferencePlan;
       if (ui.pricing.localReferencePlan !== current) ui.turns.resetTurnUsage();
-      if (!stale) localUsageRequestPlan = sparkbarPlanKey();
+      usageRequest.plan = sparkbarPlanKey();
       if (range.saveReferencePlan) panel.cqPlanStatus.textContent = saved ? "" : failed
         ? words("套餐保存失败，请重新选择。", "Could not save tier. Choose it again.")
         : words("套餐保存状态未知，请重新选择。", "Tier save status unknown. Choose it again.");
@@ -348,9 +350,9 @@ export function createLocalUsage(ui) {
     const panelVisible = !result.hidden && !panel.hidden && panel.closest(":popover-open");
     const settingsPane = document.getElementById("cq-settings");
     const settingsVisible = Boolean(settingsPane && !settingsPane.hidden && settingsPane.closest(":popover-open"));
-    if ((panel.cqBillingDirty && panel.cqPeriod !== "custom" && panelVisible) ||
-        ((localUsagePlanStale() || panel.cqReferenceDirty) && (panelVisible || settingsVisible))) {
-      requestLocalUsage(panel);
+    if ((panel.cqBillingDirty && period !== "custom" && panelVisible) ||
+        (panel.cqReferenceDirty && (panelVisible || settingsVisible)) || localUsagePlanStale() || usageZoneId() !== zone) {
+      requestLocalUsage(panel,{period,interval:range});
       return;
     }
     const cycleStart = range?.period === "cycle" && releaseDate(reply?.cycle?.startAt) ? reply.cycle.startAt : null;
@@ -364,42 +366,59 @@ export function createLocalUsage(ui) {
       Number.isSafeInteger(data.eventCount) && data.eventCount >= 0 && typeof data.partial === "boolean" &&
       validLocalIssues(data.issues) && validLocalDaily(data);
     if (!valid) {
+      // A failed first read is terminal. A successfully displayed snapshot can still be corrected.
+      if (range.refreshReference || (reply?.errorCode && displayedUsage?.id !== requestId)) usageRequest.closed = true;
+      if (displayedUsage && !currentDisplay()) clearDisplayedUsage(panel);
+      if (displayedUsage) globalThis.__codexQuotaLocalUsageRange = {...displayedUsage.range};
       const retry = document.querySelector(".cq-reference-retry");
       if (retry) {
         retry.disabled = false;
         retry.textContent = words("重试", "Retry");
       }
-      if (range?.refreshReference) {
-        localUsageRequestId = null;
+      if (range.refreshReference) {
         const note = document.querySelector(".cq-local-reference-status");
         if (note) {
           note.textContent = reply?.errorCode === "TIMEOUT" ? words("核对超时", "Check timed out") : words("刷新失败", "Refresh failed");
           note.setAttribute("data-cq-warning", "");
         }
-        return;
+        if (displayedUsage) return;
       }
       animateLocalLayout(panel,()=>{
-      panel.removeAttribute("data-cq-range-pending");
-      result.setAttribute("aria-busy", "false");
-      syncLocalRefresh(panel);
-      if (!result.dataset.loaded) showLocalPlaceholder(panel,false,reply?.errorCode);
-      const footer=panel.querySelector(".cq-local-footer");
-      if (footer) {
-        footer.hidden=!result.dataset.loaded || !panel.querySelector(".cq-interval-controls").hidden;
-        if (result.dataset.loaded) footer.dataset.state="error";
-      }
-      panel.querySelector(".cq-local-estimate-tag").textContent="";
-      status.toggleAttribute("data-cq-quiet",!result.dataset.loaded);
-      status.toggleAttribute("data-cq-warning",Boolean(result.dataset.loaded));
-      status.removeAttribute("title");
-      status.textContent = result.dataset.loaded ? words("读取失败，显示上次结果", "Read failed. Showing previous results.")
-        : "";
+        result.setAttribute("aria-busy", "false");
+        syncLocalRefresh(panel);
+        if (!displayedUsage) {
+          showLocalPlaceholder(panel,false,reply?.errorCode);
+          return;
+        }
+        panel.querySelector(".cq-local-footer").dataset.state="error";
+        const label = panel.querySelector(`[data-period="${period}"]`).textContent;
+        const reason = reply?.errorCode === "TIMEOUT" ? words("读取超时","timed out")
+          : reply?.errorCode === "INVALID_RANGE" ? words("时段无效","invalid range")
+          : words("读取失败","read failed");
+        error.hidden = false;
+        error.querySelector("span").textContent=words(`${label}${reason}，显示上次结果`,`${label} ${reason}. Showing previous results.`);
+        const retryRead = error.querySelector("button");
+        retryRead.setAttribute("aria-label",words(`重试读取${label}`,`Retry ${label}`));
+        retryRead.onclick=()=>{
+          panel.querySelector(`[data-period="${period}"]`).focus({preventScroll:true});
+          requestLocalUsage(panel,{period,interval:range});
+        };
+        error.scrollIntoView({block:"nearest",behavior:"instant",container:"nearest"});
       });
       return;
     }
-    if (validCalendarDays(reply, range)) mergeSparkbarDays(reply, localUsageRequestPlan);
-    else if (Array.isArray(data.daily)) mergeSparkbarDays(data, localUsageRequestPlan, reply.interval, ["today", "week"].includes(panel.cqPeriod));
-    if (localUsageRequestPlan !== sparkbarPlanKey()) warmSparkbar();
+    const actual = {...range,start:expectedStartDate,intervalStart:expectedIntervalStart,referencePlan:turnPlan()};
+    delete actual.saveReferencePlan;
+    delete actual.refreshReference;
+    delete actual.skipSync;
+    const {plan} = usageRequest;
+    const sameChart = displayedUsage?.period === period && displayedUsage.range.intervalStart === actual.intervalStart &&
+      (period !== "custom" || displayedUsage.range.intervalEnd === actual.intervalEnd);
+    const selectedDay = sameChart && result.querySelector(".cq-local-day[aria-pressed=true]")?.dataset.date;
+    displayedUsage = {id:requestId,period,range:actual,plan,scope,zone};
+    globalThis.__codexQuotaLocalUsageRange = {...actual};
+    if (validCalendarDays(reply, actual)) mergeSparkbarDays(reply, plan);
+    else if (Array.isArray(data.daily)) mergeSparkbarDays(data, plan, reply.interval, ["today", "week"].includes(period));
     const activeEl = document.activeElement;
     const memberFocus = activeEl?.closest(".cq-group-usage") ? activeEl : null;
     let resultFocus = null;
@@ -410,6 +429,9 @@ export function createLocalUsage(ui) {
       else if (activeEl.matches(".cq-local-issues > summary")) resultFocus = ".cq-local-issues > summary";
       else if (activeEl.matches(".cq-official-usage-link")) resultFocus = ".cq-official-usage-link";
       else if (activeEl.matches(".cq-choose-reference")) resultFocus = ".cq-choose-reference";
+      else if (activeEl.matches(".cq-local-day-models > summary")) resultFocus = ".cq-local-day-models > summary";
+      else if (activeEl.matches(".cq-local-chart-nav button")) resultFocus = activeEl.matches(":first-child")
+        ? ".cq-local-chart-nav button:first-child" : ".cq-local-chart-nav button:last-child";
       else if (activeEl.matches(".cq-local-day[data-date]")) resultFocus = `.cq-local-day[data-date="${CSS.escape(activeEl.dataset.date)}"]`;
       else if (activeEl.matches(".cq-local-report-actions button")) {
         const idx = [...result.querySelectorAll(".cq-local-report-actions button")].indexOf(activeEl);
@@ -428,10 +450,10 @@ export function createLocalUsage(ui) {
     panel.cqLastReadAt = Date.now();
     const settings=document.getElementById("cq-settings");
     animateLocalLayout(settings && !settings.hidden ? settings : panel, () => {
-    panel.removeAttribute("data-cq-range-pending");
+    error.hidden=true;
+    panel.cqSyncPeriod();
     result.setAttribute("aria-busy", "false");
     syncLocalRefresh(panel);
-    panel.querySelector(".cq-local-estimate-tag").textContent="";
     const reference=document.querySelector("#codex-quota-popover .cq-reference-pane");
     reference.querySelector(".cq-local-estimate-methods")?.remove();
     reference.querySelectorAll(".cq-local-excluded").forEach(node=>node.remove());
@@ -440,8 +462,8 @@ export function createLocalUsage(ui) {
       const validReference=["ok","stale","snapshot","needs_plan","unavailable"].includes(source.status) && referenceMaps(source);
       const [localUsageBaselines, localApiBaselines, policy] = ui.pricing.setBaselines(validReference);
       // Completed turns are cached indefinitely. Re-read them when the helper activates a new baseline.
-      if (policy && policy.basis !== "unverified" && data.end === localDate(new Date()) && localUsageRequestPlan === sparkbarPlanKey()) {
-        const key = JSON.stringify([localUsageRequestScope, localUsageRequestPlan, source.models, source.apiModels, source.calibrated, source.suspect]);
+      if (policy && policy.basis !== "unverified" && data.end === localDate(new Date())) {
+        const key = JSON.stringify([scope, plan, source.models, source.apiModels, source.calibrated, source.suspect]);
         if (key !== turnReferenceKey) {
           turnReferenceKey = key;
           ui.turns.resetTurnUsage();
@@ -581,42 +603,63 @@ export function createLocalUsage(ui) {
     }
     let partialShown=false;
     const timeOptions={hour:"2-digit",minute:"2-digit",second:"2-digit",hour12:ui.config.preferences.hour12,timeZone:ui.config.preferences.timeZone || undefined};
+    // Reformat the current snapshot without repeating the query or resetting expanded rows.
+    const clockFields=[];
+    const bindClock=draw=>{clockFields.push(draw);draw();};
+    recent.cqSyncClock=()=>{
+      if (timeOptions.hour12===ui.config.preferences.hour12) return;
+      timeOptions.hour12=ui.config.preferences.hour12;
+      for (const draw of clockFields) draw();
+    };
     const stamp=value=>new Date(value).toLocaleString(navigator.language,{year:"numeric",month:"2-digit",day:"2-digit",...timeOptions});
     const intervalStamp=(start,end)=>localDate(new Date(start))===localDate(new Date(end))
       ? `${stamp(start)} — ${new Date(end).toLocaleTimeString(navigator.language,timeOptions)}`
       : `${stamp(start)} — ${stamp(end)}`;
     const topRow=addText("div","cq-local-top-row","",recent);
     const intervalLabel=addText("div","cq-local-interval-range","",topRow);
-    const startText=localShortStamp(row.start), endText=localShortStamp(row.end);
-    const startTime=startText.slice(startText.indexOf(" ")+1),endTime=endText.slice(endText.indexOf(" ")+1);
-    const dateText=data.start===data.end ? `${startText}–${endTime}` : `${startText} – ${endText}`;
     const editRange=addText("button","cq-range-dates","",intervalLabel);
     editRange.type="button";
-    editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
     editRange.setAttribute("aria-controls","cq-interval-controls");
     editRange.setAttribute("aria-expanded",panel.querySelector('[data-period="custom"]').getAttribute("aria-expanded"));
     const cycleActive = Boolean(panel.cqPeriod === "week" && data.cycle?.startAt);
     const cycleKindText = data.cycle?.kind === "in_cycle" ? words("周期内重置","In-cycle reset") :
       data.cycle?.kind === "early" ? words("提前重置","Early reset") : words("自然重置","Weekly reset");
-    const rangeText={
-      hour:`${words("近 10 分钟","Last 10 min")} · ${data.start===data.end ? `${startTime}–${endTime}` : dateText}`,
-      today:`${words("今日","Today")} · ${startTime}–${endTime}`,
-      week:cycleActive
-        ? `${words("本周期","This cycle")} · ${data.start===data.end ? `${startTime}–${endTime}` : `${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`}`
-        : `${words("本周","This week")} · ${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`,
-      custom:dateText,
-    }[panel.cqPeriod];
-    addText("span","",rangeText,editRange);
-    editRange.append(toolIcon("calendar",""));
+    const periodName = {hour:words("近 10 分钟","Last 10 min"),today:words("今日","Today"),
+      week:cycleActive ? words("本周期","This cycle") : words("本周","This week")}[period];
+    const showDates = period === "custom" || (period === "hour" && data.start !== data.end);
+    const caption=addText("span","cq-range-caption","",editRange);
+    const calendar=toolIcon("calendar","");
+    const rangeValue=addText("span","cq-range-value","",editRange);
     editRange.onclick=event=>panel.cqEditInterval({intervalStart:row.start,intervalEnd:row.end},event.detail===0);
-    addText("i","cq-range-spinner","",intervalLabel).setAttribute("aria-hidden","true");
-    addText("span","cq-range-loading",words("正在读取","Reading"),intervalLabel);
-    intervalLabel.title=cycleActive
-      ? `${cycleKindText} · ${intervalStamp(row.start,row.end)} · ${usageZoneId()}`
-      : `${row.start} — ${row.end} · ${usageZoneId()}`;
     const foot=panel.querySelector(".cq-local-result-stamp");
     foot.dataset.updatedAt = new Date().toISOString();
-    foot.dataset.appliedInterval = intervalLabel.title;
+    // Allow a line break between the date and the clock, keeping each value intact.
+    const datedTime=(value,label)=>{
+      const time=document.createElement("time"), space=label.indexOf(" ");
+      time.dateTime=value;
+      addText("span","",label.slice(0,space),time);
+      time.append(" ");
+      addText("span","",label.slice(space+1),time);
+      return time;
+    };
+    bindClock(()=>{
+      const startText=localShortStamp(row.start), endText=localShortStamp(row.end);
+      const startTime=startText.slice(startText.indexOf(" ")+1),endTime=endText.slice(endText.indexOf(" ")+1);
+      const dateText=data.start===data.end ? `${startText}–${endTime}` : `${startText} – ${endText}`;
+      editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
+      if (periodName) caption.replaceChildren(periodName,calendar);
+      else caption.replaceChildren(calendar,datedTime(row.start,startText));
+      const days = period === "week" && (!cycleActive || data.start !== data.end);
+      if (days) rangeValue.textContent=`${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`;
+      else if (period === "custom") rangeValue.replaceChildren("– ",data.start===data.end ? endTime : datedTime(row.end,endText));
+      else if (showDates) rangeValue.replaceChildren(datedTime(row.start,startText)," – ",datedTime(row.end,endText));
+      else rangeValue.textContent=`${startTime}–${endTime}`;
+      topRow.toggleAttribute("data-long-range",showDates || (!days && timeOptions.hour12));
+      intervalLabel.title=cycleActive
+        ? `${cycleKindText} · ${intervalStamp(row.start,row.end)} · ${usageZoneId()}`
+        : `${row.start} — ${row.end} · ${usageZoneId()}`;
+      foot.dataset.appliedInterval = intervalLabel.title;
+    });
     const footer=panel.querySelector(".cq-local-footer");
     if (footer) {
       footer.dataset.state = data.partial ? "partial" : "ready";
@@ -629,21 +672,24 @@ export function createLocalUsage(ui) {
     const intervalValue=addText("strong","cq-local-primary-estimate","",heroRow);
     intervalValue.hidden=localOnly && Boolean(data.eventCount);
     if (tokenHeadline && data.eventCount) {
-      addText("span", "", compactLocalTokens(totals.tokens).text, intervalValue).title = `${numberText(totals.tokens)} token`;
-      addText("span", "cq-local-estimate-unit", "tokens", intervalValue);
+      const amount=addText("span","cq-reading-amount",compactLocalTokens(totals.tokens).text,intervalValue);
+      amount.title=`${numberText(totals.tokens)} token`;
+      addText("span", "cq-local-estimate-unit", "tokens", amount);
     } else if(needsProTier) {
       intervalValue.textContent="—";
       intervalValue.dataset.unavailable="";
     } else if(primary?.range) {
       const [low,high]=primary.range.map(localPercent);
-      addText("span","cq-local-approx","≈ ",intervalValue);
-      addText("span","",low,intervalValue);
+      let amount=addText("span","cq-reading-amount","",intervalValue);
+      addText("span","cq-local-approx","≈ ",amount);
+      amount.append(low);
       if(low!==high) {
-        addText("span","cq-local-estimate-dash","–",intervalValue);
-        addText("span","",high,intervalValue);
+        amount=addText("span","cq-reading-amount","",intervalValue);
+        addText("span","cq-local-estimate-dash","–",amount);
+        amount.append(high);
         intervalValue.dataset.range="";
       }
-      addText("span","cq-local-estimate-unit","%",intervalValue);
+      addText("span","cq-local-estimate-unit","%",amount);
     } else {
       intervalValue.textContent=data.eventCount ? "—" : data.partial ? words("暂不可用","Unavailable") : words("暂无记录","No records");
       intervalValue.dataset.unavailable="";
@@ -700,8 +746,10 @@ export function createLocalUsage(ui) {
       const change = showWeekly ? (used > 0 ? "+" : "") + localPercent(used) : "";
       if (label) {
         const badge=addText("span","cq-account-sampling cq-local-recent-account",label,topRow);
+        badge.dataset.coverage=lastState;
         if (showWeekly && used > 0) {
-          badge.title=words("账号周额度变化 ","Weekly change ")+change+" pp";
+          badge.title=words("账号周额度变化 ","Weekly change ")+change+" pp"+
+            (account.status==="partial" ? words("（部分采样）"," (partial samples)") : "");
           badge.setAttribute("aria-description",badge.title);
         }
         return label;
@@ -711,14 +759,15 @@ export function createLocalUsage(ui) {
       const accountRow=addText("summary","cq-local-recent-account","",coverage);
       const sampling=addText("div","cq-account-coverage","",coverage);
       accountRow.title=words("官方周进度实测变化","Measured change in official weekly usage");
-      const measurement = billing ? words("周实测 ","Week ")+change+" pp" : words("实测 ","Measured ")+change+"%";
+      const incomplete = account.status === "partial";
+      const measurement = (incomplete ? words("部分实测 ","Partial ") : billing ? words("周实测 ","Week ") : words("实测 ","Measured "))+
+        change+(billing ? " pp" : "%");
+      accountRow.dataset.coverage = account.hasGaps || account.clockChanged ? "gap" : account.status;
       addText("strong","",measurement,accountRow).dataset.cqMeasured="";
       memberTotal=addText("div","cq-member-estimate-total","",heroRow);
       memberTotal.setAttribute("role","img");
-      const bounds = intervalStamp(account.sampledStartAt,account.sampledEndAt);
       const sameDay = localDate(new Date(sampledStart)) === localDate(new Date(sampledEnd));
-      const times = sameDay ? [sampledStart,sampledEnd].map(t=>new Date(t).toLocaleTimeString(navigator.language,timeOptions)).join("–") : bounds;
-      addText("span","",words("账号采样 ","Account ")+times,sampling).title=bounds;
+      const sampleTimes=addText("span","","",sampling);
       const notes=[];
       if (account.crossReset===true) {
         notes.push(words("跨周期","Cross-cycle"));
@@ -739,8 +788,15 @@ export function createLocalUsage(ui) {
       if (account.status==="partial" && !account.hasGaps && !account.clockChanged) notes.push(words("部分","Partial"));
       if (account.mergedFromSync === true) notes.push(words("含成员采样", "Includes member samples"));
       if (account.clockChanged === true) notes.push(words("仅计时钟回拨后","After clock change only"));
-      else if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
+      if (account.hasGaps) notes.push(words("采样有间断","Sampling gaps"));
       if (notes.length) addText("span","",notes.join(" · "),sampling);
+      bindClock(()=>{
+        const bounds = intervalStamp(account.sampledStartAt,account.sampledEndAt);
+        const times = sameDay ? [sampledStart,sampledEnd].map(t=>new Date(t).toLocaleTimeString(navigator.language,timeOptions)).join("–") : bounds;
+        sampleTimes.textContent=words("账号采样 ","Account ")+times;
+        sampleTimes.title=bounds;
+        accountRow.setAttribute("aria-description",[accountRow.title,bounds,...notes].join(" · "));
+      });
     };
     const billingLabel = renderSampling(accountAvailable);
     let logQuota;
@@ -755,10 +811,12 @@ export function createLocalUsage(ui) {
       addText("strong", "", used === null ? "—" : words(`周已用 ${localPercent(used)}%`,`${localPercent(used)}% weekly used`), logQuota);
       const context=addText("div","cq-interval-coverage cq-log-context","",logQuota);
       addText("span", "", used === null ? words("读数不一致 · 账号未核验", "Conflicting readings · account unverified") : words("账号未核验", "Account unverified"), context);
-      const first = localShortStamp(observed.firstAt), last = localShortStamp(observed.lastAt);
-      const exactTime = intervalStamp(observed.firstAt, observed.lastAt);
-      const span = Date.parse(observed.firstAt) === Date.parse(observed.lastAt) ? last : first === last ? exactTime : `${first} — ${last}`;
-      addText("span", "", span, context).title = exactTime;
+      const logTime=addText("span","","",context);
+      bindClock(()=>{
+        const first = localShortStamp(observed.firstAt), last = localShortStamp(observed.lastAt);
+        logTime.title = intervalStamp(observed.firstAt, observed.lastAt);
+        logTime.textContent = Date.parse(observed.firstAt) === Date.parse(observed.lastAt) ? last : first === last ? logTime.title : `${first} — ${last}`;
+      });
     }
     const methods=addText('details','cq-local-estimate-methods','');methods.hidden=localOnly || !estimate.range;
     const methodsLabel=data.partial || estimate.partial ? words('部分周额度等值','Partial weekly equivalent') : words('全量周额度等值','Full weekly equivalent');
@@ -806,9 +864,8 @@ export function createLocalUsage(ui) {
         addText("span","cq-kpi-label",words("API 等值","API equiv."),costCell);
         costRow=addText("span","cq-local-cost","",costCell);
       }
-      const costValue=addText("span","",cost
-        ? `≈ ${moneyText(cost[0])}${cost[1] > cost[0] ? ` – ${moneyText(cost[1])}` : ""}`
-        : words("未计价","Not priced"),costRow);
+      const costValue=addText("span","cq-price",cost ? `≈ ${moneyText(cost[0])}` : words("未计价","Not priced"),costRow);
+      if (cost && cost[1]>cost[0]) addText("span","",` – ${moneyText(cost[1])}`,costValue);
       if (cost) costValue.title=costValue.textContent.slice(2)+" USD";
       if (apiPartial && cost || data.partial) {
         addText("span","cq-local-partial",words("（部分）"," (partial)"),costRow);
@@ -834,12 +891,14 @@ export function createLocalUsage(ui) {
         if (billing.partial) addText("small","cq-mini-tag",words("部分","Partial"),label);
         const sign = balanceDrop > 0 ? "−" : balanceDrop < 0 ? "+" : "";
         addText("strong","",sign + localPercent(Math.abs(balanceDrop)),line);
-        line.title = words("余额净变化 · ","Net balance change · ") + intervalStamp(firstAt*1000,lastAt*1000);
-        line.setAttribute("aria-description",line.title);
+        bindClock(()=>{
+          line.title = words("余额净变化 · ","Net balance change · ") + intervalStamp(firstAt*1000,lastAt*1000);
+          line.setAttribute("aria-description",line.title);
+        });
       }
     }
     if ((panel.cqPeriod==="week" || panel.cqPeriod==="custom" && data.start!==data.end) && !needsProTier) {
-      renderLocalDaily(data,result,addText,previousBars);
+      renderLocalDaily(data,result,addText,previousBars,selectedDay,foldStates.get("cq-local-day-models"));
     }
     const rows=addText("div","rows","");
     const inset=addText("div","inset-group","",rows);
@@ -921,7 +980,7 @@ export function createLocalUsage(ui) {
         };
       };
       const createReport = () => ({
-        intervalStart:row.start, intervalEnd:row.end, timeZone:usageZoneId(), partial:data.partial,
+        intervalStart:row.start, intervalEnd:row.end, timeZone:zone, partial:data.partial,
         apiEquivalentPartial:apiPartial,
         models:data.models.map(modelRecord),
         daily:data.daily?.map(day=>({date:day.date,eventCount:day.eventCount,partial:day.partial,models:day.models.map(modelRecord)})) ?? null
@@ -932,7 +991,7 @@ export function createLocalUsage(ui) {
       let copyTimer;
       copy.onclick = async () => {
         const api = cost ? moneyText(cost[0])+(cost[1]>cost[0] ? " – "+moneyText(cost[1]) : "") : words("未计价", "Not priced");
-        const text = ["# Codex Usage Card", `${row.start} – ${row.end} · ${usageZoneId()}`,
+        const text = ["# Codex Usage Card", `${row.start} – ${row.end} · ${zone}`,
           `- Token: ${numberText(totals.tokens)}${data.partial ? words("（部分）"," (partial)") : ""}`,
           `- ${words("API 等值估算","Estimated API equivalent")}: ${api}${apiPartial && cost ? words("（部分）"," (partial)") : ""}`].join("\n");
         try {
@@ -1064,6 +1123,11 @@ export function createLocalUsage(ui) {
     if (panel) return panel;
     panel = document.createElement("section");
     panel.id = "cq-local-usage";
+    Object.defineProperties(panel,{
+      cqPeriod:{get:()=> (displayedUsage || usageRequest)?.period},
+      cqAppliedInterval:{get:()=> (displayedUsage || usageRequest)?.range},
+      cqPendingUsage:{get:()=> localUsageTimer ? usageRequest : null},
+    });
     panel.className = compactClass; panel.cqOpener = opener;
     panel.setAttribute("role", "region");
     panel.setAttribute("aria-labelledby", "cq-local-title");
@@ -1081,7 +1145,12 @@ export function createLocalUsage(ui) {
       <footer class="cq-local-footer" hidden><span class="cq-footer-status"><i class="cq-footer-dot" aria-hidden="true"></i><span class="cq-local-result-stamp"></span></span><span class="cq-local-version"></span></footer>
       <section class="cq-reference-pane" hidden><div class="cq-reference-links"></div><div class="cq-reference-status-row"><p class="cq-local-reference-status" role="status"></p><button type="button" class="cq-reference-retry" hidden></button></div><details class="cq-local-reference"><summary></summary><p></p></details></section>`;
     const body=document.createElement("div");body.className="cq-local-body";
-    body.append(panel.querySelector("form"),panel.querySelector(".cq-local-result"),panel.querySelector(".cq-local-status"));
+    const readError = document.createElement("div");
+    readError.className="cq-local-read-error";
+    readError.hidden=true;
+    readError.innerHTML='<span role="status"></span><button type="button"></button>';
+    readError.querySelector("button").textContent=words("重试","Retry");
+    body.append(panel.querySelector("form"),readError,panel.querySelector(".cq-local-result"),panel.querySelector(".cq-local-status"));
     panel.querySelector(".cq-local-periods").after(body);
     const footer=panel.querySelector(".cq-local-footer");
     footer.querySelector(".cq-local-version").textContent=`v${__codexQuotaBuild.version}`;
@@ -1092,7 +1161,7 @@ export function createLocalUsage(ui) {
     body.addEventListener("scroll",panel.cqSyncFooterScroll,{passive:true});
     panel.addEventListener("toggle",panel.cqSyncFooterScroll,true);
     panel.querySelector("h2").textContent = localOnly ? words("仅本机统计", "Local data only") : words("本机用量", "Local usage");
-    const tag = document.createElement("span");tag.className = "cq-local-estimate-tag";tag.textContent = "";
+    const tag = document.createElement("span");tag.className = "cq-local-estimate-tag";tag.setAttribute("role","status");
     panel.querySelector("h2").after(tag);
     const refresh = document.createElement("button");refresh.type="button";refresh.className="cq-local-refresh";
     refresh.title = words("刷新本机日志", "Refresh local logs");refresh.setAttribute("aria-label",refresh.title);
@@ -1120,7 +1189,7 @@ export function createLocalUsage(ui) {
       retryRef.disabled=true;
       retryRef.textContent=words("刷新中…","Refreshing…");
       if(!localOnly && !globalThis.__codexQuotaOfficialPayload?.planName) ui.official.requestOfficialData();
-      requestLocalUsage(panel,()=>{},false,true);
+      requestLocalUsage(panel,{refreshReference:true});
     };
     const reference=panel.querySelector(".cq-local-reference"), explanation=reference.querySelector("p");
     const referenceText=(tag,className,text,parent=reference)=>{const node=document.createElement(tag);node.className=className;node.textContent=text;parent.append(node);return node;};
@@ -1150,7 +1219,7 @@ export function createLocalUsage(ui) {
     planChoice.value=ui.pricing.localReferencePlan;
     planChoice.onchange=()=>{
       panel.cqPlanStatus.textContent="";
-      requestLocalUsage(panel,()=>{},true);
+      requestLocalUsage(panel,{saveReferencePlan:true});
     };
     referenceText("section","cq-local-reference-section cq-local-api-reference","");
     links.append(reference);
@@ -1177,6 +1246,15 @@ export function createLocalUsage(ui) {
     form.tabIndex=-1;
     const periods=[...panel.querySelectorAll("[data-period]")];
     const custom=panel.querySelector('[data-period="custom"]');
+    panel.cqSyncPeriod=()=>{
+      const busy = panel.querySelector(".cq-local-result").getAttribute("aria-busy")==="true" && panel.cqPendingUsage?.period;
+      for (const button of periods) {
+        button.setAttribute("aria-pressed",String(button.dataset.period===(form.hidden ? panel.cqPeriod : "custom")));
+        if (button.dataset.period===busy) button.setAttribute("aria-busy","true");
+        else button.removeAttribute("aria-busy");
+      }
+      syncLocalPeriod(panel);
+    };
     panel.cqSetIntervalEditor=open=>{
       const restoreFocus=!open && form.contains(document.activeElement);
       form.hidden=!open;
@@ -1185,11 +1263,10 @@ export function createLocalUsage(ui) {
       panel.querySelector(".cq-local-status").hidden=open;
       panel.querySelector(".cq-local-estimate-tag").hidden=open;
       const footerNode=panel.querySelector(".cq-local-footer");
-      if(footerNode)footerNode.hidden=open || !resultNode.dataset.loaded || panel.hasAttribute("data-cq-range-pending");
+      if(footerNode)footerNode.hidden=open || !resultNode.dataset.loaded;
       custom.setAttribute("aria-expanded",String(open));
       panel.querySelector(".cq-range-dates")?.setAttribute("aria-expanded",String(open));
-      for (const button of periods) button.setAttribute("aria-pressed",String(button.dataset.period===(open ? "custom" : panel.cqPeriod)));
-      syncLocalPeriod(panel);
+      panel.cqSyncPeriod();
       syncLocalRefresh(panel);
       panel.cqSyncFooterScroll?.();
       scheduleMembers();
@@ -1211,8 +1288,7 @@ export function createLocalUsage(ui) {
         else if(((panel.cqBillingDirty && panel.cqPeriod !== "custom") || localUsagePlanStale() || panel.cqReferenceDirty) && !localUsageTimer) requestLocalUsage(panel);
         return;
       }
-      panel.cqPeriod=period;
-      requestLocalUsage(panel,()=>panel.cqSetIntervalEditor(false));
+      requestLocalUsage(panel,{period,select:true});
     };
     panel.cqEditInterval=(range,focusEditor=false)=>choose("custom",range,focusEditor);
     for(const button of periods) {
@@ -1232,9 +1308,8 @@ export function createLocalUsage(ui) {
   };
 
   const resetLocalUsage = () => {
-    clearTimeout(localUsageTimer); localUsageTimer = localUsageRequestId = null;
+    clearTimeout(localUsageTimer); localUsageTimer = usageRequest = displayedUsage = null;
     clearTimeout(memberTimer); memberTimer = memberRequestId = null;
-    localUsageRequestPlan = undefined;
     sparkbarResetScope = globalThis.__codexQuotaSessionScope;
     sparkbar = null;
     sparkbarRequestId = null;
@@ -1246,13 +1321,13 @@ export function createLocalUsage(ui) {
   return {
     get readingUsage() { return !!localUsageTimer; },
     get localUsagePlanStale() { return localUsagePlanStale(); },
-    syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, sparkbarPlanKey,
+    syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, showPendingUsage, sparkbarPlanKey,
     sparkbarDays, renderSparkbar, openLocalUsage,
     get sparkbar() { return sparkbar; },
     resetLocalUsage, scheduleMembers,
     invalidateMembers() {
       // A pre-revocation reply can still supply local statistics, never group data.
-      invalidatedGroupRequest = localUsageRequestId;
+      invalidatedGroupRequest = usageRequest?.id;
       memberRequestId = null;
       document.getElementById("cq-local-usage")?.cqClearMembers?.();
     },

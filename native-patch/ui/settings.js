@@ -6,8 +6,7 @@ export function createSettings(ui) {
   const {localOnly, uiRevision, requestEpoch} = ui;
   const {notifySystem} = ui.alerts;
   const {settingsKey, usageTimeZones, words} = ui.config;
-  const {slideSelection, toolIcon, settingsLayout, animateLocalLayout, animatePane, installLocalDetails,
-    stopLocalMotions} = ui.motion;
+  const {slideSelection, toolIcon, settingsLayout, animateLocalLayout, animatePane, installLocalDetails} = ui.motion;
   const {selfUpdateStages, updateSteps, dismissSeenUpdate, syncReleaseUI, requestReleaseCheck,
     requestSelfUpdate, saveUpdateSettings} = ui.release;
   const {createSyncSection} = ui.sync;
@@ -196,10 +195,25 @@ export function createSettings(ui) {
     back.append(toolIcon("back", "cq-back-icon"));
     panel.querySelector("header").prepend(back);
     const feedback = panel.querySelector(".cq-settings-feedback");
-    const save = () => {
-      try { localStorage.setItem(settingsKey, JSON.stringify(ui.config.preferences)); feedback.textContent = ""; }
-      catch { feedback.textContent = words("无法保存设置，本次窗口内有效。", "Storage unavailable; settings apply to this window only."); }
-      animateLocalLayout(panel,()=>panel.cqSyncOptions());
+    let feedbackRevision = 0;
+    const showFeedback = (row, text = "", warning = false) => {
+      feedbackRevision++;
+      if (text) row.after(feedback);
+      feedback.toggleAttribute("data-cq-warning", warning);
+      feedback.textContent = text;
+      if (!text || !row.getClientRects().length) return;
+      const viewport = body.getBoundingClientRect(), target = row.getBoundingClientRect();
+      if (target.bottom >= viewport.top && target.top < viewport.bottom)
+        feedback.scrollIntoView({block:"nearest", inline:"nearest", behavior:"instant"});
+    };
+    const save = (row, message = "") => {
+      let error = "";
+      try { localStorage.setItem(settingsKey, JSON.stringify(ui.config.preferences)); }
+      catch { error = words("无法保存设置，本次窗口内有效。", "Storage unavailable; settings apply to this window only."); }
+      animateLocalLayout(panel,()=>{
+        panel.cqSyncOptions();
+        showFeedback(row, error || message, Boolean(error));
+      });
       ui.turns.renderTurns();
       ui.turns.scheduleTurnScan(0);
       ui.charts.syncLocalClock();
@@ -237,8 +251,7 @@ export function createSettings(ui) {
           input.checked = granted;
         }
         ui.config.preferences[key] = input.checked;
-        save();
-        if (key === "system" && !input.checked) feedback.textContent = words("仅在控件内提醒", "In-app alerts only");
+        save(row, key === "system" && !input.checked ? words("仅在控件内提醒", "In-app alerts only") : "");
       };
       const toggle = document.createElement("span");
       toggle.className = "cq-switch";
@@ -255,7 +268,7 @@ export function createSettings(ui) {
       label.textContent = title;
       select.name = key;
       for (const [value, text] of options) select.add(new Option(text,value));
-      select.onchange = () => { ui.config.preferences[key] = select.value; save(); };
+      select.onchange = () => { ui.config.preferences[key] = select.value; save(label); };
       label.append(select); area.append(label);
       return select;
     };
@@ -297,7 +310,7 @@ export function createSettings(ui) {
       btn.setAttribute("aria-pressed", "false");
       btn.onclick = () => {
         ui.config.preferences.accentColor = hex;
-        save();
+        save(accentColorRow);
       };
       swatchGroup.append(btn);
       return btn;
@@ -318,7 +331,7 @@ export function createSettings(ui) {
     colorInput.onchange = () => {
       if (!/^#[0-9a-f]{6}$/i.test(colorInput.value)) return;
       ui.config.preferences.accentColor = colorInput.value.toLowerCase();
-      save();
+      save(accentColorRow);
     };
     swatchGroup.append(colorInput);
     accentColorRow.append(accentColorLabel, swatchGroup);
@@ -333,13 +346,13 @@ export function createSettings(ui) {
     timeZone.onchange = () => {
       ui.config.preferences.timeZone = timeZone.value;
       refreshUsageTimeZone();
-      save();
+      save(timeZone.closest("label"));
     };
     const budget = document.createElement("details"), budgetHeading = document.createElement("summary");
     budget.className = "cq-budget";
-    const budgetLabel = document.createElement("span"), budgetSummary = document.createElement("span");
+    const budgetLabel = document.createElement("span"), budgetSummary = document.createElement("span"), budgetAmount = document.createElement("span");
     budgetLabel.textContent = words("本机预算","Local budget");
-    budgetHeading.append(budgetLabel,budgetSummary,toolIcon("chevron","cq-local-detail-arrow"));
+    budgetHeading.append(budgetLabel,budgetSummary,budgetAmount,toolIcon("chevron","cq-local-detail-arrow"));
     budget.append(budgetHeading);
     const budgetPeriod = addChoice(budget, "budgetPeriod", words("周期","Period"),
       [["off",words("关闭","Off")],["today",words("每日","Daily")],["week",words("每周","Weekly")]]);
@@ -348,11 +361,8 @@ export function createSettings(ui) {
     budgetRow.className = rowClass;
     budgetRow.textContent = words("预算上限","Limit");
     budgetLimit.type = "number"; budgetLimit.min = "0"; budgetLimit.max = "1000000000000000"; budgetLimit.step = "any"; budgetLimit.name = "budgetLimit";
-    budgetLimit.onchange = () => {
-      if (!budgetLimit.reportValidity()) return;
-      ui.config.preferences.budgetLimit = Number(budgetLimit.value);
-      save();
-    };
+    budgetLimit.placeholder = words("输入上限", "Enter limit");
+    budgetLimit.setAttribute("aria-label", budgetRow.textContent);
     budgetRow.append(budgetLimit); budget.append(budgetRow); alertOptions.after(budget);
     const testNotification = document.createElement("button");
     testNotification.type = "button";
@@ -360,28 +370,18 @@ export function createSettings(ui) {
     testNotification.textContent = words("发送测试通知", "Send test notification");
     testNotification.onclick = () => {
       const sent = notifySystem(words("这是一条测试提醒。", "This is a test notification."), "codex-usage-card-test");
-      feedback.textContent = sent ? words("已发送", "Sent") : words("系统通知不可用", "System notification unavailable");
+      showFeedback(testNotification, sent ? words("已发送", "Sent") : words("系统通知不可用", "System notification unavailable"), !sent);
     };
     const systemRow = alertOptions.querySelector('input[name="system"]').closest("label");
     systemRow.after(testNotification);
     const thresholdRow = document.createElement("label");
     thresholdRow.className = rowClass;
     thresholdRow.classList.add("cq-setting-subrow");
-    thresholdRow.textContent = words("剩余额度", "Remaining quota");
+    thresholdRow.textContent = words("剩余额度", "Remaining");
     const input = document.createElement("input");
     input.name = "thresholds";
     input.setAttribute("aria-label", words("提醒阈值，百分比，逗号分隔", "Alert thresholds, percent, comma-separated"));
-    input.value = ui.config.preferences.thresholds;
     input.placeholder = "20,10";
-    input.oninput = () => input.setCustomValidity("");
-    input.onchange = () => {
-      input.value = input.value.trim().replaceAll("，", ",");
-      if (!/^\d{1,2}(\s*,\s*\d{1,2}){0,3}$/.test(input.value) || input.value.split(",").some(value => Number(value) <= 0)) {
-        input.setCustomValidity(words("输入 1–99，逗号分隔，最多四档。", "Enter 1–99, comma-separated, up to four thresholds."));
-        input.reportValidity(); return;
-      }
-      input.setCustomValidity(""); ui.config.preferences.thresholds = input.value; save();
-    };
     const field = document.createElement("span");
     field.className = "cq-threshold-field";
     const unit = document.createElement("span");
@@ -389,9 +389,55 @@ export function createSettings(ui) {
     unit.setAttribute("aria-hidden", "true");
     field.append(input, unit);
     thresholdRow.append(field); alertOptions.querySelector("label").after(thresholdRow);
-    panel.cqSyncOptions=()=>{
+    const normalizeThresholds = value => value.split(/[,，]/).map(part=>part.trim()).join(",");
+    for (const control of [input, budgetLimit]) {
+      const row = control.closest("label");
+      row.classList.add("cq-value-row");
+      const error = document.createElement("span");
+      error.className = "cq-field-error";
+      error.id = "cq-error-" + control.name;
+      error.setAttribute("role","status");
+      control.setAttribute("aria-describedby",error.id);
+      row.append(error);
+      const setError = text => {
+        control.setCustomValidity(text);
+        if (text) control.setAttribute("aria-invalid","true");
+        else control.removeAttribute("aria-invalid");
+        error.textContent = text;
+      };
+      control.oninput = () => setError("");
+      const commit = () => {
+        if (control === input) {
+          input.value = normalizeThresholds(input.value);
+          if (!/^\d{1,2}(,\d{1,2}){0,3}$/.test(input.value) || input.value.split(",").some(value => !Number(value))) {
+            setError(words("输入 1–99，逗号分隔，最多四档。", "Enter 1–99, comma-separated, up to four thresholds."));
+            return;
+          }
+          ui.config.preferences.thresholds = input.value;
+        } else if (!budgetLimit.validity.valid) {
+          setError(words("请输入 0 至 1,000,000,000,000,000 的数字。", "Enter a number from 0 to 1,000,000,000,000,000."));
+          return;
+        } else ui.config.preferences.budgetLimit = Number(budgetLimit.value);
+        setError("");
+        save(row);
+      };
+      control.onchange = commit;
+      control.onkeydown = event => {
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          commit();
+        }
+      };
+    }
+    panel.cqSyncOptions=(reload=false)=>{
+      if (reload) {
+        input.value=normalizeThresholds(ui.config.preferences.thresholds);
+        input.oninput();
+        budgetLimit.oninput();
+      }
+      const hasBudget = ["today","week"].includes(ui.config.preferences.budgetPeriod) && ui.config.preferences.budgetLimit > 0;
       thresholdRow.hidden=localOnly || !ui.config.preferences.alerts;
-      systemRow.hidden=!((!localOnly && (ui.config.preferences.alerts || ui.config.preferences.recovery)) || ui.config.preferences.budgetPeriod !== "off");
+      systemRow.hidden=!((!localOnly && (ui.config.preferences.alerts || ui.config.preferences.recovery)) || hasBudget);
       alertOptions.hidden = localOnly && systemRow.hidden;
       testNotification.hidden = systemRow.hidden || !ui.config.preferences.system;
       turnUnit.value = ["weekly","tokens","api"].includes(ui.config.preferences.turnUnit) ? ui.config.preferences.turnUnit : "weekly";
@@ -405,16 +451,19 @@ export function createSettings(ui) {
       budgetPeriod.value = ["today","week"].includes(ui.config.preferences.budgetPeriod) ? ui.config.preferences.budgetPeriod : "off";
       budgetUnit.value = ui.config.preferences.budgetUnit === "api" ? "api" : "tokens";
       budgetUnit.parentElement.hidden = budgetRow.hidden = budgetPeriod.value === "off";
-      budgetLimit.value = ui.config.preferences.budgetLimit > 0 ? String(ui.config.preferences.budgetLimit) : "";
-      budgetSummary.textContent = budgetPeriod.selectedOptions[0].textContent +
-        (budgetPeriod.value !== "off" && ui.config.preferences.budgetLimit > 0 ? " · " + (budgetUnit.value === "api" ? moneyText(ui.config.preferences.budgetLimit) : compactLocalTokens(ui.config.preferences.budgetLimit).text + " tokens") : "");
+      if (reload || budgetLimit.validity.valid) budgetLimit.value = ui.config.preferences.budgetLimit > 0 ? String(ui.config.preferences.budgetLimit) : "";
+      budgetSummary.textContent = budgetPeriod.value === "off" || hasBudget
+        ? budgetPeriod.selectedOptions[0].textContent : words("未设上限","No limit set");
+      budgetAmount.textContent = !hasBudget ? "" : budgetUnit.value === "api"
+        ? moneyText(ui.config.preferences.budgetLimit) : compactLocalTokens(ui.config.preferences.budgetLimit).text + " tokens";
     };
-    panel.cqSyncOptions();
+    panel.cqSyncOptions(true);
     const doctor = panel.querySelector(".cq-doctor");
     doctor.textContent = words("运行自检", "Run diagnosis");
     doctor.append(toolIcon("chevron","cq-local-detail-arrow"));
     doctor.onclick = () => {
       settingsLayout(doctor, () => {
+        showFeedback(doctor);
         copyButton.hidden=true;
         panel.querySelector("pre").textContent = words("正在检查…", "Checking…");
       });
@@ -427,8 +476,14 @@ export function createSettings(ui) {
     const copyButton = panel.querySelector(".cq-copy");
     copyButton.textContent = words("复制诊断", "Copy diagnosis");copyButton.hidden=true;
     copyButton.onclick = async () => {
-      try { await navigator.clipboard.writeText(panel.querySelector("pre").textContent); feedback.textContent = words("已复制", "Copied"); }
-      catch { feedback.textContent = words("复制失败，请选中文字手动复制。", "Copy failed; select the diagnostic text to copy manually."); }
+      const revision = ++feedbackRevision, scope = globalThis.__codexQuotaSessionScope;
+      let copied = false;
+      try { await navigator.clipboard.writeText(panel.querySelector("pre").textContent); copied = true; }
+      catch { /* Clipboard permission may be unavailable. The report stays selectable. */ }
+      if (revision !== feedbackRevision || scope !== globalThis.__codexQuotaSessionScope ||
+          ui.disposed || !panel.isConnected || panel.inert || !popup.matches(":popover-open")) return;
+      showFeedback(copyButton, copied ? words("已复制", "Copied") :
+        words("复制失败，请选中文字手动复制。", "Copy failed. Select the diagnostic text to copy manually."), !copied);
     };
     panel.cqReturn = () => {
       dismissSeenUpdate();
@@ -458,7 +513,7 @@ export function createSettings(ui) {
     updateRouteCard.setAttribute("role", "group");
     updateRouteCard.setAttribute("aria-label", words("更新下载线路", "Update download route"));
     const updateRouteSelect = addChoice(updateRouteCard, "updateRoute", words("下载线路", "Download route"), [
-      ["auto", words("自动（GitHub、加速代理）", "Auto (GitHub, proxy)")],
+      ["auto", words("自动", "Auto")],
       ["direct", words("仅 GitHub", "GitHub only")],
       ["proxy", words("加速代理", "Mirror proxy")],
     ]);
@@ -625,8 +680,8 @@ export function createSettings(ui) {
       slideSelection(marker,index,!panel.hidden);
       for(const button of tabs.querySelectorAll("button"))button.setAttribute("aria-pressed",String(button.dataset.settings===active));
       body.scrollTop=0;
-      feedback.textContent=active==="alerts" && (!navigator.locks || !globalThis.__codexQuotaSessionScope)
-        ? words("连接后台后可用", "Alerts require a compatible connection.") : "";
+      showFeedback(alertOptions, active==="alerts" && (!navigator.locks || !globalThis.__codexQuotaSessionScope)
+        ? words("连接后台后可用", "Alerts require a compatible connection.") : "");
       if (active === "sync") syncSection.cqOpen();
       else panel.cqCloseSync();
     };
@@ -651,16 +706,9 @@ export function createSettings(ui) {
     ui.usage.renderSparkbar();
     const panel = document.getElementById("cq-local-usage");
     if (!panel) { ui.usage.warmSparkbar(); return; }
-    const result = panel.querySelector(".cq-local-result");
-    stopLocalMotions(result);
-    delete result.dataset.loaded;
-    const foot = panel.querySelector(".cq-local-result-stamp");
-    delete foot.dataset.updatedAt;
-    foot.textContent = "";
-    foot.removeAttribute("title");
-    panel.querySelector(".cq-local-refresh").title=words("刷新本机日志", "Refresh local logs");
-    panel.cqSetInterval(panel.cqAppliedInterval);
-    ui.usage.requestLocalUsage(panel);
+    const {period,range} = panel.cqPendingUsage || {period:panel.cqPeriod,range:panel.cqAppliedInterval};
+    panel.cqSetInterval(range);
+    ui.usage.requestLocalUsage(panel,{period,interval:range});
   };
   const settingsChanged = (event) => {
     if (event.key === settingsKey || event.key === null) {
@@ -676,12 +724,7 @@ export function createSettings(ui) {
         if (Object.hasOwn(ui.config.preferences, input.name)) input.checked = ui.config.preferences[input.name];
       });
       const panel=document.getElementById("cq-settings");
-      if (panel) {
-        const thresholds=panel.querySelector('input[name="thresholds"]');
-        thresholds.value=ui.config.preferences.thresholds;
-        thresholds.setCustomValidity("");
-        animateLocalLayout(panel,()=>panel.cqSyncOptions());
-      }
+      if (panel) animateLocalLayout(panel,()=>panel.cqSyncOptions(true));
     }
   };
   window.addEventListener("storage", settingsChanged);

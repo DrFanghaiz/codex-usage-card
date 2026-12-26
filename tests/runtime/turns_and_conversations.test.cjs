@@ -2,9 +2,10 @@ const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
+const fixture = createRuntimeFixture();
 const {
-  shell, officialPayload, close, pageFor, showLocalUsage,
-} = createRuntimeFixture();
+  shell, officialPayload, close, pageFor, showLocalUsage, setup, settle, unifiedSidebarShell, fullyVisible,
+} = fixture;
 
 test('conversation title stays live with reply badges off and container scrolling is safe',async()=>{
  const page=await pageFor();
@@ -113,6 +114,81 @@ test('conversation totals are on demand, anchored to the title and discard stale
   assert.equal(await output.locator('p').count(),0,'the anchors identify the conversation; the helper supplies its total');
  }finally{await close(page);}
 });
+
+for(const [locale,fallback] of [['zh-CN',false],['en-US',true]]) {
+ test('conversation totals fit zoomed viewports and keep long readings legible with '+(fallback?'fallback':'CSS')+' positioning',async()=>{
+  const page=await fixture.browser.newPage({locale,reducedMotion:'reduce',viewport:{width:600,height:420}});
+  page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+  try {
+   await page.setContent(unifiedSidebarShell());
+   await page.evaluate(fallback=>{
+    document.querySelector('[data-app-shell-frame]').dataset.appShellSidebarOpen='false';
+    if(fallback){
+     const supports=CSS.supports.bind(CSS);
+     CSS.supports=(...args)=>!args.join(' ').includes('anchor(')&&supports(...args);
+     Object.defineProperty(HTMLElement.prototype,'currentCSSZoom',{value:undefined});
+    }
+    const info=console.info;
+    globalThis.reads=[];
+    console.info=(...args)=>{
+     if(args[0]==='__codexQuotaTurnUsageRequest__'&&__codexQuotaTurnUsageQuery.conversationTurnIds)reads.push(args[1]);
+     info(...args);
+    };
+    document.querySelector('#chat').innerHTML='<div data-app-shell-header-toolbar="true" style="padding:8px;display:flex;align-items:center;justify-content:space-between">'+
+     '<button class="text-conversation-title" style="height:28px;min-width:0;overflow:hidden;white-space:nowrap">Current conversation</button><div>Tools</div></div>'+
+     '<div data-thread-find-target><div data-content-search-turn-key="t1">History</div></div>';
+   },fallback);
+   await setup(page);
+   const trigger=page.locator('#cq-conversation-trigger'), popup=page.locator('#cq-conversation-total');
+   if(fallback)await popup.evaluate(node=>node.style.positionAnchor='--not-supported');
+   for(const k of [13,503]){
+    await trigger.press('Enter');
+    await page.waitForFunction(n=>reads.length===n,k===13?1:2);
+    await page.evaluate(k=>{
+     const model={model:'gpt-6.3-astra',inputTokens:3e6*k,cachedInputTokens:1e6*k,cacheWriteInputTokens:1e6*k,cacheWriteKnown:true,outputTokens:1e6*k,totalTokens:4e6*k};
+     const reference={planName:'plus',selectedPlan:'plus',status:'ok',models:{'gpt-6-astra':1e7,'gpt-6.1-sol':2e7},apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200}};
+     __codexQuotaUpdateTurnUsage({reference,conversation:{eventCount:k+3,partial:true,models:[model],issues:[]}},reads.at(-1));
+    },k);
+    assert.match(await popup.innerText(),/统计不完整|Incomplete usage data/);
+    const readings=await popup.locator('dd').allTextContents();
+    assert.equal(readings.length,3);
+    assert.match(readings[0],/≈ .*–.*%$/);
+    for(const [width,height,zoom] of [[600,420,1],[600,420,1.5],[410,260,1.5],[410,210,1.5],[252,310,1.25],[252,420,1]]){
+     await page.setViewportSize({width,height});
+     await page.evaluate(z=>Object.assign(document.body.style,{zoom:String(z),width:(innerWidth/z)+'px',height:(innerHeight/z)+'px'}),zoom);
+     await settle(page);
+     const b=await popup.boundingBox();
+     assert.ok(b.x>=11&&b.y>=11&&b.x+b.width<=width-11&&b.y+b.height<=height-11,JSON.stringify({width,height,zoom,b}));
+     assert.ok(await popup.evaluate(el=>[el,...el.querySelectorAll('dl,dt,dd')].every(n=>n.scrollWidth<=n.clientWidth+1)),'numbers and labels fit horizontally');
+     assert.ok(await popup.locator('dt').evaluateAll(labels=>labels.every(n=>n.offsetHeight<=parseFloat(getComputedStyle(n).lineHeight)*2+1)),'labels do not collapse into vertical strips');
+     assert.deepEqual(await popup.locator('dd').allTextContents(),readings);
+     if(width===410&&height===260&&k===13&&locale==='zh-CN'){
+      assert.ok(await popup.locator('p').last().evaluate(fullyVisible),'ordinary Chinese readings should fit the short window');
+     }
+     if(height===210){
+      await page.keyboard.press('Tab');
+      assert.ok(await popup.evaluate(node=>node===document.activeElement),'the scrolling region is reachable from the trigger');
+      await page.keyboard.press('End');
+      await page.waitForFunction(fullyVisible,await popup.locator('p').last().elementHandle(),{timeout:2000});
+      await trigger.focus();
+     }
+    }
+    await page.locator('[data-app-shell-header-toolbar]').evaluate(el=>{
+     Object.assign(el.style,{position:'fixed',bottom:'0',left:'0',right:'0'});
+     window.dispatchEvent(new Event('resize'));
+    });
+    await settle(page);
+    const b=await popup.boundingBox(),t=await trigger.boundingBox();
+    assert.ok(b.y>=11&&b.y+b.height<=t.y,'the popup opens above an anchor near the bottom');
+    await page.keyboard.press('Escape');
+    assert.ok(await trigger.evaluate(el=>el===document.activeElement));
+    assert.equal(await popup.isVisible(),false);
+    await page.locator('[data-app-shell-header-toolbar]').evaluate(el=>el.style.removeProperty('position'));
+   }
+   assert.equal(await page.evaluate(()=>reads.length),2,'resizing must not issue additional usage requests');
+  } finally { await close(page); }
+ });
+}
 
 test('conversation totals stay inline beside a block-wrapped title inside a horizontal toolbar row',async()=>{
  const page=await pageFor();try{

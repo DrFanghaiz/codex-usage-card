@@ -120,6 +120,7 @@ export function createCalendar(ui) {
     });
     form.querySelector('[type="submit"]').textContent=words("应用", "Apply");
     form.setAttribute("aria-label",words("统计时间区间", "Statistics time range"));
+    form.lang = words("zh","en");
     const presetDates = value => {
       const end=new Date(Math.floor(Date.now()/1000)*1000);
       if (value !== "yesterday") return [new Date(end.getTime()-Number(value)*60000),end];
@@ -202,11 +203,7 @@ export function createCalendar(ui) {
     cancel.type = "button";
     cancel.className = "cq-interval-cancel";
     cancel.textContent = words("取消", "Cancel");
-    cancel.onclick = () => {
-      panel.cqCloseCalendar?.(false);
-      animateLocalLayout(panel, () => panel.cqSetIntervalEditor(false));
-      if (panel.cqBillingDirty && !ui.usage.readingUsage) ui.usage.requestLocalUsage(panel);
-    };
+    cancel.onclick = () => panel.cqEditInterval();
     const setNow = document.createElement("button");
     setNow.type = "button";
     setNow.textContent = words("现在", "Now");
@@ -237,11 +234,14 @@ export function createCalendar(ui) {
     panel.cqGetInterval=report=>{const dates=read(report);return dates ? {intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()} : null;};
     form.onsubmit=event=>{
       event.preventDefault();const dates=read(true);if(!dates)return;sync(dates);
-      const range=globalThis.__codexQuotaLocalUsageRange;
-      if(form.querySelector('[type="submit"]').getAttribute('aria-busy')==='true' && dates[0].toISOString()===range?.intervalStart && dates[1].toISOString()===range?.intervalEnd)return;
-      panel.cqAppliedInterval={intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()};
-      panel.cqPeriod="custom";
-      ui.usage.requestLocalUsage(panel,()=>panel.cqSetIntervalEditor(false));
+      const interval={intervalStart:dates[0].toISOString(),intervalEnd:dates[1].toISOString()};
+      const range=panel.cqPendingUsage?.range;
+      if (range?.period==="custom" &&
+          interval.intervalStart===range.intervalStart && interval.intervalEnd===range.intervalEnd) {
+        panel.cqSetIntervalEditor(false);
+        return;
+      }
+      ui.usage.requestLocalUsage(panel,{period:"custom",interval,select:true});
     };
     sync();
   };

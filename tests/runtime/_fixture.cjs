@@ -46,6 +46,20 @@ async function open(page){await page.locator('#codex-quota-trigger').click();awa
 async function collapse(page){await page.locator('.cq-local-close').click();await settle(page);}
 async function update(page,data){await page.evaluate(data=>__codexQuotaUpdateOfficial(data,globalThis.__codexQuotaOfficialRequestId),data);}
 async function close(page){assert.deepEqual(page.errors||[],[]);await page.close();}
+// A visible DOM node can still be below a scrollport, clipped by the host, or screen-reader only.
+function fullyVisible(node) {
+  if (!node.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+  const rect = node.getBoundingClientRect();
+  if (rect.width <= 1 || rect.height <= 1) return false;
+  let top = 0, left = 0, bottom = innerHeight, right = innerWidth;
+  for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    const style = getComputedStyle(parent), box = parent.getBoundingClientRect();
+    if (style.overflowX !== 'visible') { left = Math.max(left, box.left); right = Math.min(right, box.right); }
+    if (style.overflowY !== 'visible') { top = Math.max(top, box.top); bottom = Math.min(bottom, box.bottom); }
+    if (parent.matches(':popover-open')) break;
+  }
+  return rect.top >= top - 1 && rect.bottom <= bottom + 1 && rect.left >= left - 1 && rect.right <= right + 1;
+}
 async function geometry(page){return page.evaluate(()=>{const rect=id=>{const r=document.querySelector(id).getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,width:r.width,height:r.height}};return {trigger:rect('#codex-quota-trigger'),avatar:rect('#avatar'),column:rect('.sidebar-navigation'),popup:rect('#codex-quota-popover'),rail:rect('[data-app-navigation-rail]'),help:rect('#help'),overflow:document.documentElement.scrollWidth>innerWidth}});}
 async function finishAnimations(page){await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));await page.waitForFunction(()=>!document.querySelector('.cq-shared-layer,#codex-quota-popover[data-cq-opening]'),null,{timeout:1200});for(let pass=0;pass<2;pass++){await page.evaluate(()=>{for(const el of document.querySelectorAll('#codex-quota-popover,#codex-quota-trigger'))for(const animation of el.getAnimations({subtree:true}))if(animation.effect.getComputedTiming().endTime!==Infinity)animation.finish();});await settle(page);}}
 async function assertMotionClean(page){assert.deepEqual(await page.locator('#codex-quota-popover').evaluate(el=>({height:el.style.height,clip:el.style.clipPath,transform:el.style.transform,opacity:el.style.opacity,animations:el.getAnimations({subtree:true}).length,dirtyChildren:[...el.children].filter(child=>child.style.opacity||child.style.transform).map(child=>child.id),sharedLayers:document.querySelectorAll('.cq-shared-layer').length,hiddenEndpoints:document.querySelectorAll('[data-cq-shared-hidden]').length})),{height:'',clip:'',transform:'',opacity:'',animations:0,dirtyChildren:[],sharedLayers:0,hiddenEndpoints:0});}
@@ -142,7 +156,7 @@ function createRuntimeFixture() {
   return {
     get browser() { return browser; },
     source, shell, officialPayload, setup, settle, cssColors, open, collapse, update, close,
-    geometry, finishAnimations, assertMotionClean, localUsagePayload, localUsageRequest,
+    geometry, fullyVisible, finishAnimations, assertMotionClean, localUsagePayload, localUsageRequest,
     showLocalUsage, updateLocalUsage, fillInterval, applyCustom, customDailyRange, openReferences,
     dailyChartPayload, releasePayload, releaseProbe, replyRelease, unifiedSidebarShell,
     sparkbarModel, pageFor, sharedPages,

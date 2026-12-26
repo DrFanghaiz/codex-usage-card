@@ -4,7 +4,7 @@ const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const fixture = createRuntimeFixture();
 const {
-  source, shell, officialPayload, setup, settle, open, collapse, update, close, geometry,
+  source, shell, officialPayload, setup, settle, open, collapse, update, close, geometry, fullyVisible,
   finishAnimations, assertMotionClean, localUsagePayload, localUsageRequest, showLocalUsage,
   updateLocalUsage, releasePayload, releaseProbe, replyRelease, unifiedSidebarShell, pageFor,
 } = fixture;
@@ -468,6 +468,118 @@ test('unified sidebar footer mounts square circular trigger in local-only mode w
   assert.equal(await page.locator('#codex-quota-trigger').evaluate(node=>getComputedStyle(node).color),'rgb(170, 170, 176)');
   await open(page);
   assert.equal(await page.locator('#codex-quota-popover').evaluate(node=>getComputedStyle(node).colorScheme),'dark');
+ } finally {await close(page);}
+});
+
+test('short footer popups let the complete reading, status and controls scroll into view across zoom',async()=>{
+ const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:410,height:260}});
+ page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+ try {
+  await page.setContent(unifiedSidebarShell());
+  await setup(page);
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  const zoomTo=async zoom=>{
+   await page.evaluate(z=>Object.assign(document.body.style,{zoom:String(z),width:(innerWidth/z)+'px',height:(innerHeight/z)+'px'}),zoom);
+   await settle(page);
+  };
+  const show=async selector=>{
+   const node=page.locator(selector);
+   await node.evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}));
+   await settle(page);
+   assert.ok(await node.evaluate(fullyVisible),selector+' should fit in the scrollport');
+  };
+  const selected=page.locator('[data-period=today]');
+  for(const zoom of [1.25,1.5]){
+   await selected.focus();
+   await zoomTo(zoom);
+   assert.ok(await selected.evaluate(el=>document.activeElement===el),'resize preserves keyboard focus');
+   assert.ok(await page.locator('.cq-local-primary-estimate').evaluate(fullyVisible),'today should fit before scrolling');
+   await show('.cq-local-primary-estimate');
+   await show('.cq-local-footer');
+   await show('.cq-settings-button');
+  }
+  await page.locator('.cq-settings-button').press('Enter');
+  await show('[data-settings=display]');
+  await show('[name=hour12] + .cq-switch-track');
+  await page.keyboard.press('Escape');
+  await settle(page);
+  assert.ok(await page.locator('.cq-settings-button').evaluate(fullyVisible));
+  await page.setViewportSize({width:600,height:640});
+  await zoomTo(1);
+  await page.locator('.cq-local-body').evaluate(el=>el.scrollTop=el.scrollHeight);
+  for(const target of ['#cq-local-usage header','.cq-local-periods','.cq-local-footer']){
+   assert.ok(await page.locator(target).evaluate(fullyVisible),target+' stays visible at regular height');
+  }
+ } finally { await close(page); }
+});
+
+test('resizing an open panel past the footer trigger keeps readings and date controls inside the viewport',async()=>{
+ const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'en-US',viewport:{width:950,height:800}});
+ page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+ try {
+  await page.clock.setFixedTime(new Date('2026-12-26T09:18:42Z'));
+  await page.setContent(unifiedSidebarShell());
+  await page.evaluate(()=>Object.assign(document.body.style,{zoom:'1.5',width:'calc(100vw / 1.5)',height:'calc(100vh / 1.5)'}));
+  await setup(page);
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const data=localUsagePayload(range);
+  data.interval.account={status:'partial',usedPercent:99.99,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+  await updateLocalUsage(page,data,id);
+  await page.locator('.cq-settings-button').press('Enter');
+  await page.locator('[data-settings=display]').press('Enter');
+  await page.locator('input[name=hour12]').setChecked(true);
+  await page.keyboard.press('Escape');
+  const fits=async selector=>{
+    const clipped=await page.locator(selector).evaluateAll(nodes=>nodes.filter(n=>n.scrollWidth>n.clientWidth+1).map(n=>n.name || n.textContent));
+    assert.deepEqual(clipped,[],selector);
+  };
+  for(const width of [288,252]) {
+    await page.setViewportSize({width,height:310});
+    await settle(page);
+    const popup=await page.locator('#codex-quota-popover').boundingBox();
+    assert.ok(popup && popup.x>=11 && popup.x+popup.width<=width-11 && popup.y>=11 && popup.y+popup.height<=299,
+      JSON.stringify({width,popup}));
+    assert.equal(await page.locator('.cq-range-dates').evaluate(n=>{
+      const a=n.getBoundingClientRect(),b=document.querySelector('.cq-local-recent-account').getBoundingClientRect();
+      return a.bottom<=b.top+1 || a.right<=b.left+1;
+    }),true,'measurement must not cover the time');
+    await fits('[data-period],.cq-local-highlight-metrics,.cq-local-result-stamp');
+  }
+  await page.locator('.cq-local-usage-details > summary').press('Enter');
+  await fits('.cq-local-composition-values,.cq-local-model-name,.cq-local-model-value');
+  await page.locator('[data-period=custom]').press('Enter');
+  await fits('.cq-interval-controls,.cq-interval-controls input,.cq-interval-presets button,.cq-interval-actions');
+  await page.locator('[data-date-field=intervalStart]').press('Enter');
+  await fits('.cq-calendar-heading,.cq-calendar-grid');
+  await page.keyboard.press('Escape');
+  await fixture.fillInterval(page.locator('.cq-interval-controls'),'2025-12-29 11:02:21','2026-01-12 22:19:00');
+  const apply=page.locator('.cq-interval-actions [type=submit]');
+  await apply.focus();
+  assert.ok(await apply.evaluate(fullyVisible));
+  await apply.press('Enter');
+  const custom=await localUsageRequest(page);
+  assert.equal(custom.range.period,'custom');
+  await updateLocalUsage(page,localUsagePayload(custom.range),custom.id);
+  const lines=await page.locator('.cq-range-dates').evaluate(button=>{
+    const walker=document.createTreeWalker(button,NodeFilter.SHOW_TEXT);
+    const parts=[];
+    for(let n; (n=walker.nextNode());) for(const match of n.data.matchAll(/\d{4}-\d\d-\d\d|\d+:\d\d\s*[AP]M/g)){
+      const range=document.createRange();
+      range.setStart(n,match.index);range.setEnd(n,match.index+match[0].length);
+      parts.push([match[0].replace(/\s+/g,' '),range.getClientRects().length]);
+    }
+    return parts;
+  });
+  assert.deepEqual(lines,[['2025-12-29',1],['11:02 AM',1],['10:19 PM',1]]);
+  await fits('.cq-range-dates,.cq-range-caption,.cq-range-value');
+  await page.setViewportSize({width:950,height:800});
+  await page.evaluate(()=>Object.assign(document.body.style,{zoom:'1',width:'100%',height:'100vh'}));
+  await settle(page);
+  assert.equal(Math.round((await page.locator('#codex-quota-popover').boundingBox()).width),252);
+  assert.equal(await page.locator('[data-period=custom]').getAttribute('aria-pressed'),'true');
  } finally {await close(page);}
 });
 

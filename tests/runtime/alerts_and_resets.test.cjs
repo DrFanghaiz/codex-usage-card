@@ -3,7 +3,7 @@ const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const {
-  source, officialPayload, settle, open, collapse, update, close, localUsagePayload,
+  source, officialPayload, settle, open, collapse, update, close, fullyVisible, localUsagePayload,
   localUsageRequest, showLocalUsage, updateLocalUsage, applyCustom, pageFor, sharedPages,
 } = createRuntimeFixture();
 
@@ -32,7 +32,7 @@ test('account sampling shows one compact readout and preserves missing and parti
     assert.equal(await row.count(),Number(measured));
     assert.equal(await coverage.count(),Number(measured));
     if(measured){
-      assert.equal(await row.innerText(),'实测 0%');
+      assert.equal(await row.innerText(),account.status==='partial' ? '部分实测 0%' : '实测 0%');
       assert.equal(await coverage.isVisible(),false);
       await row.press('Enter');
       assert.equal(await coverage.isVisible(),true);
@@ -56,7 +56,7 @@ test('account sampling shows one compact readout and preserves missing and parti
   const segments=[{...segment,endAt:new Date(boundary-gap).toISOString(),usedPercent:3},{...segment,startAt:new Date(boundary+gap).toISOString(),usedPercent:2}];
   data.interval.account={...sample,status:'partial',crossReset:true,resetAdjusted:true,usedPercent:5,segments};
   await updateLocalUsage(page,data,id);
-  assert.equal(await row.innerText(),'实测 +5%');
+  assert.equal(await row.innerText(),'部分实测 +5%');
   assert.match(await page.locator('.cq-account-coverage').textContent(),/跨周期.*含提前重置.*计入 2 段.*部分/);
   data.interval.account={...sample,status:'partial',crossReset:true,resetAdjusted:true,inCycleReset:true,usedPercent:5,segments};
   await updateLocalUsage(page,data,id);
@@ -75,6 +75,40 @@ test('account sampling shows one compact readout and preserves missing and parti
   await updateLocalUsage(page,data,id);
   assert.equal(await row.count(),0);
  }finally{await close(page);}
+});
+
+test('weekly sampling identifies partial coverage before expansion independently of the local estimate', async () => {
+  for (const locale of ['zh-CN','en-US']) {
+    const page = await pageFor({...officialPayload(),planName:'pro'}, {width:252,height:720},
+      {locale,timezoneId:'Asia/Shanghai',forcedColors:locale==='en-US'?'active':'none'});
+    try {
+      await page.clock.install({time:new Date('2026-12-26T17:18:42+08:00')});
+      await showLocalUsage(page);
+      const {range,id} = await localUsageRequest(page);
+      const data = localUsagePayload(range);
+      data.interval.billing = {included:data.models,credits:[],unknown:[],state:'included',stateAt:Math.floor(Date.parse(range.intervalEnd)/1000)};
+      const account = data.interval.account = {status:'ok',usedPercent:11.82,sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd};
+      await updateLocalUsage(page,data,id);
+      const reading = page.locator('.cq-local-primary-estimate'), badge = page.locator('.cq-account-sampling > summary');
+      const estimate = await reading.innerText();
+      assert.doesNotMatch(await badge.innerText(),/部分|partial/i);
+      for (const reason of [{},{hasGaps:true},{clockChanged:true}]) {
+        data.interval.account = {...account,status:'partial',sampledStartAt:new Date(Date.parse(range.intervalStart)+3600000).toISOString(),...reason};
+        await updateLocalUsage(page,data,id);
+        assert.equal(await badge.evaluate(fullyVisible),true);
+        assert.match(await badge.innerText(),/部分.*\+11\.82 pp|partial.*\+11\.82 pp/i);
+        assert.match(await badge.ariaSnapshot(),/部分|partial/i);
+        assert.equal(await reading.innerText(),estimate);
+        assert.equal(await page.locator('.cq-account-coverage').isVisible(),false);
+        await badge.press('Enter');
+        const coverage = await page.locator('.cq-account-coverage').innerText();
+        assert.match(coverage,/01:00/);
+        if (reason.hasGaps) assert.match(coverage,/间断|Sampling gaps/);
+        if (reason.clockChanged) assert.match(coverage,/时钟回拨|clock change/);
+        await badge.press('Space');
+      }
+    } finally {await close(page);}
+  }
 });
 
 test('alerts recognize weekly auto-reset, early resetAt shift, and same-deadline reset cards without false triggers on minor dips', async () => {

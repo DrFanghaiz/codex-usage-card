@@ -10,12 +10,20 @@
 #cq-settings .cq-sync :is(button,input,select,summary):focus-visible { outline:2px solid var(--cq-ink); outline-offset:1px; }
 #cq-settings .cq-sync p { margin:5px 0 0; color:var(--cq-muted); overflow-wrap:anywhere; }
 #cq-settings .cq-sync p:empty { display:none; }
+#cq-settings .cq-sync p[role=status] { margin:0; padding:5px 8px; font-size:11px; line-height:1.4; color:var(--cq-warning); }
 #cq-settings .cq-sync p.cq-sync-privacy { margin:8px 4px 0; text-align:center; text-wrap:balance; font-size:10px; }
 #cq-settings .cq-settings-body .cq-sync-modes { --cq-period-count:2; margin:0 0 10px; }
 #cq-settings .cq-sync-card label:first-child > span:first-child { display:flex; align-items:center; flex-wrap:wrap; gap:4px; }
 #cq-settings .cq-sync small { color:var(--cq-muted); font-size:10px; }
 #cq-settings .cq-sync-estimate { display:grid; gap:6px; margin-top:8px; padding:9px 10px; background:var(--p-surface); color:var(--p-ink); border-radius:11px; font-size:11px; }
+#cq-settings .cq-sync-estimate > span { display:flex; flex-wrap:wrap; align-items:baseline; justify-content:space-between; column-gap:4px; }
 #cq-settings .cq-sync-estimate > div { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:4px; }
+#cq-settings .cq-sync-estimate p[role=status] { padding:0; }
+#cq-settings .cq-sync-accuracy { font-size:10.5px; color:var(--cq-muted); }
+#cq-settings .cq-sync-accuracy > summary { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:2px 4px; cursor:pointer; list-style:none; border-radius:4px; }
+#cq-settings .cq-sync-accuracy > summary > span { grid-column:1; }
+#cq-settings .cq-sync-accuracy > summary > span span, #cq-settings .cq-sync-member small span { display:inline-block; max-width:100%; overflow-wrap:anywhere; }
+#cq-settings .cq-sync-accuracy p:has(span) { display:flex; flex-wrap:wrap; gap:2px 8px; }
 #cq-settings .cq-sync-estimate button { flex-direction:column; gap:2px; height:auto; min-width:0; min-height:28px; padding:5px 1px; font-size:11px; white-space:normal; overflow-wrap:anywhere; box-shadow:inset 0 0 0 1px var(--cq-border); }
 #cq-settings .cq-sync-estimate button[aria-pressed=true] { color:var(--p-accent-solid-ink); background:var(--p-accent-solid); font-weight:600; box-shadow:none; }
 #cq-settings .cq-sync-estimate button small { color:inherit; font-variant-numeric:tabular-nums; }
@@ -30,7 +38,9 @@
 #cq-settings .cq-sync-refresh { flex:none; width:12px; height:12px; }
 #cq-settings [data-action=list_members] { width:22px; height:22px; padding:0; color:var(--cq-muted); }
 #cq-settings .cq-sync-member, #cq-settings .cq-sync-composer, #cq-settings .cq-sync-invite-bar > div { display:flex; align-items:center; justify-content:space-between; gap:6px; }
-#cq-settings .cq-sync-member { min-height:40px; padding:6px 10px; overflow-wrap:anywhere; }
+#cq-settings .cq-sync-member { min-height:40px; padding:6px 10px; overflow-wrap:anywhere; row-gap:2px; }
+#cq-settings .cq-sync-member > small ~ small { grid-column:1/-1; margin-inline:0; text-align:start; }
+#cq-settings .cq-sync-member:focus-visible { outline:2px solid var(--cq-ink); outline-offset:-2px; }
 #cq-settings .cq-sync-member small { display:block; line-height:13px; }
 #cq-settings .cq-sync-member button { height:24px; padding:0 6px; color:var(--cq-muted); }
 #cq-settings .cq-sync-member > button:is(:hover,:focus-visible) { background:var(--cq-danger-bg); color:var(--cq-danger); }
@@ -42,13 +52,17 @@
 #cq-settings .cq-sync .cq-sync-leave { display:flex; align-items:center; justify-content:flex-start; width:100%; min-height:34px; padding:0 10px; border-top:1px solid var(--cq-s6); border-radius:0; color:var(--cq-warning); text-align:start; }
 #cq-settings .cq-sync .cq-sync-leave:hover, #cq-settings .cq-sync-confirm { background:var(--cq-danger-bg); color:var(--cq-danger); }
 #cq-settings .cq-sync .cq-sync-confirm { padding:8px 10px; font-size:10.5px; line-height:1.4; }
-#cq-settings .cq-sync-confirm > div { display:flex; justify-content:flex-end; gap:4px; }
+#cq-settings .cq-sync-confirm > div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:4px; }
 #cq-settings .cq-sync-confirm > span + div { margin-top:6px; }
 #cq-settings .cq-sync .cq-sync-confirm button { padding:0 6px; min-height:24px; color:var(--p-ink); background:var(--p-surface); }
 #cq-settings .cq-sync .cq-sync-confirm button[data-confirm] { color:var(--cq-danger); font-weight:600; box-shadow:inset 0 0 0 1px currentColor; }
 #cq-settings .cq-sync .cq-sync-member .cq-sync-confirm { flex:none; padding:4px; border-radius:6px; max-width:100%; }
 #cq-settings .cq-sync-member:has(.cq-sync-confirm) > small, #cq-settings .cq-sync button[hidden] { display:none; }
-#cq-settings .cq-sync-member:has(.cq-sync-confirm) > span { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+#cq-settings .cq-sync-member:has(.cq-sync-confirm) > span { font-weight:600; line-height:1.35; }
+@media (forced-colors:active) {
+  #cq-settings .cq-sync-estimate button[aria-pressed=true] { outline:2px solid Highlight; outline-offset:-2px; }
+  #cq-settings .cq-sync .cq-sync-confirm button[data-confirm] { border:1px solid ButtonText; }
+}
 #cq-settings .cq-sync-skeleton { padding:8px 10px; }
 #cq-settings .cq-sync-skeleton i { display:block; width:72%; height:10px; margin:6px 0; border-radius:4px; background:var(--cq-s4); }
 #cq-settings .cq-sync-skeleton i + i { width:45%; }

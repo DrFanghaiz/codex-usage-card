@@ -20,9 +20,9 @@
   #codex-quota-popover select option::checkmark { order:1; margin-inline-start:auto; }
 }
 #cq-settings .cq-budget > summary::-webkit-details-marker { display:none; }
-#cq-settings .cq-budget > summary span:nth-child(2) { margin-inline-start:auto; color:var(--cq-muted); }
-#cq-settings .cq-budget > summary span:nth-child(2):empty { display:none; }
-#cq-settings .cq-budget > summary span:not(:empty) + .cq-local-detail-arrow { margin-inline-start:0; }
+#cq-settings .cq-budget > summary span:first-child { margin-inline-end:auto; }
+#cq-settings .cq-budget > summary span:not(:first-child) { color:var(--cq-muted); text-align:end; overflow-wrap:anywhere; }
+#cq-settings .cq-budget > summary .cq-local-detail-arrow { position:absolute; inset-inline-end:10px; }
 #cq-local-usage .cq-local-budget-status { display:flex; align-items:center; gap:5px; margin:0 0 8px; padding:5px 8px; border:1px solid var(--cq-warning-border); border-radius:8px; color:var(--cq-warning); background:var(--cq-warning-bg); font-size:11px; }
 #cq-local-usage .cq-local-budget-status svg { flex:none; width:13px; height:13px; }
 #cq-settings .cq-local-reference summary { min-height:28px; padding:4px 0; font-size:11px; line-height:16px; }
@@ -105,8 +105,10 @@
 #cq-settings :is(.cq-settings-feedback,pre) { margin:8px 2px 0; font-size:11px; }
 #cq-settings pre { margin-inline:0; padding:8px 10px; border-radius:10px; background:var(--cq-track); font-family:var(--cq-code-font); }
 #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])) { min-width:0; max-width:60%; margin-inline-end:-6px; padding:0 5px; height:26px; min-height:26px; border:1px solid transparent; border-radius:6px; background:transparent; color:var(--cq-muted); text-align:end; font:inherit; }
-#codex-quota-popover #cq-settings .cq-setting-row .cq-threshold-field input { max-width:100%; margin:0; padding-inline-end:20px; }
-#cq-settings .cq-threshold-field { margin-inline-end:-6px; }
+#codex-quota-popover #cq-settings .cq-setting-row.cq-value-row input { max-width:none; font-variant-numeric:tabular-nums; }
+#codex-quota-popover #cq-settings .cq-setting-row .cq-threshold-field input { width:calc(11ch + 12px); margin:0; padding-inline-end:3px; }
+#codex-quota-popover #cq-settings .cq-value-row input[name=budgetLimit] { flex:1 1 calc(16ch + 30px); }
+#codex-quota-popover #cq-settings .cq-value-row input[aria-invalid=true] { color:var(--cq-warning); }
 #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):hover { background:var(--cq-hover); }
 #codex-quota-popover #cq-settings :is(.cq-setting-row,.cq-reference-links) :is(select,input:not([type=checkbox])):focus { background:var(--cq-solid); border-color:var(--cq-border); }
 #cq-settings .cq-network-actions button, #cq-settings .cq-sync :is([data-action=sync_now],.cq-sync-invite-bar button), #cq-local-usage .cq-local-report-actions button { display:inline-flex; align-items:center; justify-content:center; gap:4px; flex:none; white-space:nowrap; min-height:24px; height:24px; padding:0 8px; border:1px solid var(--cq-s6); border-radius:6px; color:var(--cq-ink); background:var(--cq-solid); }

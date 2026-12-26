@@ -2,10 +2,11 @@ const assert = require('node:assert/strict');
 const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
+const fixture = createRuntimeFixture();
 const {
-  source, officialPayload, settle, update, open, collapse, close, geometry, localUsagePayload,
+  source, officialPayload, settle, update, open, collapse, close, geometry, fullyVisible, localUsagePayload,
   localUsageRequest, showLocalUsage, updateLocalUsage, pageFor, sharedPages,
-} = createRuntimeFixture();
+} = fixture;
 
 test('group-free and disabled replies keep the original statistics and geometry', async () => {
   const page = await pageFor();
@@ -50,7 +51,11 @@ test('one account balance covers both machines, independent of stale usage', asy
       assert.match(await drawer.locator('.cq-group-member .cq-member-billing').first().innerText(),/Credits.*待确认/);
       assert.equal(await page.locator('.cq-billing-account strong').innerText(),'−3,000');
       assert.equal(await drawer.locator('.cq-group-member').count(),2);
-      assert.equal(await drawer.locator('.cq-group-member:has(.cq-usage-stale) .cq-group-meta [data-presence=online]').innerText(),'在线');
+      const online = drawer.locator('.cq-group-meta [data-presence=online]');
+      assert.deepEqual(await online.allInnerTexts(),['在线','在线']);
+      assert.equal(await online.evaluateAll(els=>new Set(els.map(el=>getComputedStyle(el).color)).size),1);
+      assert.equal(await drawer.getByRole('img',{name:'用量未更新'}).count(),1);
+      assert.match(await drawer.locator('.cq-group-reconciliation').innerText(),/1 台用量未更新/);
       assert.ok(await drawer.evaluate(el=>el.scrollWidth<=el.clientWidth));
     } finally {await close(page);}
   }
@@ -750,6 +755,193 @@ async function syncReply(page, query, response) {
   await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
 }
 
+async function inSettingsView(locator) {
+  assert.ok(await locator.evaluate(fullyVisible), locator + ' must be fully visible before any manual scrolling');
+}
+
+test('removal keeps the full target, safe default and member identity across similar names and refresh', async () => {
+  for (const compact of [false,true]) {
+    const page = await pageFor(officialPayload(), compact ? {width:410,height:260} : {width:1100,height:760});
+    try {
+      if (compact) await page.evaluate(() => Object.assign(document.body.style,
+        {zoom:'1.5',width:(innerWidth/1.5)+'px',height:(innerHeight/1.5)+'px'}));
+      await openSync(page);
+      const peers = [1,2].map(i=>({memberId:'peer-'+i, presence:'online',
+        nickname:'上海办公室研发团队跨部门共享测试组二〇二六年十二月第'+i+'台客户端'}));
+      const group = {...syncOn, provider:'relay',groupId:'group',members:[syncSelf,...peers]};
+      const scope = {provider:'relay',groupId:'group',selfMemberId:'self'};
+      await syncReply(page,{action:'status'},group);
+      await page.locator('.cq-sync-admin-fold > summary').click();
+      for (const peer of peers) {
+        const row=page.locator('.cq-sync-member').filter({hasText:peer.nickname});
+        const remove=row.locator(':scope > button');
+        await remove.press('Enter');
+        const name=row.locator(':scope > span'), cancel=row.getByRole('button',{name:'取消'});
+        assert.equal(await name.evaluate(n=>n.scrollWidth<=n.clientWidth+1),true);
+        await inSettingsView(name);
+        await inSettingsView(cancel);
+        assert.equal(await cancel.evaluate(el=>el===document.activeElement),true);
+        const accept=row.getByRole('button',{name:new RegExp('确认移出.*'+peer.nickname)});
+        assert.equal(await accept.count(),1);
+        await inSettingsView(accept);
+        await cancel.press('Enter');
+        assert.equal(await remove.evaluate(el=>el===document.activeElement),true);
+        assert.equal(await page.evaluate(()=>syncCalls.length),0);
+      }
+      const buttons = page.locator('.cq-sync-member > button');
+      await buttons.first().press('Enter');
+      await page.evaluate(()=>window.oldConfirm=document.querySelector('.cq-sync-confirm [data-confirm]'));
+      await page.locator('[data-action=list_members]').click();
+      await syncReply(page,{action:'list_members',...scope},{...group,members:[syncSelf,peers[1]]});
+      await page.evaluate(()=>oldConfirm.click());
+      assert.equal(await page.evaluate(()=>syncCalls.length),0);
+      assert.equal(await page.locator('.cq-sync-confirm').count(),0);
+      await buttons.first().press('Enter');
+      await page.locator('.cq-sync-confirm [data-confirm]').press('Enter');
+      await syncReply(page,{action:'revoke_member',memberId:peers[1].memberId,...scope},{ok:false,errorCode:'SYNC_NETWORK_ERROR'});
+      await inSettingsView(page.locator('.cq-sync').getByRole('status'));
+      assert.equal(await buttons.first().evaluate(n=>n===document.activeElement),true);
+    } finally {await close(page);}
+  }
+});
+
+test('sync keeps estimate feedback by the choice and preserves drafts and keyboard focus with ten members', async () => {
+  const page = await pageFor(officialPayload(),{width:276,height:704});
+  try {
+    await openSync(page);
+    const group={...syncOn,groupId:'group',estimateMode:'rolling',members:[syncSelf,
+      ...Array.from({length:9},(_,i)=>({memberId:'peer-'+i,nickname:'Device '+i,presence:'online'}))]};
+    await syncReply(page,{action:'status'},group);
+    await page.locator('.cq-sync-admin-fold > summary').click();
+    const draft=page.locator('[name=sync-new-member]');
+    await draft.fill('Planned name');
+    const choice=page.locator('[data-estimate=modeldial]');
+    const query={action:'set_estimate_mode',estimateMode:'modeldial',groupId:'group',memberId:'self'};
+    for (const expanded of [false,true]) {
+      if (expanded) {
+        await page.locator('.cq-sync-members-toggle').press('Enter');
+        assert.equal(await draft.inputValue(),'Planned name');
+        assert.equal(await page.locator('.cq-sync-admin-card :focus').count(),1);
+      }
+      await page.locator('.cq-settings-body').evaluate(n=>n.scrollTop=0);
+      await choice.press('Enter');
+      await syncReply(page,query,{ok:false,errorCode:'SYNC_NETWORK_ERROR'});
+      assert.equal(await page.locator('[data-estimate=rolling]').getAttribute('aria-pressed'),'true');
+      const status=page.locator('.cq-sync').getByRole('status');
+      assert.match(await status.innerText(),/连接失败/);
+      await inSettingsView(status);
+      assert.equal(await choice.evaluate(n=>n===document.activeElement),true);
+    }
+    await choice.press('Enter');
+    await syncReply(page,query,{...group,estimateMode:'modeldial'});
+    assert.equal(await choice.evaluate(n=>n===document.activeElement),true);
+    assert.equal(await choice.getAttribute('aria-pressed'),'true');
+    assert.equal(await draft.inputValue(),'Planned name');
+    assert.doesNotMatch(await page.locator('.cq-sync').innerText(),/连接失败/);
+    await draft.press('Enter');
+    await syncReply(page,{action:'create_invite',label:'Planned name'},{ok:false,errorCode:'SYNC_MEMBER_LIMIT'});
+    await inSettingsView(page.locator('.cq-sync').getByRole('status'));
+    assert.match(await page.locator('.cq-sync').getByRole('status').innerText(),/人数|成员数/);
+    assert.equal(await draft.inputValue(),'Planned name');
+    await page.locator('.cq-sync-members-toggle').press('Enter');
+    assert.equal(await page.locator('.cq-sync-members-toggle:focus').count(),1);
+    await page.locator('[data-action=sync_now]').press('Enter');
+    await syncReply(page,{action:'sync_now'},{ok:false,errorCode:'SYNC_NETWORK_ERROR'});
+    await inSettingsView(page.locator('.cq-sync').getByRole('status'));
+    assert.doesNotMatch(await page.locator('.cq-sync').innerText(),/成员数/);
+  } finally {await close(page);}
+});
+
+test('prior calibration displays separate consecutive runs and exposes every date and the change timing by keyboard', async () => {
+  const page=await pageFor(officialPayload(),{width:252,height:720});
+  try {
+    await openSync(page);
+    const dates=['2026-12-28','2026-12-29','2026-12-30','2027-01-01'];
+    await syncReply(page,{action:'status'},{...syncOn,estimateMode:'rolling',carriedDates:dates,
+      estimateAccuracy:{sampleCount:3,rollingMaePp:.3,modelDialMaePp:.92}});
+    const box=page.locator('.cq-sync-estimate');
+    assert.match(await box.innerText(),/越小越准/);
+    assert.match(await box.innerText(),/2026-12-28.*30[\s\S]*2027-01-01/);
+    assert.doesNotMatch(await box.innerText(),/12-29/);
+    await box.locator('summary').press('Enter');
+    assert.match(await box.innerText(),/今天起生效/);
+    for(const date of dates) assert.ok((await box.innerText()).includes(date));
+    assert.equal(await box.evaluate(n=>n.scrollWidth<=n.clientWidth+1),true);
+  } finally {await close(page);}
+});
+
+test('narrow English sync keeps the method name, invite field and member versions readable at 150% zoom', async()=>{
+  const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'en-US',viewport:{width:950,height:800}});
+  page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+  try {
+    await page.setContent(fixture.unifiedSidebarShell());
+    await page.evaluate(()=>Object.assign(document.body.style,{zoom:'1.5',width:'calc(100vw / 1.5)',height:'calc(100vh / 1.5)'}));
+    await fixture.setup(page);
+    await openSync(page);
+    const nickname='综合设计组办公室测试客户端2026年12月长时间运行台一号';
+    const members=[{...syncSelf,clientVersion:'3.7.12',presence:'active'},
+      {memberId:'other',nickname,clientVersion:'3.7.12',presence:'online'}];
+    await syncReply(page,{action:'status'},{...syncOn,groupId:'g',members,estimateMode:'rolling',
+      estimateAccuracy:{sampleCount:3,rollingMaePp:1.07,modelDialMaePp:3.88}});
+    await page.locator('.cq-sync-admin-fold > summary').press('Enter');
+    for (const width of [288,252]) {
+      await page.setViewportSize({width,height:310});
+      await settle(page);
+      const issues=await page.locator('.cq-sync').evaluate(el=>{
+        const bad=[];
+        const label=document.createRange();
+        label.selectNodeContents(el.querySelector('[data-estimate=modeldial]').firstChild);
+        if (label.getClientRects().length!==1) bad.push('ModelDial wraps');
+        for(const span of el.querySelectorAll('.cq-sync-member > span')){
+          if(span.scrollWidth>span.clientWidth+1) bad.push('member text overflows');
+        }
+        const input=el.querySelector('[name=sync-new-member]'), style=getComputedStyle(input);
+        const ctx=document.createElement('canvas').getContext('2d');ctx.font=style.font;
+        if(ctx.measureText(input.placeholder).width+parseFloat(style.paddingLeft)+parseFloat(style.paddingRight)>input.clientWidth+1)
+          bad.push('nickname prompt cut off');
+        return bad;
+      });
+      assert.deepEqual(issues,[],String(width));
+    }
+    const row=page.locator('.cq-sync-member').filter({hasText:nickname});
+    await row.getByRole('button',{name:'Remove'}).press('Enter');
+    await settle(page);
+    await inSettingsView(row.locator(':scope > span'));
+    await inSettingsView(row.locator('[data-confirm]'));
+    await inSettingsView(row.getByRole('button',{name:'Cancel'}));
+    assert.equal(await row.locator('button:focus').innerText(),'Cancel');
+  } finally {await close(page);}
+});
+
+test('invite clipboard errors reveal the selected code and late failures cannot overwrite a successful retry', async () => {
+  const page=await pageFor(officialPayload(),{width:410,height:260});
+  try {
+    await page.evaluate(()=>{
+      Object.assign(document.body.style,{zoom:'1.5',width:(innerWidth/1.5)+'px',height:(innerHeight/1.5)+'px'});
+      let copies=0;
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{
+        if (++copies===1) throw new Error('denied');
+        if (copies===2) await new Promise((_,reject)=>window.rejectCopy=reject);
+      }}});
+    });
+    await openSync(page);
+    await syncReply(page,{action:'status'},syncOn);
+    await page.locator('.cq-sync-admin-fold > summary').click();
+    await page.locator('[name=sync-new-member]').fill('Peer');
+    await page.locator('[name=sync-new-member]').press('Enter');
+    const inviteCode='n'.repeat(250);
+    await syncReply(page,{action:'create_invite',label:'Peer'},{...syncOn,inviteCode});
+    const bar=page.locator('.cq-sync-invite-bar'), status=bar.getByRole('status');
+    await inSettingsView(bar);
+    assert.match(await status.innerText(),/手动复制/);
+    assert.deepEqual(await bar.locator('input').evaluate(n=>[n.selectionStart,n.selectionEnd]),[0,inviteCode.length]);
+    await bar.locator('button').press('Enter');
+    await bar.locator('button').press('Enter');
+    await page.evaluate(()=>rejectCopy(new Error('late')));
+    assert.match(await status.innerText(),/已复制/);
+  } finally {await close(page);}
+});
+
 test('a stale sync window drops its invite and reloads membership without replaying an action', async () => {
   const page = await pageFor(officialPayload(), {width:260,height:720}, {locale:'en-US'});
   try {
@@ -902,6 +1094,7 @@ test('four settings segments fit in both locales and an invited teammate can ret
       assert.equal(await section.locator('input').count(), 1);
       for (const index of [1,0]) {
         await modes.locator('button').nth(index).click();
+        assert.match(await section.innerText(),locale==='zh-CN'?/额度采样.*在线状态.*登录凭据/:/quota samples.*online status.*login credentials/i);
         assert.ok(await modes.evaluate(el => Math.abs(el.querySelector('i').getBoundingClientRect().left -
           el.querySelector('[aria-pressed=true]').getBoundingClientRect().left) < 0.2));
         assert.equal(await section.locator('input').count(), index ? 3 : 1);
@@ -1040,7 +1233,7 @@ test('admin sync actions use correlated IPC, ephemeral invites and inline confir
     await click('Cancel');
     await click('Remove');
     assert.match(await section.locator('.cq-sync-confirm').innerText(), /Includes verified prior IDs/);
-    await click('Confirm removal');
+    await click('Confirm removal of Peer');
     await syncReply(page, {action:'revoke_member',memberId:'peer'}, {...saved,members:[syncSelf,{...peer,revokedAt:new Date().toISOString()}]});
     assert.equal(await section.getByRole('button',{name:'Remove',exact:true}).count(), 0);
     assert.equal(await output.count(), 0);

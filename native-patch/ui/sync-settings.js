@@ -1,4 +1,4 @@
-import { releaseDate } from "./config.js";
+import { localDayIndex, releaseDate } from "./config.js";
 
 export function createSyncSettings(ui) {
   const {localOnly, requestEpoch} = ui;
@@ -71,9 +71,11 @@ export function createSyncSettings(ui) {
     const section = document.createElement("section");
     section.className = "cq-sync";
     const controls = document.createElement("fieldset"), feedback = document.createElement("p");
+    const fallback = document.createElement("div");
     controls.setAttribute("aria-label", words("用量同步", "Shared sync"));
     feedback.setAttribute("role", "status");
-    section.append(controls, feedback);
+    fallback.append(feedback);
+    section.append(controls, fallback);
     const add = (parent, tag, text) => {
       const el = document.createElement(tag);
       if (text) el.textContent = text;
@@ -99,49 +101,63 @@ export function createSyncSettings(ui) {
       };
       return el;
     };
-    const confirmAction = (trigger, warning, confirm, commit) => {
+    const reveal = node => node.scrollIntoView({block:"nearest", inline:"nearest", behavior:"instant"});
+    const confirmAction = (trigger, warning, confirm, commit, targetName) => {
+      if (pending || !controls.contains(trigger)) return;
       const strip = document.createElement("div");
       strip.className = "cq-sync-confirm";
       if (warning) add(strip, "span", warning);
       const actions = add(strip, "div");
+      const origin = trigger.querySelector("input") || trigger;
       const close = () => {
         strip.remove();
         trigger.hidden = false;
       };
       const cancel = button(actions, words("取消", "Cancel"), () => {
         animateLocalLayout(panel, close);
-        (trigger.querySelector("input") || trigger).focus({preventScroll:true});
+        origin.focus({preventScroll:true});
+        reveal(trigger);
       });
       const accept = button(actions, confirm, event => {
-        if (event.detail > 1) return;
+        // A refresh, cancellation or a second confirmation invalidates the old action.
+        if (event.detail > 1 || pending || !controls.contains(strip)) return;
         animateLocalLayout(panel, close);
-        commit();
+        commit(origin);
       });
       accept.dataset.confirm = "";
-      // A second click at the old Remove position lands on Cancel.
-      if (trigger.closest(".cq-sync-member")) actions.prepend(accept);
+      // Keep Cancel at the old Remove position for accidental double clicks.
+      if (targetName) {
+        accept.setAttribute("aria-label",words(`确认移出 ${targetName}`,`Confirm removal of ${targetName}`));
+        actions.prepend(accept);
+      }
       animateLocalLayout(panel, () => {
         controls.querySelector(".cq-sync-confirm")?.cqCancel();
         strip.cqCancel = close;
         trigger.hidden = trigger.tagName === "BUTTON";
         trigger.after(strip);
+        reveal(strip.closest(".cq-sync-member") || strip);
+        reveal(actions);
       });
       cancel.focus({preventScroll:true});
     };
-    let pending, timer, membership, inviteCode = "", syncChanged = false, membersExpanded = false;
-    const send = query => {
+    let pending, timer, membership, inviteCode = "", copySequence = 0, syncChanged = false, membersExpanded = false;
+    const send = (query, origin = document.activeElement) => {
       if (pending || localOnly || !section.isConnected || !globalThis.__codexQuotaUpdateSync) return;
+      controls.querySelector(".cq-sync-confirm")?.cqCancel();
       // The user may have switched groups in another window since these controls were rendered.
       if (membership && query.action !== "status") query = {...query, ...membership};
       const id = `sync-${requestEpoch}-${++ui.requestSequence}`;
-      pending = id;
+      pending = {id, origin:controls.contains(origin) ? origin : null};
       controls.dataset.pending = query.action;
       controls.disabled = true;
-      if(feedback.textContent) settingsLayout(section,()=>{feedback.textContent="";});
+      if (feedback.textContent) settingsLayout(section, () => {
+        feedback.textContent = "";
+        fallback.append(feedback);
+      });
       timer = setTimeout(() => globalThis.__codexQuotaUpdateSync?.({ok:false, errorCode:"TIMEOUT"}, id), 20000);
       // The console retains arguments. Pass credentials only to the Helper's one-time read.
       globalThis.__codexQuotaTakeSyncRequest = requestId => {
-        if (id !== requestId || pending !== id || !query) return null;
+        if (id !== requestId || pending?.id !== id || !query) return null;
         delete globalThis.__codexQuotaTakeSyncRequest;
         const text = JSON.stringify(query);
         query = null;
@@ -150,13 +166,25 @@ export function createSyncSettings(ui) {
       console.debug("__codexQuotaSyncRequest__", id);
     };
     const copyInvite = async (output, status, automatic = false) => {
+      const sequence = ++copySequence, origin = document.activeElement;
+      let copied = true;
       try { await navigator.clipboard.writeText(output.value); }
-      catch { if (output.isConnected) { output.select(); status.textContent = words("请手动复制", "Select and copy"); } return; }
-      if (output.isConnected) status.textContent = words(automatic ? "邀请码已自动复制" : "已复制邀请码", "Invite copied");
+      catch { copied = false; }
+      if (!output.isConnected || sequence !== copySequence) return;
+      status.textContent = copied ? words(automatic ? "邀请码已自动复制" : "已复制邀请码", "Invite copied")
+        : words("请手动复制", "Select and copy");
+      if (pending || document.activeElement !== origin || !controls.contains(origin)) return;
+      if (!copied) {
+        output.focus({preventScroll:true});
+        output.select();
+      }
+      reveal(status.parentElement);
     };
-    const render = data => {
-      const moreOpen = controls.querySelector(".cq-sync-more")?.open;
-      const adminOpen = controls.querySelector(".cq-sync-admin-fold")?.open ?? false;
+    const render = (data, sameGroup) => {
+      const moreOpen = sameGroup && controls.querySelector(".cq-sync-more")?.open;
+      const adminOpen = sameGroup && controls.querySelector(".cq-sync-admin-fold")?.open;
+      const accuracyOpen = sameGroup && controls.querySelector(".cq-sync-accuracy")?.open;
+      const draft = sameGroup && data.action !== "create_invite" ? controls.querySelector("[name=sync-new-member]")?.value : "";
       controls.replaceChildren();
       if (!data.configured) {
         inviteCode = "";
@@ -177,8 +205,11 @@ export function createSyncSettings(ui) {
         const owner = field(create, "sync-owner-nickname", words("我的昵称", "Nickname"), words("房主", "Owner"));
         button(create, words("创建并启用", "Create & enable"), () => send({action:"create_group", relayUrl:relay.value.trim(),
           adminSecret:secret.value, nickname:owner.value.trim()}), [relay, secret, owner]).className = "cq-sync-primary";
-        add(controls, "p", words("用量加密同步，不含对话和登录凭据", "Usage is encrypted. Chats and credentials stay local.")).className = "cq-sync-privacy";
+        add(controls, "p", words("组内共享加密用量、额度采样和在线状态，不含对话或登录凭据。",
+          "The group shares encrypted usage, quota samples and online status. Chats and login credentials stay local.")).className = "cq-sync-privacy";
         const select = (index, animate) => {
+          feedback.textContent = "";
+          fallback.append(feedback);
           area.replaceChildren(index ? create : join);
           [...modes.querySelectorAll("button")].forEach((el, i) => el.setAttribute("aria-pressed", String(i === index)));
           slideSelection(marker, index, animate);
@@ -191,8 +222,8 @@ export function createSyncSettings(ui) {
         return;
       }
       const members = data.members.filter(member => member && !member.revokedAt);
-      const save = () => send({action:"update_settings", enabled:enabled.checked,
-        nickname:nickname.value.trim(), syncIntervalMinutes:Number(interval.value)});
+      const save = origin => send({action:"update_settings", enabled:enabled.checked,
+        nickname:nickname.value.trim(), syncIntervalMinutes:Number(interval.value)}, origin);
       const toggle = (parent, name, label, checked) => {
         const row = add(parent, "label", label);
         row.className = "cq-setting-row";
@@ -203,7 +234,6 @@ export function createSyncSettings(ui) {
         input.name = name;
         input.setAttribute("role", "switch");
         input.defaultChecked = checked === true;
-        input.onchange = save;
         const track = add(wrap, "span");
         track.className = "cq-switch-track";
         track.setAttribute("aria-hidden", "true");
@@ -214,10 +244,10 @@ export function createSyncSettings(ui) {
       const enabled = toggle(card, "sync-enabled", "", data.enabled);
       const top = enabled.closest("label");
       enabled.onchange = () => {
-        if (enabled.checked) { save(); return; }
+        if (enabled.checked) { save(enabled); return; }
         enabled.checked = true;
         confirmAction(top, words("关闭后停止上传，本机不再计入合计","Pausing stops uploads and excludes this device"),
-          words("确认关闭","Turn off"), () => { enabled.checked = false; save(); });
+          words("确认关闭","Turn off"), () => { enabled.checked = false; save(enabled); });
       };
       const title = document.createElement("span");
       top.prepend(title);
@@ -235,7 +265,7 @@ export function createSyncSettings(ui) {
         const btn = button(parent, iconOnly ? "" : label, event => {
           event.preventDefault();
           event.stopPropagation();
-          send({action});
+          send({action}, btn);
         });
         btn.setAttribute("aria-label", label);
         btn.dataset.action = action;
@@ -268,14 +298,15 @@ export function createSyncSettings(ui) {
                 : scores.status == null || scores.status === "current");
             const accuracyState = !comparable ? "none" : historical ? "historical" : "current";
             box.dataset.accuracyState = accuracyState;
-            add(box, "span", label);
+            const heading = add(box, "span", label);
+            if (comparable) add(heading, "small", words("误差越小越准", "Lower is better"));
             const options = add(box, "div");
             options.setAttribute("role", "group");
             options.setAttribute("aria-label", label);
             for (const [mode, name] of Object.entries(methods)) {
               const selected = data.estimateMode === mode;
               const option = button(options, name, () => {
-                if (!selected) send({action:"set_estimate_mode",groupId:data.groupId,memberId:data.memberId,estimateMode:mode});
+                if (!selected) send({action:"set_estimate_mode",groupId:data.groupId,memberId:data.memberId,estimateMode:mode}, option);
               });
               option.dataset.estimate = mode;
               option.setAttribute("aria-pressed", String(selected));
@@ -285,24 +316,42 @@ export function createSyncSettings(ui) {
                 add(option, "small", error + words(" 个百分点", " pp"));
               }
             }
-            add(box, "small", accuracyState === "current"
-              ? words(`近 14 天平均绝对误差 · ${count} 个样本`,
-                  `14-day mean absolute error · ${count} sample${count === 1 ? "" : "s"}`)
+            const accuracy = add(box, "details");
+            accuracy.className = "cq-sync-accuracy";
+            accuracy.open = Boolean(accuracyOpen);
+            const summary = add(accuracy, "summary");
+            const measure = add(summary, "span", accuracyState === "current"
+              ? words("近 14 天平均绝对误差", "14-day mean absolute error")
               : accuracyState === "historical"
-                ? words(`上次可信误差（${scores.asOf}）· ${count} 个样本`,
-                    `Last valid error (${scores.asOf}) · ${count} sample${count === 1 ? "" : "s"}`)
+                ? words(`上次可信误差（${scores.asOf}）`, `Last valid error (${scores.asOf})`)
                 : words("暂无可比样本", "No comparable samples"));
-            const dates = Array.isArray(data.carriedDates) ?
-              data.carriedDates.filter(d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d)) : [];
-            if (data.estimateMode === "rolling" && dates.length)
-              add(box, "small", words("沿用校准值 · ", "Prior calibration · ") + dates.join(" / "));
-            box.title = words("与官方周额度变化比较，每个模型每天最多一个样本，误差越小越准。切换从今天起生效，成员同步后采用。",
-              "Lower error against official weekly usage is better. At most one sample per model per day. Changes apply from today and reach members on sync.");
+            if (comparable) add(measure, "span", words(` · ${count} 个样本`, ` · ${count} sample${count === 1 ? "" : "s"}`));
+            summary.append(toolIcon("chevron","cq-local-detail-arrow"));
+            add(accuracy, "p", words("对照官方周额度变化，每个模型每天最多一个样本。切换从今天起生效，成员同步后采用。",
+              "Compared with official weekly usage, with at most one sample per model per day. Changes apply from today and reach members on sync."));
+            if (data.estimateMode === "rolling" && Array.isArray(data.carriedDates)) {
+              const dates = data.carriedDates.filter(d => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d));
+              if (dates.length) {
+                const ranges = add(summary, "span", words("沿用校准值 · ", "Prior calibration · "));
+                for (let i = 0; i < dates.length; i++) {
+                  const first = dates[i];
+                  while (i+1 < dates.length && localDayIndex(dates[i+1]) === localDayIndex(dates[i])+1) i++;
+                  const last = dates[i];
+                  const end = first.slice(0,4) === last.slice(0,4) ? last.slice(5) : last;
+                  const range = first === last ? first : first + words(" 至 ", " to ") + end;
+                  add(ranges, "span", i < dates.length-1 ? range + words("、", ", ") : range);
+                }
+                if (dates.length > 1) {
+                  const all = add(accuracy, "p");
+                  for (const date of dates) add(all, "span", date);
+                }
+              }
+            }
           } else add(box, "span", label + " · " + methods[data.estimateMode]);
         }
         const fold = add(admin, "details");
         fold.className = "cq-sync-admin-fold";
-        fold.open = adminOpen;
+        fold.open = Boolean(adminOpen);
         const head = add(fold, "summary");
         add(head, "span", words("成员","Members") + ` (${members.length})`);
         if(isAdmin)refresh(head,words("刷新成员","Refresh members"),"list_members",true);
@@ -314,6 +363,7 @@ export function createSyncSettings(ui) {
           bar.className = "cq-sync-composer";
           const label = add(bar, "input");
           label.name = "sync-new-member";
+          label.value = draft || "";
           label.placeholder = words("新成员昵称", "Nickname");
           label.setAttribute("aria-label", label.placeholder);
           button(bar, words("邀请", "Invite"), () => send({action:"create_invite", label:label.value.trim()}), [label]).className = "cq-sync-primary";
@@ -329,45 +379,66 @@ export function createSyncSettings(ui) {
             output.readOnly = true;
             output.value = inviteCode;
             button(row, words("复制", "Copy"), () => copyInvite(output, status), [output]);
-            if (data.action === "create_invite") copyInvite(output, status, true);
           }
         }
         const ordered = [...members].sort((a, b) => Number(b.isLocal === true) - Number(a.isLocal === true));
         const limit = 4;
         if (ordered.length <= limit) membersExpanded = false;
-        const shown = membersExpanded || ordered.length <= limit ? ordered : ordered.slice(0, limit);
-        for (const member of shown) {
+        const appendMember = member => {
           const item = add(adminCard, "div");
           item.className = "cq-sync-member";
           const presence = syncPresence(member.presence);
-          const name = add(item, "span", member.nickname || words("成员", "Member"));
+          const nickname = member.nickname || words("成员", "Member");
+          const name = add(item, "span", nickname);
           appendPresenceDot(name, presence);
           if (member.isLocal) add(name, "span", words("本机", "You")).className = "cq-mini-tag";
           if (member.clientVersion) add(name, "span", "v" + member.clientVersion).className = "cq-mini-tag";
+          const {text, title} = memberStatus(member);
+          const status = add(item, "small", text);
+          status.title = title;
+          if (member.syncError && ["active","online"].includes(presence)) status.setAttribute("data-cq-warning","");
+          else if (presence === "active") status.dataset.presence = presence;
+          const id = member.memberId;
+          if (isAdmin && id && !member.isLocal && id !== data.memberId) button(item, words("移出", "Remove"), event =>
+            confirmAction(event.currentTarget, words("一并移出已验证的旧身份", "Includes verified prior IDs"), words("确认移出", "Confirm removal"),
+              trigger => send({action:"revoke_member", memberId:id}, trigger), nickname));
           if (isAdmin && data.enabled) {
             if (releaseDate(member.gapBefore)) {
               const end = new Date(member.gapBefore).toLocaleString(navigator.language,
                 {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit",hourCycle:"h23"});
-              add(name, "small", words(`缺口起点未知 · 截至 ${end}`, `Unknown gap start · until ${end}`));
+              const line = add(item, "small", words("缺口起点未知", "Unknown gap start"));
+              add(line, "span", words(` · 截至 ${end}`, ` · until ${end}`));
             }
             const {gapTraining:t, gapValidation:v} = member;
-            if ([t,v].every(n => Number.isSafeInteger(n) && n >= 0) && (t || v))
-              add(name, "small", words(`缺口涉及训练 ${t} 段、验证 ${v} 段`, `Gap overlaps ${t} training / ${v} validation intervals`));
+            if ([t,v].every(n => Number.isSafeInteger(n) && n >= 0) && (t || v)) {
+              const gap = add(item, "small", words("缺口涉及", "Gap overlaps "));
+              add(gap, "span", words(`训练 ${t} 段、`, `${t} training / `));
+              add(gap, "span", words(`验证 ${v} 段`, `${v} validation intervals`));
+            }
           }
-          const {text, title} = memberStatus(member);
-          const status=add(item,"small",text);
-          status.title=title;
-          if (member.syncError && ["active","online"].includes(presence)) status.setAttribute("data-cq-warning","");
-          else if(presence==="active")status.dataset.presence=presence;
-          if (isAdmin && !member.isLocal) button(item, words("移出", "Remove"), event =>
-            confirmAction(event.currentTarget, words("一并移出已验证的旧身份", "Includes verified prior IDs"), words("确认移出", "Confirm removal"),
-              () => send({action:"revoke_member", memberId:member.memberId})));
-        }
+          return item;
+        };
+        (membersExpanded ? ordered : ordered.slice(0,limit)).forEach(appendMember);
         if (ordered.length > limit) {
           const hiddenCount = ordered.length - limit;
-          const toggleMore = button(adminCard,
-            membersExpanded ? words("收起成员", "Show fewer") : words(`展开其余 ${hiddenCount} 人`, `Show ${hiddenCount} more`),
-            () => { membersExpanded = !membersExpanded; animateLocalLayout(panel, () => render({...data, action:"toggle_members"})); });
+          const caption = () => membersExpanded ? words("收起成员", "Show fewer") : words(`展开其余 ${hiddenCount} 人`, `Show ${hiddenCount} more`);
+          const toggleMore = button(adminCard, caption(), () => animateLocalLayout(panel, () => {
+            controls.querySelector(".cq-sync-confirm")?.cqCancel();
+            membersExpanded = !membersExpanded;
+            toggleMore.setAttribute("aria-expanded", String(membersExpanded));
+            toggleMore.textContent = caption();
+            let focus = toggleMore;
+            if (membersExpanded) {
+              focus = appendMember(ordered[limit]);
+              ordered.slice(limit+1).forEach(appendMember);
+              adminCard.append(toggleMore);
+              focus.tabIndex = -1;
+            } else {
+              [...adminCard.querySelectorAll(".cq-sync-member")].slice(limit).forEach(row=>row.remove());
+            }
+            focus.focus({preventScroll:true});
+            reveal(focus);
+          }));
           toggleMore.className = "cq-sync-members-toggle";
           toggleMore.setAttribute("aria-expanded", String(membersExpanded));
         }
@@ -382,7 +453,7 @@ export function createSyncSettings(ui) {
       nickname.name = "sync-nickname";
       nickname.setAttribute("aria-label", words("我的昵称", "Nickname"));
       nickname.value = data.nickname || "";
-      nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(); };
+      nickname.onblur = () => { if (nickname.value.trim() !== (data.nickname || "")) save(nickname); };
       nickname.onkeydown = event => { if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); nickname.blur(); } };
       const cadenceRow = add(more, "label");
       cadenceRow.className = "cq-setting-row";
@@ -395,10 +466,10 @@ export function createSyncSettings(ui) {
       const confirmedInterval = String([0, 2, 5, 15, 30].includes(data.syncIntervalMinutes) ? data.syncIntervalMinutes : 5);
       interval.value = confirmedInterval;
       interval.dataset.confirmed = confirmedInterval;
-      interval.onchange = save;
+      interval.onchange = () => save(interval);
       button(more, words("退出同步组", "Leave group"), event =>
         confirmAction(event.currentTarget, words("重新加入需新的邀请码","You will need a new invite code to rejoin"),
-          words("确认退出","Leave group"), () => send({action:"leave_group"}))).className="cq-sync-leave";
+          words("确认退出","Leave group"), trigger => send({action:"leave_group"},trigger))).className="cq-sync-leave";
       localDetailBodies(controls);
     };
     section.cqOpen = () => {
@@ -409,7 +480,11 @@ export function createSyncSettings(ui) {
       add(skeleton, "i"); add(skeleton, "i");
       const scope = globalThis.__codexQuotaSessionScope;
       globalThis.__codexQuotaUpdateSync = (data, id) => {
-        if (ui.disposed || !section.isConnected || !pending || id !== pending || scope !== globalThis.__codexQuotaSessionScope) return;
+        if (ui.disposed || !section.isConnected || !pending || id !== pending.id || scope !== globalThis.__codexQuotaSessionScope) return;
+        // Disabling the fieldset can move focus to body. Don't take it back if the
+        // user has already navigated to another control while awaiting the reply.
+        const {origin} = pending;
+        const follow = document.activeElement === document.body || document.activeElement === origin;
         clearTimeout(timer);
         pending = null;
         delete controls.dataset.pending;
@@ -429,7 +504,6 @@ export function createSyncSettings(ui) {
             return;
           }
           settingsLayout(section, () => {
-            feedback.textContent = syncError(data?.errorCode === "LOCAL_USAGE_UNAVAILABLE" ? data.syncDetail || data.errorCode : data?.errorCode);
             if (data?.errorCode === "SYNC_AUTH_FAILED") {
               controls.querySelector(".cq-sync-admin")?.remove();
               inviteCode = "";
@@ -440,6 +514,19 @@ export function createSyncSettings(ui) {
             for (const select of controls.querySelectorAll("select[data-confirmed]")) select.value = select.dataset.confirmed;
             skeleton.remove();
             if (!controls.children.length) button(controls, words("重试", "Retry"), () => send({action:"status"}));
+            const target = controls.contains(origin) && origin.closest(
+              ".cq-sync-estimate > div,.cq-sync-member,.cq-sync-composer,.cq-sync-form-card,.cq-setting-row,.cq-sync-leave");
+            const fold = origin?.closest(".cq-sync-admin-fold,.cq-sync-more");
+            const card = controls.querySelector(".cq-sync-card");
+            if (fold?.isConnected && (!fold.open || !target)) fold.before(feedback);
+            else if (target) target.after(feedback);
+            else if (card) card.after(feedback);
+            else fallback.append(feedback);
+            feedback.textContent = syncError(data?.errorCode === "LOCAL_USAGE_UNAVAILABLE" ? data.syncDetail || data.errorCode : data?.errorCode);
+            if (follow) {
+              origin?.focus({preventScroll:true});
+              reveal(feedback);
+            }
           });
           return;
         }
@@ -449,13 +536,29 @@ export function createSyncSettings(ui) {
           ui.usage.invalidateMembers();
         }
         if (["create_group", "join_invite", "update_settings", "set_estimate_mode", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
-        if (membership && (data.provider !== membership.provider || data.groupId !== membership.groupId ||
-            data.memberId !== membership.selfMemberId)) inviteCode = "";
+        const sameGroup = !membership || (data.provider === membership.provider && data.groupId === membership.groupId &&
+          data.memberId === membership.selfMemberId);
+        if (!sameGroup) { inviteCode = ""; membersExpanded = false; }
         membership = data.configured && data.provider && data.groupId && data.memberId
           ? {provider:data.provider, groupId:data.groupId, selfMemberId:data.memberId} : null;
-        if (data.action === "create_invite") inviteCode = data.inviteCode;
+        if (sameGroup && data.action === "create_invite") inviteCode = data.inviteCode;
         else if (data.action === "revoke_member" || data.lastError === "SYNC_AUTH_FAILED") inviteCode = "";
-        animateLocalLayout(panel, () => render(data));
+        animateLocalLayout(panel, () => {
+          render(data, sameGroup);
+          if (follow && origin && sameGroup) {
+            const destination = origin.name ? `[name="${origin.name}"]` :
+              origin.dataset.action ? `[data-action="${origin.dataset.action}"]` :
+              origin.dataset.estimate ? `[data-estimate="${origin.dataset.estimate}"]` :
+              data.action === "create_invite" ? "[name=sync-new-member]" :
+              data.action === "revoke_member" ? ".cq-sync-admin-fold > summary" : "[name=sync-enabled]";
+            const target = controls.querySelector(destination) || controls.querySelector("input");
+            target?.focus({preventScroll:true});
+            if (target) reveal(target);
+          }
+          const output = controls.querySelector("[name=sync-created-invite]");
+          if (data.action === "create_invite" && output)
+            copyInvite(output, output.closest(".cq-sync-invite-bar").querySelector("[role=status]"), true);
+        });
       };
       send({action:"status"});
     };
@@ -466,6 +569,7 @@ export function createSyncSettings(ui) {
       membership = null;
       inviteCode = "";
       membersExpanded = false;
+      fallback.append(feedback);
       delete globalThis.__codexQuotaTakeSyncRequest;
       delete globalThis.__codexQuotaUpdateSync;
       controls.replaceChildren();

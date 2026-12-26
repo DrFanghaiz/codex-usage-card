@@ -1,4 +1,5 @@
 /* Settings and interval editor use the same inset groups. */
+#cq-settings { container:cq-settings / inline-size; }
 #cq-settings .cq-settings-body { padding:10px 12px 12px; font-variant-numeric:tabular-nums; }
 #cq-settings .cq-sync-card { margin-top:0; }
 #cq-settings .cq-sync-admin-fold { margin-top:8px; border-radius:11px; background:var(--p-surface); }
@@ -49,7 +50,7 @@
 #cq-settings :is(.cq-display-options,.cq-appearance-options,.cq-time-options,.cq-alert-options,.cq-reference-links,.cq-network-card,.cq-update-route,.cq-sync-card,.cq-sync-admin-card,.cq-budget > .cq-local-detail-body,.cq-sync-more > .cq-local-detail-body) > :not([hidden]) ~ :not([hidden])::before {
   content:""; position:absolute; top:0; left:10px; right:0; height:1px; background:var(--p-line); pointer-events:none;
 }
-#cq-settings .cq-update-route select { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#cq-settings .cq-update-route select { flex:none; white-space:nowrap; }
 #cq-settings .cq-update-custom-row { display:flex; align-items:center; gap:6px; padding:4px 10px 6px; cursor:default; }
 #codex-quota-popover #cq-settings .cq-update-custom-row input[name=updateCustomProxy] {
   flex:1 1 auto; min-width:0; max-width:none; margin-inline-end:0; height:24px; min-height:24px;
@@ -62,20 +63,21 @@
 }
 #cq-settings .cq-update-custom-save:hover { background:var(--p-surface-hover); }
 #cq-settings .cq-update-route .cq-update-route-hint {
-  margin:0; padding:4px 10px 7px; font-size:10px; line-height:1.4; color:var(--p-ink-3); text-wrap:pretty;
+  margin:0; padding:4px 10px 8px; font-size:11px; line-height:1.45; color:var(--p-ink-2); text-wrap:pretty;
 }
 #cq-settings .cq-update-route .cq-update-route-status {
-  margin:0; padding:0 10px 7px; font-size:10px; line-height:1.4; color:var(--cq-warning); overflow-wrap:anywhere;
+  margin:0; padding:0 10px 8px; font-size:11px; line-height:1.45; color:var(--cq-warning); overflow-wrap:anywhere;
 }
 #cq-settings .cq-update-route .cq-update-route-status:empty { display:none; }
 #cq-settings .cq-update-route > :is(.cq-update-route-hint,.cq-update-route-status)::before { display:none; }
 #cq-settings :is(.cq-budget,.cq-reference-links > .cq-local-reference) { margin:0; }
-#cq-settings .cq-budget[open] > summary > span:nth-child(2) { visibility:hidden; }
+#cq-settings .cq-budget > summary { position:relative; flex-wrap:wrap; justify-content:flex-end; row-gap:1px; padding:6px 27px 6px 10px; }
+#cq-settings .cq-budget[open] > summary > span:not(:first-child), #cq-settings .cq-budget > summary > span:empty { display:none; }
 #cq-settings .cq-reference-links > .cq-local-reference { padding:0; border-radius:0; background:none; }
 #cq-settings .cq-reference-links > .cq-local-reference > summary { color:var(--p-ink); }
 #cq-settings :is(.cq-network,.cq-reference-pane) h3 { margin-top:2px; }
 #cq-settings .cq-network-card { margin-top:5px; }
-#cq-settings .cq-network-card .cq-network-hint { padding:0 10px 7px; font-size:10px; color:var(--p-ink-3); text-wrap:pretty; }
+#cq-settings .cq-network-card .cq-network-hint { padding:0 10px 7px; font-size:10px; color:var(--p-ink-2); text-wrap:pretty; }
 #cq-settings .cq-network .cq-network-card > .cq-network-hint::before { display:none; }
 #cq-settings .cq-switch, #cq-settings .cq-sync .cq-switch { width:28px; height:16px; }
 #cq-settings .cq-switch-track { background:var(--p-bar); transition:background 160ms ease; }
@@ -108,9 +110,44 @@
 #cq-settings .cq-connection-card .cq-tools { position:relative; border:0; }
 #cq-settings .cq-doctor { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 #cq-settings .cq-doctor svg { transform:none; }
+#cq-settings .cq-settings-feedback { margin:0; padding:0 10px 6px; }
+#cq-settings .cq-settings-feedback[data-cq-warning] { color:var(--cq-warning); }
+#cq-settings .cq-setting-row + .cq-settings-feedback::before { display:none; }
+#cq-settings .cq-more-pane > pre { margin:0; }
+/* Host zoom can leave less space than the normal 228px card. Keep the
+   selected value intact and let controls take another line when needed. */
+@container cq-settings (width < 214px) {
+  #cq-settings .cq-settings-tabs { margin-inline:6px; }
+  #cq-settings .cq-settings-tabs button { font-size:10px; padding-inline:0; }
+  #cq-settings .cq-settings-body { padding-inline:8px; }
+  #cq-settings .cq-settings-body > .cq-settings-tabs { margin-inline:-2px; }
+  #cq-settings .cq-settings-body > header { margin-inline:-8px; }
+  #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-update-route) .cq-setting-row { padding-block:3px; }
+  #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-update-route) .cq-setting-row:not(:has(.cq-switch)) { flex-wrap:wrap; row-gap:0; }
+  #codex-quota-popover #cq-settings :is(.cq-general-pane,.cq-alert-pane,.cq-update-route) .cq-setting-row > select { max-width:100%; margin-inline-start:auto; }
+  #cq-settings .cq-budget > summary span:nth-child(3) { flex:1 1 100%; margin-inline-end:-17px; }
+  #cq-settings .cq-budget > summary .cq-local-detail-arrow { top:10px; }
+  #cq-settings .cq-release-row { flex-wrap:wrap; }
+  #cq-settings .cq-release-row button { margin-inline-start:auto; }
+  #cq-settings .cq-sync-member > span { grid-column:1/-1; }
+  #cq-settings .cq-sync-member > small:first-of-type { grid-column:1/3; margin:0; text-align:start; }
+}
+@container cq-settings (width < 174px) {
+  #cq-settings .cq-settings-tabs { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  #cq-settings .cq-settings-tabs i { display:none; }
+  #cq-settings .cq-settings-tabs button[aria-pressed=true] { background:var(--p-thumb); }
+  #cq-settings .cq-accent-swatches { gap:4px; }
+  #cq-settings .cq-sync-estimate > div { grid-template-columns:minmax(0,1fr); }
+  #cq-settings .cq-sync-estimate button { flex-flow:row wrap; gap:2px 6px; }
+  #cq-settings .cq-sync-composer { display:grid; grid-template-columns:minmax(0,1fr); }
+  #cq-settings .cq-sync-member .cq-sync-confirm > div { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+  #cq-settings .cq-sync .cq-sync-member .cq-sync-confirm button { height:auto; padding:3px 4px; white-space:normal; line-height:1.2; }
+  #cq-settings .cq-budget > summary span:nth-child(3) { font-size:10px; letter-spacing:-.025em; margin-inline:-6px -23px; }
+  #cq-settings input[name=budgetLimit]::-webkit-inner-spin-button { display:none; }
+}
 @supports (appearance:base-select) and selector(::picker(select)) {
   #cq-settings select::picker-icon {
-    content:""; width:5px; height:5px; border:solid var(--p-ink-3); border-width:1px 1px 0 0; rotate:45deg;
+    content:""; flex:none; width:5px; height:5px; border:solid var(--p-ink-2); border-width:1px 1px 0 0; rotate:45deg;
   }
   #cq-settings select:open::picker-icon { rotate:135deg; }
 }
@@ -135,6 +172,26 @@
 #cq-local-usage .cq-interval-actions [type=submit] { padding:0 8px; font-weight:600; }
 #cq-local-usage .cq-interval-actions .cq-interval-cancel { color:var(--p-ink-2); }
 #cq-local-usage .cq-interval-actions .cq-interval-cancel:hover { color:var(--p-ink); }
+@container cq-usage (width < 202px) {
+  #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) { --cq-period-count:2; }
+  #cq-local-usage :is(.cq-local-period-marker,.cq-interval-preset-marker) { display:none; }
+  #cq-local-usage :is(.cq-local-periods,.cq-interval-presets) button[aria-pressed=true] { background:var(--p-thumb); box-shadow:var(--p-thumb-shadow); }
+}
+@container cq-usage-body (width < 212px) {
+  #cq-local-usage .cq-interval-actions { flex-wrap:wrap; justify-content:flex-end; padding-inline:4px; }
+  #cq-local-usage .cq-interval-actions output { flex-basis:100%; padding-inline:4px; }
+}
+@container cq-usage-body (width < 194px) {
+  #cq-local-usage .cq-interval-controls { margin-inline:6px; }
+  #cq-local-usage .cq-interval-endpoint > input:not([name$=Time]) { grid-column:1/-1; }
+  #cq-local-usage .cq-interval-endpoint > input[name$=Time] { grid-column:1/-1; grid-row:3; text-align:left; }
+  #cq-local-usage .cq-interval-actions button { padding-inline:4px; }
+  #cq-local-usage .cq-local-calendar { padding-inline:4px; }
+  #cq-local-usage .cq-calendar-heading { gap:1px; }
+  #cq-local-usage .cq-calendar-heading strong { text-align:center; font-size:11px; line-height:16px; }
+  #cq-local-usage .cq-calendar-heading button { width:22px; }
+  #cq-local-usage .cq-calendar-grid > div { column-gap:0; }
+}
 #cq-local-usage .cq-local-calendar { border-radius:10px; background:var(--p-bg); border-color:var(--p-line); }
 #cq-local-usage .cq-calendar-grid button { border-radius:7px; }
 #cq-local-usage .cq-calendar-grid [role=columnheader] { font-size:10px; line-height:23px; }

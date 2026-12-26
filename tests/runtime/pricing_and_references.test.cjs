@@ -421,7 +421,7 @@ test('API equivalent retains cache-read/write ranges, rejects inconsistent count
   await page.locator('.cq-local-highlights').click();
   await page.locator('.cq-local-issues summary').click();assert.match(await page.locator('.cq-local-issues').innerText(),/12,345 token/);
   await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteKnown:false}]}),id);await openReferences(page);assert.match(await page.locator('.cq-local-api-reference').innerText(),/写缓存计数不完整/);await page.locator('#cq-settings header button').click();
-  await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteInputTokens:1500000}]}),id);assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+  await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,cacheWriteInputTokens:1500000}]}),id);assert.match(await page.locator('.cq-local-read-error').innerText(),/读取失败/);
   await updateLocalUsage(page,localUsagePayload(range,{models:[{...row,model:'unknown-model'}]}),id);assert.match(await page.locator('.cq-local-cost').innerText(),/未计价/);assert.equal(await page.locator('.cq-local-models .cq-local-excluded').count(),0);
   await openReferences(page);assert.match(await page.locator('.cq-local-weekly-reference .cq-local-excluded').textContent(),/无周参考/);assert.match(await page.locator('.cq-local-api-reference .cq-local-excluded').textContent(),/未计价/);
  }finally{await close(page);}
@@ -682,7 +682,7 @@ test('speed tiers apply quota and API multipliers and validate tier breakdowns s
   // Mismatched tier totals must be rejected by validLocalModels.
   const tampered={...solMixed,tiers:{ultrafast:{inputTokens:1000,cachedInputTokens:1000,cacheWriteInputTokens:0,cacheWriteKnown:true,outputTokens:0,totalTokens:1000}}};
   await updateLocalUsage(page,localUsagePayload(range,{models:[tampered],eventCount:1,reference}),id);
-  assert.match(await page.locator('.cq-local-status').innerText(),/读取失败/);
+  assert.match(await page.locator('.cq-local-read-error').innerText(),/读取失败/);
  }finally{await close(page);}
 });
 

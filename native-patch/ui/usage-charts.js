@@ -25,12 +25,14 @@ export function createUsageCharts(ui) {
   const syncLocalClock = () => {
     const foot = document.querySelector("#cq-local-usage .cq-local-result-stamp[data-updated-at]");
     if (!foot) return;
+    const panel=foot.closest("#cq-local-usage");
+    panel.querySelector(".cq-local-recent")?.cqSyncClock?.();
     const updated = new Date(foot.dataset.updatedAt);
     const timeZone = ui.config.preferences.timeZone || undefined;
     const time = updated.toLocaleTimeString(navigator.language,{hour:"2-digit",minute:"2-digit",hour12:ui.config.preferences.hour12,timeZone});
     foot.textContent = words(`${time} 更新`,`Updated ${time}`);
     foot.title = `${foot.dataset.appliedInterval} · ${updated.toLocaleString(navigator.language,{hour12:ui.config.preferences.hour12,timeZone})}`;
-    const refresh=foot.closest("#cq-local-usage").querySelector(".cq-local-refresh");
+    const refresh=panel.querySelector(".cq-local-refresh");
     refresh.title=(Date.now()-updated.getTime() < 60000 ? words("刚刚更新", "Updated just now") : foot.textContent) +
       words(" · 点击刷新", " · Click to refresh");
   };
@@ -122,15 +124,15 @@ export function createUsageCharts(ui) {
       line.setAttribute("aria-description",line.title);
     }
   };
-  const renderLocalDaily = (data, group, addText, previousBars = []) => {
+  const renderLocalDaily = (data, group, addText, previousBars, selectedDay, modelsOpen) => {
     const weekly=group.closest('#cq-local-usage').cqPeriod==="week" && !data.cycle?.startAt;
     if(data.start===data.end && !weekly)return;
     const chart = addText("section", "cq-local-daily", "", group);
     chart.setAttribute("aria-label", words("每日 token 用量", "Daily token usage"));
-    const dayDate=document.createElement("span");dayDate.className="cq-local-day-date";
     if (!data.daily) {addText("p", "cq-local-day-note", words("每日明细暂不可用，请更新 Helper。", "Daily details unavailable; update the helper."),chart);return;}
     const dayHead = addText("div", "cq-local-day-head", "", chart);
     const models = addText("details","cq-local-day-models","",dayHead);
+    models.open = Boolean(selectedDay && modelsOpen);
     const modelSummary = addText("summary","","",models);
     const detail = addText("div", "cq-local-day-detail", "", modelSummary);
     detail.setAttribute("role","status");detail.setAttribute("aria-atomic","true");
@@ -156,7 +158,8 @@ export function createUsageCharts(ui) {
     const narrowWeekday = new Intl.DateTimeFormat(navigator.language,{weekday:"narrow",timeZone:"UTC"});
     if(weekly)chart.dataset.week="";
     const days = new Map(data.daily.map(day=>[day.date,day]));
-    let pageIndex=pageCount-1, selected=data.end, shown=false;
+    let selected=selectedDay && selectedDay>=data.start && selectedDay<=data.end ? selectedDay : data.end;
+    let pageIndex=Math.floor((localDayIndex(selected)-first)/pageSize), shown=false;
     const dailyTotal = day => day?.models.reduce((sum,row)=>sum+row.totalTokens,0) || 0;
     const showDay = date => {
       const changed = shown && selected !== date;

@@ -372,8 +372,8 @@ export function renderSyncMembers(ui, {
         const empty = words("无记录", "No records");
         const status = addText("strong","",presence || (!member.isLocal && !member.updatedAt) ? text : empty,header);
         status.title = title ? empty + " · " + title : empty;
-        if (fault || member.stale) status.setAttribute("data-cq-warning", "");
-        if (presence) status.dataset.presence = presence;
+        if (fault || (!presence && member.stale && !member.updatedAt)) status.setAttribute("data-cq-warning", "");
+        else if (presence) status.dataset.presence = presence;
         continue;
       }
       if (boundary.length) addText("small","cq-mini-tag",words("部分","Partial"),name).title = boundary.join(" · ");
@@ -454,9 +454,10 @@ export function renderSyncMembers(ui, {
       addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
       if (member.isLocal) addText("small", "cq-mini-tag", words("本机", "You"), meta);
       const age = addText("span", "", text, meta);
-      if (presence === "active" || presence === "online") age.dataset.presence = presence;
+      // A stale usage interval says nothing about the current heartbeat.
+      if (fault || (!presence && member.stale)) age.setAttribute("data-cq-warning", "");
+      else if (presence === "active" || presence === "online") age.dataset.presence = presence;
       if (title) age.title = title;
-      age.toggleAttribute("data-cq-warning", Boolean(member.stale || fault));
       if (split?.breakdown?.length > 1 && member.eventCount !== 0) {
         const phases = addText("div", "cq-member-breakdown", "", entry);
         split.breakdown.forEach((part, idx) => {
@@ -487,11 +488,14 @@ export function renderSyncMembers(ui, {
     else if (group.lastError === "UPLOAD_PENDING") notes.push(ui.sync.syncError(group.lastError));
     else if (group.lastError) notes.push(words("同步失败，显示缓存", "Sync failed, showing cached data"));
     else if (history) notes.push(history);
-    if (combined.staleMembers > 0) notes.push(words(`${combined.staleMembers} 台用量未更新`,
-      `Usage pending on ${combined.staleMembers} device${combined.staleMembers === 1 ? "" : "s"}`));
-    if (notes.length) {
+    if (notes.length || combined.staleMembers > 0) {
       const note=addText("p", "cq-group-reconciliation", notes.join(" · "), drawer);
-      if (combined.staleMembers > 0) note.prepend(toolIcon("clock","cq-usage-stale"));
+      if (combined.staleMembers > 0) {
+        if (notes.length) note.append(" · ");
+        const lag = addText("span", "cq-usage-lag", words(`${combined.staleMembers} 台用量未更新`,
+          `Usage pending on ${combined.staleMembers} device${combined.staleMembers === 1 ? "" : "s"}`), note);
+        lag.prepend(toolIcon("clock","cq-usage-stale"));
+      }
       note.title =
       words("成员用量按 5 分钟汇总，按每段起点归入所选区间。按已核对的用量判断是否过期，通常允许延迟 10 分钟，已确认空闲的设备允许 70 分钟。在线仅表示收到心跳。",
         "Each 5-minute usage bucket is counted by its start time. Verified coverage may lag by 10 minutes, or 70 minutes for verified idle devices. Online status only confirms a heartbeat.");
