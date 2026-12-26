@@ -538,7 +538,7 @@ test('a new Pro account can choose a reference tier before it has usage', async 
 });
 
 test('account tier survives helper reinjection and stays isolated between accounts',async()=>{
- const page=await pageFor();try{
+ const page=await pageFor({...officialPayload(),planName:'pro'});try{
   await page.evaluate(()=>{__codexQuotaSessionScope='account-a-first';__codexQuotaReferencePlan='pro200-current'});
   await page.evaluate(source);await settle(page);await showLocalUsage(page);
   let {range,id}=await localUsageRequest(page);assert.equal(range.referencePlan,'pro200');
@@ -549,7 +549,49 @@ test('account tier survives helper reinjection and stays isolated between accoun
   await page.locator('.cq-local-reference-plan').selectOption('pro100');
   ({range,id}=await localUsageRequest(page));assert.equal(range.referencePlan,'pro100');assert.equal(range.saveReferencePlan,true);
   await updateLocalUsage(page,{...localUsagePayload(range),referencePlanSaveError:true},id);
-  assert.match(await page.locator('.cq-local-reference-status').textContent(),/保存失败/);
+  const warning=page.locator('.cq-plan-save-status');
+  assert.equal(await warning.isVisible(),true);
+  assert.match(await warning.innerText(),/保存失败/);
+  const select=page.locator('.cq-local-reference-plan');
+  assert.equal(await select.inputValue(),'pro200');
+  assert.equal(await page.evaluate(()=>__codexQuotaReferencePlan),'pro200');
+  await page.locator('#cq-settings header button').click();
+  await page.locator('[data-period=today]').click();
+  ({range,id}=await localUsageRequest(page));
+  assert.equal(range.referencePlan,'pro200');
+  await updateLocalUsage(page,localUsagePayload(range),id);
+  await page.locator('.cq-settings-button').click();
+  await select.selectOption('pro100');
+  assert.equal(await warning.isVisible(),false);
+  const retry=await localUsageRequest(page);
+  assert.equal(retry.range.saveReferencePlan,true);
+  await select.selectOption('pro500');
+  const latest=await localUsageRequest(page);
+  await updateLocalUsage(page,{...localUsagePayload(retry.range),referencePlanSaveError:true,persistedReferencePlan:'pro200'},retry.id);
+  assert.equal(await select.inputValue(),'pro500');
+  const model='gpt-6.2-astra';
+  const ref100={planName:'pro',selectedPlan:'pro100',referenceKind:'current',status:'ok',models:{[model]:50000000},apiModels:{[model]:50}};
+  const sample={model,inputTokens:1000000,cachedInputTokens:1000000,outputTokens:0,totalTokens:1000000,cacheWriteKnown:true};
+  await updateLocalUsage(page,localUsagePayload(latest.range,{reference:ref100,models:[sample],eventCount:1,referencePlanSaveError:true,persistedReferencePlan:'pro100'}),latest.id);
+  assert.equal(await select.inputValue(),'pro100');
+  assert.equal(await page.evaluate(()=>__codexQuotaReferencePlan),'pro100');
+  assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 0.8%');
+  await select.selectOption('pro500');
+  const missed=await localUsageRequest(page);
+  await updateLocalUsage(page,{errorCode:'TIMEOUT'},missed.id);
+  assert.equal(await select.inputValue(),'pro100');
+  assert.match(await warning.innerText(),/状态未知/);
+  await select.selectOption('pro200');
+  const superseded=await localUsageRequest(page);
+  await page.locator('#cq-settings header button').click();
+  await page.locator('[data-period=today]').click();
+  const next=await localUsageRequest(page);
+  assert.notEqual(next.id,superseded.id);
+  assert.equal(next.range.saveReferencePlan,undefined);
+  assert.equal(next.range.referencePlan,'pro100');
+  await updateLocalUsage(page,localUsagePayload(next.range,{persistedReferencePlan:'pro200'}),next.id);
+  await updateLocalUsage(page,{referencePlanSaveError:true,persistedReferencePlan:'pro100'},superseded.id);
+  assert.equal(await page.evaluate(()=>__codexQuotaReferencePlan),'pro200');
   await page.evaluate(()=>{__codexQuotaSessionScope='account-a-restarted';__codexQuotaReferencePlan='pro100'});
   await page.evaluate(source);await settle(page);await showLocalUsage(page);
   ({range}=await localUsageRequest(page));assert.equal(range.referencePlan,'pro100');

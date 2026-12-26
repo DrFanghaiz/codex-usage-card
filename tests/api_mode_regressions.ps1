@@ -28,7 +28,7 @@ $pageSessions = (Get-HelperModuleBody PageSessions).
 
 $production = $login + $network + $core + $coreHelpers + $pageSessions +
     (Get-HelperModuleSection JsonHelpers 'Value readers') +
-    (Get-HelperModuleSection RecentUsage 'Account history')
+    (Get-HelperModuleSection RecentUsage 'Reference plans','Account history')
 
 $harness = @'
 using System;
@@ -188,12 +188,6 @@ public static class ApiModeRegressions
         public static Map RefreshIfDue(string root) { Interlocked.Increment(ref ModelDialRefreshCalls); return new Map { { "plans", new Map() } }; }
     }
 
-    private static class ReferencePlans
-    {
-        public static string Read(string root, string accountKey) { return accountKey == null ? "" : "pro200"; }
-        public static string Tier(string plan) { return plan == "pro200" ? "200" : ""; }
-    }
-
     private static class ReleaseUpdates
     {
         public static bool ValidVersion(string version) { return !String.IsNullOrEmpty(version); }
@@ -310,13 +304,19 @@ public static class ApiModeRegressions
             return null;
         }
         public static Map PreviewReference(string root, string key, Map reference, long fromTicks, long toTicks) { return reference; }
-        public static void SaveReferencePlan(string root, string key, string plan, Func<bool> active) { }
+        public static void SaveReferencePlan(string root, string key, string plan, Func<bool> active)
+        {
+            if (!active()) throw new IOException("Inactive login");
+            ReferencePlans.Write(root, key, plan);
+        }
         public static Map Handle(string root, string logs, string key, Map query, Func<bool> active)
         {
             Interlocked.Increment(ref SyncHandleCalls);
             return new Map { { "ok", true } };
         }
         public static Map DiagnosisSnapshot(string root, string key) { return null; }
+        public static bool OfflineCapable;
+        public static bool CanSyncOffline(string folder, string key) { return OfflineCapable; }
         public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null, bool scanComplete = true) { return false; }
         public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active, bool idle = false, Action onEnabled = null)
         {
@@ -469,11 +469,21 @@ public static class ApiModeRegressions
             TestOnline = false;
             var offlineScansBefore = WorkerScanCalls;
             var offlineFetchesBefore = FetchCount;
+            var offlineStarts = SyncSchedulerStarts;
             var offlineStop = new TaskCompletionSource<bool>();
             var offlineBg = RefreshBackgroundAsync(CurrentLogin, offlineStop.Task);
             Check(SpinWait.SpinUntil(() => WorkerScanCalls > offlineScansBefore, 2000), "Offline official session must still scan local usage");
             offlineStop.SetResult(true);
             Check(offlineBg.Wait(2000) && FetchCount == offlineFetchesBefore, "Offline official session must not attempt network quota fetch");
+            Check(SyncSchedulerStarts == offlineStarts, "Offline relay does not start network scheduling");
+            UsageSync.OfflineCapable = true;
+            offlineStop = new TaskCompletionSource<bool>();
+            offlineBg = RefreshBackgroundAsync(CurrentLogin, offlineStop.Task);
+            Check(SpinWait.SpinUntil(() => SyncSchedulerStarts > offlineStarts, 2000), "A local provider can start while offline");
+            offlineStop.SetResult(true);
+            Check(offlineBg.Wait(2000) && FetchCount == offlineFetchesBefore && ModelDialReferences.Paused,
+                "Offline local sync does not unpause official quota or reference network requests");
+            UsageSync.OfflineCapable = false;
             TestOnline = true;
             Console.WriteLine("PASS 2: Logged-out local mode, legacy official auth, and offline official behavior preserved");
 
@@ -483,6 +493,8 @@ public static class ApiModeRegressions
             WriteOfficialAuth(defaultHome, "acct-pro");
             Check(TryLoadLoginConfiguration(true) && !CurrentLogin.Dormant, "Activate official Pro account");
             var activeLogin = CurrentLogin;
+            ReferencePlans.Write(TestWorkRoot, activeLogin.AccountKey, "pro200");
+            DesktopLogin = activeLogin;
             var activeStop = new TaskCompletionSource<bool>();
             var schedStartsBefore = SyncSchedulerStarts;
             var schedDisposesBefore = SyncSchedulerDisposes;
@@ -491,6 +503,30 @@ public static class ApiModeRegressions
                 "Active official session must start sync scheduler and unpause ModelDial");
             Check(SpinWait.SpinUntil(() => LastPlan != null && LastPlan["scope"] == activeLogin.Scope && LastPlan["plan"] == "pro", 3000),
                 "Active official session populates LastPlan");
+
+            // Keep the prior tier readable, but prevent its replacement. A failed
+            // write and a subsequent ordinary request must price the same tier.
+            var tierFile = Directory.GetFiles(Path.Combine(TestWorkRoot, "account-reference-plans")).Single();
+            using (var window = new CdpSocket("ws://127.0.0.1:9222/devtools/page/plan"))
+            {
+                Action<string,bool,string> checkTier = (id, save, expected) => {
+                    PublishLocalUsage(window, id, new Map { { "start", "2026-12-20" }, { "end", "2026-12-22" },
+                        { "referencePlan", "pro100" }, { "saveReferencePlan", save } });
+                    Check(SpinWait.SpinUntil(() => {
+                        lock (SocketLogGate) return EvaluatedExpressions.Any(e => e.Item1 == window.Endpoint &&
+                            e.Item2.Contains(id) && e.Item2.Contains("\"persistedReferencePlan\":\"" + expected + "\"") &&
+                            e.Item2.Contains("\"selectedPlan\":\"" + expected + "\"") &&
+                            e.Item2.Contains("\"referencePlanSaveError\":true") == (save && expected == "pro200") &&
+                            (!save || e.Item2.Contains("\"referencePlanSaved\":" + (expected == "pro100" ? "true" : "false"))));
+                    }, 3000), "Page reply did not price the persisted plan for " + id);
+                };
+                using (File.Open(tierFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                {
+                    checkTier("tier-write-rejected", true, "pro200");
+                    checkTier("tier-read-after-rejection", false, "pro200");
+                }
+                checkTier("tier-retry", true, "pro100");
+            }
 
             // Originating window closes during PublishUpdateSettings -> remaining window MUST still receive broadcast!
             using (var sessions = new PageSessions())
@@ -536,6 +572,8 @@ public static class ApiModeRegressions
             // Helper re-evaluates config -> enters dormant API mode
             Check(!TryLoadLoginConfiguration(true) && CurrentLogin.Dormant && CurrentLogin.AccountKey == null,
                 "Helper must enter dormant API mode on CC Switch takeover");
+            Check(RunDesktopAsync(new TaskCompletionSource<bool>().Task).Wait(1000),
+                "A stale desktop loop cannot start a new window hook after a login change");
             Check(LastPlan == null && InvalidatePreviewCalls > invalidatesBefore,
                 "Entering dormant API mode must clear LastPlan and invalidate active preview");
 
@@ -666,6 +704,7 @@ public static class ApiModeRegressions
             WriteOfficialAuth(defaultHome, "acct-calib");
             Check(TryLoadLoginConfiguration(true) && !CurrentLogin.Dormant, "Activate calibration-race account");
             var calibLogin = CurrentLogin;
+            ReferencePlans.Write(TestWorkRoot, calibLogin.AccountKey, "pro200");
             LastPlan = new Dictionary<string, string> { { "scope", calibLogin.Scope }, { "plan", "pro" } };
             BlockCalibrationEnter = new ManualResetEventSlim(false);
             ReleaseCalibration = new ManualResetEventSlim(false);

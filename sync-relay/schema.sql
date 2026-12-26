@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS members (
     last_activity TEXT,
     scan_receipt TEXT,
     scan_received_at INTEGER,
+    snapshot_digest TEXT,
     join_blob TEXT,
     sync_status TEXT,
     PRIMARY KEY (group_id, member_id)

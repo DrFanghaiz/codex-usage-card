@@ -49,6 +49,7 @@ export function createSyncSettings(ui) {
       case "SYNC_ACCOUNT_REQUIRED": return words("请先登录 ChatGPT 账号", "Sign in to ChatGPT first");
       case "SYNC_ACCOUNT_MISMATCH": return words("与当前账号不匹配", "Wrong ChatGPT account");
       case "SYNC_INVITE_INVALID": return words("邀请码无效", "Invalid invite code");
+      case "SYNC_PROVIDER_UNSUPPORTED": return words("当前版本不支持此同步方式", "This version does not support this sync method");
       case "SYNC_RELAY_URL_INVALID": return words("中继地址无效或不兼容（不支持 IPv6 字面地址）", "Invalid or unsupported relay URL (IPv6 literals disallowed)");
       case "SYNC_AUTH_FAILED": return words("密钥无效或已移出", "Invalid key or removed");
       case "SYNC_MEMBER_LIMIT": return words("成员数已达上限", "Member limit reached");
@@ -127,9 +128,11 @@ export function createSyncSettings(ui) {
       });
       cancel.focus({preventScroll:true});
     };
-    let pending, timer, inviteCode = "", syncChanged = false, membersExpanded = false;
+    let pending, timer, membership, inviteCode = "", syncChanged = false, membersExpanded = false;
     const send = query => {
       if (pending || localOnly || !section.isConnected || !globalThis.__codexQuotaUpdateSync) return;
+      // The user may have switched groups in another window since these controls were rendered.
+      if (membership && query.action !== "status") query = {...query, ...membership};
       const id = `sync-${requestEpoch}-${++ui.requestSequence}`;
       pending = id;
       controls.dataset.pending = query.action;
@@ -413,6 +416,18 @@ export function createSyncSettings(ui) {
         delete globalThis.__codexQuotaTakeSyncRequest;
         controls.disabled = false;
         if (data?.ok !== true || typeof data.configured !== "boolean" || !Array.isArray(data.members)) {
+          if (membership && ["SYNC_ACCOUNT_REQUIRED","SYNC_ACCOUNT_MISMATCH","SYNC_PROVIDER_UNSUPPORTED"].includes(data?.errorCode)) {
+            // A different window may have left or replaced this group. Refresh once,
+            // without replaying the failed operation against the new membership.
+            membership = null;
+            inviteCode = "";
+            membersExpanded = false;
+            controls.replaceChildren();
+            ui.usage.invalidateMembers();
+            syncChanged = true;
+            send({action:"status"});
+            return;
+          }
           settingsLayout(section, () => {
             feedback.textContent = syncError(data?.errorCode === "LOCAL_USAGE_UNAVAILABLE" ? data.syncDetail || data.errorCode : data?.errorCode);
             if (data?.errorCode === "SYNC_AUTH_FAILED") {
@@ -434,6 +449,10 @@ export function createSyncSettings(ui) {
           ui.usage.invalidateMembers();
         }
         if (["create_group", "join_invite", "update_settings", "set_estimate_mode", "sync_now", "revoke_member", "leave_group"].includes(data.action)) syncChanged = true;
+        if (membership && (data.provider !== membership.provider || data.groupId !== membership.groupId ||
+            data.memberId !== membership.selfMemberId)) inviteCode = "";
+        membership = data.configured && data.provider && data.groupId && data.memberId
+          ? {provider:data.provider, groupId:data.groupId, selfMemberId:data.memberId} : null;
         if (data.action === "create_invite") inviteCode = data.inviteCode;
         else if (data.action === "revoke_member" || data.lastError === "SYNC_AUTH_FAILED") inviteCode = "";
         animateLocalLayout(panel, () => render(data));
@@ -444,6 +463,7 @@ export function createSyncSettings(ui) {
     panel.cqCloseSync = () => {
       clearTimeout(timer);
       pending = null;
+      membership = null;
       inviteCode = "";
       membersExpanded = false;
       delete globalThis.__codexQuotaTakeSyncRequest;

@@ -652,6 +652,11 @@ internal static class CodexNativeQuotaPatch
                     continue;
                 pending.Add(Tuple.Create(full, json));
             }
+            CommitFileWrites(pending);
+        }
+
+        private static void CommitFileWrites(List<Tuple<string,string>> pending)
+        {
             // Publish the offer last. If a later replacement fails, restore exact
             // previous files and withdraw any pins created by this computation.
             var applied = new Stack<Tuple<string,string>>();
@@ -1089,7 +1094,9 @@ internal static class CodexNativeQuotaPatch
                     // the same intervals as training, without changing any saved outcomes.
                     bool blocked=false, dataInvalid=false;
                     var localGaps=Field(cache,"localGaps") as Map;
-                    var reported=new LocalUsage.Billing();
+                    var verified=valid ? snap.Samples.Select(s=>new {
+                        Sample=s, Parts=ledger.Holdouts.Concat(ledger.SuspendedHoldouts).Where(d=>PartOfSample(d,s)).ToList()
+                    }).ToArray() : null;
                     var proofCtx = BuildProofContext(Str(activeReference, "selectedPlan"), cfg, peers, changedAt, planAt, now);
                     foreach (var peer in peers.Concat(new[]{localGaps}))
                     {
@@ -1120,16 +1127,16 @@ internal static class CodexNativeQuotaPatch
                         if (valid)
                         {
                             // Received snapshots already merge recent and prior paid ranges.
+                            var reported=new LocalUsage.Billing();
                             foreach (object[] pair in ArrayField(peer,"paidRanges").Concat(ArrayField(peer,"priorRanges")))
                                 reported.ObservePaid(Count(pair[0]),Count(pair[1]));
-                            foreach (var s in snap.Samples)
+                            foreach (var entry in verified)
                             {
+                                var s=entry.Sample;
                                 bool needCheck = MissingUsage(gaps, s.First, s.Last);
                                 // Historical comparisons can be backed by suspended holdouts.
                                 // A fresh correction must invalidate those before the next scan too.
-                                var parts = ledger.Holdouts.Concat(ledger.SuspendedHoldouts).Where(d => d.Model == s.Model && d.Day == s.Day &&
-                                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                                    d.First >= s.First && d.Last <= s.Last).ToList();
+                                var parts = entry.Parts;
                                 if (!local && peer != null && parts.Count > 0)
                                 {
                                     foreach (var p in parts)
@@ -1142,11 +1149,12 @@ internal static class CodexNativeQuotaPatch
                                         { dataInvalid = true; blocked = true; break; }
                                     }
                                 }
-                                if (!needCheck) continue;
-                                var combined = CombineDayParts(parts).FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
-                                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9 ||
-                                    parts.Any(blockedByMember))
-                                    blocked = true;
+                                bool paid = reported.ReportedPaid(s.First + 1, s.Last);
+                                if (!needCheck && !paid) continue;
+                                bool complete = ReproducesSample(parts, s);
+                                if (paid && (!complete || parts.Any(d => reported.ReportedPaid(d.First + 1, d.Last))))
+                                    dataInvalid = true;
+                                if (needCheck && (!complete || parts.Any(blockedByMember))) blocked = true;
                             }
                         }
                         Map member;
@@ -1169,7 +1177,7 @@ internal static class CodexNativeQuotaPatch
                             .Where(e=>Object.Equals(Field(e,"carried"),true)).Select(e=>Str(e,"asOf")).Distinct().OrderBy(d=>d).ToArray();
                         if (carried.Length>0) status["carriedDates"]=carried;
                     }
-                    if (!valid || dataInvalid || snap.Samples.Any(d=>reported.ReportedPaid(d.First+1,d.Last))) return null;
+                    if (!valid || dataInvalid) return null;
                     var current=!blocked && snap.AsOfDay==today ? EstimateAccuracy(ledger,today) : null;
                     if (current!=null) return current;
                     return new Map {
@@ -1195,14 +1203,6 @@ internal static class CodexNativeQuotaPatch
             return Path.Combine(root,"account-calibration",account,"team-rates.json");
         }
 
-        internal static void SaveOffer(string root,string key,Map cfg,Map rates)
-        {
-            var account=AccountHash(key);
-            var path=OfferPath(root,account);
-            if (Str(cfg,"role")!="admin" || Str(cfg,"groupId")!=Str(rates,"group") || Str(rates,"account")!=account) return;
-            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=Json.Serialize(rates)) Write(path,rates);
-        }
-
         internal static Map LocalOffer(string root,string account,string key,Map cfg,DateTimeOffset now)
         {
             if (Str(cfg,"role")!="admin") return null;
@@ -1221,7 +1221,12 @@ internal static class CodexNativeQuotaPatch
         internal static bool RatesPending(string root,string account,string key,Map cfg,Map cache)
         {
             var offer=LocalOffer(root,account,key,cfg,DateTimeOffset.UtcNow);
-            return (offer==null ? null : ContentHash(offer))!=Str(cache,"sentRates");
+            var sent=Str(cache,"sentRates");
+            if (offer==null) return sent!=null;
+            // Retry an oversized quote with the next normal snapshot or a new
+            // quote, without turning every idle heartbeat into a full scan.
+            var hash=ContentHash(offer);
+            return hash!=sent && hash!=Str(cache,"omittedRates");
         }
 
         internal static Map VerifiedRates(Map cfg,Map cache,string account)
@@ -1636,7 +1641,9 @@ internal static class CodexNativeQuotaPatch
         public static Map PreviewReference(string root, string key, Map source, long from, long through)
         {
             var account=AccountHash(key);
-            var cfg=Config(root,account);
+            Map cfg;
+            try { cfg=Config(root,account); }
+            catch (SyncError) { return new Map(source) { ["basis"] = "unverified" }; }
             var shared=cfg==null ? null : VerifiedRates(cfg,Cache(CachePath(root,account),cfg),account);
             lock (ReferenceGate)
             {
@@ -1659,6 +1666,7 @@ internal static class CodexNativeQuotaPatch
         {
             public readonly Map ConfigData, CacheData;
             public readonly string Revision;
+            private readonly string coverageRevision;
             public readonly Map[] Members;
             public readonly Map TeamRates;
             public readonly object[][] Samples;
@@ -1683,20 +1691,41 @@ internal static class CodexNativeQuotaPatch
                         !CacheData.ContainsKey("uploadPending") && Str(CacheData,"lastSyncAt") != null &&
                         !MissingMembers(CacheData,Str(ConfigData,"memberId")).Any() &&
                         !Members.Any(p=>Str(Field(presence,Str(p,"memberId")) as Map,"syncError")!=null);
+                    coverageRevision = CoverageRevision(CacheData,Members);
                     Revision = Str(ConfigData,"groupId") + "/" + Str(ConfigData,"memberId") + "/" + enabled + "/" +
                         Str(CacheData,"etag") + "/" + Complete + "/" + Members.Select(Coverage).DefaultIfEmpty().Min() +
-                        "/" + CoverageRevision(CacheData,Members) + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
+                        "/" + coverageRevision + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                     e is InvalidOperationException || e is InvalidCastException || e is InvalidDataException ||
-                    e is FormatException || e is OverflowException || e is KeyNotFoundException)
+                    e is FormatException || e is OverflowException || e is KeyNotFoundException || e is SyncError)
                 {
                     LogStartup("usage-peer-cache-unavailable",0,e);
                     Members = new Map[0];
                     Samples = new object[0][];
                     Complete = false;
-                    Revision = Error = "SYNC_CACHE_UNAVAILABLE";
+                    Revision = Error = e is SyncError ? ((SyncError)e).Code : "SYNC_CACHE_UNAVAILABLE";
                 }
+            }
+
+            // A newer scan receipt for identical data can extend coverage safely.
+            // Presence and the owner's display choice alone do not change a fit.
+            internal bool CanCommitAgainst(PeerView latest)
+            {
+                if (latest.Error != null || Complete != latest.Complete || coverageRevision != latest.coverageRevision ||
+                    Members.Length != latest.Members.Length || Str(ConfigData,"role") != Str(latest.ConfigData,"role") ||
+                    Str(ConfigData,"groupId") != Str(latest.ConfigData,"groupId") ||
+                    Str(ConfigData,"memberId") != Str(latest.ConfigData,"memberId") ||
+                    !Object.Equals(Field(ConfigData,"enabled"),Field(latest.ConfigData,"enabled"))) return false;
+                for (int i=0; i<Members.Length; i++)
+                {
+                    var before=Members[i];
+                    var after=latest.Members[i];
+                    if (Str(before,"memberId") != Str(after,"memberId") || Coverage(after)<Coverage(before)) return false;
+                    if (Str(before,"scanBinding")==null && (Str(CacheData,"etag")!=Str(latest.CacheData,"etag") ||
+                        !Object.Equals(Field(before,"updatedAt"),Field(after,"updatedAt")))) return false;
+                }
+                return true;
             }
 
             // Only the selected interval can require historical rows. Presence
@@ -2292,7 +2321,7 @@ internal static class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.11";
+    internal const string ProductVersion = "3.7.12";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -2438,16 +2467,12 @@ internal static class CodexNativeQuotaPatch
             if (sessions != null) sessions.SelfUpdateStatusChanged(status);
         };
         OnLoginChanged = () => {
+            if (CurrentLogin.Dormant) DesktopLogin = null;
             LastPlan = null;
             UsageSync.InvalidateActivePreview();
             lock (PreloadGate) { lastPreloadPlanKey = null; lastPreloadReset = null; }
             lock (FollowUpGate) { followUpKey = null; followUpTask = null; }
         };
-        #region Existing clients
-        // Preserve clients already open when the helper starts, as in v1.9.
-        foreach (var process in FindCodexRootProcesses())
-            ObservedCodexRoots.Add(process.Identity);
-        #endregion
         var retrySeconds = 1;
         while (true)
         {
@@ -2455,6 +2480,7 @@ internal static class CodexNativeQuotaPatch
             {
                 if (!TryLoadLoginConfiguration(true))
                 {
+                    DesktopLogin = null;
                     if (CurrentLogin.Dormant)
                     {
                         ModelDialReferences.Paused = true;
@@ -2466,6 +2492,22 @@ internal static class CodexNativeQuotaPatch
                     continue;
                 }
                 var login = CurrentLogin;
+                // A new account or return from API mode inherits open clients.
+                // A credential refresh keeps the same scope and pending startups.
+                var previousDesktop = DesktopLogin;
+                if (previousDesktop == null || previousDesktop.Scope != login.Scope)
+                {
+                    #region Existing clients
+                    var existing = FindCodexRootProcesses();
+                    lock (LoginGate)
+                        foreach (var process in existing) ObservedCodexRoots.Add(process.Identity);
+                    #endregion
+                }
+                lock (LoginGate)
+                {
+                    if (CurrentLogin != login || login.Dormant) continue;
+                    DesktopLogin = login;
+                }
                 var changed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using (var loginWatcher = WatchLoginConfiguration(() => changed.TrySetResult(true), true))
                 using (var switchWatcher = WatchSwitchConfiguration(() => changed.TrySetResult(true)))
@@ -2586,7 +2628,7 @@ internal static class CodexNativeQuotaPatch
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
                         // Closing an exclusive log handle need not raise a watcher event, even offline.
-                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) :
+                        var retry = !scanComplete || (pendingUpload && (connected || UsageSync.CanSyncOffline(folder, login.AccountKey))) ? Task.Delay(TimeSpan.FromMinutes(15)) :
                             verifyIdle ? Task.Delay(TimeSpan.FromHours(1)) : changed;
                         if (retrySample>TimeSpan.Zero && retrySample<TimeSpan.FromMinutes(10))
                             retry=Task.WhenAny(retry,Task.Delay(retrySample));
@@ -2613,13 +2655,14 @@ internal static class CodexNativeQuotaPatch
                     }
                     if (changed.IsCompleted || CurrentLogin != login) break;
                     var online = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
-                    if (!online && scheduler != null) { scheduler.Dispose(); scheduler = null; }
+                    var canSync = login.AccountKey != null && (online || UsageSync.CanSyncOffline(folder, login.AccountKey));
+                    if (!canSync && scheduler != null) { scheduler.Dispose(); scheduler = null; }
+                    if (canSync && scheduler == null)
+                        scheduler = UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login);
                     if (online && ModelDialReferences.Paused) { ModelDialReferences.Paused = false; ModelDialReferences.Wake(); }
                     if (!online) ModelDialReferences.Paused = true;
                     if (online && login.AccountKey != null)
                     {
-                        if (scheduler == null)
-                            scheduler = UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login);
                         var payload = SharedPayload(login.Scope, login.Generation, true);
                         var code = StringValue(payload, "errorCode");
                         if (code != "") LogStartup("background-quota-" + code, 0);
@@ -2810,11 +2853,12 @@ internal static class CodexNativeQuotaPatch
     }
 
     // A pending native window hook survives login changes. Only one desktop loop runs at a time.
+    private static volatile LoginSession DesktopLogin;
     private static Task WaitingForWindow;
     private static async Task RunDesktopAsync(Task changed)
     {
         var retrySeconds = 1;
-        while (!changed.IsCompleted)
+        while (!changed.IsCompleted && CurrentLogin == DesktopLogin)
         {
             try
             {
@@ -3285,22 +3329,29 @@ internal static class CodexNativeQuotaPatch
             " --remote-allow-origins=http://127.0.0.1:" + portText);
     }
 
-    private static void RelaunchWithRemoteDebugging(CodexProcessInfo expected)
+    private static bool CanRelaunch(LoginSession login)
+    {
+        return !login.Dormant && CurrentLogin == login && DesktopLogin == login;
+    }
+
+    private static bool RelaunchWithRemoteDebugging(CodexProcessInfo expected, LoginSession login)
     {
         var current = FindMatchingCodexRoot(expected);
-        if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+        if (!CanRelaunch(login) || current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
         // MSIX registration can time out during an update. Retry once before touching the client.
         string appId;
         try { appId = FindInstalledCodexAppId(); }
         catch (TimeoutException)
         {
+            if (!CanRelaunch(login)) return false;
             current = FindMatchingCodexRoot(expected);
-            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
             LogStartup("package-query-retry", current.ProcessId);
             appId = FindInstalledCodexAppId();
             current = FindMatchingCodexRoot(expected);
-            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
         }
+        if (!CanRelaunch(login)) return false;
         var port = FindAvailableLoopbackPort();
         using (var process = Process.GetProcessById(current.ProcessId))
         {
@@ -3310,12 +3361,17 @@ internal static class CodexNativeQuotaPatch
             if (process.StartTime.ToUniversalTime().Ticks / 10 != expectedTicks / 10 ||
                 !String.Equals(Path.GetFullPath(process.MainModule.FileName), Path.GetFullPath(current.ExecutablePath), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Codex process identity changed before relaunch");
-            process.Kill();
+            lock (LoginGate)
+            {
+                if (!CanRelaunch(login)) return false;
+                process.Kill();
+            }
             if (!process.WaitForExit(5000)) throw new TimeoutException("Codex did not exit before debug relaunch");
         }
         // A concurrent root may only be a short-lived single-instance forwarder.
         // Always submit the replacement launch after exit; Codex owns its instance lock.
         LaunchWithDebugging(appId, port);
+        return true;
     }
 
     private static CodexProcessInfo FindMatchingCodexRoot(CodexProcessInfo expected)
@@ -3366,20 +3422,39 @@ internal static class CodexNativeQuotaPatch
 
     private static bool InspectCodexStartup()
     {
+        var login = CurrentLogin;
+        // End the old hook if it woke while no desktop session was active.
+        if (!CanRelaunch(login)) return true;
         var roots = FindCodexRootProcesses();
         foreach (var root in roots)
             if (HasRemoteDebuggingPort(root.CommandLine)) return true;
         foreach (var root in roots)
         {
-            if (ObservedCodexRoots.Contains(root.Identity)) continue;
+            lock (LoginGate)
+                if (ObservedCodexRoots.Contains(root.Identity)) continue;
             WithLauncherLock(() =>
             {
                 // Claim each new identity once, and only after obtaining the launcher lock.
-                if (!ObservedCodexRoots.Add(root.Identity)) return;
+                lock (LoginGate)
+                {
+                    if (!CanRelaunch(login)) return;
+                    if (!ObservedCodexRoots.Add(root.Identity)) return;
+                }
                 LogStartup("relaunch-requested", root.ProcessId);
                 try
                 {
-                    RelaunchWithRemoteDebugging(root);
+                    if (!RelaunchWithRemoteDebugging(root, login))
+                    {
+                        // Invalidation precedes reading the new credentials. Only the
+                        // same scope can retry, and only after desktop reactivation.
+                        lock (LoginGate)
+                        {
+                            var next = CurrentLogin;
+                            if (next != login && !next.Dormant && next.Scope == login.Scope)
+                                ObservedCodexRoots.Remove(root.Identity);
+                        }
+                        return;
+                    }
                     LogStartup("relaunch-returned", root.ProcessId);
                 }
                 catch (Exception error)
@@ -3389,7 +3464,7 @@ internal static class CodexNativeQuotaPatch
                 }
             });
         }
-        return IsDebuggableCodexRunning();
+        return CurrentLogin != login || IsDebuggableCodexRunning();
     }
     #endregion
 
@@ -6119,12 +6194,11 @@ internal static class CodexNativeQuotaPatch
             long maxTail = known ? tail : last != null ? last.Usage.Input - last.Usage.Cached : total;
             return total >= earlier + (known ? tail : 0) && total <= earlier + maxTail + delta.Input - delta.Cached;
         }
-        private static bool IsDirectTrustedAnchor(Log page, Snapshot snapshot, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin)
+        private static bool IsDirectTrustedAnchor(Log page, Snapshot snapshot, Entry entry, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin)
         {
             if (snapshot.Key == "0/0/0" && snapshot.ZeroOrigin == expectedOrigin && expectedOrigin != UnknownOrigin)
                 return !lastBadAt.HasValue || snapshot.At > lastBadAt.Value;
             if (!snapshot.ConfirmedConsumption) return false;
-            var entry = SnapshotEntry(page, snapshot);
             if (entry == null) return !machine && !lastBadAt.HasValue;
             if (machine && entry.Origin != expectedOrigin) return false;
             if (!entry.HasBaseline)
@@ -6737,9 +6811,8 @@ internal static class CodexNativeQuotaPatch
                 if (SnapshotWritten(s, false, out w) && !WrittenCompatible(s, first, verifiedEntry, baseline, c))
                     return null;
                 if (!s.ConfirmedConsumption) continue;
-                if (!IsDirectTrustedAnchor(p, s, null, true, OfficialOrigin)) return null;
                 var pe = SnapshotEntry(p, s);
-                if (pe == null || pe.Origin != OfficialOrigin) return null;
+                if (pe == null || pe.Origin != OfficialOrigin || !IsDirectTrustedAnchor(p, s, pe, null, true, OfficialOrigin)) return null;
                 if (VerifiedSnapshotOwner(p, s) != owner || SnapshotContradictsAccount(p, s, owner)) return null;
                 if (anchorSnap != null && anchorSnap.At != s.At) return null;
                 if (anchorSnap == null)
@@ -7156,16 +7229,67 @@ internal static class CodexNativeQuotaPatch
             return true;
         }
 
+        // The ledger retains a plain file when the completed page moves to an
+        // archive. A shorter copy cannot vouch for the cut, but it need not veto
+        // the archive if every recorded observation is the same prefix. Keep
+        // both copies for ownership, duplicate checks and charge accounting.
+        private static bool MatchesRetainedPrefix(Log prefix, Log page, int cut)
+        {
+            if (prefix.Line <= 0 || prefix.Line >= cut || prefix.LineEnds == null || page.LineEnds == null ||
+                prefix.LineEnds.Count != prefix.Line || page.LineEnds.Count < cut || prefix.PageId != page.PageId ||
+                prefix.LineageConflict || prefix.PrefixCorrupt || prefix.Tail != null || prefix.TurnIssues.Count != 0 ||
+                !SamePageMetadata(prefix, page) || prefix.Entries.Count > page.Entries.Count ||
+                prefix.Snapshots.Count > page.Snapshots.Count || prefix.TurnRecords.Count > page.TurnRecords.Count ||
+                prefix.Issues.Any(i => !i.NeedsBaseline || i.Excluded)) return false;
+            for (int i = 0; i < prefix.Line; i++)
+                if (prefix.LineEnds[i] != page.LineEnds[i]) return false;
+            for (int i = 0; i < prefix.TurnRecords.Count; i++)
+            {
+                var a = prefix.TurnRecords[i];
+                var b = page.TurnRecords[i];
+                if (a.Line <= 0 || a.Line != b.Line || a.Response != b.Response || a.Key != b.Key ||
+                    a.Thread != b.Thread || a.Root != b.Root) return false;
+            }
+            for (int i = 0; i < prefix.Snapshots.Count; i++)
+            {
+                var a = prefix.Snapshots[i];
+                var b = page.Snapshots[i];
+                if (a.Line <= 0 || a.Line != b.Line || a.EndOffset != b.EndOffset || a.ZeroOrigin != b.ZeroOrigin ||
+                    !SameCounterReading(a, b)) return false;
+            }
+            for (int i = 0; i < prefix.Entries.Count; i++)
+                if (!SamePaginatedEntryDetail(prefix.Entries[i], page.Entries[i])) return false;
+            // A file may have stopped between token_usage_record and token_count.
+            // TurnRecords alone do not contain the model or the response time.
+            var pending = prefix.PendingRecord;
+            if (pending != null)
+            {
+                if (prefix.Compacted || prefix.Entries.Count == page.Entries.Count ||
+                    prefix.Snapshots.Count == page.Snapshots.Count) return false;
+                var next = page.Snapshots[prefix.Snapshots.Count];
+                var paired = page.Entries[prefix.Entries.Count];
+                if (next.Line > cut || next.EventKey != paired.Key || paired.Response != pending.Response ||
+                    paired.ResponseAt != pending.At.UtcTicks || paired.Model != pending.Model ||
+                    paired.Thread != pending.Thread || paired.RootTurn != pending.RootTurn ||
+                    paired.ServiceTier != pending.ServiceTier || !paired.Usage.SameTokens(pending.Usage) ||
+                    pending.Usage.WriteKnown && (!paired.Usage.WriteKnown || paired.Usage.Written != pending.Usage.Written))
+                    return false;
+            }
+            return (prefix.TurnRecords.Count == page.TurnRecords.Count || page.TurnRecords[prefix.TurnRecords.Count].Line > prefix.Line) &&
+                (prefix.Snapshots.Count == page.Snapshots.Count || page.Snapshots[prefix.Snapshots.Count].Line > prefix.Line);
+        }
+
         private static void ResolvePaginationPredecessor(Log child, DateTimeOffset childFirstAt,
             List<Log> initialCandidates, ILookup<string, Log> byThread, ILookup<string, Log> byPageId,
             Dictionary<Log, PageOrdinalInfo> ordinalCache,
             out Log anchorPage, out Snapshot anchor, out int anchorCut,
-            out Dictionary<Log, int> chainCuts, out bool ambiguous)
+            out Dictionary<Log, int> chainCuts, out List<Log> anchorPrefixes, out bool ambiguous)
         {
             anchorPage = null;
             anchor = null;
             anchorCut = 0;
             chainCuts = new Dictionary<Log, int>();
+            anchorPrefixes = null;
             ambiguous = false;
             var visited = new HashSet<Log> { child };
             var current = child;
@@ -7180,6 +7304,7 @@ internal static class CodexNativeQuotaPatch
                     pool = byId.Any() ? byId : byThread[current.HistoryBaseThread];
                 }
                 var matches = new List<Tuple<Log, int, long>>();
+                var incomplete = new List<Log>();
                 foreach (var page in pool)
                 {
                     if (page == current || page.Thread != current.Thread || page.Session != expectedSession ||
@@ -7189,14 +7314,12 @@ internal static class CodexNativeQuotaPatch
                     int cut = PaginationCutWithStart(page, current, ord);
                     if (cut <= 0)
                     {
-                        // A named parent copy with a contradictory coordinate
-                        // cannot be silently discarded in favor of another copy.
-                        if (page.PageId == current.HistoryBaseThread) { ambiguous = true; return; }
+                        if (page.PageId == current.HistoryBaseThread) incomplete.Add(page);
                         continue;
                     }
                     matches.Add(Tuple.Create(page, cut, CutEndOffset(page, cut)));
                 }
-                if (matches.Count == 0) return;
+                if (matches.Count == 0) { ambiguous = incomplete.Count != 0; return; }
                 var best = matches[0];
                 for (int i = 1; i < matches.Count; i++)
                 {
@@ -7205,7 +7328,9 @@ internal static class CodexNativeQuotaPatch
                 }
                 Snapshot bestAnchor;
                 bool bestHasSnap;
-                if (!TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
+                // File order cannot decide whether the short copy is accepted.
+                if (incomplete.Any(p => matches.Any(m => !MatchesRetainedPrefix(p, m.Item1, m.Item2))) ||
+                    !TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
                 {
                     ambiguous = true;
                     return;
@@ -7241,6 +7366,7 @@ internal static class CodexNativeQuotaPatch
                     anchorPage = best.Item1;
                     anchor = bestAnchor;
                     anchorCut = best.Item2;
+                    anchorPrefixes = incomplete;
                     return;
                 }
                 // Empty intermediate page before the cut: verify cleanliness and walk backward.
@@ -7268,21 +7394,24 @@ internal static class CodexNativeQuotaPatch
                 (!a.Usage.WriteKnown || !b.Usage.WriteKnown || a.Usage.Written == b.Usage.Written);
         }
 
+        private static bool SamePageMetadata(Log a, Log b)
+        {
+            return a.Session == b.Session && a.AccountKey == b.AccountKey && a.MetadataAt == b.MetadataAt &&
+                a.Provider == b.Provider && a.Subagent == b.Subagent && a.Parent == b.Parent && a.ForkedFrom == b.ForkedFrom &&
+                a.HistoryBaseThread == b.HistoryBaseThread && a.HistoryBaseSession == b.HistoryBaseSession &&
+                a.HistoryEndOrdinal == b.HistoryEndOrdinal && a.HistoryEndOffset == b.HistoryEndOffset;
+        }
+
+        private static bool SameCounterReading(Snapshot a, Snapshot b)
+        {
+            return a.EventKey == b.EventKey && a.Key == b.Key && a.Fingerprint == b.Fingerprint &&
+                a.TotalWritten == b.TotalWritten && a.LastWritten == b.LastWritten && a.ConfirmedConsumption == b.ConfirmedConsumption;
+        }
+
         private static bool SamePaginatedSnapshotCopy(Log page, Snapshot snap, Log reference, Snapshot refSnap, Entry refEntry)
         {
-            if (page.Session != reference.Session || page.AccountKey != reference.AccountKey || page.MetadataAt != reference.MetadataAt ||
-                page.Provider != reference.Provider || page.Subagent != reference.Subagent ||
-                page.Parent != reference.Parent || page.ForkedFrom != reference.ForkedFrom ||
-                page.HistoryBaseThread != reference.HistoryBaseThread ||
-                page.HistoryBaseSession != reference.HistoryBaseSession ||
-                page.HistoryEndOrdinal != reference.HistoryEndOrdinal ||
-                page.HistoryEndOffset != reference.HistoryEndOffset ||
-                snap.EventKey != refSnap.EventKey || snap.Key != refSnap.Key ||
-                snap.Fingerprint != refSnap.Fingerprint || snap.TotalWritten != refSnap.TotalWritten ||
-                snap.LastWritten != refSnap.LastWritten || snap.ConfirmedConsumption != refSnap.ConfirmedConsumption ||
-                SnapshotOrigin(page, snap) != OfficialOrigin)
-                return false;
-            return SamePaginatedEntryDetail(SnapshotEntry(page, snap), refEntry);
+            return SamePageMetadata(page, reference) && SameCounterReading(snap, refSnap) &&
+                SnapshotOrigin(page, snap) == OfficialOrigin && SamePaginatedEntryDetail(SnapshotEntry(page, snap), refEntry);
         }
 
         private static bool ResponseHasConflict(Entry target, Log targetPage, bool disallowSameSessionPredecessor,
@@ -7364,7 +7493,7 @@ internal static class CodexNativeQuotaPatch
         private static PaginatedReconciliationCandidate TryBuildPaginatedReconciliationCandidate(
             Log log, Issue pending, Snapshot first, Counts firstCounts, Entry verifiedEntry, Counts baseline,
             Log priorPage, Snapshot prior, Counts priorCounts, int anchorCut, Dictionary<Log, int> chainCuts,
-            List<Entry> priorUnknowns, string owner,
+            List<Log> anchorPrefixes, List<Entry> priorUnknowns, string owner,
             List<Log> allSessionPages, IEnumerable<Log> threadPages, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
             ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
@@ -7437,7 +7566,7 @@ internal static class CodexNativeQuotaPatch
             var priorEntry = SnapshotEntry(priorPage, prior);
             if (priorEntry == null || priorEntry.Origin != OfficialOrigin ||
                 priorEntry.LastKey == null || priorEntry.LastKey != priorEntry.Usage.Key ||
-                !IsDirectTrustedAnchor(priorPage, prior, null, true, OfficialOrigin))
+                !IsDirectTrustedAnchor(priorPage, prior, priorEntry, null, true, OfficialOrigin))
                 return null;
             Snapshot recheckedAnchor;
             bool recheckedHasSnap;
@@ -7469,9 +7598,9 @@ internal static class CodexNativeQuotaPatch
                             Snapshot copyAnchor;
                             bool copyHasSnap;
                             if (!isSamePhysicalPrior || s.At != prior.At ||
-                                p.Line < anchorCut || CutEndOffset(p, anchorCut) != priorCutByte ||
+                                (p.Line < anchorCut ? !anchorPrefixes.Contains(p) : CutEndOffset(p, anchorCut) != priorCutByte) ||
                                 !SamePaginatedSnapshotCopy(p, s, priorPage, prior, priorEntry) ||
-                                !TryPaginationAnchorAtCut(p, anchorCut, out copyAnchor, out copyHasSnap) ||
+                                !TryPaginationAnchorAtCut(p, Math.Min(p.Line, anchorCut), out copyAnchor, out copyHasSnap) ||
                                 !copyHasSnap || copyAnchor != s)
                                 return null;
                         }
@@ -7651,6 +7780,10 @@ internal static class CodexNativeQuotaPatch
             var byThread = logs.Where(l=>l.Thread!=null).ToLookup(l=>l.Thread, StringComparer.Ordinal);
             var byPageId = logs.Where(l=>l.PageId!=null).ToLookup(l=>l.PageId, StringComparer.Ordinal);
             var pageOrdinalCache = new Dictionary<Log, PageOrdinalInfo>();
+            // Only index pages actually used in a timeline. The first entry
+            // for each event wins, exactly as in SnapshotEntry. A later merge
+            // may include corrections or different generations of the file.
+            var timelineEntries = new Dictionary<Log, Dictionary<string, Entry>>();
             var shared = byThread
                 .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries = null;
@@ -7809,13 +7942,14 @@ internal static class CodexNativeQuotaPatch
                     Snapshot cutAnchor=null;
                     int anchorCut=0;
                     Dictionary<Log, int> chainCuts=null;
+                    List<Log> anchorPrefixes=null;
                     if (positioned)
                     {
                         bool ambiguousPred;
                         // Locate the cut before comparing amounts. A real residual
                         // must never be compared with the independent suffix.
                         ResolvePaginationPredecessor(log, issue.At, allSessionPages, byThread, byPageId, pageOrdinalCache,
-                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out ambiguousPred);
+                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out anchorPrefixes, out ambiguousPred);
                         if (ambiguousPred) rejectedAncestor = true;
                         if (predecessor != null && !allSessionPages.Contains(predecessor))
                         {
@@ -7935,6 +8069,9 @@ internal static class CodexNativeQuotaPatch
                     DateTimeOffset? timeAnchorStart=null;
                     if (chainValid && timeline.Count>0)
                     {
+                        // Fork views are transient slices. Do not retain all of
+                        // their indexes until every other branch has finished.
+                        var pageEntries = fork ? new Dictionary<Log, Dictionary<string, Entry>>() : timelineEntries;
                         for (int i=0;i<timeline.Count; )
                         {
                             var at=timeline[i].Item1.At;
@@ -7948,11 +8085,20 @@ internal static class CodexNativeQuotaPatch
                             {
                                 var s=timeline[i].Item1;
                                 var p=timeline[i].Item3;
-                                bool direct=IsDirectTrustedAnchor(p,s,lastBadAt,machine,firstOrigin);
+                                Dictionary<string, Entry> entries;
+                                if (!pageEntries.TryGetValue(p, out entries))
+                                {
+                                    entries = new Dictionary<string, Entry>(p.Entries.Count, StringComparer.Ordinal);
+                                    for (int k = p.Entries.Count - 1; k >= 0; k--)
+                                        entries[p.Entries[k].Key] = p.Entries[k];
+                                    pageEntries.Add(p, entries);
+                                }
+                                Entry pe;
+                                entries.TryGetValue(s.EventKey, out pe);
+                                bool direct=IsDirectTrustedAnchor(p,s,pe,lastBadAt,machine,firstOrigin);
                                 bool chained=false;
                                 if (!direct && priorAnchored && priorCounts!=null && (!lastBadAt.HasValue || prior.At>lastBadAt.Value))
                                 {
-                                    var pe=SnapshotEntry(p,s);
                                     if (s.ConfirmedConsumption && pe!=null && pe.LastKey!=null && (!machine || pe.Origin==firstOrigin))
                                     {
                                         var prev=c.Minus(Entry.Counter(pe.LastKey));
@@ -7973,7 +8119,6 @@ internal static class CodexNativeQuotaPatch
                                     }
                                     else if (timeAnchored && priorCounts!=null && (!lastBadAt.HasValue || prior.At>lastBadAt.Value))
                                     {
-                                        var pe=SnapshotEntry(p,s);
                                         if (s.ConfirmedConsumption && pe!=null && pe.LastKey!=null && (!machine || pe.Origin==firstOrigin))
                                         {
                                             var prev=c.Minus(Entry.Counter(pe.LastKey));
@@ -8104,6 +8249,7 @@ internal static class CodexNativeQuotaPatch
                                     bool replayCopiesOk = priorEnt != null && priorEnt.Origin == OfficialOrigin &&
                                         priorEnt.LastKey == verifiedEntry.LastKey && priorEnt.Usage.SameTokens(verifiedEntry.Usage) &&
                                         allSessionPages.All(p => p == priorPage || !SamePhysicalPage(p,priorPage) ||
+                                            (p.Line < prior.Line && anchorPrefixes.Contains(p)) ||
                                             p.Snapshots.Any(s => s.Line == prior.Line && SamePaginatedSnapshotCopy(p,s,priorPage,prior,priorEnt))) &&
                                         allSessionPages.All(p => !p.Snapshots.Any(s => s.At == issue.At) ||
                                             (p.Snapshots.Count > 0 && p.Snapshots[0].At == issue.At &&
@@ -8150,7 +8296,7 @@ internal static class CodexNativeQuotaPatch
                     {
                         var candidate = TryBuildPaginatedReconciliationCandidate(log, pending, first, firstCounts,
                             verifiedEntry, baseline, priorPage, prior, priorCounts, anchorCut, chainCuts,
-                            priorUnknowns, paginationOwner,
+                            anchorPrefixes, priorUnknowns, paginationOwner,
                             allSessionPages, byThread[log.Thread], responseEntries, prefixes);
                         if (candidate != null) paginatedCandidates[pending] = candidate;
                     }
@@ -11234,7 +11380,10 @@ internal static class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const int RulesVersion=21;
+        // Rule 22 changes only the projection. Rule 21 already captured page
+        // coordinates and response IDs, so do not decompress those files again.
+        private const int RulesVersion=22;
+        private const int PageCoordinatesVersion=21;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -11500,7 +11649,7 @@ FROM events CROSS JOIN meta"))
                             {
                                 long currentRules = version.Int(0);
                                 if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
-                                if (currentRules<RulesVersion)
+                                if (currentRules<PageCoordinatesVersion)
                                 {
                                     cursors.Clear();
                                     // Resume a partially completed upgrade, but never
@@ -11833,7 +11982,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<RulesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
+            if (reproject && prevRules<PageCoordinatesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))
@@ -14638,7 +14787,6 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
         double cycleResetValue;
         double? cycleResetAt = !sparkbar && range != null && NumberValue(range, "cycleResetAt", out cycleResetValue) && cycleResetValue > 0 ? (double?)cycleResetValue : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
-        var proTier = ReferencePlans.Tier(referencePlan);
         var target = socket.Endpoint;
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
@@ -14673,13 +14821,17 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             {
                 if (CurrentLogin != socket.Login || accountKey == null) throw new IOException("Login session changed");
                 UsageSync.SaveReferencePlan(AppDomain.CurrentDomain.BaseDirectory, accountKey, referencePlan, () => CurrentLogin == socket.Login);
-                InvalidatePreviewForTierChange(socket.Login, cycleResetAt, alreadyInvalidated: true);
             }
             catch { saveFailed = true; }
+            if (!saveFailed) InvalidatePreviewForTierChange(socket.Login, cycleResetAt, alreadyInvalidated: true);
         }
         Task.Run(async () => {
             if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             var root = AppDomain.CurrentDomain.BaseDirectory;
+            // A new range can supersede a pending save reply. Price and acknowledge the
+            // same persisted selection even on that next read or after a rejected write.
+            var persistedPlan = sparkbar || accountKey == null ? null : ReferencePlans.Read(root, accountKey);
+            var proTier = ReferencePlans.Tier(persistedPlan ?? referencePlan);
             UsageSync.PeerView previous = null;
             string previousRefRevision = null;
             string previousLocalRevision = null;
@@ -14694,6 +14846,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             {
                 if (savePlan) data["referencePlanSaved"] = !saveFailed;
                 if (saveFailed) data["referencePlanSaveError"] = true;
+                if (persistedPlan != null) data["persistedReferencePlan"] = persistedPlan;
                 if (CurrentLogin != socket.Login || (requireLatest && socket.LatestUsageRequest != requestId)) return false;
                 try
                 {
@@ -15196,7 +15349,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 "CacheMismatch", "CacheUnreadable", "Attention", "Manual", "RecentPresence", "NoRecentPresence",
                 "READ", "HISTORY", "CONFLICT", "NETWORK", "TIMEOUT", "AUTH", "OTHER", "SCAN_INCOMPLETE", "UPLOAD_PENDING",
                 "HISTORY_HELD", "ACCOUNT_UNCONFIRMED", "SOURCE_UNCONFIRMED", "BILLING_PARTIAL", "PEER_ERROR", "PEER_COVERAGE_STALE", "LOCAL_USAGE_UNAVAILABLE",
-                "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
+                "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "SYNC_PROVIDER_UNSUPPORTED", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
             var summaries = new List<string[]>();
             foreach (var account in sync.OfType<Dictionary<string,object>>())
             {
@@ -16297,6 +16450,205 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
     }
     #endregion
     // ===== END RecentUsage.cs =====
+
+    // ===== BEGIN RelaySyncProvider.cs =====
+    private static partial class UsageSync
+    {
+        internal static string RelayUrl(string raw)
+        {
+            Uri uri;
+            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
+                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+                uri.Host.Length == 0 || uri.HostNameType == UriHostNameType.IPv6 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
+                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
+                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
+                throw new SyncError("SYNC_RELAY_URL_INVALID");
+            return raw.TrimEnd('/');
+        }
+        // Separate local identity normalization for legacy v3.7.10 configs (including IPv6 literals)
+        // so leaving a legacy group preserves its original local retirement/handoff/held/pending paths
+        // without ever permitting network requests to IPv6 literals.
+        internal static string LegacyRelayUrl(string raw)
+        {
+            Uri uri;
+            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
+                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
+                uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
+                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
+                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
+                throw new SyncError("SYNC_RELAY_URL_INVALID");
+            return raw.TrimEnd('/');
+        }
+        private static bool IsSupportedRelayUrl(string raw)
+        {
+            try { RelayUrl(raw); return true; }
+            catch (SyncError) { return false; }
+        }
+
+        private sealed class RelayProvider : SyncProvider
+        {
+            public RelayProvider() : base(RelayId, true) { }
+
+            public override string NormalizeEndpoint(string value) { return RelayUrl(value); }
+
+            public static string LocalIdentity(string endpoint, string group)
+            {
+                if (!SafeId(group)) throw new InvalidDataException();
+                return LegacyRelayUrl(endpoint) + "/v1/groups/" + group;
+            }
+
+            public override void Describe(string endpoint, Map status)
+            {
+                status["relayUrl"] = endpoint;
+                if (!IsSupportedRelayUrl(endpoint)) status["relayIncompatible"] = true;
+            }
+
+            private static string GroupUrl(SyncTarget target) { return target.Endpoint + "/v1/groups/" + target.Group; }
+
+            public override void ValidateAdminSecret(string adminSecret)
+            {
+                if (String.IsNullOrWhiteSpace(adminSecret) || adminSecret.Any(Char.IsWhiteSpace))
+                    throw new SyncError("SYNC_AUTH_FAILED");
+            }
+
+            public override Map CreateGroup(string endpoint, string account, string nickname, string adminSecret)
+            {
+                return Request(endpoint + "/v1/groups", "POST", adminSecret, new Map { { "accountHash", account }, { "ownerLabel", nickname } });
+            }
+
+            public override Map AddMember(SyncTarget target, string label)
+            {
+                return Request(GroupUrl(target) + "/members", "POST", target.Credential, new Map { { "label", label } });
+            }
+
+            public override Map ListMembers(SyncTarget target)
+            {
+                return Request(GroupUrl(target) + "/members", "GET", target.Credential);
+            }
+
+            public override Map RevokeMember(SyncTarget target, string memberId)
+            {
+                return Request(GroupUrl(target) + "/members/" + memberId, "DELETE", target.Credential);
+            }
+
+            public override Map Write(SyncTarget target, Map envelope, string expectedHash, string activity)
+            {
+                var body = new Map(envelope) { ["expectedHash"] = expectedHash };
+                return Request(GroupUrl(target) + "/snapshot", "PUT", target.Credential, body, null, activity);
+            }
+
+            private static bool ValidETag(string value)
+            {
+                return Regex.IsMatch(value ?? "", "\\A\"[a-f0-9]{32}\"\\z");
+            }
+
+            public override SnapshotRead Read(SyncTarget target, SnapshotQuery query)
+            {
+                // Only an explicit heartbeat may use the wildcard. A stale, unrecognized
+                // cache revision requires a full read and never becomes an HTTP header.
+                var etag = query.PresenceOnly ? "*" : ValidETag(query.Revision) ? query.Revision : null;
+                string header;
+                var page = Request(GroupUrl(target) + "/snapshots", "GET", target.Credential, null, etag, query.Activity,
+                    out header, query.ScanReceipt, query.JoinBlob, query.Status);
+                if (page == null || query.PresenceOnly) return new SnapshotRead(null, null, PresenceFromHeader(header));
+                var revision = Str(page, "etag");
+                if (!ValidETag(revision)) throw new InvalidDataException();
+                return new SnapshotRead(page, revision);
+            }
+
+            // The compact header is specific to relay responses without a snapshot.
+            // Decode it into the same rows used by a full read before leaving the adapter.
+            private static Map PresenceFromHeader(string header)
+            {
+                if (String.IsNullOrEmpty(header) || header.Length > 8192) return null;
+                try
+                {
+                    var doc = Json.DeserializeObject(Utf8.GetString(Un64(header.Trim()))) as Map;
+                    var rows = Field(doc, "presence") as object[];
+                    if (rows == null || rows.Length > 32) return null;
+                    var presence = rows.OfType<object[]>().Where(row => row.Length >= 3).Select(row => new Map {
+                        { "memberId", row[0] }, { "lastSeenAt", row[1] }, { "activity", row[2] },
+                        { "scan", row.Length > 3 ? row[3] : null }, { "scanReceivedAt", row.Length > 4 ? row[4] : null },
+                        { "status", row.Length > 5 ? row[5] : null }
+                    }).ToArray();
+                    return new Map { { "serverTime", Field(doc, "serverTime") }, { "presence", presence } };
+                }
+                catch (Exception e) when (e is ArgumentException || e is FormatException || e is InvalidOperationException)
+                { return null; } // Optional presence can be missing or malformed on older relays.
+            }
+
+            private static Map Request(string url, string method, string token, Map body = null, string etag = null, string activity = null)
+            {
+                string unused;
+                return Request(url, method, token, body, etag, activity, out unused);
+            }
+            private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader, string scanReceipt = null, string joinBlob = null, string syncStatus = null)
+            {
+                presenceHeader = null;
+                var req = (HttpWebRequest)WebRequest.Create(url);
+                req.AllowAutoRedirect = false;
+                req.Method = method;
+                req.Proxy = SettingsProxy(ReadNetworkSettings(), null);
+                req.Timeout = req.ReadWriteTimeout = IoDeadlineMilliseconds;
+                req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+                var snapshots = method == "GET" && url.EndsWith("/snapshots", StringComparison.Ordinal);
+                if (snapshots) req.Headers["X-Codex-Update-Hint"] = "1";
+                if (snapshots && syncStatus != null) req.Headers["X-Codex-Sync"] = syncStatus;
+                if (snapshots && scanReceipt != null) req.Headers["X-Codex-Scan"] = scanReceipt;
+                if (snapshots && joinBlob != null) req.Headers["X-Codex-Join"] = joinBlob;
+                if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
+                if (activity == "active" || activity == "idle") req.Headers["X-Codex-Activity"] = activity;
+                using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
+                using (deadline.Token.Register(req.Abort))
+                {
+                    try
+                    {
+                        if (body != null)
+                        {
+                            var bytes = Utf8.GetBytes(Json.Serialize(body));
+                            req.ContentType = "application/json; charset=utf-8"; req.ContentLength = bytes.Length;
+                            using (var stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
+                        }
+                        using (var response = (HttpWebResponse)req.GetResponse())
+                        using (var stream = response.GetResponseStream())
+                        {
+                            presenceHeader = response.Headers["X-Codex-Presence"];
+                            if ((int)response.StatusCode == 304 && etag != null)
+                            {
+                                if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
+                                return null;
+                            }
+                            if ((int)response.StatusCode != (method == "POST" ? 201 : 200)) throw new InvalidDataException();
+                            var serializer = new JavaScriptSerializer { MaxJsonLength = 17 * 1024 * 1024 };
+                            var result = serializer.DeserializeObject(Utf8.GetString(ReadBounded(stream,
+                                snapshots ? serializer.MaxJsonLength : 65536))) as Map;
+                            if (!object.Equals(Field(result, "ok"), true)) throw new InvalidDataException();
+                            if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
+                            return result;
+                        }
+                    }
+                    catch (WebException e)
+                    {
+                        using (var response = e.Response as HttpWebResponse)
+                        {
+                            if (deadline.IsCancellationRequested || e.Status == WebExceptionStatus.Timeout) throw new SyncError("REQUEST_TIMEOUT");
+                            var code = response == null ? 0 : (int)response.StatusCode;
+                            if (code == 304 && etag != null)
+                            {
+                                presenceHeader = response.Headers["X-Codex-Presence"];
+                                if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
+                                return null;
+                            }
+                            if (code == 412 && method == "PUT") throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
+                            throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
+                        }
+                    }
+                    catch (IOException) { throw new SyncError(deadline.IsCancellationRequested ? "REQUEST_TIMEOUT" : "SYNC_NETWORK_ERROR"); }
+                }
+            }
+        }
+    }
+    // ===== END RelaySyncProvider.cs =====
 
     // ===== BEGIN ReleaseUpdates.cs =====
     private static class ReleaseUpdates
@@ -17783,6 +18135,18 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 Math.Abs(snap.ModelDialMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Dial-s.Points)))<1e-9;
         }
 
+        private static bool PartOfSample(MeterDay d, AccuracySample s)
+        {
+            return d.Model == s.Model && d.Day == s.Day && Math.Abs(d.Reset - s.Reset) <= 1 &&
+                (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) && d.First >= s.First && d.Last <= s.Last;
+        }
+
+        private static bool ReproducesSample(IEnumerable<MeterDay> parts, AccuracySample s)
+        {
+            var combined = CombineDayParts(parts).FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
+            return combined != null && Math.Abs(combined.Points - s.Points) <= 1e-9 && Math.Abs(combined.Cost - s.Cost) <= 1e-9;
+        }
+
         private static bool CanRetainAccuracySnapshot(AccuracySnapshot snap, List<Forecast> forecasts,
             List<MeterDay> holdouts, List<MeterDay> suspendedHoldouts, List<ClosedPeriod> periods, ClosedPeriod live,
             HashSet<string> partialDays, Trial trial)
@@ -17798,24 +18162,20 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 if (!hasForecast) return false;
                 var scan = allPeriods.FirstOrDefault(p => Math.Abs(p.Reset - s.Reset) <= 1 &&
                     p.Trial.Official.First().UtcTicks <= s.Last && p.Trial.Official.Last().UtcTicks >= s.First);
-                if (scan != null && (scan.Billing.OverlapsPaid(s.First + 1, s.Last) || scan.Billing.ReportedPaid(s.First + 1, s.Last)))
-                    return false;
-                var activeParts = holdouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
-                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                    d.First >= s.First && d.Last <= s.Last).ToList();
-                var suspParts = suspendedHoldouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
-                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                    d.First >= s.First && d.Last <= s.Last).ToList();
+                var parts = holdouts.Where(d => PartOfSample(d, s)).ToList();
+                var suspParts = suspendedHoldouts.Where(d => PartOfSample(d, s)).ToList();
                 if (suspParts.Any(d => !d.CoverageOnly)) return false;
                 // Reused closed periods do not put local gaps into the live set.
                 // A confirmed correction still vetoes retention via CoverageOnly.
                 bool missing = (periods==null && scan==null && suspParts.Count>0) ||
                     MissingUsage(partialDays, s.First, s.Last) ||
                     (scan != null && scan != live && MissingUsage(scan.Partial, s.First, s.Last));
-                var combined = CombineDayParts(missing ? activeParts.Concat(suspParts) : activeParts)
-                    .FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
-                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9)
-                    return false;
+                if (missing) parts.AddRange(suspParts);
+                if (!ReproducesSample(parts, s)) return false;
+                // The daily score combines disjoint (First, Last] measurements.
+                // A paid interval in a break never contributed to that score.
+                if (scan != null && parts.Any(d => scan.Billing.OverlapsPaid(d.First + 1, d.Last) ||
+                    scan.Billing.ReportedPaid(d.First + 1, d.Last))) return false;
             }
             return true;
         }
@@ -19270,6 +19630,240 @@ try {
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     // ===== END StartupWindow.cs =====
 
+    // ===== BEGIN SyncProviders.cs =====
+    private static partial class UsageSync
+    {
+        // Only compiled-in providers can receive a credential. Missing selectors belong
+        // to the original relay; an explicit unknown selector must never fall back.
+        private static readonly SyncProvider[] Providers = { new RelayProvider() };
+        private const string RelayId = "relay";
+        private const string InvitePrefix = "codexbar-sync://v1/";
+        private const string ProviderInvitePrefix = "codexbar-sync://v2/";
+
+        private static SyncProvider Provider(Map source)
+        {
+            var id = source.ContainsKey("provider") ? Str(source, "provider") : RelayId;
+            foreach (var provider in Providers)
+                if (provider.Id == id) return provider;
+            throw new SyncError("SYNC_PROVIDER_UNSUPPORTED");
+        }
+
+        // A target carries only the credential needed for this operation. The group
+        // encryption key, ledger, local history and other accounts stay in the engine.
+        private sealed class SyncTarget
+        {
+            public readonly string Endpoint, Group, Member, Credential;
+
+            public SyncTarget(string endpoint, string group, string member, string credential)
+            {
+                Endpoint = endpoint;
+                Group = group;
+                Member = member;
+                Credential = credential;
+            }
+        }
+
+        private sealed class SnapshotQuery
+        {
+            public readonly string Revision, Activity, ScanReceipt, JoinBlob, Status;
+            public readonly bool PresenceOnly;
+
+            public SnapshotQuery(string revision = null, string activity = null, string scanReceipt = null,
+                string joinBlob = null, string status = null, bool presenceOnly = false)
+            {
+                Revision = revision;
+                Activity = activity;
+                ScanReceipt = scanReceipt;
+                JoinBlob = joinBlob;
+                Status = status;
+                PresenceOnly = presenceOnly;
+            }
+        }
+
+        // A new revision carries the entire encrypted group. An unchanged revision
+        // or a heartbeat may still carry newer presence and authenticated scan receipts.
+        private sealed class SnapshotRead
+        {
+            public readonly Map Presence, Pending;
+            public readonly string Group, Revision, OwnerMemberId, JoinBlob;
+            public readonly bool ConditionalWrites;
+            public readonly Dictionary<string, Map> Rows;
+            public bool Changed { get { return Rows != null; } }
+
+            public SnapshotRead(Map page, string revision, Map presence = null)
+            {
+                Presence = presence ?? page;
+                if (page == null) return;
+                var snapshots = Field(page, "snapshots") as object[];
+                if (String.IsNullOrEmpty(revision) || Stamp(Field(page, "serverTime")) == null ||
+                    snapshots == null || snapshots.Length > 32) throw new InvalidDataException();
+                Group = Str(page, "groupId");
+                Revision = revision;
+                OwnerMemberId = Str(page, "ownerMemberId");
+                JoinBlob = Str(page, "joinBlob");
+                ConditionalWrites = object.Equals(Field(page, "conditionalWrites"), true);
+                Rows = new Dictionary<string, Map>(StringComparer.Ordinal);
+                foreach (Map row in snapshots)
+                {
+                    var id = Str(row, "memberId");
+                    if (!SafeId(id) || Rows.ContainsKey(id)) throw new InvalidDataException();
+                    Rows.Add(id, row);
+                }
+                Pending = PendingTags(Presence, Rows);
+            }
+        }
+
+        private abstract class SyncProvider
+        {
+            public readonly string Id;
+            public readonly bool RequiresNetwork;
+            public bool UsesRelayV1 { get { return Id == RelayId; } }
+            public string EndpointField { get { return UsesRelayV1 ? "relayUrl" : "endpoint"; } }
+            public bool Available { get { return !RequiresNetwork || System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable(); } }
+
+            protected SyncProvider(string id, bool requiresNetwork)
+            {
+                Id = id;
+                RequiresNetwork = requiresNetwork;
+            }
+
+            public abstract string NormalizeEndpoint(string value);
+            public virtual void ValidateAdminSecret(string secret) { }
+            public abstract Map CreateGroup(string endpoint, string account, string nickname, string adminSecret);
+            public abstract Map AddMember(SyncTarget target, string label);
+            public abstract Map ListMembers(SyncTarget target);
+            public abstract Map RevokeMember(SyncTarget target, string memberId);
+            public abstract SnapshotRead Read(SyncTarget target, SnapshotQuery query);
+            // null is a create-only precondition, never permission for an unconditional overwrite.
+            public abstract Map Write(SyncTarget target, Map envelope, string expectedHash, string activity);
+            public virtual void Describe(string endpoint, Map status) { }
+
+            public SnapshotRead Pull(SyncTarget target, SnapshotQuery query)
+            {
+                var result = Read(target, query);
+                if (result == null || (result.Changed ? result.Group != target.Group :
+                    query.Revision == null && !query.PresenceOnly))
+                    throw new InvalidDataException("Invalid sync snapshot response");
+                return result;
+            }
+
+            // Existing clients use the raw relay group in encrypted envelopes, caches,
+            // calibration records and quotes. A dot cannot occur in any legacy group ID.
+            public string ScopedGroup(string endpoint, string group)
+            {
+                if (!SafeId(group)) throw new InvalidDataException();
+                return UsesRelayV1 ? group : Id + "." + B64(DigestBlob(endpoint + "|" + group));
+            }
+
+            public SyncTarget Target(Map cfg, bool admin = false)
+            {
+                var endpoint = NormalizeEndpoint(Str(cfg, EndpointField));
+                var remote = Str(cfg, UsesRelayV1 ? "groupId" : "remoteGroupId");
+                if (!SafeId(remote) || !SafeId(Str(cfg, "memberId"))) throw new InvalidDataException();
+                var credential = admin
+                    ? (cfg.ContainsKey("adminSecretProtected") ? Secret(cfg, "adminSecret") : "")
+                    : Secret(cfg, "memberToken");
+                if (admin) ValidateAdminSecret(credential);
+                return new SyncTarget(endpoint, remote, Str(cfg, "memberId"), credential);
+            }
+        }
+
+        internal static bool CanSyncOffline(string root, string key)
+        {
+            if (String.IsNullOrEmpty(key) || Array.TrueForAll(Providers, provider => provider.RequiresNetwork)) return false;
+            var cfg = ProbeConfig(root, AccountHash(key));
+            return object.Equals(Field(cfg, "enabled"), true) && !Provider(cfg).RequiresNetwork;
+        }
+
+        private static void ValidateMembership(Map cfg)
+        {
+            var provider = Provider(cfg);
+            var group = Str(cfg, "groupId");
+            if (provider.UsesRelayV1)
+            {
+                // Do not validate the network URL here. Legacy IPv6 users must still
+                // be able to read local history and leave without making a request.
+                if (!SafeId(group) || cfg.ContainsKey("remoteGroupId")) throw new SyncError("SYNC_PROVIDER_UNSUPPORTED");
+                return;
+            }
+            var endpoint = provider.NormalizeEndpoint(Str(cfg, provider.EndpointField));
+            if (group != provider.ScopedGroup(endpoint, Str(cfg, "remoteGroupId")))
+                throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+        }
+
+        private static string GroupIdentity(Map cfg)
+        {
+            var group = Str(cfg, "groupId");
+            return Provider(cfg).UsesRelayV1 ? RelayProvider.LocalIdentity(Str(cfg, "relayUrl"), group) : group;
+        }
+
+        internal static Map DecodeInvite(string code, string account)
+        {
+            try
+            {
+                if (code == null || code.Length > 4096) throw new FormatException();
+                var named = code.StartsWith(ProviderInvitePrefix, StringComparison.Ordinal);
+                if (!named && !code.StartsWith(InvitePrefix, StringComparison.Ordinal)) throw new FormatException();
+                var prefix = named ? ProviderInvitePrefix : InvitePrefix;
+                var invite = Json.DeserializeObject(Utf8.GetString(Un64(code.Substring(prefix.Length)))) as Map;
+                if (Count(Field(invite, "v")) != (named ? 2 : 1) || !SafeId(Str(invite, "g")) || !SafeId(Str(invite, "m")) ||
+                    !SafeId(Str(invite, "t")) || !Regex.IsMatch(Str(invite, "a") ?? "", @"\A[A-Za-z0-9_-]{43}\z") ||
+                    Un64(Str(invite, "k")).Length != 32 || Str(invite, "u") == null) throw new FormatException();
+                if (invite.ContainsKey("provider") != named) throw new FormatException();
+                var provider = Provider(invite);
+                if (named && provider.UsesRelayV1) throw new FormatException();
+                Label(Str(invite, "n"));
+                invite["u"] = provider.NormalizeEndpoint(Str(invite, "u"));
+                if (Str(invite, "a") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+                return invite;
+            }
+            catch (SyncError) { throw; }
+            catch (Exception e) when (e is ArgumentException || e is IOException || e is InvalidDataException || e is FormatException || e is InvalidOperationException)
+            { throw new SyncError("SYNC_INVITE_INVALID"); }
+        }
+
+        private static Map NewMembership(Map query, string account, bool admin)
+        {
+            var invite = admin ? null : DecodeInvite(Str(query, "inviteCode"), account);
+            var provider = Provider(invite ?? query);
+            if (!admin && query.ContainsKey("provider") && Provider(query) != provider)
+                throw new SyncError("SYNC_INVITE_INVALID");
+            var endpoint = admin ? provider.NormalizeEndpoint(Str(query, provider.EndpointField)) : Str(invite, "u");
+            var requestedNick = Str(query, "nickname");
+            var fallbackNick = admin ? "Owner" : (String.IsNullOrWhiteSpace(Str(invite, "n")) ? "Member" : Str(invite, "n"));
+            var nick = Label(String.IsNullOrWhiteSpace(requestedNick) ? fallbackNick : requestedNick.Trim());
+            var secret = admin ? (Str(query, "adminSecret") ?? "").Trim() : "";
+            if (admin) provider.ValidateAdminSecret(secret);
+            var receipt = admin ? provider.CreateGroup(endpoint, account, nick, secret) : null;
+            if (admin && Str(receipt, "accountHash") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
+            var remote = admin ? Str(receipt, "groupId") : Str(invite, "g");
+            var member = admin ? Str(receipt, "memberId") : Str(invite, "m");
+            var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
+            if (!SafeId(member) || !SafeId(token)) throw new InvalidDataException();
+            var cfg = new Map {
+                { "provider", provider.Id }, { provider.EndpointField, endpoint }, { "groupId", provider.ScopedGroup(endpoint, remote) },
+                { "role", admin ? "admin" : "member" }, { "memberId", member }, { "nickname", nick },
+                { "enabled", true }, { "shareSamples", true }, { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
+                { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) }
+            };
+            if (!provider.UsesRelayV1) cfg["remoteGroupId"] = remote;
+            if (admin && secret.Length != 0) cfg["adminSecretProtected"] = Protect(secret);
+            return cfg;
+        }
+
+        private static string EncodeInvite(SyncProvider provider, SyncTarget target, Map cfg, string account, string label, Map added)
+        {
+            if (Str(added, "groupId") != target.Group || !SafeId(Str(added, "memberId")) || !SafeId(Str(added, "memberToken")))
+                throw new InvalidDataException();
+            var legacy = provider.UsesRelayV1;
+            var invite = new Map { { "v", legacy ? 1 : 2 }, { "u", target.Endpoint }, { "g", target.Group },
+                { "a", account }, { "m", added["memberId"] }, { "t", added["memberToken"] }, { "k", Secret(cfg, "groupKey") }, { "n", label } };
+            if (!legacy) invite["provider"] = provider.Id;
+            return (legacy ? InvitePrefix : ProviderInvitePrefix) + B64(Utf8.GetBytes(Json.Serialize(invite)));
+        }
+    }
+    // ===== END SyncProviders.cs =====
+
     // ===== BEGIN TokenCalibration.cs =====
     private static partial class UsageSync
     {
@@ -19430,7 +20024,6 @@ try {
     // ===== BEGIN UsageSync.cs =====
     private static partial class UsageSync
     {
-        private const string InvitePrefix = "codexbar-sync://v1/";
         private const int MaxPlaintext = 2 * 1024 * 1024;
         private const long MaxCount = 9007199254740991L;
         private const int DefaultSyncIntervalMinutes = 5;
@@ -19489,36 +20082,6 @@ try {
             if (label == null || label.Length > 64 || label.Any(Char.IsControl) || label.Count(c => !Char.IsLowSurrogate(c)) > 32)
                 throw new InvalidDataException("Invalid nickname");
             return label;
-        }
-        internal static string RelayUrl(string raw)
-        {
-            Uri uri;
-            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
-                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
-                uri.Host.Length == 0 || uri.HostNameType == UriHostNameType.IPv6 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
-                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
-                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
-                throw new SyncError("SYNC_RELAY_URL_INVALID");
-            return raw.TrimEnd('/');
-        }
-        // Separate local identity normalization for legacy v3.7.10 configs (including IPv6 literals)
-        // so leaving a legacy group preserves its original local retirement/handoff/held/pending paths
-        // without ever permitting network requests to IPv6 literals.
-        internal static string LegacyRelayUrl(string raw)
-        {
-            Uri uri;
-            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
-                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
-                uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
-                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
-                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
-                throw new SyncError("SYNC_RELAY_URL_INVALID");
-            return raw.TrimEnd('/');
-        }
-        private static bool IsSupportedRelayUrl(string raw)
-        {
-            try { RelayUrl(raw); return true; }
-            catch (SyncError) { return false; }
         }
         private static string B64(byte[] value) { return Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static byte[] Un64(string value)
@@ -19983,93 +20546,6 @@ try {
                 if (!(used >= 0 && used <= 100)) throw new InvalidDataException();
             }
         }
-        internal static Map DecodeInvite(string code, string account)
-        {
-            try
-            {
-                if (code == null || code.Length > 4096 || !code.StartsWith(InvitePrefix, StringComparison.Ordinal)) throw new FormatException();
-                var invite = Json.DeserializeObject(Utf8.GetString(Un64(code.Substring(InvitePrefix.Length)))) as Map;
-                if (Count(Field(invite, "v")) != 1 || !SafeId(Str(invite, "g")) || !SafeId(Str(invite, "m")) ||
-                    !SafeId(Str(invite, "t")) || !Regex.IsMatch(Str(invite, "a") ?? "", @"\A[A-Za-z0-9_-]{43}\z") ||
-                    Un64(Str(invite, "k")).Length != 32 || Str(invite, "u") == null) throw new FormatException();
-                Label(Str(invite, "n"));
-                invite["u"] = RelayUrl(Str(invite, "u"));
-                if (Str(invite, "a") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
-                return invite;
-            }
-            catch (SyncError) { throw; }
-            catch (Exception e) when (e is ArgumentException || e is IOException || e is InvalidDataException || e is FormatException || e is InvalidOperationException)
-            { throw new SyncError("SYNC_INVITE_INVALID"); }
-        }
-        private static Map Request(string url, string method, string token, Map body = null, string etag = null, string activity = null)
-        {
-            string unused;
-            return Request(url, method, token, body, etag, activity, out unused);
-        }
-        private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader, string scanReceipt = null, string joinBlob = null, string syncStatus = null)
-        {
-            presenceHeader = null;
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.AllowAutoRedirect = false;
-            req.Method = method;
-            req.Proxy = SettingsProxy(ReadNetworkSettings(), null);
-            req.Timeout = req.ReadWriteTimeout = IoDeadlineMilliseconds;
-            req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
-            var snapshots = method == "GET" && url.EndsWith("/snapshots", StringComparison.Ordinal);
-            if (snapshots) req.Headers["X-Codex-Update-Hint"] = "1";
-            if (snapshots && syncStatus != null) req.Headers["X-Codex-Sync"] = syncStatus;
-            if (snapshots && scanReceipt != null) req.Headers["X-Codex-Scan"] = scanReceipt;
-            if (snapshots && joinBlob != null) req.Headers["X-Codex-Join"] = joinBlob;
-            if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
-            if (activity == "active" || activity == "idle") req.Headers["X-Codex-Activity"] = activity;
-            using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
-            using (deadline.Token.Register(req.Abort))
-            {
-                try
-                {
-                    if (body != null)
-                    {
-                        var bytes = Utf8.GetBytes(Json.Serialize(body));
-                        req.ContentType = "application/json; charset=utf-8"; req.ContentLength = bytes.Length;
-                        using (var stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
-                    }
-                    using (var response = (HttpWebResponse)req.GetResponse())
-                    using (var stream = response.GetResponseStream())
-                    {
-                        presenceHeader = response.Headers["X-Codex-Presence"];
-                        if ((int)response.StatusCode == 304 && etag != null)
-                        {
-                            if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                            return null;
-                        }
-                        if ((int)response.StatusCode != (method == "POST" ? 201 : 200)) throw new InvalidDataException();
-                        var serializer = new JavaScriptSerializer { MaxJsonLength = 17 * 1024 * 1024 };
-                        var result = serializer.DeserializeObject(Utf8.GetString(ReadBounded(stream,
-                            snapshots ? serializer.MaxJsonLength : 65536))) as Map;
-                        if (!object.Equals(Field(result, "ok"), true)) throw new InvalidDataException();
-                        if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                        return result;
-                    }
-                }
-                catch (WebException e)
-                {
-                    using (var response = e.Response as HttpWebResponse)
-                    {
-                        if (deadline.IsCancellationRequested || e.Status == WebExceptionStatus.Timeout) throw new SyncError("REQUEST_TIMEOUT");
-                        var code = response == null ? 0 : (int)response.StatusCode;
-                        if (code == 304 && etag != null)
-                        {
-                            presenceHeader = response.Headers["X-Codex-Presence"];
-                            if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                            return null;
-                        }
-                        if (code == 412 && method == "PUT") throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
-                        throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
-                    }
-                }
-                catch (IOException) { throw new SyncError(deadline.IsCancellationRequested ? "REQUEST_TIMEOUT" : "SYNC_NETWORK_ERROR"); }
-            }
-        }
         private static string Stamp(object milliseconds)
         {
             return milliseconds == null ? null : Epoch.AddMilliseconds(Count(milliseconds)).ToString("o", CultureInfo.InvariantCulture);
@@ -20093,11 +20569,12 @@ try {
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
-        private static void Write(string path, object map)
+        private static string StorageJson(object map)
         {
             var serializer = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
-            WriteText(path, serializer.Serialize(map));
+            return serializer.Serialize(map);
         }
+        private static void Write(string path, object map) { WriteText(path, StorageJson(map)); }
         private static Map Accounts(string root)
         {
             var path = Path.Combine(root, "sync-config.json");
@@ -20109,15 +20586,46 @@ try {
         }
         private static Map Config(string root, string account)
         {
-            lock (StoreGate) return Field(Accounts(root), account) as Map;
+            Map cfg;
+            lock (StoreGate) cfg = Field(Accounts(root), account) as Map;
+            if (cfg != null) ValidateMembership(cfg);
+            return cfg;
         }
-        private static void SaveConfig(string root, string account, Map cfg)
+        // Auxiliary checks must not wake the usage scanner or report a stale group
+        // while the configuration is unreadable. Explicit sync operations use Config.
+        private static Map ProbeConfig(string root, string account)
+        {
+            try { return Config(root, account); }
+            catch (Exception e) when (e is SyncError || e is IOException || e is UnauthorizedAccessException ||
+                e is InvalidDataException || e is ArgumentException || e is InvalidOperationException || e is FormatException || e is OverflowException)
+            {
+                LogStartup("usage-sync-config-unavailable", 0, e);
+                return null;
+            }
+        }
+        private static bool SameMembership(Map first, Map second)
+        {
+            return first != null && second != null && Str(first,"groupId") == Str(second,"groupId") &&
+                Str(first,"memberId") == Str(second,"memberId");
+        }
+        internal static void SaveConfig(string root, string account, Map cfg, Map offer = null)
         {
             lock (StoreGate)
             {
                 var accounts = Accounts(root);
                 if (cfg == null) accounts.Remove(account); else accounts[account] = cfg;
-                Write(Path.Combine(root, "sync-config.json"), new Map { { "version", 1 }, { "accounts", accounts } });
+                var path = Path.Combine(root, "sync-config.json");
+                var data = new Map { { "version", 1 }, { "accounts", accounts } };
+                if (offer == null) { Write(path, data); return; }
+                if (Str(cfg,"role")!="admin" || Str(cfg,"groupId")!=Str(offer,"group") || Str(offer,"account")!=account)
+                    throw new InvalidDataException("Offer does not belong to this group owner");
+                // A failed switch must leave both the selected mode and its quote
+                // intact. Readers use StoreGate for configuration and ReferenceGate
+                // for estimates, both held by the owner during this change.
+                CommitFileWrites(new List<Tuple<string,string>> {
+                    Tuple.Create(path, StorageJson(data)),
+                    Tuple.Create(OfferPath(root,account), Json.Serialize(offer))
+                });
             }
         }
         private static string CachePath(string root, string account) { return Path.Combine(root, "sync-cache", account + ".json"); }
@@ -20134,7 +20642,7 @@ try {
                         if (peer.ContainsKey("phases")) ValidatePhases(peer, peer["phases"]);
                     Caches[path] = cache;
                 }
-                return cache != null && Str(cache, "groupId") == Str(cfg, "groupId") && Str(cache, "memberId") == Str(cfg, "memberId")
+                return SameMembership(cache, cfg)
                     ? new Map(cache) : new Map { { "groupId", cfg["groupId"] }, { "memberId", cfg["memberId"] } };
             }
         }
@@ -20146,7 +20654,7 @@ try {
             var account = AccountHash(key);
             Map cache;
             lock (StoreGate)
-                if (!Caches.TryGetValue(CachePath(root,account),out cache)) return null;
+                if (!Caches.TryGetValue(CachePath(root,account),out cache) || !SameMembership(cache, ProbeConfig(root,account))) return null;
             var snapshot = new Map { { "account",account } };
             foreach (var name in new[] { "memberId","groupId","lastError","syncDetail","localIncomplete","uploadPending",
                 "heldDays","usageQuality","historyError","billingOmitted","priorIncomplete","presenceReceivedAt","presenceSkewSeconds",
@@ -20187,7 +20695,7 @@ try {
         // committed in that slot. No host ID, member token or matching by nickname.
         private static string RetirementPath(string root,string account,Map cfg)
         {
-            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentityUrl(cfg)))+".json");
+            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentity(cfg)))+".json");
         }
         // Before the first join request reaches the relay, only this Windows
         // profile can link the old slot to a reinstall. Keep just its proofs,
@@ -20196,14 +20704,14 @@ try {
         {
             var home=Path.GetFullPath(logs).TrimEnd('\\','/').ToUpperInvariant();
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|"+home))+".json");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentity(cfg)+"|"+home))+".json");
         }
         private static void SaveHandoff(string logs,string account,Map cfg,Map proofs)
         {
             Write(HandoffPath(logs,account,cfg),new Map{{"proofsProtected",Protect(Json.Serialize(proofs))}});
         }
         // Unlike the proof, retained usage stays inside the installation. Scope
-        // it to this account, relay group and log root, not the next invite.
+        // it to this account, sync group and log root, not the next invite.
         private static string HeldPath(string root,string logs,string account,Map cfg)
         {
             return Path.Combine(root,"sync-retired",account,Path.GetFileNameWithoutExtension(HandoffPath(logs,account,cfg))+".held");
@@ -20214,7 +20722,7 @@ try {
         private static string ClaimPath(string account,Map cfg)
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentity(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
         }
         private static string RetirementProof(Map cfg)
         {
@@ -20232,20 +20740,6 @@ try {
         private static string RetirementTag(string member,string proof)
         {
             return B64(DigestBlob(member+"|"+proof));
-        }
-        private static Dictionary<string,Map> SnapshotRows(Map pulled,string group)
-        {
-            if (Str(pulled,"groupId")!=group || Stamp(pulled["serverTime"])==null || !(Field(pulled,"snapshots") is object[]) ||
-                !Regex.IsMatch(Str(pulled,"etag") ?? "", "\\A\"[a-f0-9]{32}\"\\z") || ArrayField(pulled,"snapshots").Length>32)
-                throw new InvalidDataException();
-            var rows=new Dictionary<string,Map>(StringComparer.Ordinal);
-            foreach (Map row in ArrayField(pulled,"snapshots"))
-            {
-                string id=Str(row,"memberId");
-                if (!SafeId(id) || rows.ContainsKey(id)) throw new InvalidDataException();
-                rows.Add(id,row);
-            }
-            return rows;
         }
         private static Map OpenSnapshot(Map row,byte[] key,string group,string account)
         {
@@ -20327,7 +20821,8 @@ try {
             var retired=Field(cache,"retiredTags") as Map;
             var changed=Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null);
             if (changed)
-                Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
+                lock (StoreGate)
+                    Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
             cache["peers"]=next;
             return changed;
         }
@@ -20408,7 +20903,7 @@ try {
                 catch { }
             }
         }
-        private static void ApplyPresenceFromBody(Map cache, Map pulled, DateTimeOffset receivedAt)
+        private static void ApplyPresence(Map cache, Map pulled, DateTimeOffset receivedAt)
         {
             var rows = Field(pulled, "presence") as object[];
             if (rows == null || rows.Length > 32) return;
@@ -20426,38 +20921,13 @@ try {
             }
             StorePresence(cache, entries, Field(pulled, "serverTime"), receivedAt);
         }
-        private static void ApplyPresenceFromHeader(Map cache, string header, DateTimeOffset receivedAt)
-        {
-            if (String.IsNullOrEmpty(header) || header.Length > 8192) return;
-            try
-            {
-                var doc = Json.DeserializeObject(Utf8.GetString(Un64(header.Trim()))) as Map;
-                var rows = Field(doc, "presence") as object[];
-                if (rows == null || rows.Length > 32) return;
-                var entries = new Map();
-                foreach (var item in rows)
-                {
-                    var row = item as object[];
-                    if (row == null || row.Length < 3) continue;
-                    var id = row[0] as string;
-                    if (!SafeId(id)) continue;
-                    string seen = null;
-                    try { seen = Stamp(row[1]); } catch { }
-                    entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(row[2]) }, { "scan", row.Length > 3 ? row[3] as string : null },
-                        { "scanReceivedAt", row.Length > 4 ? row[4] : null } };
-                    ReadStatus((Map)entries[id],row.Length > 5 ? row[5] as string : null);
-                }
-                StorePresence(cache, entries, Field(doc, "serverTime"), receivedAt);
-            }
-            catch { /* Ignore malformed optional presence headers from third-party proxies or legacy relays. */ }
-        }
         private static bool PresenceFresh(Map cfg, Map cache, DateTimeOffset now)
         {
             // A failed local scan can still have a successful relay GET and fresh peer presence.
             var error = Str(cache, "lastError");
             return object.Equals(Field(cfg, "enabled"), true) && (error == null || error == "LOCAL_USAGE_UNAVAILABLE" || error == "UPLOAD_PENDING") &&
                 !Due(cache, "presenceReceivedAt", now, 720) &&
-                System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+                Provider(cfg).Available;
         }
         private static void AttachPresence(Map item, Map cache, bool isLocal, bool localActive, DateTimeOffset now, bool fresh)
         {
@@ -20543,15 +21013,15 @@ try {
                 AttachPresence(selfItem, cache, true, localActive, now, fresh);
                 members[local] = selfItem;
             }
+            var provider = cfg == null ? null : Provider(cfg);
             var result = new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
-                { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
+                { "role", Str(cfg,"role") }, { "provider", provider?.Id }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
-            if (cfg != null && !IsSupportedRelayUrl(Str(cfg, "relayUrl")))
-                result["relayIncompatible"] = true;
+            if (provider != null) provider.Describe(Str(cfg, provider.EndpointField), result);
             if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
             {
                 var account=AccountHash(accountKey);
@@ -20577,18 +21047,6 @@ try {
                 }
             }
             return result;
-        }
-        private static string GroupsUrl(Map cfg)
-        {
-            var group = Str(cfg, "groupId");
-            if (!SafeId(group)) throw new InvalidDataException();
-            return RelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
-        }
-        private static string GroupIdentityUrl(Map cfg)
-        {
-            var group = Str(cfg, "groupId");
-            if (!SafeId(group)) throw new InvalidDataException();
-            return LegacyRelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
         }
         private static void CheckLogin(Func<bool> active)
         {
@@ -20618,24 +21076,7 @@ try {
                     {
                         if (cfg != null) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
                         var admin = action == "create_group";
-                        var invite = admin ? null : DecodeInvite(Str(query, "inviteCode"), account);
-                        var url = admin ? RelayUrl(Str(query, "relayUrl")) : Str(invite, "u");
-                        var requestedNick = Str(query, "nickname");
-                        var fallbackNick = admin ? "Owner" : (String.IsNullOrWhiteSpace(Str(invite, "n")) ? "Member" : Str(invite, "n"));
-                        var nick = Label(String.IsNullOrWhiteSpace(requestedNick) ? fallbackNick : requestedNick.Trim());
-                        var secret = (Str(query, "adminSecret") ?? "").Trim();
-                        if (admin && (String.IsNullOrWhiteSpace(secret) || secret.Any(Char.IsWhiteSpace))) throw new SyncError("SYNC_AUTH_FAILED");
-                        var receipt = admin ? Request(url + "/v1/groups", "POST", secret, new Map { { "accountHash", account }, { "ownerLabel", nick } }) : null;
-                        if (admin && Str(receipt, "accountHash") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
-                        var group = admin ? Str(receipt, "groupId") : Str(invite, "g");
-                        var member = admin ? Str(receipt, "memberId") : Str(invite, "m");
-                        var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
-                        if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
-                        var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
-                            { "nickname", nick }, { "enabled", true }, { "shareSamples", true },
-                            { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
-                            { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
-                        if (admin) created["adminSecretProtected"] = Protect(secret);
+                        var created = NewMembership(query, account, admin);
                         var retiredPath=RetirementPath(root,account,created);
                         if (!admin)
                         {
@@ -20653,7 +21094,7 @@ try {
                             SaveConfig(root,account,created);
                             cfg=created;
                         };
-                        if (admin) confirm(); // the group creation POST already succeeded
+                        if (admin) confirm(); // The provider already created the group.
                         cache = Cache(path, created);
                         try { Sync(root, logs, key, account, path, created, cache, true, active, newGroup: admin, confirmJoin:admin ? null : confirm); }
                         catch (Exception e) when (!admin && (cfg==null || ErrorCode(e)=="SYNC_AUTH_FAILED"))
@@ -20669,6 +21110,12 @@ try {
                     else
                     {
                         if (cfg == null) throw new SyncError("SYNC_ACCOUNT_REQUIRED");
+                        var provider = Provider(cfg);
+                        // An action may have been queued in a different window before a leave/rejoin.
+                        if ((query.ContainsKey("provider") && Provider(query) != provider) ||
+                            (query.ContainsKey("groupId") && Str(query, "groupId") != Str(cfg, "groupId")) ||
+                            (query.ContainsKey("selfMemberId") && Str(query, "selfMemberId") != Str(cfg, "memberId")))
+                            throw new SyncError("SYNC_ACCOUNT_MISMATCH");
                         if (action == "leave_group")
                         {
                             var retired=new Map(Field(cfg,"retired") as Map ?? new Map());
@@ -20726,9 +21173,8 @@ try {
                                     history[now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]=mode;
                                     var next=new Map(cfg) { ["estimateModes"]=history };
                                     needOffer=!CurrentEstimate(root,account,key,now);
-                                    if (!needOffer)
-                                        SaveOffer(root,key,next,BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
-                                    SaveConfig(root,account,next);
+                                    SaveConfig(root,account,next,needOffer ? null :
+                                        BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
                                     cfg=next;
                                     Interlocked.Increment(ref workerRevision);
                                     changedMode=true;
@@ -20758,23 +21204,19 @@ try {
                         else
                         {
                             if (Str(cfg, "role") != "admin") throw new SyncError("SYNC_AUTH_FAILED");
-                            var url = GroupsUrl(cfg) + "/members";
-                            var token = Secret(cfg, "adminSecret");
+                            var target = provider.Target(cfg, admin: true);
                             if (action == "create_invite")
                             {
                                 var label = Label(Str(query, "label") ?? "");
-                                var added = Request(url, "POST", token, new Map { { "label", label } });
-                                if (Str(added, "groupId") != Str(cfg, "groupId") || !SafeId(Str(added, "memberId")) || !SafeId(Str(added, "memberToken")))
-                                    throw new InvalidDataException();
-                                invitation = InvitePrefix + B64(Utf8.GetBytes(Json.Serialize(new Map { { "v", 1 }, { "u", cfg["relayUrl"] }, { "g", cfg["groupId"] },
-                                    { "a", account }, { "m", added["memberId"] }, { "t", added["memberToken"] }, { "k", Secret(cfg, "groupKey") }, { "n", label } })));
+                                var added = provider.AddMember(target, label);
+                                invitation = EncodeInvite(provider, target, cfg, account, label, added);
                                 invitedMemberId = Str(added, "memberId");
                                 cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Concat(new[] { Member(invitedMemberId, label, false, null) }).ToArray();
                             }
                             else if (action == "list_members")
                             {
-                                var list = Request(url, "GET", token);
-                                if (Str(list, "groupId") != Str(cfg, "groupId") || !(Field(list,"members") is object[])) throw new InvalidDataException();
+                                var list = provider.ListMembers(target);
+                                if (Str(list, "groupId") != target.Group || !(Field(list,"members") is object[])) throw new InvalidDataException();
                                 var members = new List<Map>();
                                 var presence = new Map();
                                 var hasPresenceField = false;
@@ -20803,26 +21245,26 @@ try {
                                 var id = Str(query, "memberId");
                                 if (!SafeId(id) || id == Str(cfg, "memberId")) throw new SyncError("SYNC_AUTH_FAILED");
                                 // Read the current chain even if this admin missed the rejoin.
-                                // Remove verified former slots first. Until the last DELETE succeeds
+                                // Remove verified former slots first. Until the last removal succeeds
                                 // the replacement still carries the proof needed for a retry.
                                 var group=Str(cfg,"groupId");
                                 var groupKey=Un64(Secret(cfg,"groupKey"));
-                                var pulled=Request(GroupsUrl(cfg)+"/snapshots","GET",Secret(cfg,"memberToken"));
-                                var slots=SnapshotRows(pulled,group);
-                                Map target;
+                                var pulled = provider.Pull(provider.Target(cfg), new SnapshotQuery());
+                                var slots = pulled.Rows;
+                                Map memberSlot;
                                 var remove=new List<string>();
-                                if (slots.TryGetValue(id,out target))
+                                if (slots.TryGetValue(id,out memberSlot))
                                 {
-                                    var proofs=Field(OpenSnapshot(target,groupKey,group,account),"retired") as Map;
-                                    remove.AddRange(VerifiedSlots(slots,proofs,groupKey,group,account,PendingTags(pulled,slots))
+                                    var proofs=Field(OpenSnapshot(memberSlot,groupKey,group,account),"retired") as Map;
+                                    remove.AddRange(VerifiedSlots(slots,proofs,groupKey,group,account,pulled.Pending)
                                         .Select(p=>Str(p,"memberId")).Where(old=>old!=id && old!=Str(cfg,"memberId")));
                                 }
                                 remove.Add(id);
                                 foreach (var slot in remove)
                                 {
                                     CheckLogin(active);
-                                    var revoked=Request(url+"/"+slot,"DELETE",token);
-                                    if (Str(revoked,"memberId")!=slot || Str(revoked,"groupId")!=group || Stamp(revoked["revokedAt"])==null)
+                                    var revoked = provider.RevokeMember(target, slot);
+                                    if (Str(revoked,"memberId")!=slot || Str(revoked,"groupId")!=target.Group || Stamp(revoked["revokedAt"])==null)
                                         throw new InvalidDataException();
                                 }
                                 ReplacePeers(root,account,cache,Peers(cache).Where(p=>!remove.Contains(Str(p,"memberId"))).ToArray(),DateTimeOffset.UtcNow);
@@ -21406,12 +21848,15 @@ try {
         }
         internal static Map UploadBody(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted)
         {
-            return UploadBodyCore(snapshot, updated, key, group, member, previous, out omitted, false);
+            bool hasRates;
+            return UploadBodyCore(snapshot, updated, key, group, member, previous, out omitted, out hasRates);
         }
-        private static Map UploadBodyCore(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted, bool compacted)
+        private static Map UploadBodyCore(Map snapshot, long updated, byte[] key, string group, string member, string previous,
+            out bool omitted, out bool hasRates, bool compacted = false)
         {
             // Compare content independently of upload time and random encryption IVs.
             omitted = false;
+            hasRates = snapshot.ContainsKey("teamRates");
             var hash = ContentHash(snapshot);
             if (hash == previous) return null;
             var phases = Str(snapshot, "phases");
@@ -21441,13 +21886,6 @@ try {
             bool plainOverflow = Utf8.GetByteCount(attachment) > MaxPlaintext;
             string paidBlob = plainOverflow ? null : Encrypt(attachment, key, group, member);
             bool sizeOverflow = plainOverflow || paidBlob.Length > 131072 || blob.Length + paidBlob.Length > 524288;
-            // Optional rates never displace usage, identity or billing evidence.
-            if (sizeOverflow && snapshot.ContainsKey("teamRates"))
-            {
-                var usageOnly=new Map(snapshot);
-                usageOnly.Remove("teamRates");
-                return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,compacted);
-            }
             if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo") || snapshot.ContainsKey("gapEvidence")))
             {
                 // Merge both gap formats losslessly and coalesce contiguous slots into
@@ -21458,14 +21896,22 @@ try {
                 if (mergedGap.Count > 1) coarse["gapInfo"]=mergedGap;
                 else coarse.Remove("gapInfo");
                 if (!mergedGap.ContainsKey("openUntil")) coarse.Remove("gapEvidence");
-                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,out hasRates,true);
+            }
+            // Try lossless compaction first. Optional rates must never displace
+            // usage, identity or billing evidence if the result still overflows.
+            if (sizeOverflow && hasRates)
+            {
+                var usageOnly=new Map(snapshot);
+                usageOnly.Remove("teamRates");
+                return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,out hasRates,compacted);
             }
             if (sizeOverflow && snapshot.ContainsKey("gapEvidence"))
             {
                 // Conservatively degrade openUntil to a hard open gap before dropping gapInfo.
                 var conservative=new Map(snapshot);
                 conservative.Remove("gapEvidence");
-                return UploadBodyCore(conservative,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(conservative,updated,key,group,member,previous,out omitted,out hasRates,true);
             }
             if (sizeOverflow && snapshot.ContainsKey("gapInfo"))
             {
@@ -21474,7 +21920,7 @@ try {
                 coarse.Remove("gapInfo");
                 coarse.Remove("gapSlots");
                 coarse.Remove("gapEvidence");
-                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,out hasRates,true);
             }
             if (sizeOverflow && extra.ContainsKey("priorRanges"))
             {
@@ -21482,7 +21928,7 @@ try {
                 var recentOnly=new Map(snapshot);
                 recentOnly.Remove("priorRanges");
                 recentOnly.Remove("priorGaps");
-                var reduced=UploadBodyCore(recentOnly,updated,key,group,member,previous,out omitted,compacted);
+                var reduced=UploadBodyCore(recentOnly,updated,key,group,member,previous,out omitted,out hasRates,compacted);
                 omitted=true;
                 return reduced;
             }
@@ -21498,7 +21944,7 @@ try {
                     var minimal=new Map(snapshot);
                     minimal.Remove("phases"); minimal.Remove("paidRanges"); minimal.Remove("clockFrom");
                     if (minimal.Count==snapshot.Count) throw new InvalidDataException();
-                    var reduced=UploadBodyCore(minimal,updated,key,group,member,previous,out omitted,compacted);
+                    var reduced=UploadBodyCore(minimal,updated,key,group,member,previous,out omitted,out hasRates,compacted);
                     omitted=true;
                     return reduced;
                 }
@@ -21539,35 +21985,36 @@ try {
             {
                 CheckLogin(active);
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
-                var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
-                string presenceHeader = String.Empty;
+                var provider = Provider(cfg);
+                var target = provider.Target(cfg);
                 var receipt=Str(cache,"scanReceipt");
                 string joinBlob=null;
                 bool unpublished=Str(cache,"lastUploadHash")==null && Str(cfg,"role")=="member";
                 if (idle)
                 {
-                    // A wildcard touches presence without downloading snapshots or advancing lastSyncAt.
-                    Request(url + "/snapshots", "GET", token, null, "*", unpublished ? null : "idle", out presenceHeader, receipt, null, SyncStatus(cache,incomplete ? Str(cache,"syncDetail") : null));
-                    ApplyPresenceFromHeader(cache, presenceHeader, DateTimeOffset.UtcNow);
+                    // A heartbeat updates presence without advancing lastSyncAt.
+                    var heartbeatRead = provider.Pull(target, new SnapshotQuery(activity: unpublished ? null : "idle",
+                        scanReceipt: receipt, status: SyncStatus(cache,incomplete ? Str(cache,"syncDetail") : null), presenceOnly: true));
+                    ApplyPresence(cache, heartbeatRead.Presence, DateTimeOffset.UtcNow);
                     var remaining=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : cache.ContainsKey("uploadPending") ? "UPLOAD_PENDING" : null;
                     if (Str(cache,"lastError")!=remaining) { cache["lastError"]=remaining; persist=true; }
                     return;
                 }
                 var key = Un64(Secret(cfg, "groupKey"));
                 var scan = !membersOnly && !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
-                // A missing activity header would keep renewing an old "active" state on every panel pull.
+                // A missing activity value would keep renewing an old "active" state on every panel pull.
                 var recentlyActive = membersOnly ? LocalUsage.IsRecentlyActive(logs, now, accountKey)
                     : !scan && (Compute==null ? LocalUsage.RefreshActivity(logs, now, accountKey)
                         : new DateTimeOffset(Convert.ToInt64(Compute(root,logs,new Map {{"kind","scan"},{"key",accountKey}},null)["last"]),TimeSpan.Zero)>=now.AddMinutes(-3));
                 var localActivity = unpublished ? null : recentlyActive ? "active" : "idle";
-                // A first GET with a receipt can replace the only evidence of
+                // A first read with a receipt can replace the only evidence of
                 // an abandoned join. Check it before writing anything, including
                 // on a reinstall that has no local history of the group.
                 if (unpublished && !cache.ContainsKey("etag"))
                 {
-                    var existing=Request(url+"/snapshots","GET",token,null,null,null,out presenceHeader);
-                    var rows=SnapshotRows(existing,group);
-                    var pending=PendingTags(existing,rows);
+                    var existing = provider.Pull(target, new SnapshotQuery());
+                    var rows = existing.Rows;
+                    var pending = existing.Pending;
                     CheckCurrentSlot(rows,member,key,group,pending);
                     if (!rows.ContainsKey(member))
                     {
@@ -21586,7 +22033,7 @@ try {
                                 if (!rows.ContainsKey(id) && !pending.ContainsKey(id)) prior.Remove(id);
                             prior[member]=proof;
                             SaveHandoff(logs,account,cfg,prior);
-                            if (!object.Equals(Field(existing,"conditionalWrites"),true))
+                            if (!existing.ConditionalWrites)
                                 Write(claim,new Map{{"receipt",receipt}});
                             else localActivity=recentlyActive ? "active" : "idle";
                             joinBlob=Encrypt(Json.Serialize(prior),key,group,member);
@@ -21595,7 +22042,7 @@ try {
                         {
                             // Old relays cannot recover the chain. Never let a fresh
                             // installation overwrite that commitment with a new one.
-                            var saved=Str(existing,"joinBlob");
+                            var saved=existing.JoinBlob;
                             if (saved==null || saved.Length>8192) throw new SyncError("SYNC_AUTH_FAILED");
                             var prior=OpenEnvelope(saved,key,group,member);
                             if (prior==null || prior.Count>32 || !prior.All(p=>SafeId(p.Key) && SafeId(p.Value as string)) ||
@@ -21632,11 +22079,12 @@ try {
                 }
                 // A reused invitation may already have a snapshot even on a clean
                 // installation. Check the relay before the first replacement or retry.
-                Map preflight=null;
+                SnapshotRead preflight = null;
                 var proofs=Field(cfg,"retired") as Map;
                 var previousBlob=Str(cache,"ownBlob");
                 var expectedHash=Str(cache,"lastUploadHash");
                 bool retry=cache.ContainsKey("uploadPending");
+                bool checkBeforePut=false;
                 if (upload!=null && !newGroup)
                 {
                     var checkpoint=Str(cache,"eventCheckpoint");
@@ -21652,18 +22100,21 @@ try {
                     bool memberWrite=Str(cfg,"role")=="member";
                     bool writing=changed || Str(cfg,"nickname")!=Str(cache,"uploadedNickname");
                     awaitingWrite=writing;
+                    checkBeforePut=!verify && !writing && (legacy || memberWrite);
                     if (!unavailable && (verify || ((legacy || memberWrite) && writing)))
                     {
-                        preflight=Request(url+"/snapshots","GET",token,null,verify?null:Str(cache,"etag"),localActivity,out presenceHeader,receipt,joinBlob,SyncStatus(cache,Str(cache,"syncDetail")));
+                        var before = provider.Pull(target, new SnapshotQuery(verify ? null : Str(cache,"etag"), localActivity,
+                            receipt, joinBlob, SyncStatus(cache,Str(cache,"syncDetail"))));
+                        if (before.Changed) preflight = before;
                         if (preflight!=null && memberWrite)
                         {
-                            var rows=SnapshotRows(preflight,group);
-                            var pending=PendingTags(preflight,rows);
+                            var rows = preflight.Rows;
+                            var pending = preflight.Pending;
                             CheckCurrentSlot(rows,member,key,group,pending);
                             if (pending.ContainsKey(member) && Str(pending,member)!=RetirementTag(member,PendingProof(cfg)))
                                 throw new SyncError("SYNC_AUTH_FAILED");
                             if (confirmJoin!=null && (rows.ContainsKey(member) || pending.ContainsKey(member) ||
-                                !object.Equals(Field(preflight,"conditionalWrites"),true))) confirmJoin();
+                                !preflight.ConditionalWrites)) confirmJoin();
                         }
                         // A conditional relay checks our own revision on PUT. The
                         // group check above also catches retirement by another slot.
@@ -21671,14 +22122,14 @@ try {
                     }
                     if (preflight!=null)
                     {
-                        var slots=SnapshotRows(preflight,group);
+                        var slots = preflight.Rows;
                         Map own;
                         slots.TryGetValue(member,out own);
                         expectedHash=Str(own,"contentHash");
                         if (verify || previousBlob!=Str(own,"blob"))
                         {
                             var candidates=new Map(proofs ?? new Map());
-                            var pending=PendingTags(preflight,slots);
+                            var pending=preflight.Pending;
                             // Bridge an explicit leave only after the original slot
                             // proves ownership. A reply lost after PUT may leave a
                             // newer relay revision, which must still pass Covers.
@@ -21760,20 +22211,42 @@ try {
                         cache["historyError"] = upload.HistoryError;
                         persist = true;
                     }
-                    bool omitted;
-                    var body = UploadBody(snapshot, upload.ScannedAt.ToUnixTimeSeconds(), key, group, member,
-                        Str(cache,"scanBinding") == null || retry ? null : expectedHash, out omitted);
+                    bool omitted, hasRates;
+                    var body = UploadBodyCore(snapshot, upload.ScannedAt.ToUnixTimeSeconds(), key, group, member,
+                        Str(cache,"scanBinding") == null || retry ? null : expectedHash, out omitted, out hasRates);
                     if (body != null)
                     {
                         var hash = Str(body,"contentHash");
                         CheckLogin(active);
+                        // An attachment or wire-format change alone can require a PUT.
+                        // Check that revision too, without adding a GET on idle scans.
+                        if (checkBeforePut)
+                        {
+                            awaitingWrite=true;
+                            var fresh = provider.Pull(target, new SnapshotQuery(Str(cache,"etag"), localActivity,
+                                receipt, joinBlob, SyncStatus(cache,Str(cache,"syncDetail"))));
+                            if (fresh.Changed)
+                            {
+                                var rows = fresh.Rows;
+                                if (Str(cfg,"role")=="member") CheckCurrentSlot(rows,member,key,group,fresh.Pending);
+                                Map own;
+                                if (!rows.TryGetValue(member,out own) || Str(own,"contentHash")!=expectedHash)
+                                {
+                                    // The normal retry reopens the relay snapshot and verifies coverage.
+                                    cache["uploadPending"]=true;
+                                    cache.Remove("scanReceipt");
+                                    persist=true;
+                                    throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
+                                }
+                            }
+                            CheckLogin(active);
+                        }
                         cache["lastUploadAttemptAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                         cache["uploadPending"]=true;
                         persist=true;
-                        body["expectedHash"]=expectedHash;
                         LocalUsage.CheckLedgerUpload(logs,accountKey,upload.Evidence.LedgerRevision,false);
-                        var sent = Request(url + "/snapshot", "PUT", token, body, null, localActivity);
-                        if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
+                        var sent = provider.Write(target, body, expectedHash, localActivity);
+                        if (Str(sent, "groupId") != target.Group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
                         if (confirmJoin!=null) confirmJoin();
                         cache.Remove("uploadPending");
@@ -21805,9 +22278,12 @@ try {
                         persist=true;
                     }
                     var rateHash=offer==null ? null : ContentHash(offer);
-                    if (rateHash!=Str(cache,"sentRates"))
+                    if ((hasRates ? rateHash : null)!=Str(cache,"sentRates") ||
+                        (hasRates ? null : rateHash)!=Str(cache,"omittedRates"))
                     {
-                        if (rateHash==null) cache.Remove("sentRates"); else cache["sentRates"]=rateHash;
+                        cache.Remove("sentRates");
+                        cache.Remove("omittedRates");
+                        if (rateHash!=null) cache[hasRates ? "sentRates" : "omittedRates"]=rateHash;
                         persist=true;
                     }
                     // The signed attachment describes exactly which prior days
@@ -21857,16 +22333,16 @@ try {
                     cache["lastScannedAt"] = upload.ScannedAt.ToString("o", CultureInfo.InvariantCulture);
                 }
                 CheckLogin(active);
-                var pulled = preflight ?? Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"), localActivity, out presenceHeader,
+                var read = preflight ?? provider.Pull(target, new SnapshotQuery(Str(cache,"etag"), localActivity,
                     Str(cache,"lastUploadHash")==null ? receipt : Str(cache,"scanReceipt"),Str(cache,"lastUploadHash")==null ? joinBlob : null,
-                    SyncStatus(cache,unavailable ? detail : upload==null && incomplete ? Str(cache,"syncDetail") : null));
+                    SyncStatus(cache,unavailable ? detail : upload==null && incomplete ? Str(cache,"syncDetail") : null)));
                 var receivedAt = DateTimeOffset.UtcNow;
-                if (pulled != null)
+                if (read.Changed)
                 {
                     var peers = new List<Map>();
-                    var slots=SnapshotRows(pulled,group);
-                    cache["conditionalWrites"]=object.Equals(Field(pulled,"conditionalWrites"),true);
-                    var pending=PendingTags(pulled,slots);
+                    var slots = read.Rows;
+                    cache["conditionalWrites"] = read.ConditionalWrites;
+                    var pending = read.Pending;
                     if (Str(cfg,"role")=="member") CheckCurrentSlot(slots,member,key,group,pending);
                     if (confirmJoin!=null)
                     {
@@ -21906,15 +22382,11 @@ try {
                     cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
                     CollapseRejoins(cache,cfg,peers,pending);
                     ReplacePeers(root,account,cache,peers.ToArray(),receivedAt);
-                    cache["ownerMemberId"]=Str(pulled,"ownerMemberId");
-                    cache["etag"] = pulled["etag"];
-                    ApplyPresenceFromBody(cache, pulled, receivedAt);
+                    cache["ownerMemberId"]=read.OwnerMemberId;
+                    cache["etag"] = read.Revision;
                     persist = true;
                 }
-                else
-                {
-                    ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
-                }
+                ApplyPresence(cache, read.Presence, receivedAt);
                 ApplyScans(cache,key,group,receivedAt);
                 if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE",detail);
                 if (upload!=null && upload.Evidence.LedgerRevision!=0 &&
@@ -22035,7 +22507,7 @@ try {
                 // A legacy upload without a timestamp gives no basis for replaying
                 // old activity. A new member still needs its first (possibly empty) snapshot.
                 else if (!changedRates && Str(cache,"lastUploadHash") != null && last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
-                if (!online)
+                if (!online && Provider(cfg).RequiresNetwork)
                 {
                     if (!cache.ContainsKey("uploadPending") && active())
                     {
@@ -22168,11 +22640,11 @@ try {
                 {
                     try
                     {
-                        if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
                         lock (Operation(path))
                         {
                             var cfg = Config(root, account);
                             if (disposed || !active() || cfg == null || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return;
+                            if (!Provider(cfg).Available) return;
                             var saved=Cache(path,cfg);
                             var publish=RatesPending(root,account,key,cfg,saved);
                             Sync(root, logs, key, account, path, cfg, saved, publish, active, idle: !publish);
@@ -22199,7 +22671,8 @@ try {
                     lock (Operation(path))
                     {
                         var current = Config(root, account);
-                        if (!disposed && current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
+                        if (!disposed && current != null && active() && object.Equals(current["enabled"], true) &&
+                            SyncIntervalMinutes(current) > 0 && Provider(current).Available)
                         {
                             var announce = waking;
                             waking = false;
@@ -22262,7 +22735,8 @@ try {
                         lock (Operation(path))
                         {
                             var current = Config(root, account);
-                            if (current != null && active() && object.Equals(current["enabled"], true) && Str(current,"memberId") == Str(cfg,"memberId"))
+                            // An explicit panel open also works with a loopback relay and no routable interface.
+                            if (SameMembership(current,cfg) && active() && object.Equals(current["enabled"], true))
                                 Sync(root, logs, key, account, path, current, Cache(path, current), false, active);
                         }
                     }
@@ -22275,19 +22749,18 @@ try {
         }
         public static void RefreshMembersCache(string root, string logs, string key, Func<bool> active)
         {
-            if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
             try
             {
                 var account = AccountHash(key);
                 var cfg = Config(root, account);
-                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                if (cfg == null || !object.Equals(cfg["enabled"], true) || !Provider(cfg).Available) return;
                 var path = CachePath(root, account);
                 lock (Operation(path))
                 {
-                    cfg = Config(root, account);
-                    if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return;
-                    var cache = Cache(path, cfg);
-                    try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
+                    var current = Config(root, account);
+                    if (!SameMembership(current,cfg) || !object.Equals(current["enabled"], true) || !active()) return;
+                    var cache = Cache(path, current);
+                    try { Sync(root, logs, key, account, path, current, cache, false, active, membersOnly: true); }
                     catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
                 }
             }
@@ -22786,8 +23259,15 @@ try {
                     if (active!=null && !active()) return false;
                     invalidation=Interlocked.Read(ref invalidationEpoch);
                 }
-                var view=new PeerView(root,key);
-                if (view.Error!=null) return false;
+                var membershipPath=Path.Combine(root,"account-calibration",AccountHash(key),"membership.json");
+                PeerView view;
+                string membership;
+                lock (StoreGate)
+                {
+                    view=new PeerView(root,key);
+                    if (view.Error!=null) return false;
+                    membership=File.Exists(membershipPath) ? File.ReadAllText(membershipPath,Utf8) : null;
+                }
                 var request=new Map { {"kind","calibrate"},{"key",key},{"source",source},{"at",now.UtcTicks},{"deferWrites",true} };
                 if (view.CacheData!=null)
                 {
@@ -22801,6 +23281,7 @@ try {
                 // Login changes release LoginGate before invalidating the preview.
                 lock (ReferenceGate)
                 lock (LoginGate)
+                lock (StoreGate)
                 {
                     bool invalidated=Interlocked.Read(ref invalidationEpoch)!=invalidation;
                     bool stillActive=active==null || active();
@@ -22819,6 +23300,11 @@ try {
                         return false;
                     }
                     if (Field(result,"reference")==null) return false;
+                    // Validate before committing any pin. A member may even have
+                    // left and rejoined with the same snapshot while we computed.
+                    var current=new PeerView(root,key);
+                    if (!view.CanCommitAgainst(current) ||
+                        membership!=(File.Exists(membershipPath) ? File.ReadAllText(membershipPath,Utf8) : null)) return false;
                     var writes=ArrayField(result,"writes");
                     var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
                     if (Field(result,"prior")!=null)
@@ -22835,19 +23321,20 @@ try {
                     var nextReference=(Map)result["reference"];
                     var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
                     bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
-                    if (Str(view.ConfigData,"role")=="admin")
+                    var latest=current.ConfigData;
+                    if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true))
                     {
-                        // A selection can change while the separate Worker computes a forecast.
-                        var latest=Config(root,AccountHash(key));
-                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
-                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
-                        {
-                            var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
-                            var json=Json.Serialize(offer);
-                            var path=OfferPath(root,AccountHash(key));
-                            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
-                                writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
-                        }
+                        // The caller captures 'now' before entering CalibrationGate.
+                        // Never replace a later day's selection, even if the worker
+                        // was still queued when the owner saved it.
+                        var modes=Field(latest,"estimateModes") as Map;
+                        var through=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                        if (modes!=null && modes.Keys.Any(day=>String.CompareOrdinal(day,through)>0)) return false;
+                        var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
+                        var json=Json.Serialize(offer);
+                        var path=OfferPath(root,AccountHash(key));
+                        if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
+                            writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
                     }
                     if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
                     // Refresh disk caches and publish the preview only after the whole batch succeeds.

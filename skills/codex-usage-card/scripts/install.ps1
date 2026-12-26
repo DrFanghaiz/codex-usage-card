@@ -238,7 +238,9 @@ $getOwnedLedgerEntries = {
 $calibrationRoot = Join-Path $installDirectory 'account-calibration'
 $calibrationBackup = Join-Path $backupDirectory 'account-calibration'
 $calibrationHashes = @{}
+$originalPlanDirectories = @{}
 $getCalibrationFiles = {
+  param([hashtable]$PlanDirectories, [switch]$Rollback)
   if (-not [IO.Directory]::Exists($calibrationRoot)) { return }
   if (& $testReparsePath $calibrationRoot) { throw 'Calibration directory is linked.' }
   foreach ($account in [IO.DirectoryInfo]::new($calibrationRoot).EnumerateDirectories()) {
@@ -248,10 +250,15 @@ $getCalibrationFiles = {
       $dir = [IO.Path]::Combine($account.FullName, $plan)
       if (-not [IO.Directory]::Exists($dir)) { continue }
       if (& $testReparsePath $dir) { throw 'Calibration plan is linked.' }
-      foreach ($item in [IO.DirectoryInfo]::new($dir).EnumerateFiles('*.json')) {
+      if ($plan) { $PlanDirectories[$dir] = $true }
+      # A stopped Worker can leave an interrupted atomic write. Only include
+      # its exact temporary names in plan folders created by this startup.
+      $newPlan = $Rollback -and $plan -and -not $originalPlanDirectories.ContainsKey($dir)
+      foreach ($item in [IO.DirectoryInfo]::new($dir).EnumerateFiles()) {
         if ($plan) {
-          if ($item.Name -cnotmatch '^(?:rolling(?:-legacy)?-v1|(?:weekly|early|in_cycle)-[0-9]+)\.json$') { continue }
-        } elseif ($item.Name -cne 'team-rates.json') { continue }
+          $name = if ($newPlan) { $item.Name -creplace '\.[0-9a-f]{32}\.(?:tmp|bak)$', '' } else { $item.Name }
+          if ($name -cnotmatch '^(?:rolling(?:-legacy)?-v1|(?:weekly|early|in_cycle)-[0-9]+)\.json$') { continue }
+        } elseif ($item.Name -cnotin @('team-rates.json', 'plan-changes.json')) { continue }
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Calibration file is linked.' }
         $item.FullName.Substring($calibrationRoot.Length + 1)
       }
@@ -433,7 +440,7 @@ try {
     & $stopExactProcesses $executable
   }
   $ledgerBackupEntries = @(& $backupLedgers $installDirectory $backupDirectory)
-  foreach ($relative in (& $getCalibrationFiles)) {
+  foreach ($relative in (& $getCalibrationFiles $originalPlanDirectories)) {
     $original = Join-Path $calibrationRoot $relative
     $saved = Join-Path $calibrationBackup $relative
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($saved))
@@ -550,6 +557,11 @@ try {
     $helperProcess.Dispose()
   }
   $diagnosis = & (Join-Path $PSScriptRoot 'doctor.ps1') -TaskName $TaskName -InstallRoot $InstallRoot
+  # A process may exit after the first startup check. Host windows and CDP can
+  # legitimately be absent, but the task and the background Helper must be healthy.
+  if (-not $diagnosis.ActivationState) { throw 'Doctor returned no startup diagnosis.' }
+  $startupErrors = @($diagnosis.StageCodes | Where-Object { $_ -cmatch '^(TASK_|HELPER_)' })
+  if ($startupErrors.Count) { throw ('Doctor reported a startup failure: ' + ($startupErrors -join ', ')) }
   if ($legacyTask) {
     $legacyChanged = $true
     Stop-ScheduledTask -TaskPath '\' -TaskName $legacyTaskName
@@ -617,14 +629,23 @@ try {
             (& $computeFileHash $saved) -cne $calibrationHashes[$relative]) { throw 'Calibration backup integrity check failed.' }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($original))
         [IO.File]::Copy($saved, $original, $true)
+        if ((& $computeFileHash $original) -cne $calibrationHashes[$relative]) { throw 'Calibration restore verification failed.' }
       }
       # Quarantine only files first created by this failed startup.
-      foreach ($relative in (& $getCalibrationFiles)) {
+      $currentPlanDirectories = @{}
+      foreach ($relative in (& $getCalibrationFiles $currentPlanDirectories -Rollback)) {
         if ($calibrationHashes.ContainsKey($relative)) { continue }
         $failed = Join-Path $backupDirectory ('failed-calibration\' + $relative)
         if (& $testReparsePath $failed) { throw 'Calibration rollback directory is linked.' }
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($failed))
         [IO.File]::Move((Join-Path $calibrationRoot $relative), $failed)
+      }
+      # With no saved history the previous version infers the plan from folder
+      # names. Preserve existing folders and never recurse into a newly created one.
+      foreach ($dir in $currentPlanDirectories.Keys) {
+        if ($originalPlanDirectories.ContainsKey($dir)) { continue }
+        if (& $testReparsePath $dir) { throw 'Calibration rollback directory is linked.' }
+        if ([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0) { [IO.Directory]::Delete($dir, $false) }
       }
     }
     if ($taskChanged) {

@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const {readFileSync} = require('node:fs');
 const {join} = require('node:path');
-const {before, after} = require('node:test');
+const {beforeEach, after} = require('node:test');
 let chromium;
 try { ({chromium} = require('playwright-core')); } catch { ({chromium} = require('playwright')); }
 const source = readFileSync(process.env.QUOTA_SCRIPT || join(__dirname, '../../native-patch/native_patch.js'), 'utf8');
@@ -122,7 +122,8 @@ const sparkbarModel = (tokens, model = 'gpt-6.2-sol') => ({
 
 function createRuntimeFixture() {
   let browser;
-  before(async()=>{browser=await chromium.launch({headless:true,channel:'msedge'});});
+  // A name filter can exclude a whole file. Start Edge only for a test that runs.
+  beforeEach(async()=>{browser ??= await chromium.launch({headless:true,channel:'msedge'});});
   after(async()=>{await browser?.close();});
 
   async function pageFor(data=officialPayload(),viewport={width:1024,height:720},options={}) {

@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.12 账本核对、多人同步与滑动校准（必更）
+
+修复长会话的日志副本可能造成重复计量或误报缺口的问题。校准结果写入前会重新核对同步组和成员数据，减少旧结果覆盖新报价的情况。修复侧栏入口延迟出现、设置保存失败后显示错误等问题。详见 [v3.7.12 发布记录](docs/releases/v3.7.12.md)。
+
 ## v3.7.11 下载线路和更新校验（必更）
 
 新增自动、仅 GitHub 和加速代理三种下载线路。加强安装包校验，修复多窗口设置互相覆盖和慢速下载误报失败的问题。旧 IPv6 中继配置支持离线退组。详见 [v3.7.11 发布记录](docs/releases/v3.7.11.md)。

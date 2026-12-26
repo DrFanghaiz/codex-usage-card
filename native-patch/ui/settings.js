@@ -87,6 +87,7 @@ export function createSettings(ui) {
     const network = sanitizeNetworkDiagnosis(data);
     const syncLabels = {
       NotConfigured: words("未配置","Not configured"), Disabled: words("已停用","Disabled"),
+      SYNC_PROVIDER_UNSUPPORTED: ui.sync.syncError("SYNC_PROVIDER_UNSUPPORTED"),
       RecentPresence: words("近期有心跳","Recent heartbeat"), NoRecentPresence: words("缓存无近期心跳","No recent cached heartbeat"),
       Manual: words("手动","Manual"), Attention: words("需检查","Attention"),
       PEER_COVERAGE_STALE: words("在线成员用量滞后","Online peer usage stale"),
@@ -487,7 +488,7 @@ export function createSettings(ui) {
     updateRouteStatus.className = "cq-update-route-status";
     updateRouteStatus.setAttribute("role", "status");
     updateRouteCard.append(updateCustomRow, updateRouteHint, updateRouteStatus);
-    let customProxyDraft = false, pendingRoute = null, pendingProxy = null;
+    let customProxyDraft = false, draftRevision = 0, pendingRoute = null, pendingProxy = null;
     const warningMessageFor = settings => settings?.fallbackDirect
       ? words("更新配置异常，已临时仅使用 GitHub，请重新选择线路以恢复。", "Update settings unavailable; using GitHub only until you save a route.")
       : settings?.trustedFallback
@@ -501,7 +502,7 @@ export function createSettings(ui) {
       const effectiveProxy = customProxyDraft ? "custom" : (pendingProxy ?? settings.proxy);
       updateProxySelect.value = effectiveProxy;
       updateCustomRow.hidden = !showProxy || effectiveProxy !== "custom";
-      if (!customProxyDraft && document.activeElement !== updateCustomInput) {
+      if (!customProxyDraft) {
         updateCustomInput.value = settings.customProxy || "";
       }
       updateRouteHint.textContent = route === "direct"
@@ -516,7 +517,6 @@ export function createSettings(ui) {
       if (source !== "background" && !ui.release.hasPendingUpdateSettings) {
         pendingRoute = null;
         pendingProxy = null;
-        if (source === "broadcast" && settings.route === "direct") customProxyDraft = false;
       }
       const nextStatus = statusText || warningMessageFor(settings);
       animateLocalLayout(panel, () => renderUpdateRoute(settings, nextStatus));
@@ -525,6 +525,7 @@ export function createSettings(ui) {
       ? words("请输入有效的 https:// 代理地址", "Enter a valid https:// mirror URL")
       : words("无法保存更新线路设置", "Could not save update route");
     const commitUpdateRoute = (patch, clearDraft = false) => {
+      const submittedRevision = draftRevision;
       updateRouteStatus.textContent = "";
       saveUpdateSettings(patch, reply => {
         if (!ui.release.hasPendingUpdateSettings) {
@@ -535,7 +536,7 @@ export function createSettings(ui) {
           animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, updateRouteErrorText(reply.errorCode)));
           return;
         }
-        if (clearDraft) customProxyDraft = false;
+        if (clearDraft && draftRevision === submittedRevision) customProxyDraft = false;
         animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, warningMessageFor(ui.release.updateSettings)));
       });
     };
@@ -544,16 +545,16 @@ export function createSettings(ui) {
       if (route === "direct") customProxyDraft = false;
       pendingRoute = route;
       animateLocalLayout(panel, () => renderUpdateRoute(ui.release.updateSettings, ""));
-      commitUpdateRoute({route}, route === "direct");
+      commitUpdateRoute({route});
     };
     updateProxySelect.onchange = () => {
       const proxy = updateProxySelect.value;
       const current = ui.release.updateSettings;
       if (proxy === "custom") {
-        customProxyDraft = true;
+        customProxyDraft = !current.customProxy;
+        if (current.customProxy) pendingProxy = "custom";
         animateLocalLayout(panel, () => renderUpdateRoute(current, ""));
         if (current.customProxy) {
-          pendingProxy = "custom";
           commitUpdateRoute({proxy: "custom", customProxy: current.customProxy}, false);
         } else {
           updateCustomInput.focus();
@@ -563,7 +564,7 @@ export function createSettings(ui) {
       customProxyDraft = false;
       pendingProxy = proxy;
       animateLocalLayout(panel, () => renderUpdateRoute(current, ""));
-      commitUpdateRoute({proxy}, true);
+      commitUpdateRoute({proxy});
     };
     const submitCustomProxy = () => {
       const normalized = normalizeCustomUpdateProxy(updateCustomInput.value);
@@ -577,6 +578,10 @@ export function createSettings(ui) {
       commitUpdateRoute({proxy: "custom", customProxy: normalized}, true);
     };
     updateCustomSave.onclick = submitCustomProxy;
+    updateCustomInput.oninput = () => {
+      customProxyDraft = true;
+      draftRevision++;
+    };
     updateCustomInput.onkeydown = event => {
       if (event.key === "Enter") { event.preventDefault(); submitCustomProxy(); }
       else if (event.key === "Escape") {
@@ -590,7 +595,7 @@ export function createSettings(ui) {
     renderUpdateRoute(ui.release.updateSettings, null);
     tools.append(release, updateRouteCard, reference, panel.querySelector(".cq-tools"), panel.querySelector("pre"));
     reference.hidden = false;
-    displayOptions.prepend(host.cqReferenceRow);
+    displayOptions.prepend(host.cqReferenceRow, host.cqPlanStatus);
     const quotaRetry = document.createElement("p");
     quotaRetry.id = "cq-quota-retry";
     quotaRetry.hidden = true;

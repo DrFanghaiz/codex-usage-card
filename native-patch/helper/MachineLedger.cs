@@ -22,7 +22,10 @@ internal static partial class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        private const int RulesVersion=21;
+        // Rule 22 changes only the projection. Rule 21 already captured page
+        // coordinates and response IDs, so do not decompress those files again.
+        private const int RulesVersion=22;
+        private const int PageCoordinatesVersion=21;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -288,7 +291,7 @@ FROM events CROSS JOIN meta"))
                             {
                                 long currentRules = version.Int(0);
                                 if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
-                                if (currentRules<RulesVersion)
+                                if (currentRules<PageCoordinatesVersion)
                                 {
                                     cursors.Clear();
                                     // Resume a partially completed upgrade, but never
@@ -621,7 +624,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             // Missing files keep their last known frame. Leave a durable rescan
             // request even if the file returns with its original timestamps.
             // Publishing a newly scanned page below replaces the marker.
-            if (reproject && prevRules<RulesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
+            if (reproject && prevRules<PageCoordinatesVersion) db.Exec("UPDATE sources SET verify=-1 WHERE id NOT LIKE 'g:%'");
             var live=batch.ToDictionary(log=>log.FileId);
             var appendSamples=new Dictionary<string,int>();
             using (var discard=db.Prepare("DELETE FROM staging WHERE id=?"))

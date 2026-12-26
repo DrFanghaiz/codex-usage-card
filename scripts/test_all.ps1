@@ -92,6 +92,7 @@ $windowsRegressions = @(
   'official_shortcut_regressions.ps1',
   'recent_usage_regressions.ps1',
   'reference_plan_regressions.ps1',
+  'release_package_regressions.ps1',
   'release_update_regressions.ps1',
   'self_update_regressions.ps1',
   'shortcut_monitor_regressions.ps1',

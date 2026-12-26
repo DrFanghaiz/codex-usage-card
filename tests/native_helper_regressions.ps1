@@ -83,6 +83,7 @@ public static class NativeHelperRegressions
     private static void CalibrateActiveAccount(string folder,string logs,string key,string plan) { calibrations++; }
     private static class UsageSync
     {
+        public static bool CanSyncOffline(string folder, string key) { return false; }
         public static bool FlushBeforeIdle(string folder, string root, string key, DateTimeOffset last, Func<bool> active, bool online, Action scheduleCheck = null, bool scanComplete = true) { return false; }
         public static int IdleSchedulers;
         public static IDisposable StartScheduler(string folder, string root, string key, Func<bool> active, bool idle = false, Action onEnabled = null)

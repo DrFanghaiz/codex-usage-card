@@ -340,11 +340,11 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             catch (InvalidDataException) { checks++; return; }
             throw new Exception("A truncated import must not be joined");
         }
-        public static void SimulatePriorRules(string root)
+        public static void SimulatePriorRules(string root, int rules=10)
         {
             CloseLedgerQuery();
             using (var db=new LedgerDb(LedgerPath(root)))
-                db.Exec("UPDATE meta SET rules=10; UPDATE events SET owner=NULL,reason='no-confirmation'");
+                db.Exec("UPDATE meta SET rules="+rules+"; UPDATE events SET owner=NULL,reason='no-confirmation'");
         }
         public static long LedgerRulesVersion(string root)
         {
@@ -655,7 +655,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),21,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),22,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -695,7 +695,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),21,"Ledger upgrades RulesVersion from 11 to 21");
+        Expect(LocalUsage.LedgerRulesVersion(home),22,"Ledger upgrades RulesVersion from 11 to 22");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -867,7 +867,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),21,"Upgraded ledger to RulesVersion 21");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),22,"Upgraded ledger to RulesVersion 22");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -907,7 +907,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),21,"Upgraded ledger from RulesVersion 14 to 21");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),22,"Upgraded ledger from RulesVersion 14 to 22");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1584,7 +1584,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),21,"Upgraded ledger from RulesVersion 17 to 21 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),22,"Upgraded ledger from RulesVersion 17 to 22 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
             Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
@@ -1707,7 +1707,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 File.Delete(p1Path);
                 File.Delete(p2Path);
                 if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
-                Expect(LocalUsage.LedgerRulesVersion(rHome),21,"Upgraded Rule 18 ledger to Rule 21 without raw logs");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),22,"Upgraded Rule 18 ledger to Rule 22 without raw logs");
                 var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
                 Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
                 Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
@@ -2120,7 +2120,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.WriteAllText(p3Path,p3Text);
 
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 multipage scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),21,"Rule 21 sets meta.rules=21");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 22 sets meta.rules=22");
             var view=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
             var gInfo=view["gapInfo"] as Dictionary<string,object>;
             Expect(gInfo!=null && !gInfo.ContainsKey("openUntil") && !gInfo.ContainsKey("ranges") && gInfo.ContainsKey("slots") ? 1 : 0,1,
@@ -2152,7 +2152,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.WriteAllText(p3Path,p3Text);
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 restore scan failed");
 
-            // Rule 20 -> 21 upgrade: stale Rule 20 staging rejected; offline Page 2 retains receipts & verify=-1; unchanged return clears!
+            // Frames older than Rule 21 lack page coordinates and require a fresh scan.
             var oldWrite=DateTime.UtcNow.AddMinutes(-5);
             File.SetLastWriteTimeUtc(p2ZstPath,oldWrite);
             File.SetLastWriteTimeUtc(p2PlainPath,oldWrite);
@@ -2160,14 +2160,14 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             LocalUsage.SimulateRules20Ledger(mHome,p3Path);
             string detZst=Path.Combine(mHome,"p2.zst.off"), detPlain=Path.Combine(mHome,"p2.plain.off");
             File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
-            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->21 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),21,"Rule 20->21 upgraded to 21 with Page 2 offline");
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->22 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 20->22 upgraded to 22 with Page 2 offline");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath)==-1 ? 1 : 0,1,
                 "Offline Page 2 frames retain verify=-1 for rescan on return");
             Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
-                "Stale Rule 20 staging on available Page 3 was ignored and rescanned to Rule 21");
+                "Stale Rule 20 staging on available Page 3 was ignored and rescanned with page coordinates");
             var offView=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
-            Expect(((List<long[]>)offView["buckets"]).Sum(r=>r[2]+r[6]),6485,"Offline Rule 20->21 upgrade preserves all committed receipts");
+            Expect(((List<long[]>)offView["buckets"]).Sum(r=>r[2]+r[6]),6485,"Offline Rule 20->22 upgrade preserves all committed receipts");
             var offInfo=offView["gapInfo"] as Dictionary<string,object>;
             Expect(offInfo!=null && offInfo.ContainsKey("openUntil") ? 1 : 0,1,"Page 3 stays protected while Rule 20 Page 2 is offline without PageId");
             File.Move(detZst,p2ZstPath); File.Move(detPlain,p2PlainPath);
@@ -2176,6 +2176,24 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             var retInfo=retView["gapInfo"] as Dictionary<string,object>;
             Expect(retInfo!=null && !retInfo.ContainsKey("openUntil") && !retInfo.ContainsKey("ranges") && ((long[])retInfo["slots"]).Length==1 ? 1 : 0,1,
                 "Returning Page 2 with identical timestamps rescans via verify=-1 and clears Page 3 open gap");
+
+            // Rule 21 frames already contain page coordinates, including for offline archives.
+            long zstVerify=LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id);
+            long plainVerify=LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id);
+            LocalUsage.SimulatePriorRules(mHome,21);
+            File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21->22 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 21 is reprojected while both copies are offline");
+            Expect(zstVerify>=0 && plainVerify>=0 && LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)==zstVerify &&
+                LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id)==plainVerify ? 1 : 0,1,
+                "Rule 21 archives do not need a forced rescan on their return");
+            var upgraded=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
+            var gaps=upgraded["gapInfo"] as Dictionary<string,object>;
+            Expect(((List<long[]>)upgraded["buckets"]).Sum(r=>r[2]+r[6]),6485,"Rule 21 stored observations restore confirmed usage");
+            Expect(gaps!=null && !gaps.ContainsKey("openUntil") && !gaps.ContainsKey("ranges") &&
+                ((long[])gaps["slots"]).SequenceEqual((long[])retInfo["slots"]) ? 1 : 0,1,
+                "Rule 21 offline upgrade preserves the exact unconfirmed slot");
+            File.Move(detZst,p2ZstPath); File.Move(detPlain,p2PlainPath);
         }
 
         // 2. E5 Compressed .jsonl.zst fork parent (compressedLen << cutBytes) + plain & zst +1 byte negative controls!

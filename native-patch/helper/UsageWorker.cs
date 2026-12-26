@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -242,8 +243,15 @@ internal static partial class CodexNativeQuotaPatch
                     if (active!=null && !active()) return false;
                     invalidation=Interlocked.Read(ref invalidationEpoch);
                 }
-                var view=new PeerView(root,key);
-                if (view.Error!=null) return false;
+                var membershipPath=Path.Combine(root,"account-calibration",AccountHash(key),"membership.json");
+                PeerView view;
+                string membership;
+                lock (StoreGate)
+                {
+                    view=new PeerView(root,key);
+                    if (view.Error!=null) return false;
+                    membership=File.Exists(membershipPath) ? File.ReadAllText(membershipPath,Utf8) : null;
+                }
                 var request=new Map { {"kind","calibrate"},{"key",key},{"source",source},{"at",now.UtcTicks},{"deferWrites",true} };
                 if (view.CacheData!=null)
                 {
@@ -257,6 +265,7 @@ internal static partial class CodexNativeQuotaPatch
                 // Login changes release LoginGate before invalidating the preview.
                 lock (ReferenceGate)
                 lock (LoginGate)
+                lock (StoreGate)
                 {
                     bool invalidated=Interlocked.Read(ref invalidationEpoch)!=invalidation;
                     bool stillActive=active==null || active();
@@ -275,6 +284,11 @@ internal static partial class CodexNativeQuotaPatch
                         return false;
                     }
                     if (Field(result,"reference")==null) return false;
+                    // Validate before committing any pin. A member may even have
+                    // left and rejoined with the same snapshot while we computed.
+                    var current=new PeerView(root,key);
+                    if (!view.CanCommitAgainst(current) ||
+                        membership!=(File.Exists(membershipPath) ? File.ReadAllText(membershipPath,Utf8) : null)) return false;
                     var writes=ArrayField(result,"writes");
                     var snapshot=Json.ConvertToType<RollingBook>(result["preview"]);
                     if (Field(result,"prior")!=null)
@@ -291,19 +305,20 @@ internal static partial class CodexNativeQuotaPatch
                     var nextReference=(Map)result["reference"];
                     var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
                     bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
-                    if (Str(view.ConfigData,"role")=="admin")
+                    var latest=current.ConfigData;
+                    if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true))
                     {
-                        // A selection can change while the separate Worker computes a forecast.
-                        var latest=Config(root,AccountHash(key));
-                        if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true) &&
-                            Str(latest,"groupId")==Str(view.ConfigData,"groupId") && Str(latest,"memberId")==Str(view.ConfigData,"memberId"))
-                        {
-                            var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
-                            var json=Json.Serialize(offer);
-                            var path=OfferPath(root,AccountHash(key));
-                            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
-                                writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
-                        }
+                        // The caller captures 'now' before entering CalibrationGate.
+                        // Never replace a later day's selection, even if the worker
+                        // was still queued when the owner saved it.
+                        var modes=Field(latest,"estimateModes") as Map;
+                        var through=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+                        if (modes!=null && modes.Keys.Any(day=>String.CompareOrdinal(day,through)>0)) return false;
+                        var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
+                        var json=Json.Serialize(offer);
+                        var path=OfferPath(root,AccountHash(key));
+                        if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
+                            writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
                     }
                     if (writes.Length>0) CommitCalibrationWrites(root,key,writes);
                     // Refresh disk caches and publish the preview only after the whole batch succeeds.

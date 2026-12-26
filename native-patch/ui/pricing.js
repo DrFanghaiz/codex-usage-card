@@ -322,7 +322,10 @@ export function createPricing() {
     get localUsageBaselines() { return localMaps[0]; },
     get localApiBaselines() { return localMaps[1]; },
     get localReferencePlan() { return localReferencePlan; },
-    selectPlan(value) { localReferencePlan = value; },
+    selectPlan(value) {
+      localReferencePlan = proReferencePlans.includes(value) ? value : "";
+      globalThis.__codexQuotaReferencePlan = localReferencePlan;
+    },
     setBaselines(reference) {
       localMaps = reference || [new Map(), new Map()];
       return localMaps;

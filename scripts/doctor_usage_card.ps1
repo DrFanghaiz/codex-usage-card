@@ -552,6 +552,13 @@ function Get-SyncDiagnosis($Directory, $Live) {
       [pscustomobject]@{ Account = $number; State = 'ConfigInvalid' }
       continue
     }
+    # Only the shipped relay can use an unscoped v1 cache. Never report another
+    # provider's old disk or in-memory data when this version cannot read its config.
+    if (($null -ne $cfg.PSObject.Properties['provider'] -and ($cfg.provider -isnot [string] -or $cfg.provider -cne 'relay')) -or
+        $null -ne $cfg.PSObject.Properties['remoteGroupId'] -or $cfg.groupId -cnotmatch '\A[A-Za-z0-9_-]{1,128}\z') {
+      [pscustomobject]@{ Account = $number; State = 'SYNC_PROVIDER_UNSUPPORTED' }
+      continue
+    }
     if (!$cfg.enabled) { [pscustomobject]@{ Account = $number; State = 'Disabled' }; continue }
     $path = Join-Path $Directory ('sync-cache\' + $entry.Name + '.json')
     $useLive = $Live.account -ceq $entry.Name -and $Live.groupId -ceq $cfg.groupId -and $Live.memberId -ceq $cfg.memberId

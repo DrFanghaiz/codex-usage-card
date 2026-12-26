@@ -43,22 +43,29 @@ internal static partial class CodexNativeQuotaPatch
             " --remote-allow-origins=http://127.0.0.1:" + portText);
     }
 
-    private static void RelaunchWithRemoteDebugging(CodexProcessInfo expected)
+    private static bool CanRelaunch(LoginSession login)
+    {
+        return !login.Dormant && CurrentLogin == login && DesktopLogin == login;
+    }
+
+    private static bool RelaunchWithRemoteDebugging(CodexProcessInfo expected, LoginSession login)
     {
         var current = FindMatchingCodexRoot(expected);
-        if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+        if (!CanRelaunch(login) || current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
         // MSIX registration can time out during an update. Retry once before touching the client.
         string appId;
         try { appId = FindInstalledCodexAppId(); }
         catch (TimeoutException)
         {
+            if (!CanRelaunch(login)) return false;
             current = FindMatchingCodexRoot(expected);
-            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
             LogStartup("package-query-retry", current.ProcessId);
             appId = FindInstalledCodexAppId();
             current = FindMatchingCodexRoot(expected);
-            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return;
+            if (current == null || HasRemoteDebuggingPort(current.CommandLine)) return false;
         }
+        if (!CanRelaunch(login)) return false;
         var port = FindAvailableLoopbackPort();
         using (var process = Process.GetProcessById(current.ProcessId))
         {
@@ -68,12 +75,17 @@ internal static partial class CodexNativeQuotaPatch
             if (process.StartTime.ToUniversalTime().Ticks / 10 != expectedTicks / 10 ||
                 !String.Equals(Path.GetFullPath(process.MainModule.FileName), Path.GetFullPath(current.ExecutablePath), StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("Codex process identity changed before relaunch");
-            process.Kill();
+            lock (LoginGate)
+            {
+                if (!CanRelaunch(login)) return false;
+                process.Kill();
+            }
             if (!process.WaitForExit(5000)) throw new TimeoutException("Codex did not exit before debug relaunch");
         }
         // A concurrent root may only be a short-lived single-instance forwarder.
         // Always submit the replacement launch after exit; Codex owns its instance lock.
         LaunchWithDebugging(appId, port);
+        return true;
     }
 
     private static CodexProcessInfo FindMatchingCodexRoot(CodexProcessInfo expected)
@@ -124,20 +136,39 @@ internal static partial class CodexNativeQuotaPatch
 
     private static bool InspectCodexStartup()
     {
+        var login = CurrentLogin;
+        // End the old hook if it woke while no desktop session was active.
+        if (!CanRelaunch(login)) return true;
         var roots = FindCodexRootProcesses();
         foreach (var root in roots)
             if (HasRemoteDebuggingPort(root.CommandLine)) return true;
         foreach (var root in roots)
         {
-            if (ObservedCodexRoots.Contains(root.Identity)) continue;
+            lock (LoginGate)
+                if (ObservedCodexRoots.Contains(root.Identity)) continue;
             WithLauncherLock(() =>
             {
                 // Claim each new identity once, and only after obtaining the launcher lock.
-                if (!ObservedCodexRoots.Add(root.Identity)) return;
+                lock (LoginGate)
+                {
+                    if (!CanRelaunch(login)) return;
+                    if (!ObservedCodexRoots.Add(root.Identity)) return;
+                }
                 LogStartup("relaunch-requested", root.ProcessId);
                 try
                 {
-                    RelaunchWithRemoteDebugging(root);
+                    if (!RelaunchWithRemoteDebugging(root, login))
+                    {
+                        // Invalidation precedes reading the new credentials. Only the
+                        // same scope can retry, and only after desktop reactivation.
+                        lock (LoginGate)
+                        {
+                            var next = CurrentLogin;
+                            if (next != login && !next.Dormant && next.Scope == login.Scope)
+                                ObservedCodexRoots.Remove(root.Identity);
+                        }
+                        return;
+                    }
                     LogStartup("relaunch-returned", root.ProcessId);
                 }
                 catch (Exception error)
@@ -147,7 +178,7 @@ internal static partial class CodexNativeQuotaPatch
                 }
             });
         }
-        return IsDebuggableCodexRunning();
+        return CurrentLogin != login || IsDebuggableCodexRunning();
     }
     #endregion
 

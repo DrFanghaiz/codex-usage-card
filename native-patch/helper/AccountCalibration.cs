@@ -634,6 +634,11 @@ internal static partial class CodexNativeQuotaPatch
                     continue;
                 pending.Add(Tuple.Create(full, json));
             }
+            CommitFileWrites(pending);
+        }
+
+        private static void CommitFileWrites(List<Tuple<string,string>> pending)
+        {
             // Publish the offer last. If a later replacement fails, restore exact
             // previous files and withdraw any pins created by this computation.
             var applied = new Stack<Tuple<string,string>>();
@@ -1071,7 +1076,9 @@ internal static partial class CodexNativeQuotaPatch
                     // the same intervals as training, without changing any saved outcomes.
                     bool blocked=false, dataInvalid=false;
                     var localGaps=Field(cache,"localGaps") as Map;
-                    var reported=new LocalUsage.Billing();
+                    var verified=valid ? snap.Samples.Select(s=>new {
+                        Sample=s, Parts=ledger.Holdouts.Concat(ledger.SuspendedHoldouts).Where(d=>PartOfSample(d,s)).ToList()
+                    }).ToArray() : null;
                     var proofCtx = BuildProofContext(Str(activeReference, "selectedPlan"), cfg, peers, changedAt, planAt, now);
                     foreach (var peer in peers.Concat(new[]{localGaps}))
                     {
@@ -1102,16 +1109,16 @@ internal static partial class CodexNativeQuotaPatch
                         if (valid)
                         {
                             // Received snapshots already merge recent and prior paid ranges.
+                            var reported=new LocalUsage.Billing();
                             foreach (object[] pair in ArrayField(peer,"paidRanges").Concat(ArrayField(peer,"priorRanges")))
                                 reported.ObservePaid(Count(pair[0]),Count(pair[1]));
-                            foreach (var s in snap.Samples)
+                            foreach (var entry in verified)
                             {
+                                var s=entry.Sample;
                                 bool needCheck = MissingUsage(gaps, s.First, s.Last);
                                 // Historical comparisons can be backed by suspended holdouts.
                                 // A fresh correction must invalidate those before the next scan too.
-                                var parts = ledger.Holdouts.Concat(ledger.SuspendedHoldouts).Where(d => d.Model == s.Model && d.Day == s.Day &&
-                                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                                    d.First >= s.First && d.Last <= s.Last).ToList();
+                                var parts = entry.Parts;
                                 if (!local && peer != null && parts.Count > 0)
                                 {
                                     foreach (var p in parts)
@@ -1124,11 +1131,12 @@ internal static partial class CodexNativeQuotaPatch
                                         { dataInvalid = true; blocked = true; break; }
                                     }
                                 }
-                                if (!needCheck) continue;
-                                var combined = CombineDayParts(parts).FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
-                                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9 ||
-                                    parts.Any(blockedByMember))
-                                    blocked = true;
+                                bool paid = reported.ReportedPaid(s.First + 1, s.Last);
+                                if (!needCheck && !paid) continue;
+                                bool complete = ReproducesSample(parts, s);
+                                if (paid && (!complete || parts.Any(d => reported.ReportedPaid(d.First + 1, d.Last))))
+                                    dataInvalid = true;
+                                if (needCheck && (!complete || parts.Any(blockedByMember))) blocked = true;
                             }
                         }
                         Map member;
@@ -1151,7 +1159,7 @@ internal static partial class CodexNativeQuotaPatch
                             .Where(e=>Object.Equals(Field(e,"carried"),true)).Select(e=>Str(e,"asOf")).Distinct().OrderBy(d=>d).ToArray();
                         if (carried.Length>0) status["carriedDates"]=carried;
                     }
-                    if (!valid || dataInvalid || snap.Samples.Any(d=>reported.ReportedPaid(d.First+1,d.Last))) return null;
+                    if (!valid || dataInvalid) return null;
                     var current=!blocked && snap.AsOfDay==today ? EstimateAccuracy(ledger,today) : null;
                     if (current!=null) return current;
                     return new Map {
@@ -1177,14 +1185,6 @@ internal static partial class CodexNativeQuotaPatch
             return Path.Combine(root,"account-calibration",account,"team-rates.json");
         }
 
-        internal static void SaveOffer(string root,string key,Map cfg,Map rates)
-        {
-            var account=AccountHash(key);
-            var path=OfferPath(root,account);
-            if (Str(cfg,"role")!="admin" || Str(cfg,"groupId")!=Str(rates,"group") || Str(rates,"account")!=account) return;
-            if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=Json.Serialize(rates)) Write(path,rates);
-        }
-
         internal static Map LocalOffer(string root,string account,string key,Map cfg,DateTimeOffset now)
         {
             if (Str(cfg,"role")!="admin") return null;
@@ -1203,7 +1203,12 @@ internal static partial class CodexNativeQuotaPatch
         internal static bool RatesPending(string root,string account,string key,Map cfg,Map cache)
         {
             var offer=LocalOffer(root,account,key,cfg,DateTimeOffset.UtcNow);
-            return (offer==null ? null : ContentHash(offer))!=Str(cache,"sentRates");
+            var sent=Str(cache,"sentRates");
+            if (offer==null) return sent!=null;
+            // Retry an oversized quote with the next normal snapshot or a new
+            // quote, without turning every idle heartbeat into a full scan.
+            var hash=ContentHash(offer);
+            return hash!=sent && hash!=Str(cache,"omittedRates");
         }
 
         internal static Map VerifiedRates(Map cfg,Map cache,string account)
@@ -1618,7 +1623,9 @@ internal static partial class CodexNativeQuotaPatch
         public static Map PreviewReference(string root, string key, Map source, long from, long through)
         {
             var account=AccountHash(key);
-            var cfg=Config(root,account);
+            Map cfg;
+            try { cfg=Config(root,account); }
+            catch (SyncError) { return new Map(source) { ["basis"] = "unverified" }; }
             var shared=cfg==null ? null : VerifiedRates(cfg,Cache(CachePath(root,account),cfg),account);
             lock (ReferenceGate)
             {
@@ -1641,6 +1648,7 @@ internal static partial class CodexNativeQuotaPatch
         {
             public readonly Map ConfigData, CacheData;
             public readonly string Revision;
+            private readonly string coverageRevision;
             public readonly Map[] Members;
             public readonly Map TeamRates;
             public readonly object[][] Samples;
@@ -1665,20 +1673,41 @@ internal static partial class CodexNativeQuotaPatch
                         !CacheData.ContainsKey("uploadPending") && Str(CacheData,"lastSyncAt") != null &&
                         !MissingMembers(CacheData,Str(ConfigData,"memberId")).Any() &&
                         !Members.Any(p=>Str(Field(presence,Str(p,"memberId")) as Map,"syncError")!=null);
+                    coverageRevision = CoverageRevision(CacheData,Members);
                     Revision = Str(ConfigData,"groupId") + "/" + Str(ConfigData,"memberId") + "/" + enabled + "/" +
                         Str(CacheData,"etag") + "/" + Complete + "/" + Members.Select(Coverage).DefaultIfEmpty().Min() +
-                        "/" + CoverageRevision(CacheData,Members) + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
+                        "/" + coverageRevision + "/" + EstimateMode(ConfigData,DateTimeOffset.UtcNow);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is ArgumentException ||
                     e is InvalidOperationException || e is InvalidCastException || e is InvalidDataException ||
-                    e is FormatException || e is OverflowException || e is KeyNotFoundException)
+                    e is FormatException || e is OverflowException || e is KeyNotFoundException || e is SyncError)
                 {
                     LogStartup("usage-peer-cache-unavailable",0,e);
                     Members = new Map[0];
                     Samples = new object[0][];
                     Complete = false;
-                    Revision = Error = "SYNC_CACHE_UNAVAILABLE";
+                    Revision = Error = e is SyncError ? ((SyncError)e).Code : "SYNC_CACHE_UNAVAILABLE";
                 }
+            }
+
+            // A newer scan receipt for identical data can extend coverage safely.
+            // Presence and the owner's display choice alone do not change a fit.
+            internal bool CanCommitAgainst(PeerView latest)
+            {
+                if (latest.Error != null || Complete != latest.Complete || coverageRevision != latest.coverageRevision ||
+                    Members.Length != latest.Members.Length || Str(ConfigData,"role") != Str(latest.ConfigData,"role") ||
+                    Str(ConfigData,"groupId") != Str(latest.ConfigData,"groupId") ||
+                    Str(ConfigData,"memberId") != Str(latest.ConfigData,"memberId") ||
+                    !Object.Equals(Field(ConfigData,"enabled"),Field(latest.ConfigData,"enabled"))) return false;
+                for (int i=0; i<Members.Length; i++)
+                {
+                    var before=Members[i];
+                    var after=latest.Members[i];
+                    if (Str(before,"memberId") != Str(after,"memberId") || Coverage(after)<Coverage(before)) return false;
+                    if (Str(before,"scanBinding")==null && (Str(CacheData,"etag")!=Str(latest.CacheData,"etag") ||
+                        !Object.Equals(Field(before,"updatedAt"),Field(after,"updatedAt")))) return false;
+                }
+                return true;
             }
 
             // Only the selected interval can require historical rows. Presence

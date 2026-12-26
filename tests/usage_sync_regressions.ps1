@@ -3,17 +3,26 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
-    (Get-HelperModuleBody UsageSync,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger,JsonHelpers) +
+    (Get-HelperModuleBody UsageSync,SyncProviders,RelaySyncProvider,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger,JsonHelpers) +
     (Get-HelperModuleSection PageSessions 'Sync requests','Console requests') +
     (Get-HelperModuleSection CdpClient 'Page URL') +
     (Get-HelperModuleSection RecentUsage 'Reference plans','Account history') +
     (Get-HelperModuleSection Network 'Network settings')
+# Compile a second, non-network implementation only into the test harness. Guard
+# the injection points so a module move cannot silently disable fault simulation.
+foreach ($anchor in @('new RelayProvider()', 'presenceHeader = null;', 'if (snapshots && joinBlob != null)',
+        'if (snapshots && scanReceipt != null)', 'if (!object.Equals(Field(result, "ok"), true))',
+        'System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()')) {
+    if ([regex]::Matches($code, [regex]::Escape($anchor)).Count -ne 1) { throw "Expected one sync fixture anchor: $anchor" }
+}
+$code = $code.Replace('new RelayProvider()', 'new RelayProvider(), new MemoryProvider()')
+$code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/MemorySyncProvider.cs'))
+$code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/SyncProviderChecks.cs'))
 # Keep handoff proofs inside this run's temporary directory.
 $code = $code.Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'baseRoot')
 # Inject the network state and a counter at the real HTTP request boundary.
 $code = $code.Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'connected')
 $code = $code.Replace('presenceHeader = null;', 'Interlocked.Increment(ref requests); if(failNextRead && method=="GET"){failNextRead=false;throw new SyncError("SYNC_NETWORK_ERROR");} if(legacyRelay && method=="PUT") body.Remove("expectedHash"); if (method == "PUT") { if(failNextUpload) { failNextUpload=false; throw new SyncError("SYNC_NETWORK_ERROR"); } Interlocked.Increment(ref uploads); } presenceHeader = null;')
-$code = $code.Replace('cache["conditionalWrites"]=object.Equals', 'cache["conditionalWrites"]=!legacyRelay && object.Equals')
 $code = $code.Replace('if (snapshots && joinBlob != null)', 'if (!legacyRelay && snapshots && joinBlob != null)')
 $code = $code.Replace('if (snapshots && scanReceipt != null)', 'if (!noReceipts && snapshots && scanReceipt != null)')
 $code = $code.Replace('if (!object.Equals(Field(result, "ok"), true))', 'if (loseUploadReply && method=="PUT") { loseUploadReply=false; throw new SyncError("SYNC_NETWORK_ERROR"); } if (legacyRelay) result.Remove("conditionalWrites"); if (!object.Equals(Field(result, "ok"), true))')
@@ -111,6 +120,15 @@ $code += @'
                 "Persist the owner choice and invalidate open previews");
             var preview=PreviewReference(root,keyA,source,now.UtcTicks,now.UtcTicks);
             var offer=LocalOffer(root,account,keyA,Config(root,account),now);
+            var savedQuote=File.ReadAllText(OfferPath(root,account));
+            foreach (var locked in new[]{Path.Combine(root,"sync-config.json"),OfferPath(root,account)})
+            {
+                using (File.Open(locked,FileMode.Open,FileAccess.Read,FileShare.Read))
+                    Check(Object.Equals(mode("rolling")["ok"],false),"Locked mode change must report failure");
+                Check(Str(mode(null),"estimateMode")=="modeldial" && File.ReadAllText(OfferPath(root,account))==savedQuote &&
+                    LocalOffer(root,account,keyA,Config(root,account),now)!=null,
+                    "A failed estimate change must preserve the accepted mode and its exact offer");
+            }
             var received=TeamReference(offer,new Map{{"selectedPlan",plan}},now,reset);
             var range=new LocalUsage.Billing();
             fit(now,range);
@@ -125,6 +143,33 @@ $code += @'
                 "Changing the display never changes forecasts or held-out scores");
             var bookCopy=Json.Deserialize<RollingBook>(before);
             var held=bookCopy.Holdouts.Single();
+            // A validation day can contain two disjoint readings. There was
+            // no measured work during the break, even if Credits were used.
+            var split=Json.Deserialize<RollingBook>(before);
+            var left=split.Holdouts.Single();
+            left.Points/=2; left.Cost/=2;
+            var right=left.Copy();
+            right.First+=2*TimeSpan.TicksPerHour; right.Last+=2*TimeSpan.TicksPerHour;
+            split.Holdouts.Add(right);
+            split.LastAccuracy.Samples.Single().Last=right.Last;
+            File.WriteAllText(path,Json.Serialize(split),Utf8);
+            foreach (var start in new[]{left.First+TimeSpan.TicksPerHour,left.First,right.First})
+            {
+                long paidFrom=(start-Epoch.UtcTicks)/TimeSpan.TicksPerSecond;
+                bool between=start>left.Last && start<right.First;
+                var charge=new LocalUsage.Billing();
+                charge.ObservePaid(paidFrom,paidFrom+60);
+                var live=new ClosedPeriod { Reset=reset,Billing=charge,Trial=new Trial {
+                    Official=new List<LocalUsage.WeeklyLogSample>{new LocalUsage.WeeklyLogSample{UtcTicks=left.First},
+                        new LocalUsage.WeeklyLogSample{UtcTicks=right.Last}} }};
+                Check(CanRetainAccuracySnapshot(split.LastAccuracy,split.Forecasts,split.Holdouts,split.SuspendedHoldouts,
+                    null,live,new GapDays(),live.Trial)==between,"Worker must check paid corrections within individual holdout intervals");
+                var corrected=new Map { ["localGaps"]=new Map { ["paidRanges"]=new object[]{new object[]{paidFrom,paidFrom+60}} } };
+                var actual=OwnerAccuracy(root,account,keyA,now,cfg,corrected);
+                Check(between ? Str(actual,"status")=="current" : actual==null,
+                    "Owner and worker must agree about a paid correction between disjoint intervals");
+            }
+            File.WriteAllText(path,before,Utf8);
             Check(EstimateAccuracy(bookCopy,held.Day)==null && EstimateAccuracy(bookCopy,held.Day+15)==null &&
                 Count(EstimateAccuracy(bookCopy,held.Day+14)["sampleCount"])==1,"Only the previous 14 closed days can be scored");
             // A sync can update coverage before the next rolling worker pass.
@@ -1499,7 +1544,7 @@ $code += @'
         var adminCfg=new Map{{"role","admin"},{"groupId","G"},{"enabled",true}};
         var savedRates=new Map(offer){["account"]=rateAccount,["reset"]=DateTimeOffset.UtcNow.AddDays(1).ToUnixTimeSeconds()};
         ReferencePlans.Write(testRoot,keyA,"pro200");
-        UsageSync.SaveOffer(testRoot,keyA,adminCfg,savedRates);
+        UsageSync.SaveConfig(testRoot,rateAccount,adminCfg,savedRates);
         Check(UsageSync.RatesPending(testRoot,rateAccount,keyA,adminCfg,new Map()),"Reloaded offer wakes sync without new usage");
         var otherCfg=new Map(adminCfg){["role"]="member"};
         var peersForRates=new Map{{"peers",new object[]{new Map{{"memberId","untrusted"},{"teamRates",offer}},
@@ -1856,11 +1901,14 @@ $code += @'
         Check(Convert.ToInt64(v3Combined["totalTokens"])==330 &&
             Convert.ToInt64(((Map)v3Tiers["fast"])["totalTokens"])==110 &&
             Convert.ToInt64(((Map)v3Tiers["ultrafast"])["totalTokens"])==220,"v3 tier-aware peer and local models merge per-tier into combined totals");
+        // This fixture uses a real loopback relay, which still works without a routable interface.
+        connected=false;
         Check(((IEnumerable<Map>)attach()["members"]).Count()==2,"Cached group immediately restored");
         Func<Map> status=()=>UsageSync.Handle(root,"",keyA,new Map{{"action","status"}},()=>true);
         Check(SpinWait.SpinUntil(()=>(string)status()["lastSyncAt"]!=old,5000) && status()["lastError"]==null,"Due pull with upload still in cooldown skips log scan");
         var at=(string)status()["lastSyncAt"];
         Check(pending!=null && pending.Wait(2000),"Panel can await the first pull without delaying cached results");
+        connected=true;
         var refreshed=new Map{{"local",local},{"account",new Map{{"status","ok"}}}};
         Check(UsageSync.AttachInterval(root,"",keyA,refreshed,from,to,()=>true,refresh:false)==null &&
             (string)((Map)refreshed["group"])["lastSyncAt"]==at,"Second panel response sees the new cache without another pull");
@@ -2744,6 +2792,37 @@ $code += @'
         Act("originalOwner","sync_now");
         Group("originalOwner","gpt-6-astra","gpt-6-sol",46,66,q,q.AddMinutes(5));
         Check(new UsageSync.PeerView(Path.Combine(baseRoot,"originalOwner"),keyA).Complete,"Restored group can train again");
+    }
+    static void RestoredOwnerQuote() {
+        var q=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()/300*300-900);
+        Logs("quoteMaster","gpt-6-astra",20,q);
+        Logs("quoteBackup","gpt-6-astra",20,q);
+        Act("quoteMaster","create_group",new Map{{"relayUrl",url},{"adminSecret",admin},{"nickname","Owner"}});
+        Act("quoteMaster","sync_now");
+        var backup=Path.Combine(baseRoot,"quoteBackup");
+        Directory.CreateDirectory(Path.Combine(backup,"sync-cache"));
+        foreach (var file in new[]{"sync-config.json",Path.Combine("sync-cache",account+".json")})
+            File.Copy(Path.Combine(baseRoot,"quoteMaster",file),Path.Combine(backup,file));
+        var config=new UsageSync.PeerView(backup,keyA).ConfigData;
+        var prior=Cache("quoteBackup");
+        Check(!Object.Equals(prior["conditionalWrites"],true) && prior.ContainsKey("scanBinding"),"Legacy fixture must have an acknowledged snapshot");
+        File.AppendAllText(Path.Combine(baseRoot,"quoteMaster","logs","sessions","PRIVATE-FILENAME.jsonl"),Event(q.AddSeconds(106),20,3)+"\n");
+        LocalUsage.ReleaseIdle();
+        Act("quoteMaster","sync_now");
+        var newer=Cache("quoteMaster");
+        Check(!Object.Equals(newer["lastUploadHash"],prior["lastUploadHash"]),"Original client has a newer usage snapshot");
+        ReferencePlans.Write(backup,keyA,"pro200");
+        var quote=new Map { ["group"]=config["groupId"],["account"]=account,["plan"]="pro200",
+            ["reset"]=q.AddDays(1).ToUnixTimeSeconds(),["days"]=new[]{new Map {
+                ["from"]=q.ToUnixTimeSeconds(), ["to"]=q.AddHours(1).ToUnixTimeSeconds(), ["status"]="ok",
+                ["basis"]="cycle", ["referenceKind"]="current", ["apiModels"]=new Map{{"gpt-6-astra",1234}} }} };
+        UsageSync.SaveConfig(backup,account,config,quote);
+        int sent=uploads;
+        Act("quoteBackup","sync_now",error:"LOCAL_USAGE_UNAVAILABLE");
+        Check(uploads==sent && !Cache("quoteBackup").ContainsKey("sentRates"),"A quote-only upload on a legacy relay must not replace newer usage");
+        Act("quoteMaster","sync_now");
+        Check(uploads==sent && Object.Equals(Cache("quoteMaster")["lastUploadHash"],newer["lastUploadHash"]),
+            "The original client still owns its latest acknowledged snapshot");
     }
     static void RecoverySequences() {
         var q=DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds()/300*300-900);
@@ -4008,6 +4087,12 @@ $code += @'
         keyA=AccountFingerprint("fixture-account-a");keyOther=AccountFingerprint("fixture-account-b");
         account=B64(Convert.FromBase64String(keyA));
         Ipc();
+        var beforeProviderChecks=requests;
+        foreach (object unknown in new object[]{"not-installed", "", "Relay", null, 7, false})
+            Act("BadProvider","create_group",new Map{{"provider",unknown},{"relayUrl",url},{"adminSecret",admin}},
+                error:"SYNC_PROVIDER_UNSUPPORTED");
+        Check(requests==beforeProviderChecks && !File.Exists(Path.Combine(baseRoot,"BadProvider","sync-config.json")),
+            "Unknown or malformed explicit providers never fall through to a relay or create a membership");
         foreach (var plan in new[]{"pro200","plus"})
             UsageSync.EstimateChoices(Path.Combine(baseRoot,"estimate-choices-"+plan),plan);
         CalibrationChecks(baseRoot);
@@ -4027,6 +4112,8 @@ $code += @'
                 Func<Map,Map> roundTrip=m=>(Map)wire.DeserializeObject(wire.Serialize(m));
                 return roundTrip(UsageSync.ComputeUpload(root,logs,(string)request["key"],roundTrip(request),()=>roundTrip(open())));
             };
+        // Exercise both providers through the same upload path, including the optional Worker round trip.
+        UsageSync.ProviderChecks();
         var scanKey = new byte[32];
         var stamp = DateTimeOffset.UtcNow.AddMinutes(-2);
         var scanned = stamp.ToUnixTimeSeconds();
@@ -4097,6 +4184,11 @@ $code += @'
         foreach(var bad in new[]{badKey,missing}) Act("B","join_invite",new Map{{"inviteCode",Invite(bad)}},error:"SYNC_INVITE_INVALID");
         var badUrl=new Map(invite);badUrl["u"]="http://remote.invalid";
         Act("B","join_invite",new Map{{"inviteCode",Invite(badUrl)}},error:"SYNC_RELAY_URL_INVALID");
+        var beforeRejectedJoin=requests;
+        Act("B","join_invite",new Map{{"inviteCode",Invite(new Map(invite){["provider"]="unknown"})}},error:"SYNC_INVITE_INVALID");
+        Act("B","join_invite",new Map{{"inviteCode",invitation},{"provider","unknown"}},error:"SYNC_PROVIDER_UNSUPPORTED");
+        Check(requests==beforeRejectedJoin && !(bool)Act("B","status")["configured"],
+            "A conflicting invite or provider selector cannot reach the relay or replace membership");
         var member=Act("B","join_invite",new Map{{"inviteCode",invitation},{"nickname","   "}});
         Check((string)member["role"]=="member" && (string)member["nickname"]=="Member B" && member["lastSyncAt"]!=null && member["lastError"]==null && ((Map[])member["members"]).Length==2,"Invited identity defaults blank nickname and immediately syncs peers");
         Act("B","create_invite",error:"SYNC_AUTH_FAILED");
@@ -4150,12 +4242,22 @@ $code += @'
         Check(object.Equals(diagnosis["lastSyncAt"],Act("A","status")["lastSyncAt"]) &&
             !diagnosis.ContainsKey("ownBlob") && !Json.Serialize(diagnosis).Contains("buckets"),
             "Doctor reads current heartbeat timing without exposing payloads");
-        var next=Cache("A");
-        Check((string)next["lastUploadHash"]==hash && (string)next["lastUploadAt"]==uploaded && (string)next["etag"]==(string)cache["etag"] && ((object[])next["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
-        Check(next.ContainsKey("presence"),"304 response updates piggybacked presence map");
+        var onDisk=Cache("A");
+        Check((string)onDisk["lastUploadHash"]==hash && (string)onDisk["lastUploadAt"]==uploaded && (string)onDisk["etag"]==(string)cache["etag"] && ((object[])onDisk["peers"]).Length==1,"Unchanged upload skipped, 304 preserves cache");
+        // The 304 delivered a new scan receipt in memory without touching the file.
+        // Age that same receipt below, not the older lastSeenAt from the previous 200.
+        var next=new UsageSync.PeerView(aRoot,keyA).CacheData;
+        var selfId=(string)owner["memberId"];
+        var diskPresence=(Map)((Map)onDisk["presence"])[selfId];
+        var livePresence=(Map)((Map)next["presence"])[selfId];
+        Check(DateTimeOffset.ParseExact((string)livePresence["lastSeenAt"],"o",CultureInfo.InvariantCulture) >
+            DateTimeOffset.ParseExact((string)diskPresence["lastSeenAt"],"o",CultureInfo.InvariantCulture) &&
+            livePresence["scan"]!=null && object.Equals(livePresence["scan"],next["scanReceipt"]),
+            "304 carries the new scan immediately despite presence throttling");
         var groupWithPresence=(Map)Interval("A",from,to)["group"];
         var presenceMembers=((IEnumerable<Map>)groupWithPresence["members"]).ToArray();
-        Check((string)presenceMembers[0]["presence"]=="online" || (string)presenceMembers[0]["presence"]=="active","Local device reports online/active presence");
+        Check(((string)presenceMembers[0]["presence"]=="online" || (string)presenceMembers[0]["presence"]=="active") &&
+            object.Equals(presenceMembers[0]["lastSeenAt"],livePresence["lastSeenAt"]),"Local device reports latest verified presence");
         Check((string)presenceMembers[1]["presence"]=="online" || (string)presenceMembers[1]["presence"]=="active","Recently synced peer reports online/active presence");
         Check((string)presenceMembers[1]["clientVersion"]==ProductVersion && presenceMembers[1]["syncError"]==null,
             "304 presence carries peer version independently of the snapshot");
@@ -4184,6 +4286,7 @@ $code += @'
         activeEdgeCache["presence"]=new Map{{(string)member["memberId"],new Map{{"lastSeenAt",DateTimeOffset.UtcNow.AddSeconds(-400).ToString("o")},{"activity","active"}}}};
         var activeEdgeGroup=UsageSync.BuildGroupPayload(config,activeEdgeCache,new Map{{"models",new Map[0]},{"eventCount",0},{"partial",false}},from,to);
         Check((string)((IEnumerable<Map>)activeEdgeGroup["members"]).Skip(1).First()["presence"]=="active","5-minute cadence peer at 400s remains active within 420s cutoff");
+        UsageSync.ProviderCompatibility(config,cache);
         BackgroundChecks(config,cache,from,to);
         HistoricalSync(from);
         var aLogs=Path.Combine(aRoot,"logs");
@@ -4293,6 +4396,7 @@ $code += @'
         var originalRoot=baseRoot;
         legacyRelay=true;
         baseRoot=Path.Combine(originalRoot,"legacy-relay");
+        RestoredOwnerQuote();
         InterruptedReinstall();
         RecoverySequences();
         IncompleteSnapshots();
@@ -4348,7 +4452,7 @@ $code += @'
             var teamQuote=new Map { {"group",rateCfg["groupId"]},{"account",account},{"plan","pro200"},{"reset",rateReset},
                 {"days",new[]{new Map { {"from",rt.AddHours(-1).ToUnixTimeSeconds()},{"to",rt.AddHours(1).ToUnixTimeSeconds()},
                     {"status","ok"},{"basis","cycle"},{"referenceKind","current"},{"apiModels",new Map{{"gpt-6-astra",1234}}} }}} };
-            UsageSync.SaveOffer(rateRoot,keyA,rateCfg,teamQuote);
+            UsageSync.SaveConfig(rateRoot,account,rateCfg,teamQuote);
             Check(!UsageSync.FlushBeforeIdle(rateRoot,Path.Combine(rateRoot,"logs"),keyA,bucket,()=>true,true),"Rates-only upload before idle");
             Act("rateReader","sync_now");
             var rateView=new UsageSync.PeerView(Path.Combine(baseRoot,"rateReader"),keyA);
@@ -4356,6 +4460,21 @@ $code += @'
                 "Reader receives owner quote and clean restart does not repeat upload");
             var effectiveRate=UsageSync.TeamReference(rateView.TeamRates,new Map{{"selectedPlan","pro200"}},rt,rateReset);
             Check(Convert.ToInt64(((Map)effectiveRate["apiModels"])["gpt-6-astra"])==1234,"Peer uses shared quote");
+            var stuffing=new byte[140000]; new Random(101).NextBytes(stuffing);
+            UsageSync.SaveConfig(rateRoot,account,rateCfg,new Map(teamQuote){["padding"]=Convert.ToBase64String(stuffing)});
+            Act("rateOwner","sync_now");
+            var withoutRates=Cache("rateOwner");
+            Check(!withoutRates.ContainsKey("sentRates") && (!withoutRates.ContainsKey("billingOmitted") || !Object.Equals(withoutRates["billingOmitted"],true)) &&
+                !UsageSync.RatesPending(rateRoot,account,keyA,rateCfg,withoutRates),
+                "Oversized optional rates are neither acknowledged nor retried every heartbeat");
+            Act("rateReader","sync_now");
+            Check(new UsageSync.PeerView(Path.Combine(baseRoot,"rateReader"),keyA).TeamRates==null,
+                "A dropped offer must not remain active on a reader");
+            UsageSync.SaveConfig(rateRoot,account,rateCfg,teamQuote);
+            Check(UsageSync.RatesPending(rateRoot,account,keyA,rateCfg,withoutRates),"A smaller replacement must wake sync");
+            Act("rateOwner","sync_now"); Act("rateReader","sync_now");
+            Check(new UsageSync.PeerView(Path.Combine(baseRoot,"rateReader"),keyA).TeamRates!=null &&
+                Cache("rateOwner").ContainsKey("sentRates"),"A fitting offer must resume after an omitted quote");
             var readerRoot=Path.Combine(baseRoot,"rateReader");
             ReferencePlans.Write(readerRoot,keyA,"pro200");
             Check((string)Act("rateReader","status")["estimateMode"]=="rolling","Old v3 quote defaults to rolling");
@@ -4972,12 +5091,22 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
                 ["gapSlots"]=common.Concat(new[]{slotA}).ToArray(),
                 ["gapInfo"]=new Map { ["v"]=1, ["slots"]=common.Concat(new[]{slotB}).ToArray() }
             };
+            var rateReset=updated+3600;
+            mixed["teamRates"]=new Map { {"group","G"},{"account",account},{"plan","pro200"},{"reset",rateReset},
+                {"days",new[]{new Map { {"from",updated-3600},{"to",rateReset},{"status","ok"},{"basis","account"},
+                    {"referenceKind","current"},{"apiModels",new Map{{"gpt-6.3-astra",1500}}},{"calibrated",new[]{"gpt-6.3-astra"}} }}} };
             var local=LocalGapSnapshot(mixed);
             bool omitted;
             var body=UploadBody(mixed,updated,wireKey,"G","m1",null,out omitted);
             Check(body!=null && body.ContainsKey("paidBlob"),"Oversized mixed gapSlots+gapInfo must compact into v3 attachment");
             body["memberId"]="m1";
             var remote=OpenSnapshot(body,wireKey,"G",account);
+            var own=new Map{{"selectedPlan","pro200"},{"apiModels",new Map{{"gpt-6.3-astra",1000}}}};
+            var selected=TeamReference(Field(remote,"teamRates") as Map,own,origin,rateReset);
+            Check(!omitted && Convert.ToDouble(((Map)selected["apiModels"])["gpt-6.3-astra"])==1500,
+                "Compact duplicate gap formats before dropping an owner offer that fits");
+            Check(UploadBody(mixed,updated+1,wireKey,"G","m1",Str(body,"contentHash"),out omitted)==null && !omitted,
+                "An unchanged compacted offer must not trigger repeated uploads");
             foreach (var view in new[]{local,remote})
             {
                 var mask=CalibrationGaps(new Map());
@@ -5259,7 +5388,7 @@ $code = $code.Replace('        public static void EstimateChoices(string root,st
             var bookS5=Json.Deserialize<RollingBook>(File.ReadAllText(syncBookPath,Utf8));
             var statusS5=Status(syncRoot,"status",syncCfg,Cache(syncCachePath,syncCfg),syncLogs,syncKey);
             var offerS5=BuildTeamRates(syncKey,"g-multi",syncSource,t3,syncCfg);
-            SaveOffer(syncRoot,syncKey,syncCfg,offerS5);
+            SaveConfig(syncRoot,syncHash,syncCfg,offerS5);
             var previewS5=PreviewReference(syncRoot,syncKey,syncSource,t3.AddMinutes(-5).UtcTicks,t3.UtcTicks);
             Check(bookS5.Days.Count==4 && bookS5.SuspendedDays.Count==0 && bookS5.Holdouts.Count==2 &&
                 Str(statusS5["estimateAccuracy"] as Map,"status")=="current" &&

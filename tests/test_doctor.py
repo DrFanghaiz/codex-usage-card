@@ -161,6 +161,14 @@ ConvertTo-Json -Compress -InputObject $results
                     report = json.loads(subprocess.check_output([shell, '-NoProfile', '-Command', query], text=True, timeout=15))
                     self.assertEqual(report['Source'], source)
                     self.assertEqual(report['Detail'], None if source == 'Helper' else 'HISTORY')
+                # A newer provider may leave the same member and group fields on disk.
+                # Do not attribute its predecessor's healthy cache to an unreadable group.
+                for selector in ('future-private-provider', None):
+                    foreign = dict(config, provider=selector)
+                    (root / 'sync-config.json').write_text(json.dumps(dict(version=1, accounts={account: foreign})))
+                    report = json.loads(subprocess.check_output([shell, '-NoProfile', '-Command', command], text=True, timeout=15))
+                    self.assertEqual(report, dict(Account=1, State='SYNC_PROVIDER_UNSUPPORTED'))
+                (root / 'sync-config.json').write_text(json.dumps(dict(version=1, accounts={account: dict(config, provider='relay')})))
 
     def test_root_and_skill_doctors_are_exact_mirrors(self):
         self.assertEqual(ROOT_DOCTOR, SKILL_DOCTOR)

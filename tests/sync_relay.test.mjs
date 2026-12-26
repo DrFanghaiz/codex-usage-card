@@ -181,7 +181,8 @@ for (const backend of ['memory', 'D1']) {
     assert.equal(receipt.contentHash, payload.contentHash);
     const first = status(await get(), 200);
     assert.deepEqual(first.snapshots, [{ ...payload, memberId: owner.memberId, updatedAt: receipt.updatedAt }]);
-    assert.equal(first.etag, '"' + sha256("owner:" + owner.memberId + "\n" + [owner.memberId, receipt.updatedAt, payload.contentHash].join(':')).slice(0, 32) + '"');
+    const binding = sha256(payload.paidBlob + ':' + payload.blob);
+    assert.equal(first.etag, '"' + sha256("owner:" + owner.memberId + "\n" + [owner.memberId, receipt.updatedAt, payload.contentHash, binding].join(':')).slice(0, 32) + '"');
     status(await get(first.etag), 304);
     status(await put({ ...payload, paidBlob: 'plaintext' }), 400);
     status(await get(first.etag), 304);
@@ -189,6 +190,27 @@ for (const backend of ['memory', 'D1']) {
     const replacement = status(await put(legacy), 200);
     const updated = status(await get(first.etag), 200);
     assert.deepEqual(updated.snapshots, [{ ...legacy, memberId: owner.memberId, updatedAt: replacement.updatedAt }]);
+  });
+
+  test(backend + ' same-millisecond retransmission changes the validator for each new encrypted payload', async t => {
+    const now = 1700000000000;
+    const { call } = setup(t, { now: () => now });
+    const owner = await newGroup(call);
+    const base = '/v1/groups/' + owner.groupId;
+    const peer = status(await call('POST', base + '/members', admin, {}), 201);
+    let prior;
+    for (const [blob, paidBlob] of [[envelope(1), envelope(2)], [envelope(3), envelope(2)], [envelope(3), envelope(4)]]) {
+      const contentHash = 'same_content';
+      const saved = status(await call('PUT', base + '/snapshot', owner.memberToken,
+        { blob, paidBlob, contentHash, expectedHash: prior ? contentHash : null }), 200);
+      assert.equal(saved.updatedAt, now);
+      const current = status(await call('GET', base + '/snapshots', peer.memberToken,
+        undefined, prior ? { 'If-None-Match': prior } : {}), 200);
+      assert.notEqual(current.etag, prior);
+      assert.deepEqual(current.snapshots, [{ memberId: owner.memberId, updatedAt: now, blob, paidBlob, contentHash }]);
+      prior = current.etag;
+      status(await call('GET', base + '/snapshots', peer.memberToken, undefined, { 'If-None-Match': prior }), 304);
+    }
   });
 
   test(backend + ' conditional uploads reject stale writers without touching presence or receipts', async t => {
@@ -291,7 +313,7 @@ for (const backend of ['memory', 'D1']) {
     assert.deepEqual(snapshots.find(s => s.memberId === a.memberId), { memberId: a.memberId, updatedAt: uploadA.updatedAt, ...content });
     assert.deepEqual(snapshots.find(s => s.memberId === b.memberId), { memberId: b.memberId, updatedAt: uploadB.updatedAt, ...updateB });
     assert.deepEqual(status(await call('GET', '/v1/groups/' + c.groupId + '/snapshots', c.memberToken), 200).snapshots, []);
-    const lines = snapshots.map(s => [s.memberId, s.updatedAt, s.contentHash].join(':')).join('\n');
+    const lines = snapshots.map(s => [s.memberId, s.updatedAt, s.contentHash, sha256(':' + s.blob)].join(':')).join('\n');
     assert.equal(etag, '"' + sha256('owner:' + a.memberId + '\n' + lines).slice(0, 32) + '"');
     assert.equal(response.headers.get('etag'), etag);
     const conditional = await call('GET', base + '/snapshots', a.memberToken, undefined, { 'If-None-Match': etag, 'X-Codex-Activity': 'active' });
@@ -388,6 +410,41 @@ for (const backend of ['memory', 'D1']) {
     clock += 130000;
     const changed = status(await call('GET', base, a.memberToken, undefined, {'X-Codex-Scan': '1700000520.' + 'b'.repeat(43)}), 200);
     assert.equal(changed.presence[0].scanReceivedAt, clock);
+  });
+
+  test(backend + ' a new receipt inside the presence throttle keeps its actual first arrival on 304', async t => {
+    let clock = 1700000000000;
+    const { call } = setup(t, { now: () => clock });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId + '/snapshots';
+    const first = status(await call('GET', base, a.memberToken, undefined, { 'X-Codex-Scan': '1700000000.' + 'a'.repeat(43) }), 200);
+    const receipt = '1700000060.' + 'b'.repeat(43);
+    clock += 60000;
+    const arrival = clock;
+    for (const delay of [0, 70000, 130000]) {
+      clock = arrival + delay;
+      const res = await call('GET', base, a.memberToken, undefined, { 'X-Codex-Scan': receipt, 'If-None-Match': first.etag });
+      status(res, 304);
+      const row = JSON.parse(Buffer.from(res.headers.get('x-codex-presence'), 'base64url')).presence[0];
+      assert.deepEqual(row.slice(3), [receipt, arrival]);
+      assert.equal(row[1], delay < 120000 ? arrival : clock);
+    }
+  });
+
+  test(backend + ' pending join saves the latest diagnostic timestamp with the first claim', async t => {
+    const { call } = setup(t, { now: () => 1700000000000 });
+    const a = await newGroup(call);
+    const base = '/v1/groups/' + a.groupId;
+    const pull = headers => call('GET', base + '/snapshots', a.memberToken, undefined, headers);
+    status(await pull({ 'X-Codex-Sync': '3.7.11:HISTORY:0' }), 200);
+    const latest = '3.7.11:HISTORY:1700000000';
+    const marker = { 'X-Codex-Scan': '0000000000.' + 'p'.repeat(43), 'X-Codex-Join': envelope(1) };
+    const joined = status(await pull({ ...marker, 'X-Codex-Activity': 'idle', 'X-Codex-Sync': latest }), 200);
+    assert.equal(joined.presence[0].status, latest);
+    assert.equal(status(await call('GET', base + '/members', admin), 200).members[0].status, latest);
+    const repeated = status(await pull({ 'X-Codex-Scan': '1700000000.' + 'q'.repeat(43) }), 200);
+    assert.equal(repeated.presence[0].scan, marker['X-Codex-Scan']);
+    assert.equal(repeated.joinBlob, marker['X-Codex-Join']);
   });
 
   test(backend + ' reports sync failures independently of presence and verified scan coverage', async t => {
@@ -504,6 +561,54 @@ test('D1 store auto-migrates legacy v1 members table missing presence columns wi
   assert.equal(members[0].lastSeenAt, uploaded.updatedAt);
 });
 
+test('a populated D1 store upgrades on the first conditional read without changing existing receipts', async t => {
+  const oldSchema = readFileSync(new URL('../sync-relay/schema.sql', import.meta.url), 'utf8').replace('snapshot_digest TEXT,', '');
+  const db = mockD1(tempDir(t), oldSchema);
+  const clock = 1700000000000;
+  const open = () => client(createRelayHandler({ store: createD1Store(db), adminSecret: admin, now: () => clock }));
+  const owner = await newGroup(open());
+  const base = '/v1/groups/' + owner.groupId;
+  const receipt = '1700000000.' + 'a'.repeat(43);
+  db.prepare('INSERT INTO snapshots VALUES (?,?,?,?,?)').bind(owner.groupId, owner.memberId, clock, 'old_hash', envelope(1)).run();
+  db.prepare('UPDATE members SET scan_receipt=?,scan_received_at=?,last_seen_at=?').bind(receipt, clock, clock).run();
+  const oldTag = '"' + sha256('owner:' + owner.memberId + '\n' + owner.memberId + ':' + clock + ':old_hash').slice(0,32) + '"';
+  const pull = etag => open()('GET', base + '/snapshots', owner.memberToken, undefined, { 'If-None-Match': etag });
+  const unchanged = await pull(oldTag);
+  status(unchanged, 304);
+  assert.deepEqual(JSON.parse(Buffer.from(unchanged.headers.get('x-codex-presence'), 'base64url')).presence[0].slice(3), [receipt, clock]);
+  status(await open()('PUT', base + '/snapshot', owner.memberToken,
+    { expectedHash: 'old_hash', contentHash: 'old_hash', blob: envelope(2) }), 200);
+  const latest = status(await pull(oldTag), 200);
+  assert.deepEqual(latest.snapshots, [{ memberId: owner.memberId, updatedAt: clock, blob: envelope(2), contentHash: 'old_hash' }]);
+  assert.ok(!latest.presence[0].scan);
+  status(await pull(latest.etag), 304);
+});
+
+test('a delayed D1 read retries if a concurrent request already upgraded the same store', async t => {
+  const schema = readFileSync(new URL('../sync-relay/schema.sql', import.meta.url), 'utf8').replace('snapshot_digest TEXT,', '');
+  const db = mockD1(tempDir(t), schema);
+  const store = createD1Store(db);
+  const owner = await newGroup(client(createRelayHandler({ store, adminSecret: admin })));
+  // Both queries hit the old schema. Deliver the first error only after the second has migrated it.
+  const batch = db.batch;
+  let resume;
+  db.batch = async statements => {
+    db.batch = batch;
+    try { return batch(statements); }
+    catch (error) {
+      await new Promise(resolve => { resume = resolve; });
+      throw error;
+    }
+  };
+  const read = () => store.listSnapshots(owner.groupId, owner.memberId);
+  const delayed = read();
+  assert.equal(typeof resume, 'function');
+  const upgraded = await read();
+  resume();
+  assert.equal(upgraded.ownerMemberId, owner.memberId);
+  assert.deepEqual(await delayed, upgraded);
+});
+
 test('snapshot validation counts UTF-8 bytes and caps the entire request including extra fields', async () => {
   const handle = createRelayHandler({ store: createMemoryStore(), adminSecret: admin, maxBlobBytes: 8 });
   const call = client(handle);
@@ -550,7 +655,9 @@ test('JSON persistence restores tokens, revocation, and the latest opaque snapsh
   const payload = { contentHash: 'snapshot1', blob: 'ciphertext' };
   status(await call('PUT', base + '/snapshot', owner.memberToken, payload), 200);
   status(await call('DELETE', base + '/members/' + member.memberId, admin), 200);
+  const original = status(await call('GET', base + '/snapshots', owner.memberToken), 200);
   const restored = load();
+  status(await restored('GET', base + '/snapshots', owner.memberToken, undefined, { 'If-None-Match': original.etag }), 304);
   const entries = status(await restored('GET', base + '/snapshots', owner.memberToken), 200).snapshots;
   assert.equal(entries.length, 1);
   assert.equal(entries[0].blob, payload.blob);

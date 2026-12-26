@@ -508,6 +508,8 @@ export function createOfficialLayout(ui) {
         if (added) resize.observe(node);
       }
     };
+    // An empty footer has no anchors for ResizeObserver until the host mounts its controls.
+    const inPendingFooter = target => (!anchors?.footer || !anchors.official) && target.closest(footerSelector)?.closest(sidebarRootSelector);
     const observer = new MutationObserver(records => {
       for (const record of records) {
         const target = record.target instanceof Element ? record.target : record.target.parentElement;
@@ -537,7 +539,7 @@ export function createOfficialLayout(ui) {
             if (root || target === anchors?.host) invalidateHostTheme();
             if (target === anchorTheme?.button) anchorTheme = null;
           }
-          if (root || record.attributeName === "data-app-shell-sidebar-open" ||
+          if (root || record.attributeName === "data-app-shell-sidebar-open" || inPendingFooter(target) ||
               (anchors ? target.contains(anchors.host) || observed.has(target) || anchors.placement === "rail" && anchors.stack.contains(target)
                 : target.matches(hostSelector) || target.querySelector(hostSelector))) schedule();
           continue;
@@ -548,7 +550,7 @@ export function createOfficialLayout(ui) {
         }
         const changed = [...record.addedNodes, ...record.removedNodes].filter(node => node instanceof Element && !node.matches(owned));
         if (!changed.length) continue;
-        if (target.closest(railSelector) || target.closest("[role='status'].rounded-2xl") ||
+        if (target.closest(railSelector) || target.closest("[role='status'].rounded-2xl") || inPendingFooter(target) ||
             anchors?.footer?.contains(target) && !anchors.official?.contains(target)) { schedule(); continue; }
         const selector = target.closest(sidebarRootSelector) ? footerSelector : hostSelector;
         if (changed.some(node => node.matches(selector) || node.querySelector(selector))) schedule();

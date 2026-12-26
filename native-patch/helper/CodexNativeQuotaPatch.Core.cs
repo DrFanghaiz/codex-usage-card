@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.11";
+    internal const string ProductVersion = "3.7.12";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -161,16 +161,12 @@ internal static partial class CodexNativeQuotaPatch
             if (sessions != null) sessions.SelfUpdateStatusChanged(status);
         };
         OnLoginChanged = () => {
+            if (CurrentLogin.Dormant) DesktopLogin = null;
             LastPlan = null;
             UsageSync.InvalidateActivePreview();
             lock (PreloadGate) { lastPreloadPlanKey = null; lastPreloadReset = null; }
             lock (FollowUpGate) { followUpKey = null; followUpTask = null; }
         };
-        #region Existing clients
-        // Preserve clients already open when the helper starts, as in v1.9.
-        foreach (var process in FindCodexRootProcesses())
-            ObservedCodexRoots.Add(process.Identity);
-        #endregion
         var retrySeconds = 1;
         while (true)
         {
@@ -178,6 +174,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (!TryLoadLoginConfiguration(true))
                 {
+                    DesktopLogin = null;
                     if (CurrentLogin.Dormant)
                     {
                         ModelDialReferences.Paused = true;
@@ -189,6 +186,22 @@ internal static partial class CodexNativeQuotaPatch
                     continue;
                 }
                 var login = CurrentLogin;
+                // A new account or return from API mode inherits open clients.
+                // A credential refresh keeps the same scope and pending startups.
+                var previousDesktop = DesktopLogin;
+                if (previousDesktop == null || previousDesktop.Scope != login.Scope)
+                {
+                    #region Existing clients
+                    var existing = FindCodexRootProcesses();
+                    lock (LoginGate)
+                        foreach (var process in existing) ObservedCodexRoots.Add(process.Identity);
+                    #endregion
+                }
+                lock (LoginGate)
+                {
+                    if (CurrentLogin != login || login.Dormant) continue;
+                    DesktopLogin = login;
+                }
                 var changed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 using (var loginWatcher = WatchLoginConfiguration(() => changed.TrySetResult(true), true))
                 using (var switchWatcher = WatchSwitchConfiguration(() => changed.TrySetResult(true)))
@@ -309,7 +322,7 @@ internal static partial class CodexNativeQuotaPatch
                         LocalUsage.ReleaseIdle();
                         LogStartup("usage-idle", 0);
                         // Closing an exclusive log handle need not raise a watcher event, even offline.
-                        var retry = !scanComplete || (pendingUpload && connected) ? Task.Delay(TimeSpan.FromMinutes(15)) :
+                        var retry = !scanComplete || (pendingUpload && (connected || UsageSync.CanSyncOffline(folder, login.AccountKey))) ? Task.Delay(TimeSpan.FromMinutes(15)) :
                             verifyIdle ? Task.Delay(TimeSpan.FromHours(1)) : changed;
                         if (retrySample>TimeSpan.Zero && retrySample<TimeSpan.FromMinutes(10))
                             retry=Task.WhenAny(retry,Task.Delay(retrySample));
@@ -336,13 +349,14 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (changed.IsCompleted || CurrentLogin != login) break;
                     var online = System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
-                    if (!online && scheduler != null) { scheduler.Dispose(); scheduler = null; }
+                    var canSync = login.AccountKey != null && (online || UsageSync.CanSyncOffline(folder, login.AccountKey));
+                    if (!canSync && scheduler != null) { scheduler.Dispose(); scheduler = null; }
+                    if (canSync && scheduler == null)
+                        scheduler = UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login);
                     if (online && ModelDialReferences.Paused) { ModelDialReferences.Paused = false; ModelDialReferences.Wake(); }
                     if (!online) ModelDialReferences.Paused = true;
                     if (online && login.AccountKey != null)
                     {
-                        if (scheduler == null)
-                            scheduler = UsageSync.StartScheduler(folder, root, login.AccountKey, () => CurrentLogin == login);
                         var payload = SharedPayload(login.Scope, login.Generation, true);
                         var code = StringValue(payload, "errorCode");
                         if (code != "") LogStartup("background-quota-" + code, 0);
@@ -533,11 +547,12 @@ internal static partial class CodexNativeQuotaPatch
     }
 
     // A pending native window hook survives login changes. Only one desktop loop runs at a time.
+    private static volatile LoginSession DesktopLogin;
     private static Task WaitingForWindow;
     private static async Task RunDesktopAsync(Task changed)
     {
         var retrySeconds = 1;
-        while (!changed.IsCompleted)
+        while (!changed.IsCompleted && CurrentLogin == DesktopLogin)
         {
             try
             {

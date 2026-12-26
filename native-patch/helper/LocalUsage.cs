@@ -2415,12 +2415,11 @@ internal static partial class CodexNativeQuotaPatch
             long maxTail = known ? tail : last != null ? last.Usage.Input - last.Usage.Cached : total;
             return total >= earlier + (known ? tail : 0) && total <= earlier + maxTail + delta.Input - delta.Cached;
         }
-        private static bool IsDirectTrustedAnchor(Log page, Snapshot snapshot, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin)
+        private static bool IsDirectTrustedAnchor(Log page, Snapshot snapshot, Entry entry, DateTimeOffset? lastBadAt, bool machine, byte expectedOrigin)
         {
             if (snapshot.Key == "0/0/0" && snapshot.ZeroOrigin == expectedOrigin && expectedOrigin != UnknownOrigin)
                 return !lastBadAt.HasValue || snapshot.At > lastBadAt.Value;
             if (!snapshot.ConfirmedConsumption) return false;
-            var entry = SnapshotEntry(page, snapshot);
             if (entry == null) return !machine && !lastBadAt.HasValue;
             if (machine && entry.Origin != expectedOrigin) return false;
             if (!entry.HasBaseline)
@@ -3033,9 +3032,8 @@ internal static partial class CodexNativeQuotaPatch
                 if (SnapshotWritten(s, false, out w) && !WrittenCompatible(s, first, verifiedEntry, baseline, c))
                     return null;
                 if (!s.ConfirmedConsumption) continue;
-                if (!IsDirectTrustedAnchor(p, s, null, true, OfficialOrigin)) return null;
                 var pe = SnapshotEntry(p, s);
-                if (pe == null || pe.Origin != OfficialOrigin) return null;
+                if (pe == null || pe.Origin != OfficialOrigin || !IsDirectTrustedAnchor(p, s, pe, null, true, OfficialOrigin)) return null;
                 if (VerifiedSnapshotOwner(p, s) != owner || SnapshotContradictsAccount(p, s, owner)) return null;
                 if (anchorSnap != null && anchorSnap.At != s.At) return null;
                 if (anchorSnap == null)
@@ -3452,16 +3450,67 @@ internal static partial class CodexNativeQuotaPatch
             return true;
         }
 
+        // The ledger retains a plain file when the completed page moves to an
+        // archive. A shorter copy cannot vouch for the cut, but it need not veto
+        // the archive if every recorded observation is the same prefix. Keep
+        // both copies for ownership, duplicate checks and charge accounting.
+        private static bool MatchesRetainedPrefix(Log prefix, Log page, int cut)
+        {
+            if (prefix.Line <= 0 || prefix.Line >= cut || prefix.LineEnds == null || page.LineEnds == null ||
+                prefix.LineEnds.Count != prefix.Line || page.LineEnds.Count < cut || prefix.PageId != page.PageId ||
+                prefix.LineageConflict || prefix.PrefixCorrupt || prefix.Tail != null || prefix.TurnIssues.Count != 0 ||
+                !SamePageMetadata(prefix, page) || prefix.Entries.Count > page.Entries.Count ||
+                prefix.Snapshots.Count > page.Snapshots.Count || prefix.TurnRecords.Count > page.TurnRecords.Count ||
+                prefix.Issues.Any(i => !i.NeedsBaseline || i.Excluded)) return false;
+            for (int i = 0; i < prefix.Line; i++)
+                if (prefix.LineEnds[i] != page.LineEnds[i]) return false;
+            for (int i = 0; i < prefix.TurnRecords.Count; i++)
+            {
+                var a = prefix.TurnRecords[i];
+                var b = page.TurnRecords[i];
+                if (a.Line <= 0 || a.Line != b.Line || a.Response != b.Response || a.Key != b.Key ||
+                    a.Thread != b.Thread || a.Root != b.Root) return false;
+            }
+            for (int i = 0; i < prefix.Snapshots.Count; i++)
+            {
+                var a = prefix.Snapshots[i];
+                var b = page.Snapshots[i];
+                if (a.Line <= 0 || a.Line != b.Line || a.EndOffset != b.EndOffset || a.ZeroOrigin != b.ZeroOrigin ||
+                    !SameCounterReading(a, b)) return false;
+            }
+            for (int i = 0; i < prefix.Entries.Count; i++)
+                if (!SamePaginatedEntryDetail(prefix.Entries[i], page.Entries[i])) return false;
+            // A file may have stopped between token_usage_record and token_count.
+            // TurnRecords alone do not contain the model or the response time.
+            var pending = prefix.PendingRecord;
+            if (pending != null)
+            {
+                if (prefix.Compacted || prefix.Entries.Count == page.Entries.Count ||
+                    prefix.Snapshots.Count == page.Snapshots.Count) return false;
+                var next = page.Snapshots[prefix.Snapshots.Count];
+                var paired = page.Entries[prefix.Entries.Count];
+                if (next.Line > cut || next.EventKey != paired.Key || paired.Response != pending.Response ||
+                    paired.ResponseAt != pending.At.UtcTicks || paired.Model != pending.Model ||
+                    paired.Thread != pending.Thread || paired.RootTurn != pending.RootTurn ||
+                    paired.ServiceTier != pending.ServiceTier || !paired.Usage.SameTokens(pending.Usage) ||
+                    pending.Usage.WriteKnown && (!paired.Usage.WriteKnown || paired.Usage.Written != pending.Usage.Written))
+                    return false;
+            }
+            return (prefix.TurnRecords.Count == page.TurnRecords.Count || page.TurnRecords[prefix.TurnRecords.Count].Line > prefix.Line) &&
+                (prefix.Snapshots.Count == page.Snapshots.Count || page.Snapshots[prefix.Snapshots.Count].Line > prefix.Line);
+        }
+
         private static void ResolvePaginationPredecessor(Log child, DateTimeOffset childFirstAt,
             List<Log> initialCandidates, ILookup<string, Log> byThread, ILookup<string, Log> byPageId,
             Dictionary<Log, PageOrdinalInfo> ordinalCache,
             out Log anchorPage, out Snapshot anchor, out int anchorCut,
-            out Dictionary<Log, int> chainCuts, out bool ambiguous)
+            out Dictionary<Log, int> chainCuts, out List<Log> anchorPrefixes, out bool ambiguous)
         {
             anchorPage = null;
             anchor = null;
             anchorCut = 0;
             chainCuts = new Dictionary<Log, int>();
+            anchorPrefixes = null;
             ambiguous = false;
             var visited = new HashSet<Log> { child };
             var current = child;
@@ -3476,6 +3525,7 @@ internal static partial class CodexNativeQuotaPatch
                     pool = byId.Any() ? byId : byThread[current.HistoryBaseThread];
                 }
                 var matches = new List<Tuple<Log, int, long>>();
+                var incomplete = new List<Log>();
                 foreach (var page in pool)
                 {
                     if (page == current || page.Thread != current.Thread || page.Session != expectedSession ||
@@ -3485,14 +3535,12 @@ internal static partial class CodexNativeQuotaPatch
                     int cut = PaginationCutWithStart(page, current, ord);
                     if (cut <= 0)
                     {
-                        // A named parent copy with a contradictory coordinate
-                        // cannot be silently discarded in favor of another copy.
-                        if (page.PageId == current.HistoryBaseThread) { ambiguous = true; return; }
+                        if (page.PageId == current.HistoryBaseThread) incomplete.Add(page);
                         continue;
                     }
                     matches.Add(Tuple.Create(page, cut, CutEndOffset(page, cut)));
                 }
-                if (matches.Count == 0) return;
+                if (matches.Count == 0) { ambiguous = incomplete.Count != 0; return; }
                 var best = matches[0];
                 for (int i = 1; i < matches.Count; i++)
                 {
@@ -3501,7 +3549,9 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 Snapshot bestAnchor;
                 bool bestHasSnap;
-                if (!TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
+                // File order cannot decide whether the short copy is accepted.
+                if (incomplete.Any(p => matches.Any(m => !MatchesRetainedPrefix(p, m.Item1, m.Item2))) ||
+                    !TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
                 {
                     ambiguous = true;
                     return;
@@ -3537,6 +3587,7 @@ internal static partial class CodexNativeQuotaPatch
                     anchorPage = best.Item1;
                     anchor = bestAnchor;
                     anchorCut = best.Item2;
+                    anchorPrefixes = incomplete;
                     return;
                 }
                 // Empty intermediate page before the cut: verify cleanliness and walk backward.
@@ -3564,21 +3615,24 @@ internal static partial class CodexNativeQuotaPatch
                 (!a.Usage.WriteKnown || !b.Usage.WriteKnown || a.Usage.Written == b.Usage.Written);
         }
 
+        private static bool SamePageMetadata(Log a, Log b)
+        {
+            return a.Session == b.Session && a.AccountKey == b.AccountKey && a.MetadataAt == b.MetadataAt &&
+                a.Provider == b.Provider && a.Subagent == b.Subagent && a.Parent == b.Parent && a.ForkedFrom == b.ForkedFrom &&
+                a.HistoryBaseThread == b.HistoryBaseThread && a.HistoryBaseSession == b.HistoryBaseSession &&
+                a.HistoryEndOrdinal == b.HistoryEndOrdinal && a.HistoryEndOffset == b.HistoryEndOffset;
+        }
+
+        private static bool SameCounterReading(Snapshot a, Snapshot b)
+        {
+            return a.EventKey == b.EventKey && a.Key == b.Key && a.Fingerprint == b.Fingerprint &&
+                a.TotalWritten == b.TotalWritten && a.LastWritten == b.LastWritten && a.ConfirmedConsumption == b.ConfirmedConsumption;
+        }
+
         private static bool SamePaginatedSnapshotCopy(Log page, Snapshot snap, Log reference, Snapshot refSnap, Entry refEntry)
         {
-            if (page.Session != reference.Session || page.AccountKey != reference.AccountKey || page.MetadataAt != reference.MetadataAt ||
-                page.Provider != reference.Provider || page.Subagent != reference.Subagent ||
-                page.Parent != reference.Parent || page.ForkedFrom != reference.ForkedFrom ||
-                page.HistoryBaseThread != reference.HistoryBaseThread ||
-                page.HistoryBaseSession != reference.HistoryBaseSession ||
-                page.HistoryEndOrdinal != reference.HistoryEndOrdinal ||
-                page.HistoryEndOffset != reference.HistoryEndOffset ||
-                snap.EventKey != refSnap.EventKey || snap.Key != refSnap.Key ||
-                snap.Fingerprint != refSnap.Fingerprint || snap.TotalWritten != refSnap.TotalWritten ||
-                snap.LastWritten != refSnap.LastWritten || snap.ConfirmedConsumption != refSnap.ConfirmedConsumption ||
-                SnapshotOrigin(page, snap) != OfficialOrigin)
-                return false;
-            return SamePaginatedEntryDetail(SnapshotEntry(page, snap), refEntry);
+            return SamePageMetadata(page, reference) && SameCounterReading(snap, refSnap) &&
+                SnapshotOrigin(page, snap) == OfficialOrigin && SamePaginatedEntryDetail(SnapshotEntry(page, snap), refEntry);
         }
 
         private static bool ResponseHasConflict(Entry target, Log targetPage, bool disallowSameSessionPredecessor,
@@ -3660,7 +3714,7 @@ internal static partial class CodexNativeQuotaPatch
         private static PaginatedReconciliationCandidate TryBuildPaginatedReconciliationCandidate(
             Log log, Issue pending, Snapshot first, Counts firstCounts, Entry verifiedEntry, Counts baseline,
             Log priorPage, Snapshot prior, Counts priorCounts, int anchorCut, Dictionary<Log, int> chainCuts,
-            List<Entry> priorUnknowns, string owner,
+            List<Log> anchorPrefixes, List<Entry> priorUnknowns, string owner,
             List<Log> allSessionPages, IEnumerable<Log> threadPages, Dictionary<string, List<Tuple<Entry, Log>>> responseEntries,
             ILookup<string, Tuple<PrefixRecord, Log>> prefixes)
         {
@@ -3733,7 +3787,7 @@ internal static partial class CodexNativeQuotaPatch
             var priorEntry = SnapshotEntry(priorPage, prior);
             if (priorEntry == null || priorEntry.Origin != OfficialOrigin ||
                 priorEntry.LastKey == null || priorEntry.LastKey != priorEntry.Usage.Key ||
-                !IsDirectTrustedAnchor(priorPage, prior, null, true, OfficialOrigin))
+                !IsDirectTrustedAnchor(priorPage, prior, priorEntry, null, true, OfficialOrigin))
                 return null;
             Snapshot recheckedAnchor;
             bool recheckedHasSnap;
@@ -3765,9 +3819,9 @@ internal static partial class CodexNativeQuotaPatch
                             Snapshot copyAnchor;
                             bool copyHasSnap;
                             if (!isSamePhysicalPrior || s.At != prior.At ||
-                                p.Line < anchorCut || CutEndOffset(p, anchorCut) != priorCutByte ||
+                                (p.Line < anchorCut ? !anchorPrefixes.Contains(p) : CutEndOffset(p, anchorCut) != priorCutByte) ||
                                 !SamePaginatedSnapshotCopy(p, s, priorPage, prior, priorEntry) ||
-                                !TryPaginationAnchorAtCut(p, anchorCut, out copyAnchor, out copyHasSnap) ||
+                                !TryPaginationAnchorAtCut(p, Math.Min(p.Line, anchorCut), out copyAnchor, out copyHasSnap) ||
                                 !copyHasSnap || copyAnchor != s)
                                 return null;
                         }
@@ -3947,6 +4001,10 @@ internal static partial class CodexNativeQuotaPatch
             var byThread = logs.Where(l=>l.Thread!=null).ToLookup(l=>l.Thread, StringComparer.Ordinal);
             var byPageId = logs.Where(l=>l.PageId!=null).ToLookup(l=>l.PageId, StringComparer.Ordinal);
             var pageOrdinalCache = new Dictionary<Log, PageOrdinalInfo>();
+            // Only index pages actually used in a timeline. The first entry
+            // for each event wins, exactly as in SnapshotEntry. A later merge
+            // may include corrections or different generations of the file.
+            var timelineEntries = new Dictionary<Log, Dictionary<string, Entry>>();
             var shared = byThread
                 .Where(g=>g.Skip(1).Any()).ToDictionary(g=>g.Key);
             Dictionary<string, List<Tuple<Entry, Log>>> responseEntries = null;
@@ -4105,13 +4163,14 @@ internal static partial class CodexNativeQuotaPatch
                     Snapshot cutAnchor=null;
                     int anchorCut=0;
                     Dictionary<Log, int> chainCuts=null;
+                    List<Log> anchorPrefixes=null;
                     if (positioned)
                     {
                         bool ambiguousPred;
                         // Locate the cut before comparing amounts. A real residual
                         // must never be compared with the independent suffix.
                         ResolvePaginationPredecessor(log, issue.At, allSessionPages, byThread, byPageId, pageOrdinalCache,
-                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out ambiguousPred);
+                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out anchorPrefixes, out ambiguousPred);
                         if (ambiguousPred) rejectedAncestor = true;
                         if (predecessor != null && !allSessionPages.Contains(predecessor))
                         {
@@ -4231,6 +4290,9 @@ internal static partial class CodexNativeQuotaPatch
                     DateTimeOffset? timeAnchorStart=null;
                     if (chainValid && timeline.Count>0)
                     {
+                        // Fork views are transient slices. Do not retain all of
+                        // their indexes until every other branch has finished.
+                        var pageEntries = fork ? new Dictionary<Log, Dictionary<string, Entry>>() : timelineEntries;
                         for (int i=0;i<timeline.Count; )
                         {
                             var at=timeline[i].Item1.At;
@@ -4244,11 +4306,20 @@ internal static partial class CodexNativeQuotaPatch
                             {
                                 var s=timeline[i].Item1;
                                 var p=timeline[i].Item3;
-                                bool direct=IsDirectTrustedAnchor(p,s,lastBadAt,machine,firstOrigin);
+                                Dictionary<string, Entry> entries;
+                                if (!pageEntries.TryGetValue(p, out entries))
+                                {
+                                    entries = new Dictionary<string, Entry>(p.Entries.Count, StringComparer.Ordinal);
+                                    for (int k = p.Entries.Count - 1; k >= 0; k--)
+                                        entries[p.Entries[k].Key] = p.Entries[k];
+                                    pageEntries.Add(p, entries);
+                                }
+                                Entry pe;
+                                entries.TryGetValue(s.EventKey, out pe);
+                                bool direct=IsDirectTrustedAnchor(p,s,pe,lastBadAt,machine,firstOrigin);
                                 bool chained=false;
                                 if (!direct && priorAnchored && priorCounts!=null && (!lastBadAt.HasValue || prior.At>lastBadAt.Value))
                                 {
-                                    var pe=SnapshotEntry(p,s);
                                     if (s.ConfirmedConsumption && pe!=null && pe.LastKey!=null && (!machine || pe.Origin==firstOrigin))
                                     {
                                         var prev=c.Minus(Entry.Counter(pe.LastKey));
@@ -4269,7 +4340,6 @@ internal static partial class CodexNativeQuotaPatch
                                     }
                                     else if (timeAnchored && priorCounts!=null && (!lastBadAt.HasValue || prior.At>lastBadAt.Value))
                                     {
-                                        var pe=SnapshotEntry(p,s);
                                         if (s.ConfirmedConsumption && pe!=null && pe.LastKey!=null && (!machine || pe.Origin==firstOrigin))
                                         {
                                             var prev=c.Minus(Entry.Counter(pe.LastKey));
@@ -4400,6 +4470,7 @@ internal static partial class CodexNativeQuotaPatch
                                     bool replayCopiesOk = priorEnt != null && priorEnt.Origin == OfficialOrigin &&
                                         priorEnt.LastKey == verifiedEntry.LastKey && priorEnt.Usage.SameTokens(verifiedEntry.Usage) &&
                                         allSessionPages.All(p => p == priorPage || !SamePhysicalPage(p,priorPage) ||
+                                            (p.Line < prior.Line && anchorPrefixes.Contains(p)) ||
                                             p.Snapshots.Any(s => s.Line == prior.Line && SamePaginatedSnapshotCopy(p,s,priorPage,prior,priorEnt))) &&
                                         allSessionPages.All(p => !p.Snapshots.Any(s => s.At == issue.At) ||
                                             (p.Snapshots.Count > 0 && p.Snapshots[0].At == issue.At &&
@@ -4446,7 +4517,7 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         var candidate = TryBuildPaginatedReconciliationCandidate(log, pending, first, firstCounts,
                             verifiedEntry, baseline, priorPage, prior, priorCounts, anchorCut, chainCuts,
-                            priorUnknowns, paginationOwner,
+                            anchorPrefixes, priorUnknowns, paginationOwner,
                             allSessionPages, byThread[log.Thread], responseEntries, prefixes);
                         if (candidate != null) paginatedCandidates[pending] = candidate;
                     }

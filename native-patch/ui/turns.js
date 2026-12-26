@@ -12,7 +12,7 @@ export function createTurns(ui) {
   // Native duration and previous-message summaries share the same turn key.
   const turnRows = new Map();
   let turnObserver, turnTextObserver, turnThemeObserver, turnScanTimer, turnRequestTimer, turnRefreshTimer;
-  let turnTextTargets = [];
+  let turnTextTargets = [], observedTitle;
   let turnPending = null, turnGeneration = 0, turnSequence = 0, turnInstalled = false, turnScope;
   let conversationRead = null, conversationTitle, conversationTitleText;
   const toolbarSelector = '[data-app-shell-header-toolbar="true"]';
@@ -28,14 +28,7 @@ export function createTurns(ui) {
   const turnSelector = `${turnKeySelector} :is(${turnDisclosure}, .text-size-chat.text-secondary > button)`;
   const turnDescription = localOnly ? words("本机记录，金额为 API 等值估算","Local records with estimated API equivalents") :
     words("按本机全部用量折算，含 Credits 和待确认用量。实际套餐用量见分账。","Full local equivalent includes Credits and unassigned usage. See the plan breakdown for usage by phase.");
-  const turnButtons = () => {
-    const candidates = [...document.querySelectorAll(turnSelector)];
-    if (turnTextObserver && (candidates.length !== turnTextTargets?.length || candidates.some((button,index) => button !== turnTextTargets[index]))) {
-      turnTextObserver.disconnect();
-      for (const button of candidates) turnTextObserver.observe(button,{characterData:true,subtree:true});
-      if (conversationTitle) turnTextObserver.observe(conversationTitle,{childList:true,characterData:true,subtree:true});
-      turnTextTargets = candidates;
-    }
+  const turnButtons = (candidates = document.querySelectorAll(turnSelector)) => {
     const seen = new Set(), visible = [];
     for (const button of candidates) {
       const id = button.closest('[data-content-search-turn-key]')?.getAttribute('data-content-search-turn-key');
@@ -82,10 +75,7 @@ export function createTurns(ui) {
     const title=[...document.querySelectorAll(conversationTitleSelector)].find(node=>node.getClientRects().length);
     if(title!==conversationTitle || title?.textContent!==conversationTitleText) {
       resetConversationUsage();
-      if(conversationTitle!==title) {
-        conversationTitle=title;
-        turnTextTargets=null;
-      }
+      conversationTitle=title;
       conversationTitleText=title?.textContent;
     }
     if (!title) {
@@ -153,7 +143,17 @@ export function createTurns(ui) {
     if (label.getAttribute('aria-label') !== accessible) label.setAttribute('aria-label', accessible);
   };
   const renderTurns = () => {
-    const buttons = ui.config.preferences.turnBadges ? turnButtons() : [];
+    // The conversation total follows title changes even when per-turn badges are off.
+    const candidates = ui.config.preferences.turnBadges ? [...document.querySelectorAll(turnSelector)] : [];
+    if (observedTitle !== conversationTitle || candidates.length !== turnTextTargets.length ||
+        candidates.some((button,index) => button !== turnTextTargets[index])) {
+      turnTextObserver.disconnect();
+      for (const button of candidates) turnTextObserver.observe(button,{characterData:true,subtree:true});
+      if (conversationTitle) turnTextObserver.observe(conversationTitle,{childList:true,characterData:true,subtree:true});
+      observedTitle = conversationTitle;
+      turnTextTargets = candidates;
+    }
+    const buttons = turnButtons(candidates);
     const styles = buttons.map(button => {
       const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
       let text = walker.nextNode();
@@ -413,7 +413,7 @@ export function createTurns(ui) {
     document.addEventListener('visibilitychange', onTurnEnvironmentChange);
     globalThis.__codexQuotaTurnUsageCleanup = () => {
       turnInstalled = false;
-      turnObserver.disconnect(); turnTextObserver.disconnect(); turnTextTargets = []; turnThemeObserver.disconnect();
+      turnObserver.disconnect(); turnTextObserver.disconnect(); turnTextTargets = []; observedTitle = undefined; turnThemeObserver.disconnect();
       turnColorScheme.removeEventListener('change', onTurnEnvironmentChange);
       document.removeEventListener('scroll', onTurnScroll, true);
       window.removeEventListener('resize', onTurnEnvironmentChange);

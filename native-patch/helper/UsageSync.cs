@@ -16,7 +16,6 @@ internal static partial class CodexNativeQuotaPatch
 {
     private static partial class UsageSync
     {
-        private const string InvitePrefix = "codexbar-sync://v1/";
         private const int MaxPlaintext = 2 * 1024 * 1024;
         private const long MaxCount = 9007199254740991L;
         private const int DefaultSyncIntervalMinutes = 5;
@@ -75,36 +74,6 @@ internal static partial class CodexNativeQuotaPatch
             if (label == null || label.Length > 64 || label.Any(Char.IsControl) || label.Count(c => !Char.IsLowSurrogate(c)) > 32)
                 throw new InvalidDataException("Invalid nickname");
             return label;
-        }
-        internal static string RelayUrl(string raw)
-        {
-            Uri uri;
-            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
-                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
-                uri.Host.Length == 0 || uri.HostNameType == UriHostNameType.IPv6 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
-                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
-                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1)(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
-                throw new SyncError("SYNC_RELAY_URL_INVALID");
-            return raw.TrimEnd('/');
-        }
-        // Separate local identity normalization for legacy v3.7.10 configs (including IPv6 literals)
-        // so leaving a legacy group preserves its original local retirement/handoff/held/pending paths
-        // without ever permitting network requests to IPv6 literals.
-        internal static string LegacyRelayUrl(string raw)
-        {
-            Uri uri;
-            if (String.IsNullOrEmpty(raw) || raw.Length > 256 || raw.Trim() != raw || raw.Any(Char.IsControl) ||
-                raw.IndexOfAny(new[] { '?', '#', '\\' }) >= 0 || !Uri.TryCreate(raw, UriKind.Absolute, out uri) ||
-                uri.Host.Length == 0 || uri.UserInfo.Length != 0 || raw.Split('/').Take(3).Any(part => part.Contains("@")) ||
-                !(uri.Scheme == "https" || (uri.Scheme == "http" &&
-                    Regex.IsMatch(raw, @"\Ahttp://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))))
-                throw new SyncError("SYNC_RELAY_URL_INVALID");
-            return raw.TrimEnd('/');
-        }
-        private static bool IsSupportedRelayUrl(string raw)
-        {
-            try { RelayUrl(raw); return true; }
-            catch (SyncError) { return false; }
         }
         private static string B64(byte[] value) { return Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_'); }
         private static byte[] Un64(string value)
@@ -569,93 +538,6 @@ internal static partial class CodexNativeQuotaPatch
                 if (!(used >= 0 && used <= 100)) throw new InvalidDataException();
             }
         }
-        internal static Map DecodeInvite(string code, string account)
-        {
-            try
-            {
-                if (code == null || code.Length > 4096 || !code.StartsWith(InvitePrefix, StringComparison.Ordinal)) throw new FormatException();
-                var invite = Json.DeserializeObject(Utf8.GetString(Un64(code.Substring(InvitePrefix.Length)))) as Map;
-                if (Count(Field(invite, "v")) != 1 || !SafeId(Str(invite, "g")) || !SafeId(Str(invite, "m")) ||
-                    !SafeId(Str(invite, "t")) || !Regex.IsMatch(Str(invite, "a") ?? "", @"\A[A-Za-z0-9_-]{43}\z") ||
-                    Un64(Str(invite, "k")).Length != 32 || Str(invite, "u") == null) throw new FormatException();
-                Label(Str(invite, "n"));
-                invite["u"] = RelayUrl(Str(invite, "u"));
-                if (Str(invite, "a") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
-                return invite;
-            }
-            catch (SyncError) { throw; }
-            catch (Exception e) when (e is ArgumentException || e is IOException || e is InvalidDataException || e is FormatException || e is InvalidOperationException)
-            { throw new SyncError("SYNC_INVITE_INVALID"); }
-        }
-        private static Map Request(string url, string method, string token, Map body = null, string etag = null, string activity = null)
-        {
-            string unused;
-            return Request(url, method, token, body, etag, activity, out unused);
-        }
-        private static Map Request(string url, string method, string token, Map body, string etag, string activity, out string presenceHeader, string scanReceipt = null, string joinBlob = null, string syncStatus = null)
-        {
-            presenceHeader = null;
-            var req = (HttpWebRequest)WebRequest.Create(url);
-            req.AllowAutoRedirect = false;
-            req.Method = method;
-            req.Proxy = SettingsProxy(ReadNetworkSettings(), null);
-            req.Timeout = req.ReadWriteTimeout = IoDeadlineMilliseconds;
-            req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
-            var snapshots = method == "GET" && url.EndsWith("/snapshots", StringComparison.Ordinal);
-            if (snapshots) req.Headers["X-Codex-Update-Hint"] = "1";
-            if (snapshots && syncStatus != null) req.Headers["X-Codex-Sync"] = syncStatus;
-            if (snapshots && scanReceipt != null) req.Headers["X-Codex-Scan"] = scanReceipt;
-            if (snapshots && joinBlob != null) req.Headers["X-Codex-Join"] = joinBlob;
-            if (etag != null) req.Headers[HttpRequestHeader.IfNoneMatch] = etag;
-            if (activity == "active" || activity == "idle") req.Headers["X-Codex-Activity"] = activity;
-            using (var deadline = new CancellationTokenSource(IoDeadlineMilliseconds))
-            using (deadline.Token.Register(req.Abort))
-            {
-                try
-                {
-                    if (body != null)
-                    {
-                        var bytes = Utf8.GetBytes(Json.Serialize(body));
-                        req.ContentType = "application/json; charset=utf-8"; req.ContentLength = bytes.Length;
-                        using (var stream = req.GetRequestStream()) stream.Write(bytes, 0, bytes.Length);
-                    }
-                    using (var response = (HttpWebResponse)req.GetResponse())
-                    using (var stream = response.GetResponseStream())
-                    {
-                        presenceHeader = response.Headers["X-Codex-Presence"];
-                        if ((int)response.StatusCode == 304 && etag != null)
-                        {
-                            if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                            return null;
-                        }
-                        if ((int)response.StatusCode != (method == "POST" ? 201 : 200)) throw new InvalidDataException();
-                        var serializer = new JavaScriptSerializer { MaxJsonLength = 17 * 1024 * 1024 };
-                        var result = serializer.DeserializeObject(Utf8.GetString(ReadBounded(stream,
-                            snapshots ? serializer.MaxJsonLength : 65536))) as Map;
-                        if (!object.Equals(Field(result, "ok"), true)) throw new InvalidDataException();
-                        if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                        return result;
-                    }
-                }
-                catch (WebException e)
-                {
-                    using (var response = e.Response as HttpWebResponse)
-                    {
-                        if (deadline.IsCancellationRequested || e.Status == WebExceptionStatus.Timeout) throw new SyncError("REQUEST_TIMEOUT");
-                        var code = response == null ? 0 : (int)response.StatusCode;
-                        if (code == 304 && etag != null)
-                        {
-                            presenceHeader = response.Headers["X-Codex-Presence"];
-                            if (snapshots) NotifyUpdateHint(response.Headers["X-Codex-Required-Version"]);
-                            return null;
-                        }
-                        if (code == 412 && method == "PUT") throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
-                        throw new SyncError(code == 401 || code == 403 ? "SYNC_AUTH_FAILED" : code == 409 ? "SYNC_MEMBER_LIMIT" : "SYNC_NETWORK_ERROR");
-                    }
-                }
-                catch (IOException) { throw new SyncError(deadline.IsCancellationRequested ? "REQUEST_TIMEOUT" : "SYNC_NETWORK_ERROR"); }
-            }
-        }
         private static string Stamp(object milliseconds)
         {
             return milliseconds == null ? null : Epoch.AddMilliseconds(Count(milliseconds)).ToString("o", CultureInfo.InvariantCulture);
@@ -679,11 +561,12 @@ internal static partial class CodexNativeQuotaPatch
             }
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
-        private static void Write(string path, object map)
+        private static string StorageJson(object map)
         {
             var serializer = new JavaScriptSerializer { MaxJsonLength = 72 * 1024 * 1024 };
-            WriteText(path, serializer.Serialize(map));
+            return serializer.Serialize(map);
         }
+        private static void Write(string path, object map) { WriteText(path, StorageJson(map)); }
         private static Map Accounts(string root)
         {
             var path = Path.Combine(root, "sync-config.json");
@@ -695,15 +578,46 @@ internal static partial class CodexNativeQuotaPatch
         }
         private static Map Config(string root, string account)
         {
-            lock (StoreGate) return Field(Accounts(root), account) as Map;
+            Map cfg;
+            lock (StoreGate) cfg = Field(Accounts(root), account) as Map;
+            if (cfg != null) ValidateMembership(cfg);
+            return cfg;
         }
-        private static void SaveConfig(string root, string account, Map cfg)
+        // Auxiliary checks must not wake the usage scanner or report a stale group
+        // while the configuration is unreadable. Explicit sync operations use Config.
+        private static Map ProbeConfig(string root, string account)
+        {
+            try { return Config(root, account); }
+            catch (Exception e) when (e is SyncError || e is IOException || e is UnauthorizedAccessException ||
+                e is InvalidDataException || e is ArgumentException || e is InvalidOperationException || e is FormatException || e is OverflowException)
+            {
+                LogStartup("usage-sync-config-unavailable", 0, e);
+                return null;
+            }
+        }
+        private static bool SameMembership(Map first, Map second)
+        {
+            return first != null && second != null && Str(first,"groupId") == Str(second,"groupId") &&
+                Str(first,"memberId") == Str(second,"memberId");
+        }
+        internal static void SaveConfig(string root, string account, Map cfg, Map offer = null)
         {
             lock (StoreGate)
             {
                 var accounts = Accounts(root);
                 if (cfg == null) accounts.Remove(account); else accounts[account] = cfg;
-                Write(Path.Combine(root, "sync-config.json"), new Map { { "version", 1 }, { "accounts", accounts } });
+                var path = Path.Combine(root, "sync-config.json");
+                var data = new Map { { "version", 1 }, { "accounts", accounts } };
+                if (offer == null) { Write(path, data); return; }
+                if (Str(cfg,"role")!="admin" || Str(cfg,"groupId")!=Str(offer,"group") || Str(offer,"account")!=account)
+                    throw new InvalidDataException("Offer does not belong to this group owner");
+                // A failed switch must leave both the selected mode and its quote
+                // intact. Readers use StoreGate for configuration and ReferenceGate
+                // for estimates, both held by the owner during this change.
+                CommitFileWrites(new List<Tuple<string,string>> {
+                    Tuple.Create(path, StorageJson(data)),
+                    Tuple.Create(OfferPath(root,account), Json.Serialize(offer))
+                });
             }
         }
         private static string CachePath(string root, string account) { return Path.Combine(root, "sync-cache", account + ".json"); }
@@ -720,7 +634,7 @@ internal static partial class CodexNativeQuotaPatch
                         if (peer.ContainsKey("phases")) ValidatePhases(peer, peer["phases"]);
                     Caches[path] = cache;
                 }
-                return cache != null && Str(cache, "groupId") == Str(cfg, "groupId") && Str(cache, "memberId") == Str(cfg, "memberId")
+                return SameMembership(cache, cfg)
                     ? new Map(cache) : new Map { { "groupId", cfg["groupId"] }, { "memberId", cfg["memberId"] } };
             }
         }
@@ -732,7 +646,7 @@ internal static partial class CodexNativeQuotaPatch
             var account = AccountHash(key);
             Map cache;
             lock (StoreGate)
-                if (!Caches.TryGetValue(CachePath(root,account),out cache)) return null;
+                if (!Caches.TryGetValue(CachePath(root,account),out cache) || !SameMembership(cache, ProbeConfig(root,account))) return null;
             var snapshot = new Map { { "account",account } };
             foreach (var name in new[] { "memberId","groupId","lastError","syncDetail","localIncomplete","uploadPending",
                 "heldDays","usageQuality","historyError","billingOmitted","priorIncomplete","presenceReceivedAt","presenceSkewSeconds",
@@ -773,7 +687,7 @@ internal static partial class CodexNativeQuotaPatch
         // committed in that slot. No host ID, member token or matching by nickname.
         private static string RetirementPath(string root,string account,Map cfg)
         {
-            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentityUrl(cfg)))+".json");
+            return Path.Combine(root,"sync-retired",account,B64(DigestBlob(GroupIdentity(cfg)))+".json");
         }
         // Before the first join request reaches the relay, only this Windows
         // profile can link the old slot to a reinstall. Keep just its proofs,
@@ -782,14 +696,14 @@ internal static partial class CodexNativeQuotaPatch
         {
             var home=Path.GetFullPath(logs).TrimEnd('\\','/').ToUpperInvariant();
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|"+home))+".json");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentity(cfg)+"|"+home))+".json");
         }
         private static void SaveHandoff(string logs,string account,Map cfg,Map proofs)
         {
             Write(HandoffPath(logs,account,cfg),new Map{{"proofsProtected",Protect(Json.Serialize(proofs))}});
         }
         // Unlike the proof, retained usage stays inside the installation. Scope
-        // it to this account, relay group and log root, not the next invite.
+        // it to this account, sync group and log root, not the next invite.
         private static string HeldPath(string root,string logs,string account,Map cfg)
         {
             return Path.Combine(root,"sync-retired",account,Path.GetFileNameWithoutExtension(HandoffPath(logs,account,cfg))+".held");
@@ -800,7 +714,7 @@ internal static partial class CodexNativeQuotaPatch
         private static string ClaimPath(string account,Map cfg)
         {
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentityUrl(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
+                "CodexUsageCard-Handoffs", B64(DigestBlob(account+"|"+GroupIdentity(cfg)+"|invite|"+Str(cfg,"memberId")))+".pending");
         }
         private static string RetirementProof(Map cfg)
         {
@@ -818,20 +732,6 @@ internal static partial class CodexNativeQuotaPatch
         private static string RetirementTag(string member,string proof)
         {
             return B64(DigestBlob(member+"|"+proof));
-        }
-        private static Dictionary<string,Map> SnapshotRows(Map pulled,string group)
-        {
-            if (Str(pulled,"groupId")!=group || Stamp(pulled["serverTime"])==null || !(Field(pulled,"snapshots") is object[]) ||
-                !Regex.IsMatch(Str(pulled,"etag") ?? "", "\\A\"[a-f0-9]{32}\"\\z") || ArrayField(pulled,"snapshots").Length>32)
-                throw new InvalidDataException();
-            var rows=new Dictionary<string,Map>(StringComparer.Ordinal);
-            foreach (Map row in ArrayField(pulled,"snapshots"))
-            {
-                string id=Str(row,"memberId");
-                if (!SafeId(id) || rows.ContainsKey(id)) throw new InvalidDataException();
-                rows.Add(id,row);
-            }
-            return rows;
         }
         private static Map OpenSnapshot(Map row,byte[] key,string group,string account)
         {
@@ -913,7 +813,8 @@ internal static partial class CodexNativeQuotaPatch
             var retired=Field(cache,"retiredTags") as Map;
             var changed=Peers(cache).Any(p=>!present.Contains(Str(p,"memberId")) && Field(retired,Str(p,"memberId"))==null);
             if (changed)
-                Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
+                lock (StoreGate)
+                    Write(Path.Combine(root,"account-calibration",account,"membership.json"),new Map { ["changedAt"]=now.UtcTicks });
             cache["peers"]=next;
             return changed;
         }
@@ -994,7 +895,7 @@ internal static partial class CodexNativeQuotaPatch
                 catch { }
             }
         }
-        private static void ApplyPresenceFromBody(Map cache, Map pulled, DateTimeOffset receivedAt)
+        private static void ApplyPresence(Map cache, Map pulled, DateTimeOffset receivedAt)
         {
             var rows = Field(pulled, "presence") as object[];
             if (rows == null || rows.Length > 32) return;
@@ -1012,38 +913,13 @@ internal static partial class CodexNativeQuotaPatch
             }
             StorePresence(cache, entries, Field(pulled, "serverTime"), receivedAt);
         }
-        private static void ApplyPresenceFromHeader(Map cache, string header, DateTimeOffset receivedAt)
-        {
-            if (String.IsNullOrEmpty(header) || header.Length > 8192) return;
-            try
-            {
-                var doc = Json.DeserializeObject(Utf8.GetString(Un64(header.Trim()))) as Map;
-                var rows = Field(doc, "presence") as object[];
-                if (rows == null || rows.Length > 32) return;
-                var entries = new Map();
-                foreach (var item in rows)
-                {
-                    var row = item as object[];
-                    if (row == null || row.Length < 3) continue;
-                    var id = row[0] as string;
-                    if (!SafeId(id)) continue;
-                    string seen = null;
-                    try { seen = Stamp(row[1]); } catch { }
-                    entries[id] = new Map { { "lastSeenAt", seen }, { "activity", NormalizeActivity(row[2]) }, { "scan", row.Length > 3 ? row[3] as string : null },
-                        { "scanReceivedAt", row.Length > 4 ? row[4] : null } };
-                    ReadStatus((Map)entries[id],row.Length > 5 ? row[5] as string : null);
-                }
-                StorePresence(cache, entries, Field(doc, "serverTime"), receivedAt);
-            }
-            catch { /* Ignore malformed optional presence headers from third-party proxies or legacy relays. */ }
-        }
         private static bool PresenceFresh(Map cfg, Map cache, DateTimeOffset now)
         {
             // A failed local scan can still have a successful relay GET and fresh peer presence.
             var error = Str(cache, "lastError");
             return object.Equals(Field(cfg, "enabled"), true) && (error == null || error == "LOCAL_USAGE_UNAVAILABLE" || error == "UPLOAD_PENDING") &&
                 !Due(cache, "presenceReceivedAt", now, 720) &&
-                System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable();
+                Provider(cfg).Available;
         }
         private static void AttachPresence(Map item, Map cache, bool isLocal, bool localActive, DateTimeOffset now, bool fresh)
         {
@@ -1129,15 +1005,15 @@ internal static partial class CodexNativeQuotaPatch
                 AttachPresence(selfItem, cache, true, localActive, now, fresh);
                 members[local] = selfItem;
             }
+            var provider = cfg == null ? null : Provider(cfg);
             var result = new Map { { "ok", true }, { "action", action }, { "configured", cfg != null }, { "enabled", object.Equals(Field(cfg, "enabled"), true) },
-                { "role", Str(cfg,"role") }, { "relayUrl", Str(cfg,"relayUrl") }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
+                { "role", Str(cfg,"role") }, { "provider", provider?.Id }, { "groupId", Str(cfg,"groupId") }, { "memberId", Str(cfg,"memberId") },
                 { "nickname", Str(cfg,"nickname") }, { "shareSamples", cfg != null },
                 { "syncIntervalMinutes", SyncIntervalMinutes(cfg) },
                 { "lastSyncAt", Field(cache,"lastSyncAt") }, { "lastError", Str(cache,"lastError") }, { "syncDetail", Str(cache,"syncDetail") },
                 { "historyError", Str(cache,"historyError") }, { "billingOmitted", BillingIncomplete(cache) },
                 { "members", members.Values.ToArray() } };
-            if (cfg != null && !IsSupportedRelayUrl(Str(cfg, "relayUrl")))
-                result["relayIncompatible"] = true;
+            if (provider != null) provider.Describe(Str(cfg, provider.EndpointField), result);
             if (Object.Equals(result["enabled"],true) && Str(cache,"lastError")!="SYNC_AUTH_FAILED")
             {
                 var account=AccountHash(accountKey);
@@ -1163,18 +1039,6 @@ internal static partial class CodexNativeQuotaPatch
                 }
             }
             return result;
-        }
-        private static string GroupsUrl(Map cfg)
-        {
-            var group = Str(cfg, "groupId");
-            if (!SafeId(group)) throw new InvalidDataException();
-            return RelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
-        }
-        private static string GroupIdentityUrl(Map cfg)
-        {
-            var group = Str(cfg, "groupId");
-            if (!SafeId(group)) throw new InvalidDataException();
-            return LegacyRelayUrl(Str(cfg, "relayUrl")) + "/v1/groups/" + group;
         }
         private static void CheckLogin(Func<bool> active)
         {
@@ -1204,24 +1068,7 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         if (cfg != null) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
                         var admin = action == "create_group";
-                        var invite = admin ? null : DecodeInvite(Str(query, "inviteCode"), account);
-                        var url = admin ? RelayUrl(Str(query, "relayUrl")) : Str(invite, "u");
-                        var requestedNick = Str(query, "nickname");
-                        var fallbackNick = admin ? "Owner" : (String.IsNullOrWhiteSpace(Str(invite, "n")) ? "Member" : Str(invite, "n"));
-                        var nick = Label(String.IsNullOrWhiteSpace(requestedNick) ? fallbackNick : requestedNick.Trim());
-                        var secret = (Str(query, "adminSecret") ?? "").Trim();
-                        if (admin && (String.IsNullOrWhiteSpace(secret) || secret.Any(Char.IsWhiteSpace))) throw new SyncError("SYNC_AUTH_FAILED");
-                        var receipt = admin ? Request(url + "/v1/groups", "POST", secret, new Map { { "accountHash", account }, { "ownerLabel", nick } }) : null;
-                        if (admin && Str(receipt, "accountHash") != account) throw new SyncError("SYNC_ACCOUNT_MISMATCH");
-                        var group = admin ? Str(receipt, "groupId") : Str(invite, "g");
-                        var member = admin ? Str(receipt, "memberId") : Str(invite, "m");
-                        var token = admin ? Str(receipt, "memberToken") : Str(invite, "t");
-                        if (!SafeId(group) || !SafeId(member) || !SafeId(token)) throw new InvalidDataException();
-                        var created = new Map { { "role", admin ? "admin" : "member" }, { "relayUrl", url }, { "groupId", group }, { "memberId", member },
-                            { "nickname", nick }, { "enabled", true }, { "shareSamples", true },
-                            { "syncIntervalMinutes", DefaultSyncIntervalMinutes },
-                            { "memberTokenProtected", Protect(token) }, { "groupKeyProtected", Protect(admin ? B64(RandomBytes(32)) : Str(invite, "k")) } };
-                        if (admin) created["adminSecretProtected"] = Protect(secret);
+                        var created = NewMembership(query, account, admin);
                         var retiredPath=RetirementPath(root,account,created);
                         if (!admin)
                         {
@@ -1239,7 +1086,7 @@ internal static partial class CodexNativeQuotaPatch
                             SaveConfig(root,account,created);
                             cfg=created;
                         };
-                        if (admin) confirm(); // the group creation POST already succeeded
+                        if (admin) confirm(); // The provider already created the group.
                         cache = Cache(path, created);
                         try { Sync(root, logs, key, account, path, created, cache, true, active, newGroup: admin, confirmJoin:admin ? null : confirm); }
                         catch (Exception e) when (!admin && (cfg==null || ErrorCode(e)=="SYNC_AUTH_FAILED"))
@@ -1255,6 +1102,12 @@ internal static partial class CodexNativeQuotaPatch
                     else
                     {
                         if (cfg == null) throw new SyncError("SYNC_ACCOUNT_REQUIRED");
+                        var provider = Provider(cfg);
+                        // An action may have been queued in a different window before a leave/rejoin.
+                        if ((query.ContainsKey("provider") && Provider(query) != provider) ||
+                            (query.ContainsKey("groupId") && Str(query, "groupId") != Str(cfg, "groupId")) ||
+                            (query.ContainsKey("selfMemberId") && Str(query, "selfMemberId") != Str(cfg, "memberId")))
+                            throw new SyncError("SYNC_ACCOUNT_MISMATCH");
                         if (action == "leave_group")
                         {
                             var retired=new Map(Field(cfg,"retired") as Map ?? new Map());
@@ -1312,9 +1165,8 @@ internal static partial class CodexNativeQuotaPatch
                                     history[now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]=mode;
                                     var next=new Map(cfg) { ["estimateModes"]=history };
                                     needOffer=!CurrentEstimate(root,account,key,now);
-                                    if (!needOffer)
-                                        SaveOffer(root,key,next,BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
-                                    SaveConfig(root,account,next);
+                                    SaveConfig(root,account,next,needOffer ? null :
+                                        BuildTeamRates(key,Str(next,"groupId"),activeReference,now,next));
                                     cfg=next;
                                     Interlocked.Increment(ref workerRevision);
                                     changedMode=true;
@@ -1344,23 +1196,19 @@ internal static partial class CodexNativeQuotaPatch
                         else
                         {
                             if (Str(cfg, "role") != "admin") throw new SyncError("SYNC_AUTH_FAILED");
-                            var url = GroupsUrl(cfg) + "/members";
-                            var token = Secret(cfg, "adminSecret");
+                            var target = provider.Target(cfg, admin: true);
                             if (action == "create_invite")
                             {
                                 var label = Label(Str(query, "label") ?? "");
-                                var added = Request(url, "POST", token, new Map { { "label", label } });
-                                if (Str(added, "groupId") != Str(cfg, "groupId") || !SafeId(Str(added, "memberId")) || !SafeId(Str(added, "memberToken")))
-                                    throw new InvalidDataException();
-                                invitation = InvitePrefix + B64(Utf8.GetBytes(Json.Serialize(new Map { { "v", 1 }, { "u", cfg["relayUrl"] }, { "g", cfg["groupId"] },
-                                    { "a", account }, { "m", added["memberId"] }, { "t", added["memberToken"] }, { "k", Secret(cfg, "groupKey") }, { "n", label } })));
+                                var added = provider.AddMember(target, label);
+                                invitation = EncodeInvite(provider, target, cfg, account, label, added);
                                 invitedMemberId = Str(added, "memberId");
                                 cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Concat(new[] { Member(invitedMemberId, label, false, null) }).ToArray();
                             }
                             else if (action == "list_members")
                             {
-                                var list = Request(url, "GET", token);
-                                if (Str(list, "groupId") != Str(cfg, "groupId") || !(Field(list,"members") is object[])) throw new InvalidDataException();
+                                var list = provider.ListMembers(target);
+                                if (Str(list, "groupId") != target.Group || !(Field(list,"members") is object[])) throw new InvalidDataException();
                                 var members = new List<Map>();
                                 var presence = new Map();
                                 var hasPresenceField = false;
@@ -1389,26 +1237,26 @@ internal static partial class CodexNativeQuotaPatch
                                 var id = Str(query, "memberId");
                                 if (!SafeId(id) || id == Str(cfg, "memberId")) throw new SyncError("SYNC_AUTH_FAILED");
                                 // Read the current chain even if this admin missed the rejoin.
-                                // Remove verified former slots first. Until the last DELETE succeeds
+                                // Remove verified former slots first. Until the last removal succeeds
                                 // the replacement still carries the proof needed for a retry.
                                 var group=Str(cfg,"groupId");
                                 var groupKey=Un64(Secret(cfg,"groupKey"));
-                                var pulled=Request(GroupsUrl(cfg)+"/snapshots","GET",Secret(cfg,"memberToken"));
-                                var slots=SnapshotRows(pulled,group);
-                                Map target;
+                                var pulled = provider.Pull(provider.Target(cfg), new SnapshotQuery());
+                                var slots = pulled.Rows;
+                                Map memberSlot;
                                 var remove=new List<string>();
-                                if (slots.TryGetValue(id,out target))
+                                if (slots.TryGetValue(id,out memberSlot))
                                 {
-                                    var proofs=Field(OpenSnapshot(target,groupKey,group,account),"retired") as Map;
-                                    remove.AddRange(VerifiedSlots(slots,proofs,groupKey,group,account,PendingTags(pulled,slots))
+                                    var proofs=Field(OpenSnapshot(memberSlot,groupKey,group,account),"retired") as Map;
+                                    remove.AddRange(VerifiedSlots(slots,proofs,groupKey,group,account,pulled.Pending)
                                         .Select(p=>Str(p,"memberId")).Where(old=>old!=id && old!=Str(cfg,"memberId")));
                                 }
                                 remove.Add(id);
                                 foreach (var slot in remove)
                                 {
                                     CheckLogin(active);
-                                    var revoked=Request(url+"/"+slot,"DELETE",token);
-                                    if (Str(revoked,"memberId")!=slot || Str(revoked,"groupId")!=group || Stamp(revoked["revokedAt"])==null)
+                                    var revoked = provider.RevokeMember(target, slot);
+                                    if (Str(revoked,"memberId")!=slot || Str(revoked,"groupId")!=target.Group || Stamp(revoked["revokedAt"])==null)
                                         throw new InvalidDataException();
                                 }
                                 ReplacePeers(root,account,cache,Peers(cache).Where(p=>!remove.Contains(Str(p,"memberId"))).ToArray(),DateTimeOffset.UtcNow);
@@ -1992,12 +1840,15 @@ internal static partial class CodexNativeQuotaPatch
         }
         internal static Map UploadBody(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted)
         {
-            return UploadBodyCore(snapshot, updated, key, group, member, previous, out omitted, false);
+            bool hasRates;
+            return UploadBodyCore(snapshot, updated, key, group, member, previous, out omitted, out hasRates);
         }
-        private static Map UploadBodyCore(Map snapshot, long updated, byte[] key, string group, string member, string previous, out bool omitted, bool compacted)
+        private static Map UploadBodyCore(Map snapshot, long updated, byte[] key, string group, string member, string previous,
+            out bool omitted, out bool hasRates, bool compacted = false)
         {
             // Compare content independently of upload time and random encryption IVs.
             omitted = false;
+            hasRates = snapshot.ContainsKey("teamRates");
             var hash = ContentHash(snapshot);
             if (hash == previous) return null;
             var phases = Str(snapshot, "phases");
@@ -2027,13 +1878,6 @@ internal static partial class CodexNativeQuotaPatch
             bool plainOverflow = Utf8.GetByteCount(attachment) > MaxPlaintext;
             string paidBlob = plainOverflow ? null : Encrypt(attachment, key, group, member);
             bool sizeOverflow = plainOverflow || paidBlob.Length > 131072 || blob.Length + paidBlob.Length > 524288;
-            // Optional rates never displace usage, identity or billing evidence.
-            if (sizeOverflow && snapshot.ContainsKey("teamRates"))
-            {
-                var usageOnly=new Map(snapshot);
-                usageOnly.Remove("teamRates");
-                return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,compacted);
-            }
             if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo") || snapshot.ContainsKey("gapEvidence")))
             {
                 // Merge both gap formats losslessly and coalesce contiguous slots into
@@ -2044,14 +1888,22 @@ internal static partial class CodexNativeQuotaPatch
                 if (mergedGap.Count > 1) coarse["gapInfo"]=mergedGap;
                 else coarse.Remove("gapInfo");
                 if (!mergedGap.ContainsKey("openUntil")) coarse.Remove("gapEvidence");
-                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,out hasRates,true);
+            }
+            // Try lossless compaction first. Optional rates must never displace
+            // usage, identity or billing evidence if the result still overflows.
+            if (sizeOverflow && hasRates)
+            {
+                var usageOnly=new Map(snapshot);
+                usageOnly.Remove("teamRates");
+                return UploadBodyCore(usageOnly,updated,key,group,member,previous,out omitted,out hasRates,compacted);
             }
             if (sizeOverflow && snapshot.ContainsKey("gapEvidence"))
             {
                 // Conservatively degrade openUntil to a hard open gap before dropping gapInfo.
                 var conservative=new Map(snapshot);
                 conservative.Remove("gapEvidence");
-                return UploadBodyCore(conservative,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(conservative,updated,key,group,member,previous,out omitted,out hasRates,true);
             }
             if (sizeOverflow && snapshot.ContainsKey("gapInfo"))
             {
@@ -2060,7 +1912,7 @@ internal static partial class CodexNativeQuotaPatch
                 coarse.Remove("gapInfo");
                 coarse.Remove("gapSlots");
                 coarse.Remove("gapEvidence");
-                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,true);
+                return UploadBodyCore(coarse,updated,key,group,member,previous,out omitted,out hasRates,true);
             }
             if (sizeOverflow && extra.ContainsKey("priorRanges"))
             {
@@ -2068,7 +1920,7 @@ internal static partial class CodexNativeQuotaPatch
                 var recentOnly=new Map(snapshot);
                 recentOnly.Remove("priorRanges");
                 recentOnly.Remove("priorGaps");
-                var reduced=UploadBodyCore(recentOnly,updated,key,group,member,previous,out omitted,compacted);
+                var reduced=UploadBodyCore(recentOnly,updated,key,group,member,previous,out omitted,out hasRates,compacted);
                 omitted=true;
                 return reduced;
             }
@@ -2084,7 +1936,7 @@ internal static partial class CodexNativeQuotaPatch
                     var minimal=new Map(snapshot);
                     minimal.Remove("phases"); minimal.Remove("paidRanges"); minimal.Remove("clockFrom");
                     if (minimal.Count==snapshot.Count) throw new InvalidDataException();
-                    var reduced=UploadBodyCore(minimal,updated,key,group,member,previous,out omitted,compacted);
+                    var reduced=UploadBodyCore(minimal,updated,key,group,member,previous,out omitted,out hasRates,compacted);
                     omitted=true;
                     return reduced;
                 }
@@ -2125,35 +1977,36 @@ internal static partial class CodexNativeQuotaPatch
             {
                 CheckLogin(active);
                 var group = Str(cfg, "groupId"); var member = Str(cfg, "memberId");
-                var url = GroupsUrl(cfg); var token = Secret(cfg, "memberToken");
-                string presenceHeader = String.Empty;
+                var provider = Provider(cfg);
+                var target = provider.Target(cfg);
                 var receipt=Str(cache,"scanReceipt");
                 string joinBlob=null;
                 bool unpublished=Str(cache,"lastUploadHash")==null && Str(cfg,"role")=="member";
                 if (idle)
                 {
-                    // A wildcard touches presence without downloading snapshots or advancing lastSyncAt.
-                    Request(url + "/snapshots", "GET", token, null, "*", unpublished ? null : "idle", out presenceHeader, receipt, null, SyncStatus(cache,incomplete ? Str(cache,"syncDetail") : null));
-                    ApplyPresenceFromHeader(cache, presenceHeader, DateTimeOffset.UtcNow);
+                    // A heartbeat updates presence without advancing lastSyncAt.
+                    var heartbeatRead = provider.Pull(target, new SnapshotQuery(activity: unpublished ? null : "idle",
+                        scanReceipt: receipt, status: SyncStatus(cache,incomplete ? Str(cache,"syncDetail") : null), presenceOnly: true));
+                    ApplyPresence(cache, heartbeatRead.Presence, DateTimeOffset.UtcNow);
                     var remaining=incomplete ? "LOCAL_USAGE_UNAVAILABLE" : cache.ContainsKey("uploadPending") ? "UPLOAD_PENDING" : null;
                     if (Str(cache,"lastError")!=remaining) { cache["lastError"]=remaining; persist=true; }
                     return;
                 }
                 var key = Un64(Secret(cfg, "groupKey"));
                 var scan = !membersOnly && !heartbeat && (manual || Due(cache, cache.ContainsKey("lastUploadAttemptAt") ? "lastUploadAttemptAt" : "lastUploadAt", now, uploadCooldown));
-                // A missing activity header would keep renewing an old "active" state on every panel pull.
+                // A missing activity value would keep renewing an old "active" state on every panel pull.
                 var recentlyActive = membersOnly ? LocalUsage.IsRecentlyActive(logs, now, accountKey)
                     : !scan && (Compute==null ? LocalUsage.RefreshActivity(logs, now, accountKey)
                         : new DateTimeOffset(Convert.ToInt64(Compute(root,logs,new Map {{"kind","scan"},{"key",accountKey}},null)["last"]),TimeSpan.Zero)>=now.AddMinutes(-3));
                 var localActivity = unpublished ? null : recentlyActive ? "active" : "idle";
-                // A first GET with a receipt can replace the only evidence of
+                // A first read with a receipt can replace the only evidence of
                 // an abandoned join. Check it before writing anything, including
                 // on a reinstall that has no local history of the group.
                 if (unpublished && !cache.ContainsKey("etag"))
                 {
-                    var existing=Request(url+"/snapshots","GET",token,null,null,null,out presenceHeader);
-                    var rows=SnapshotRows(existing,group);
-                    var pending=PendingTags(existing,rows);
+                    var existing = provider.Pull(target, new SnapshotQuery());
+                    var rows = existing.Rows;
+                    var pending = existing.Pending;
                     CheckCurrentSlot(rows,member,key,group,pending);
                     if (!rows.ContainsKey(member))
                     {
@@ -2172,7 +2025,7 @@ internal static partial class CodexNativeQuotaPatch
                                 if (!rows.ContainsKey(id) && !pending.ContainsKey(id)) prior.Remove(id);
                             prior[member]=proof;
                             SaveHandoff(logs,account,cfg,prior);
-                            if (!object.Equals(Field(existing,"conditionalWrites"),true))
+                            if (!existing.ConditionalWrites)
                                 Write(claim,new Map{{"receipt",receipt}});
                             else localActivity=recentlyActive ? "active" : "idle";
                             joinBlob=Encrypt(Json.Serialize(prior),key,group,member);
@@ -2181,7 +2034,7 @@ internal static partial class CodexNativeQuotaPatch
                         {
                             // Old relays cannot recover the chain. Never let a fresh
                             // installation overwrite that commitment with a new one.
-                            var saved=Str(existing,"joinBlob");
+                            var saved=existing.JoinBlob;
                             if (saved==null || saved.Length>8192) throw new SyncError("SYNC_AUTH_FAILED");
                             var prior=OpenEnvelope(saved,key,group,member);
                             if (prior==null || prior.Count>32 || !prior.All(p=>SafeId(p.Key) && SafeId(p.Value as string)) ||
@@ -2218,11 +2071,12 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 // A reused invitation may already have a snapshot even on a clean
                 // installation. Check the relay before the first replacement or retry.
-                Map preflight=null;
+                SnapshotRead preflight = null;
                 var proofs=Field(cfg,"retired") as Map;
                 var previousBlob=Str(cache,"ownBlob");
                 var expectedHash=Str(cache,"lastUploadHash");
                 bool retry=cache.ContainsKey("uploadPending");
+                bool checkBeforePut=false;
                 if (upload!=null && !newGroup)
                 {
                     var checkpoint=Str(cache,"eventCheckpoint");
@@ -2238,18 +2092,21 @@ internal static partial class CodexNativeQuotaPatch
                     bool memberWrite=Str(cfg,"role")=="member";
                     bool writing=changed || Str(cfg,"nickname")!=Str(cache,"uploadedNickname");
                     awaitingWrite=writing;
+                    checkBeforePut=!verify && !writing && (legacy || memberWrite);
                     if (!unavailable && (verify || ((legacy || memberWrite) && writing)))
                     {
-                        preflight=Request(url+"/snapshots","GET",token,null,verify?null:Str(cache,"etag"),localActivity,out presenceHeader,receipt,joinBlob,SyncStatus(cache,Str(cache,"syncDetail")));
+                        var before = provider.Pull(target, new SnapshotQuery(verify ? null : Str(cache,"etag"), localActivity,
+                            receipt, joinBlob, SyncStatus(cache,Str(cache,"syncDetail"))));
+                        if (before.Changed) preflight = before;
                         if (preflight!=null && memberWrite)
                         {
-                            var rows=SnapshotRows(preflight,group);
-                            var pending=PendingTags(preflight,rows);
+                            var rows = preflight.Rows;
+                            var pending = preflight.Pending;
                             CheckCurrentSlot(rows,member,key,group,pending);
                             if (pending.ContainsKey(member) && Str(pending,member)!=RetirementTag(member,PendingProof(cfg)))
                                 throw new SyncError("SYNC_AUTH_FAILED");
                             if (confirmJoin!=null && (rows.ContainsKey(member) || pending.ContainsKey(member) ||
-                                !object.Equals(Field(preflight,"conditionalWrites"),true))) confirmJoin();
+                                !preflight.ConditionalWrites)) confirmJoin();
                         }
                         // A conditional relay checks our own revision on PUT. The
                         // group check above also catches retirement by another slot.
@@ -2257,14 +2114,14 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     if (preflight!=null)
                     {
-                        var slots=SnapshotRows(preflight,group);
+                        var slots = preflight.Rows;
                         Map own;
                         slots.TryGetValue(member,out own);
                         expectedHash=Str(own,"contentHash");
                         if (verify || previousBlob!=Str(own,"blob"))
                         {
                             var candidates=new Map(proofs ?? new Map());
-                            var pending=PendingTags(preflight,slots);
+                            var pending=preflight.Pending;
                             // Bridge an explicit leave only after the original slot
                             // proves ownership. A reply lost after PUT may leave a
                             // newer relay revision, which must still pass Covers.
@@ -2346,20 +2203,42 @@ internal static partial class CodexNativeQuotaPatch
                         cache["historyError"] = upload.HistoryError;
                         persist = true;
                     }
-                    bool omitted;
-                    var body = UploadBody(snapshot, upload.ScannedAt.ToUnixTimeSeconds(), key, group, member,
-                        Str(cache,"scanBinding") == null || retry ? null : expectedHash, out omitted);
+                    bool omitted, hasRates;
+                    var body = UploadBodyCore(snapshot, upload.ScannedAt.ToUnixTimeSeconds(), key, group, member,
+                        Str(cache,"scanBinding") == null || retry ? null : expectedHash, out omitted, out hasRates);
                     if (body != null)
                     {
                         var hash = Str(body,"contentHash");
                         CheckLogin(active);
+                        // An attachment or wire-format change alone can require a PUT.
+                        // Check that revision too, without adding a GET on idle scans.
+                        if (checkBeforePut)
+                        {
+                            awaitingWrite=true;
+                            var fresh = provider.Pull(target, new SnapshotQuery(Str(cache,"etag"), localActivity,
+                                receipt, joinBlob, SyncStatus(cache,Str(cache,"syncDetail"))));
+                            if (fresh.Changed)
+                            {
+                                var rows = fresh.Rows;
+                                if (Str(cfg,"role")=="member") CheckCurrentSlot(rows,member,key,group,fresh.Pending);
+                                Map own;
+                                if (!rows.TryGetValue(member,out own) || Str(own,"contentHash")!=expectedHash)
+                                {
+                                    // The normal retry reopens the relay snapshot and verifies coverage.
+                                    cache["uploadPending"]=true;
+                                    cache.Remove("scanReceipt");
+                                    persist=true;
+                                    throw new SyncError("LOCAL_USAGE_UNAVAILABLE","CONFLICT");
+                                }
+                            }
+                            CheckLogin(active);
+                        }
                         cache["lastUploadAttemptAt"] = DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture);
                         cache["uploadPending"]=true;
                         persist=true;
-                        body["expectedHash"]=expectedHash;
                         LocalUsage.CheckLedgerUpload(logs,accountKey,upload.Evidence.LedgerRevision,false);
-                        var sent = Request(url + "/snapshot", "PUT", token, body, null, localActivity);
-                        if (Str(sent, "groupId") != group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
+                        var sent = provider.Write(target, body, expectedHash, localActivity);
+                        if (Str(sent, "groupId") != target.Group || Str(sent, "memberId") != member || Str(sent, "contentHash") != hash ||
                             Stamp(sent["updatedAt"]) == null) throw new InvalidDataException();
                         if (confirmJoin!=null) confirmJoin();
                         cache.Remove("uploadPending");
@@ -2391,9 +2270,12 @@ internal static partial class CodexNativeQuotaPatch
                         persist=true;
                     }
                     var rateHash=offer==null ? null : ContentHash(offer);
-                    if (rateHash!=Str(cache,"sentRates"))
+                    if ((hasRates ? rateHash : null)!=Str(cache,"sentRates") ||
+                        (hasRates ? null : rateHash)!=Str(cache,"omittedRates"))
                     {
-                        if (rateHash==null) cache.Remove("sentRates"); else cache["sentRates"]=rateHash;
+                        cache.Remove("sentRates");
+                        cache.Remove("omittedRates");
+                        if (rateHash!=null) cache[hasRates ? "sentRates" : "omittedRates"]=rateHash;
                         persist=true;
                     }
                     // The signed attachment describes exactly which prior days
@@ -2443,16 +2325,16 @@ internal static partial class CodexNativeQuotaPatch
                     cache["lastScannedAt"] = upload.ScannedAt.ToString("o", CultureInfo.InvariantCulture);
                 }
                 CheckLogin(active);
-                var pulled = preflight ?? Request(url + "/snapshots", "GET", token, null, Str(cache, "etag"), localActivity, out presenceHeader,
+                var read = preflight ?? provider.Pull(target, new SnapshotQuery(Str(cache,"etag"), localActivity,
                     Str(cache,"lastUploadHash")==null ? receipt : Str(cache,"scanReceipt"),Str(cache,"lastUploadHash")==null ? joinBlob : null,
-                    SyncStatus(cache,unavailable ? detail : upload==null && incomplete ? Str(cache,"syncDetail") : null));
+                    SyncStatus(cache,unavailable ? detail : upload==null && incomplete ? Str(cache,"syncDetail") : null)));
                 var receivedAt = DateTimeOffset.UtcNow;
-                if (pulled != null)
+                if (read.Changed)
                 {
                     var peers = new List<Map>();
-                    var slots=SnapshotRows(pulled,group);
-                    cache["conditionalWrites"]=object.Equals(Field(pulled,"conditionalWrites"),true);
-                    var pending=PendingTags(pulled,slots);
+                    var slots = read.Rows;
+                    cache["conditionalWrites"] = read.ConditionalWrites;
+                    var pending = read.Pending;
                     if (Str(cfg,"role")=="member") CheckCurrentSlot(slots,member,key,group,pending);
                     if (confirmJoin!=null)
                     {
@@ -2492,15 +2374,11 @@ internal static partial class CodexNativeQuotaPatch
                     cache["roster"] = ArrayField(cache, "roster").Cast<Map>().Where(m => !removed.Contains(Str(m, "memberId"))).ToArray();
                     CollapseRejoins(cache,cfg,peers,pending);
                     ReplacePeers(root,account,cache,peers.ToArray(),receivedAt);
-                    cache["ownerMemberId"]=Str(pulled,"ownerMemberId");
-                    cache["etag"] = pulled["etag"];
-                    ApplyPresenceFromBody(cache, pulled, receivedAt);
+                    cache["ownerMemberId"]=read.OwnerMemberId;
+                    cache["etag"] = read.Revision;
                     persist = true;
                 }
-                else
-                {
-                    ApplyPresenceFromHeader(cache, presenceHeader, receivedAt);
-                }
+                ApplyPresence(cache, read.Presence, receivedAt);
                 ApplyScans(cache,key,group,receivedAt);
                 if (unavailable) throw new SyncError("LOCAL_USAGE_UNAVAILABLE",detail);
                 if (upload!=null && upload.Evidence.LedgerRevision!=0 &&
@@ -2621,7 +2499,7 @@ internal static partial class CodexNativeQuotaPatch
                 // A legacy upload without a timestamp gives no basis for replaying
                 // old activity. A new member still needs its first (possibly empty) snapshot.
                 else if (!changedRates && Str(cache,"lastUploadHash") != null && last < DateTimeOffset.UtcNow.AddDays(-1)) return false;
-                if (!online)
+                if (!online && Provider(cfg).RequiresNetwork)
                 {
                     if (!cache.ContainsKey("uploadPending") && active())
                     {
@@ -2754,11 +2632,11 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     try
                     {
-                        if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
                         lock (Operation(path))
                         {
                             var cfg = Config(root, account);
                             if (disposed || !active() || cfg == null || !object.Equals(cfg["enabled"], true) || SyncIntervalMinutes(cfg) <= 0) return;
+                            if (!Provider(cfg).Available) return;
                             var saved=Cache(path,cfg);
                             var publish=RatesPending(root,account,key,cfg,saved);
                             Sync(root, logs, key, account, path, cfg, saved, publish, active, idle: !publish);
@@ -2785,7 +2663,8 @@ internal static partial class CodexNativeQuotaPatch
                     lock (Operation(path))
                     {
                         var current = Config(root, account);
-                        if (!disposed && current != null && active() && object.Equals(current["enabled"], true) && SyncIntervalMinutes(current) > 0)
+                        if (!disposed && current != null && active() && object.Equals(current["enabled"], true) &&
+                            SyncIntervalMinutes(current) > 0 && Provider(current).Available)
                         {
                             var announce = waking;
                             waking = false;
@@ -2848,7 +2727,8 @@ internal static partial class CodexNativeQuotaPatch
                         lock (Operation(path))
                         {
                             var current = Config(root, account);
-                            if (current != null && active() && object.Equals(current["enabled"], true) && Str(current,"memberId") == Str(cfg,"memberId"))
+                            // An explicit panel open also works with a loopback relay and no routable interface.
+                            if (SameMembership(current,cfg) && active() && object.Equals(current["enabled"], true))
                                 Sync(root, logs, key, account, path, current, Cache(path, current), false, active);
                         }
                     }
@@ -2861,19 +2741,18 @@ internal static partial class CodexNativeQuotaPatch
         }
         public static void RefreshMembersCache(string root, string logs, string key, Func<bool> active)
         {
-            if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
             try
             {
                 var account = AccountHash(key);
                 var cfg = Config(root, account);
-                if (cfg == null || !object.Equals(cfg["enabled"], true)) return;
+                if (cfg == null || !object.Equals(cfg["enabled"], true) || !Provider(cfg).Available) return;
                 var path = CachePath(root, account);
                 lock (Operation(path))
                 {
-                    cfg = Config(root, account);
-                    if (cfg == null || !object.Equals(cfg["enabled"], true) || !active()) return;
-                    var cache = Cache(path, cfg);
-                    try { Sync(root, logs, key, account, path, cfg, cache, false, active, membersOnly: true); }
+                    var current = Config(root, account);
+                    if (!SameMembership(current,cfg) || !object.Equals(current["enabled"], true) || !active()) return;
+                    var cache = Cache(path, current);
+                    try { Sync(root, logs, key, account, path, current, cache, false, active, membersOnly: true); }
                     catch (Exception e) { LogStartup("usage-members-pull-failed", 0, e); }
                 }
             }

@@ -183,6 +183,9 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
         }
         if (encoder.encode(blob).byteLength + (paidBlob?.length ?? 0) > maxBlobBytes) return fail(413, 'PAYLOAD_TOO_LARGE');
         const updatedAt = now();
+        // A retransmission can have the same millisecond and content hash but
+        // different envelopes. Bind the validator to both at upload time.
+        snapshot.blobDigest = await hash((paidBlob ?? '') + ':' + blob);
         if (!await store.putSnapshot(groupId, memberId, { updatedAt, expectedHash, ...snapshot })) {
           if (expectedHash !== undefined && (await store.findMember(tokenHash))?.revokedAt === null) {
             return fail(412, 'SNAPSHOT_CHANGED');
@@ -208,11 +211,16 @@ export function createRelayHandler({ store, adminSecret, now = Date.now, maxBlob
         request.headers.get('X-Codex-Update-Hint') === '1' && updateHint?.(),
       ]);
       if (listed === null) return fail(403, 'FORBIDDEN');
-      const snapshots = (Array.isArray(listed) ? listed : listed.snapshots).map(unpackSnapshot);
+      // Keep existing validators for pre-upgrade rows until their next PUT.
+      const lines = [];
+      const snapshots = (Array.isArray(listed) ? listed : listed.snapshots).map(({ blobDigest, ...stored }) => {
+        const row = unpackSnapshot(stored);
+        lines.push(`${row.memberId}:${row.updatedAt}:${row.contentHash}` + (blobDigest ? ':' + blobDigest : ''));
+        return row;
+      });
       const presence = Array.isArray(listed) ? [] : (listed.presence ?? []);
-      const lines = snapshots.map(row => `${row.memberId}:${row.updatedAt}:${row.contentHash}`).join('\n');
       const ownerMemberId = listed.ownerMemberId ?? undefined;
-      const etag = '"' + (await hash('owner:' + (ownerMemberId ?? '') + '\n' + lines)).slice(0, 32) + '"';
+      const etag = '"' + (await hash('owner:' + (ownerMemberId ?? '') + '\n' + lines.join('\n'))).slice(0, 32) + '"';
       const headers = { ETag: etag, 'X-Codex-Presence': encodePresenceHeader(serverTime, presence) };
       if (version) headers['X-Codex-Required-Version'] = version;
       const validators = request.headers.get('If-None-Match')?.split(',').map(value => value.trim());

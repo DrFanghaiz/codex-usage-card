@@ -730,6 +730,18 @@ internal static partial class CodexNativeQuotaPatch
                 Math.Abs(snap.ModelDialMaePp-snap.Samples.Average(s=>Math.Abs(s.Cost*100/s.Dial-s.Points)))<1e-9;
         }
 
+        private static bool PartOfSample(MeterDay d, AccuracySample s)
+        {
+            return d.Model == s.Model && d.Day == s.Day && Math.Abs(d.Reset - s.Reset) <= 1 &&
+                (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) && d.First >= s.First && d.Last <= s.Last;
+        }
+
+        private static bool ReproducesSample(IEnumerable<MeterDay> parts, AccuracySample s)
+        {
+            var combined = CombineDayParts(parts).FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
+            return combined != null && Math.Abs(combined.Points - s.Points) <= 1e-9 && Math.Abs(combined.Cost - s.Cost) <= 1e-9;
+        }
+
         private static bool CanRetainAccuracySnapshot(AccuracySnapshot snap, List<Forecast> forecasts,
             List<MeterDay> holdouts, List<MeterDay> suspendedHoldouts, List<ClosedPeriod> periods, ClosedPeriod live,
             HashSet<string> partialDays, Trial trial)
@@ -745,24 +757,20 @@ internal static partial class CodexNativeQuotaPatch
                 if (!hasForecast) return false;
                 var scan = allPeriods.FirstOrDefault(p => Math.Abs(p.Reset - s.Reset) <= 1 &&
                     p.Trial.Official.First().UtcTicks <= s.Last && p.Trial.Official.Last().UtcTicks >= s.First);
-                if (scan != null && (scan.Billing.OverlapsPaid(s.First + 1, s.Last) || scan.Billing.ReportedPaid(s.First + 1, s.Last)))
-                    return false;
-                var activeParts = holdouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
-                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                    d.First >= s.First && d.Last <= s.Last).ToList();
-                var suspParts = suspendedHoldouts.Where(d => d.Model == s.Model && d.Day == s.Day &&
-                    Math.Abs(d.Reset - s.Reset) <= 1 && (s.Start == 0 || Math.Abs(d.Start - s.Start) <= 1) &&
-                    d.First >= s.First && d.Last <= s.Last).ToList();
+                var parts = holdouts.Where(d => PartOfSample(d, s)).ToList();
+                var suspParts = suspendedHoldouts.Where(d => PartOfSample(d, s)).ToList();
                 if (suspParts.Any(d => !d.CoverageOnly)) return false;
                 // Reused closed periods do not put local gaps into the live set.
                 // A confirmed correction still vetoes retention via CoverageOnly.
                 bool missing = (periods==null && scan==null && suspParts.Count>0) ||
                     MissingUsage(partialDays, s.First, s.Last) ||
                     (scan != null && scan != live && MissingUsage(scan.Partial, s.First, s.Last));
-                var combined = CombineDayParts(missing ? activeParts.Concat(suspParts) : activeParts)
-                    .FirstOrDefault(c => c.First == s.First && c.Last == s.Last);
-                if (combined == null || Math.Abs(combined.Points - s.Points) > 1e-9 || Math.Abs(combined.Cost - s.Cost) > 1e-9)
-                    return false;
+                if (missing) parts.AddRange(suspParts);
+                if (!ReproducesSample(parts, s)) return false;
+                // The daily score combines disjoint (First, Last] measurements.
+                // A paid interval in a break never contributed to that score.
+                if (scan != null && parts.Any(d => scan.Billing.OverlapsPaid(d.First + 1, d.Last) ||
+                    scan.Billing.ReportedPaid(d.First + 1, d.Last))) return false;
             }
             return true;
         }

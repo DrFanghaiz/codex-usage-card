@@ -15,7 +15,7 @@ try {
     [IO.File]::WriteAllText("$root\home\auth.json",'{"tokens":{"account_id":"cycle-fixture","access_token":"fixture"}}')
     $sync.GetMethod('SaveReferencePlan',$flags).Invoke($null,@($root,$key,'pro200',$null))
     $cfg = $codec.DeserializeObject('{"groupId":"cycle-group","memberId":"owner","enabled":true,"role":"admin","shareSamples":true}')
-    $sync.GetMethod('SaveConfig',$flags).Invoke($null,@($root,$hash,$cfg))
+    $sync.GetMethod('SaveConfig',$flags).Invoke($null,@($root,$hash,$cfg,$null))
     $source = $codec.DeserializeObject('{"planName":"pro","selectedPlan":"pro200","referenceKind":"current","status":"ok","apiModels":{"gpt-6-astra":1800}}')
     $start = [DateTimeOffset]::Parse('2026-12-20T07:30:34+08:00')
     $reset = $start.AddDays(7).ToUnixTimeSeconds()

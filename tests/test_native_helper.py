@@ -33,7 +33,7 @@ class NativeHelperTests(unittest.TestCase):
         self.assertIn("ObservedCodexRoots.Add(process.Identity)", NATIVE_SOURCE)
         self.assertIn("if (ObservedCodexRoots.Contains(root.Identity)) continue", NATIVE_SOURCE)
         self.assertIn("if (!ObservedCodexRoots.Add(root.Identity)) return", NATIVE_SOURCE)
-        self.assertIn("RelaunchWithRemoteDebugging(root)", NATIVE_SOURCE)
+        self.assertIn("RelaunchWithRemoteDebugging(root, login)", NATIVE_SOURCE)
         self.assertIn('StartsWith("OpenAI.Codex_", StringComparison.OrdinalIgnoreCase)', NATIVE_SOURCE)
         self.assertIn(r'Regex.IsMatch(commandLine, "(?:^|\\s)--(?:type=|open-skydive(?:\\s|$))"', NATIVE_SOURCE)
         self.assertIn('args[0] == "--launch"', NATIVE_SOURCE)

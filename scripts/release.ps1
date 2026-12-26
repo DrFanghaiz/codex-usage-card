@@ -19,6 +19,19 @@ function Read-ProductVersion([string]$path) {
   return $m.Groups[1].Value
 }
 
+$currentVersion = Read-ProductVersion $versionSource
+$targetVersion = if ($Version) { $Version -creplace '^v', '' } else { $currentVersion }
+$parsedVersion = $null
+# AssemblyFileVersion appends ".0" and stores four unsigned 16-bit fields.
+if ($targetVersion.Length -gt 32 -or $targetVersion -cnotmatch '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z' -or
+    -not [version]::TryParse($targetVersion, [ref]$parsedVersion) -or $parsedVersion.Major -gt 65535 -or
+    $parsedVersion.Minor -gt 65535 -or $parsedVersion.Build -gt 65535) {
+  throw "Invalid semantic version: $targetVersion (expected X.Y.Z with each field from 0 to 65535)"
+}
+if ($targetVersion -cne $currentVersion -and ($Check -or -not $UpdatePins)) {
+  throw "Requested v$targetVersion differs from Helper v$currentVersion. Use -UpdatePins to change the version before packaging."
+}
+
 if ($Check) {
   Push-Location -LiteralPath $projectRoot
   try {
@@ -37,16 +50,22 @@ if ($Check) {
   return
 }
 
-$currentVersion = Read-ProductVersion $versionSource
-$targetVersion = if ($Version) { $Version.TrimStart('v') } else { $currentVersion }
-if ($targetVersion -notmatch '^\d+\.\d+\.\d+$') {
-  throw "Invalid semantic version: $targetVersion (expected X.Y.Z)"
-}
-
 if (-not $OutputDir) {
   $OutputDir = Join-Path ([IO.Path]::GetTempPath()) ("codex-usage-card-release-v" + $targetVersion)
 }
-New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+$OutputDir = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
+
+# Read the standalone installer's literal file list without executing the installer.
+$installerPath = Join-Path $projectRoot 'install.ps1'
+$parseErrors = $null
+$installer = [Management.Automation.Language.Parser]::ParseFile($installerPath, [ref]$null, [ref]$parseErrors)
+$manifest = $installer.FindAll({
+  param($node)
+  $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$relativeFiles'
+}, $true)
+if ($parseErrors.Count -or $manifest.Count -ne 1) { throw 'Cannot identify the file manifest in install.ps1.' }
+$files = $manifest[0].Right.Expression.SafeGetValue()
+if (-not $files -or ($files | Group-Object | Where-Object Count -gt 1)) { throw 'Empty or duplicate install manifest.' }
 
 Push-Location -LiteralPath $projectRoot
 try {
@@ -69,16 +88,34 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'sync_and_verify failed.' }
 
   $zipPath = Join-Path $OutputDir 'codex-usage-card.skill.zip'
-  if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
   $skillSource = Join-Path $projectRoot 'skills\codex-usage-card'
-  Compress-Archive -Path $skillSource -DestinationPath $zipPath -CompressionLevel Optimal
+  $candidate = Join-Path $OutputDir ([guid]::NewGuid().ToString('N') + '.tmp')
+  Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
+  try {
+    $archive = [IO.Compression.ZipFile]::Open($candidate, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+      foreach ($relative in $files) {
+        if ($relative -cnotmatch '\A(?:[A-Za-z0-9_][A-Za-z0-9_.-]*\\)*[A-Za-z0-9_][A-Za-z0-9_.-]*\z') {
+          throw "Invalid install path: $relative"
+        }
+        $entry = 'codex-usage-card/' + $relative.Replace('\','/')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $skillSource $relative), $entry, [IO.Compression.CompressionLevel]::Optimal)
+      }
+    } finally { $archive.Dispose() }
+    if ([IO.File]::Exists($zipPath)) {
+      [IO.File]::Replace($candidate, $zipPath, [Management.Automation.Language.NullString]::Value)
+    } else {
+      [IO.File]::Move($candidate, $zipPath)
+    }
+  } finally {
+    if ([IO.File]::Exists($candidate)) { [IO.File]::Delete($candidate) }
+  }
   $zipInfo = Get-Item -LiteralPath $zipPath
   $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
   $helperSha = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'skills\codex-usage-card\assets\native-patch\CodexNativeQuotaPatch.next.exe') -Algorithm SHA256).Hash.ToUpperInvariant()
 
   if ($UpdatePins) {
     $utf8NoBom = New-Object Text.UTF8Encoding($false)
-    $installerPath = Join-Path $projectRoot 'install.ps1'
     $installerText = [IO.File]::ReadAllText($installerPath)
     $installerText = [regex]::Replace($installerText, "\`$releaseTag = 'v[^']+'", ("`$releaseTag = 'v{0}'" -f $targetVersion), 1)
     $installerText = [regex]::Replace($installerText, "\`$expectedSha256 = '[0-9A-Fa-f]{64}'", ("`$expectedSha256 = '{0}'" -f $zipSha), 1)
@@ -127,6 +164,15 @@ try {
       ) -join "`n"
       [IO.File]::WriteAllText($releaseDocPath, $template, $utf8NoBom)
       Write-Output ("Created release notes scaffold: {0}" -f $releaseDocPath)
+    } else {
+      # A draft can be rebuilt after its change log has been edited. Only touch
+      # the generated fields or their published Chinese equivalents.
+      $notes = [IO.File]::ReadAllText($releaseDocPath)
+      $notes = [regex]::Replace($notes, '(?m)^(- (?:Archive SHA-256:|安装包 SHA-256) `)[a-fA-F0-9]{64}(?=`)', ('${1}' + $zipSha))
+      $notes = [regex]::Replace($notes, '(?m)^(- (?:Helper SHA-256:|后台助手 SHA-256) `)[a-fA-F0-9]{64}(?=`)', ('${1}' + $helperSha))
+      $notes = [regex]::Replace($notes, '(?m)^(- Archive: `codex-usage-card\.skill\.zip` \()[0-9]+(?= bytes\))', ('${1}' + $zipInfo.Length))
+      $notes = [regex]::Replace($notes, '(?m)^(- 安装包 `codex-usage-card\.skill\.zip` *（)[0-9,]+(?= 字节）)', ('${1}' + $zipInfo.Length.ToString('N0', [CultureInfo]::InvariantCulture)))
+      [IO.File]::WriteAllText($releaseDocPath, $notes, $utf8NoBom)
     }
   }
 

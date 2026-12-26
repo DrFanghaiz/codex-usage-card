@@ -397,6 +397,37 @@ test('240px footer keeps local usage separate from the native usage and Skydive 
  } finally {await close(page);}
 });
 
+test('unified sidebar recovers its single trigger when an empty footer fills in without a resize',async()=>{
+ const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:1280,height:760}});
+ page.errors=[];page.on('pageerror',e=>page.errors.push(e.message));
+ try {
+  await page.setContent(unifiedSidebarShell());
+  await page.evaluate(()=>{
+   globalThis.ring=document.querySelector('#official-ring');
+   ring.remove();
+   document.querySelector('#profile').style.display='none';
+  });
+  await setup(page);
+  const trigger=page.locator('#codex-quota-trigger');
+  assert.equal(await trigger.isVisible(),false);
+  const scans=await page.evaluate(()=>layoutScans);
+  await page.evaluate(()=>document.querySelector('#chat').append(document.createElement('p')));
+  await settle(page);
+  assert.equal(await page.evaluate(()=>layoutScans),scans,'chat activity must not cause anchor searches');
+  await page.evaluate(()=>document.querySelector('.footer-trailing').append(ring));
+  await settle(page);
+  assert.equal(await trigger.isVisible(),true,'late native ring');
+  assert.equal(await trigger.count(),1);
+  await page.evaluate(()=>ring.remove());
+  await settle(page);
+  assert.equal(await trigger.isVisible(),false);
+  await page.evaluate(()=>document.querySelector('#profile').style.removeProperty('display'));
+  await settle(page);
+  assert.equal(await trigger.isVisible(),true,'late profile visibility');
+  assert.equal(await trigger.count(),1);
+ }finally{await close(page)}
+});
+
 test('unified sidebar footer mounts square circular trigger in local-only mode without native ring and adopts ring later',async()=>{
  const page=await fixture.browser.newPage({reducedMotion:'reduce',locale:'zh-CN',viewport:{width:1280,height:760}});
  const errors=[];page.on('pageerror',e=>errors.push(e.message));page.errors=errors;

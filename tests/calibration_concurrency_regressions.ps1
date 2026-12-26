@@ -260,6 +260,45 @@ public static class CalibrationConcurrencyHarness
             // 1c. Real UNMODIFIED UsageWorker.Enable() / UsageWorker.Call end-to-end active commit & account-mismatch rejection.
             WriteAuth(homeDir, "acct-a");
             Assert((bool)tryLoadLogin.Invoke(null, new object[] { true }), "Restore login acct-a");
+            // A real child has finished, but none of its deferred files are
+            // committed yet. Replace the peer input at that exact boundary.
+            var saveCache = usageSync.GetMethod("SaveCache", StaticAny);
+            var replacePeers = usageSync.GetMethod("ReplacePeers", StaticAny);
+            var memberPath = Path.Combine(acctCalibDir, "membership.json");
+            var cachePath = Path.Combine(workRoot, "sync-cache", hashA+".json");
+            Action<Map> publish = cache => saveCache.Invoke(null, new object[]{cachePath,cache});
+            var peer = new Map { ["memberId"]="p", ["v"]=3, ["updatedAt"]=now.ToUnixTimeSeconds(),
+                ["relayUpdatedAt"]=now.ToString("o"), ["scanBinding"]="binding-A", ["buckets"]=new object[0],
+                ["models"]=new object[0], ["partialDays"]=new object[0] };
+            var peerCache = new Map { ["groupId"]="grp-1", ["memberId"]="owner", ["lastSyncAt"]=now.ToString("o"),
+                ["peers"]=new object[]{peer} };
+            foreach (var change in new[]{"correction","incomplete","removed","rejoined"})
+            {
+                publish(peerCache);
+                Func<string,string,Map,Func<Map>,Map> changedPeer = (r,l,req,prev) => {
+                    var reply = InvokeRealWorkerExe(exePath, homeDir, req);
+                    Assert(reply.ContainsKey("writes") && reply.ContainsKey("reference"), "Worker did not compute the original peer set");
+                    var newer = new Map(peerCache);
+                    if (change=="correction")
+                        newer["peers"]=new object[]{new Map(peer){["scanBinding"]="binding-B",
+                            ["partialDays"]=new object[]{now.ToString("yyyy-MM-dd")}}};
+                    else if (change=="incomplete") newer["uploadPending"]=true;
+                    else
+                    {
+                        replacePeers.Invoke(null,new object[]{r,hashA,newer,new Map[0],DateTimeOffset.UtcNow});
+                        if (change=="rejoined") newer["peers"]=new object[]{peer};
+                    }
+                    publish(newer);
+                    return reply;
+                };
+                computeField.SetValue(null, changedPeer);
+                Assert(!runCalib(workRoot,acctA,pro200Source,DateTimeOffset.UtcNow,()=>true),
+                    "Committed a stale worker after peer "+change);
+                Assert(!Directory.Exists(Path.Combine(acctCalibDir,"pro200")) && !File.Exists(Path.Combine(acctCalibDir,"team-rates.json")) &&
+                    File.ReadAllText(planChangesPath,Utf8)==planJsonBeforeAcctSwitch,"Stale peer result wrote a quote or history");
+                if (File.Exists(memberPath)) File.Delete(memberPath);
+            }
+            publish(null);
             computeField.SetValue(null, defaultCompute);
             savePlan(workRoot, acctA, "pro100", () => true);
             var planJsonBeforeRealWorker = File.ReadAllText(planChangesPath, Utf8);
@@ -270,6 +309,58 @@ public static class CalibrationConcurrencyHarness
                 "Active real worker must preserve the selection-time plan-changes.json written by SaveReferencePlan");
             Assert(File.Exists(Path.Combine(acctCalibDir, "pro100", "weekly-" + reset + ".json")), "Active real worker must write weekly file");
             Assert(File.Exists(Path.Combine(acctCalibDir, "team-rates.json")), "Active real worker must write team-rates.json for admin");
+            publish(peerCache);
+            Func<string,string,Map,Func<Map>,Map> heartbeat = (r,l,req,prev) => {
+                var reply = InvokeRealWorkerExe(exePath, homeDir, req);
+                publish(new Map(peerCache){["lastSyncAt"]=DateTimeOffset.UtcNow.ToString("o"),
+                    ["presence"]=new Map{["p"]=new Map{["activity"]="idle",["lastSeenAt"]=now.ToString("o")}}});
+                return reply;
+            };
+            computeField.SetValue(null,heartbeat);
+            Assert(runCalib(workRoot,acctA,pro100Source,DateTimeOffset.UtcNow,()=>true),
+                "Presence-only heartbeat must not starve calibration");
+            publish(null);
+            // The owner switched modes after midnight while yesterday's worker was in flight.
+            var saveConfig=usageSync.GetMethod("SaveConfig",StaticAny);
+            var getConfig=usageSync.GetMethod("Config",StaticAny);
+            var buildOffer=usageSync.GetMethod("BuildTeamRates",StaticAny);
+            var config=(Map)getConfig.Invoke(null,new object[]{workRoot,hashA});
+            var tomorrow=now.AddDays(1);
+            var nextMode=new Map(config){["estimateModes"]=new Map{[tomorrow.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]="modeldial"}};
+            string nextQuote=null;
+            var offerPath=Path.Combine(acctCalibDir,"team-rates.json");
+            var initialQuote=File.ReadAllText(offerPath,Utf8);
+            Func<string,string,Map,Func<Map>,Map> changeAfterMidnight = (r,l,req,prev) => {
+                var reply=InvokeRealWorkerExe(exePath,homeDir,req);
+                Assert(reply.ContainsKey("reference"),"A real previous-day forecast is required");
+                var offer=(Map)buildOffer.Invoke(null,new object[]{acctA,"grp-1",pro100Source,tomorrow,nextMode});
+                Assert((string)offer["estimateMode"]=="modeldial","Tomorrow's display mode was not selected");
+                saveConfig.Invoke(null,new object[]{r,hashA,nextMode,offer});
+                nextQuote=File.ReadAllText(offerPath,Utf8);
+                return reply;
+            };
+            computeField.SetValue(null,changeAfterMidnight);
+            bool appliedOldDay=runCalib(workRoot,acctA,pro100Source,DateTimeOffset.UtcNow,()=>true);
+            Assert(nextQuote!=null && !appliedOldDay && File.ReadAllText(offerPath,Utf8)==nextQuote,
+                "Yesterday's worker replaced the owner's new-day quote after a mode change");
+            // A caller can capture 'now' and then queue behind another calibration.
+            // In that case the new mode already exists at the first read.
+            computeField.SetValue(null,defaultCompute);
+            Assert(!runCalib(workRoot,acctA,pro100Source,DateTimeOffset.UtcNow,()=>true) &&
+                File.ReadAllText(offerPath,Utf8)==nextQuote, "A queued old-day worker replaced the new-day quote");
+            saveConfig.Invoke(null,new object[]{workRoot,hashA,config,(Map)Json.DeserializeObject(initialQuote)});
+            var todayMode=new Map(config){["estimateModes"]=new Map{[now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)]="modeldial"}};
+            Func<string,string,Map,Func<Map>,Map> switchToday=(r,l,req,prev) => {
+                var reply=InvokeRealWorkerExe(exePath,homeDir,req);
+                saveConfig.Invoke(null,new object[]{r,hashA,todayMode,null});
+                return reply;
+            };
+            computeField.SetValue(null,switchToday);
+            Assert(runCalib(workRoot,acctA,pro100Source,DateTimeOffset.UtcNow,()=>true) &&
+                (string)((Map)Json.DeserializeObject(File.ReadAllText(offerPath,Utf8)))["estimateMode"]=="modeldial",
+                "A same-day change must publish the selected mode with the completed calculation");
+            saveConfig.Invoke(null,new object[]{workRoot,hashA,config,(Map)Json.DeserializeObject(initialQuote)});
+            computeField.SetValue(null,defaultCompute);
             var committedPreview = preview(workRoot, acctA, pro100Source, DateTimeOffset.UtcNow.UtcTicks, DateTimeOffset.UtcNow.UtcTicks);
             Assert(Convert.ToDouble(((Map)committedPreview["apiModels"])["gpt-6-astra"], CultureInfo.InvariantCulture) == 500d,
                 "Committed real worker preview should reflect pro100 quote");

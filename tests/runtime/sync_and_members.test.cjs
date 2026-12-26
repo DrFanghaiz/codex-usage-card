@@ -750,6 +750,34 @@ async function syncReply(page, query, response) {
   await page.evaluate(({data,id}) => __codexQuotaUpdateSync(data,id), {data:{action:query.action, ...response}, id:call.id});
 }
 
+test('a stale sync window drops its invite and reloads membership without replaying an action', async () => {
+  const page = await pageFor(officialPayload(), {width:260,height:720}, {locale:'en-US'});
+  try {
+    await page.evaluate(() => Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}}));
+    await openSync(page);
+    const section = page.locator('.cq-sync');
+    const current = {...syncOn,provider:'relay',groupId:'first'};
+    const scope = {provider:'relay',groupId:'first',selfMemberId:'self'};
+    await syncReply(page,{action:'status'},current);
+    await section.locator('.cq-sync-admin-fold > summary').click();
+    await section.locator('[name=sync-new-member]').fill('Other');
+    await section.getByRole('button',{name:'Invite',exact:true}).click();
+    await syncReply(page,{action:'create_invite',label:'Other',...scope},{...current,inviteCode:'old-invite'});
+    assert.equal(await section.locator('[name=sync-created-invite]').inputValue(),'old-invite');
+    await section.locator('[data-action=sync_now]').click();
+    await syncReply(page,{action:'sync_now',...scope},{ok:false,errorCode:'SYNC_ACCOUNT_MISMATCH'});
+    assert.equal(await section.locator('[name=sync-created-invite]').count(),0);
+    await syncReply(page,{action:'status'},{...current,groupId:'second'});
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+    await section.locator('[data-action=sync_now]').click();
+    await syncReply(page,{action:'sync_now',...scope,groupId:'second'},{ok:false,errorCode:'SYNC_PROVIDER_UNSUPPORTED'});
+    await syncReply(page,{action:'status'},{ok:false,errorCode:'SYNC_PROVIDER_UNSUPPORTED'});
+    assert.match(await section.innerText(), /does not support this sync method/);
+    assert.equal(await section.locator('.cq-sync-admin').count(),0);
+    assert.equal(await page.evaluate(()=>syncCalls.length),0);
+  } finally {await close(page);}
+});
+
 test('group estimate choice compares two errors, respects save failures and is owner-only',async()=>{
   for (const locale of ['zh-CN','en-US']) {
     const page=await pageFor(officialPayload(),{width:228,height:720},{locale});

@@ -23,6 +23,10 @@ public static class LauncherRegressions
     private static string NativeScript, LastArguments, LastAppId, ProcessPath;
     private static int Launches, Focuses, Messages, Queries, Opens, Kills, Waits, FailureLogs, QueryTimeouts;
     private static Action OnQueryTimeout;
+    private static Action OnOpenModule;
+    private sealed class LoginSession { public bool Dormant; public string Scope = Guid.NewGuid().ToString("N"); }
+    private static LoginSession CurrentLogin, DesktopLogin;
+    private static readonly object LoginGate = new object();
     private static bool QueryFails, KillFails, LaunchFails, ExitAllowed, HandleAvailable;
     private static DateTime ProcessStart;
     private static Action OnExit;
@@ -70,7 +74,7 @@ public static class LauncherRegressions
         public static Process GetProcessById(int id) { Opens++; Check(id == Roots[0].ProcessId, "Wrong process opened"); return new Process(); }
         public IntPtr Handle { get { return HandleAvailable ? new IntPtr(1) : IntPtr.Zero; } }
         public DateTime StartTime { get { return ProcessStart; } }
-        public Module MainModule { get { return new Module { FileName = ProcessPath }; } }
+        public Module MainModule { get { if (OnOpenModule != null) OnOpenModule(); return new Module { FileName = ProcessPath }; } }
         public void Kill() { Kills++; if (KillFails) throw new InvalidOperationException("Synthetic stop failure"); }
         public bool WaitForExit(int timeout)
         {
@@ -91,6 +95,7 @@ public static class LauncherRegressions
     private static void Reset()
     {
         Roots.Clear(); ObservedCodexRoots.Clear();
+        OnOpenModule = null; CurrentLogin = DesktopLogin = new LoginSession();
         Launches = Focuses = Messages = Queries = Opens = Kills = Waits = FailureLogs = 0;
         QueryFails = KillFails = LaunchFails = false; ExitAllowed = HandleAvailable = true;
         QueryTimeouts = 0; OnQueryTimeout = null; OnExit = null; Environment.ExitCode = 0;
@@ -124,6 +129,45 @@ public static class LauncherRegressions
         Reset(); RememberExistingRoots(); OrdinaryRoot(); InspectCodexStartup(); InspectCodexStartup();
         Check(Kills == 1 && Waits == 1 && Queries == 1 && Launches == 1 && Messages == 0, "New official startup must be relaunched exactly once without asking"); passed++;
 
+        Reset(); CurrentLogin = new LoginSession { Dormant = true }; OrdinaryRoot();
+        InspectCodexStartup();
+        Check(Queries == 0 && Opens == 0 && Kills == 0 && Launches == 0, "A pending window hook must not restart an API client");
+        CurrentLogin = new LoginSession();
+        InspectCodexStartup();
+        Check(Kills == 0 && Queries == 0, "Do not act while the next login has not yet initialized its desktop");
+        RememberExistingRoots(); DesktopLogin = CurrentLogin;
+        InspectCodexStartup();
+        Check(Kills == 0 && Queries == 0, "Recovery must preserve the client opened during dormancy");
+        Roots.Clear(); OrdinaryRoot().ProcessId++;
+        InspectCodexStartup();
+        Check(Kills == 1 && Launches == 1, "Official startup must still work after recovery"); passed++;
+
+        Reset(); OrdinaryRoot(); QueryTimeouts = 1;
+        OnQueryTimeout = () => CurrentLogin = new LoginSession { Dormant = true };
+        InspectCodexStartup();
+        Check(Queries == 1 && Opens == 0 && Kills == 0 && Launches == 0, "A login change during package lookup rules out a retry"); passed++;
+
+        foreach (bool dormant in new[] { false, true }) {
+            Reset(); OrdinaryRoot();
+            OnOpenModule = () => CurrentLogin = new LoginSession { Dormant = dormant };
+            InspectCodexStartup();
+            Check(Opens == 1 && Kills == 0 && Launches == 0, "Recheck the original login just before stopping a process");
+            OnOpenModule = null; DesktopLogin = CurrentLogin;
+            InspectCodexStartup();
+            Check(Kills == 0 && Launches == 0, "A different account must inherit the open client");
+        } passed++;
+
+        Reset(); OrdinaryRoot();
+        OnOpenModule = () => CurrentLogin = new LoginSession { Scope = CurrentLogin.Scope };
+        Check(InspectCodexStartup(), "A credential refresh must wake the desktop loop for revalidation");
+        Check(Kills == 0 && Launches == 0, "The invalidated login must not stop a client");
+        OnOpenModule = null;
+        InspectCodexStartup();
+        Check(Queries == 1 && Kills == 0, "Do not retry before desktop reactivation");
+        DesktopLogin = CurrentLogin;
+        InspectCodexStartup(); InspectCodexStartup();
+        Check(Kills == 1 && Launches == 1 && Queries == 2, "Same-account refresh must not strand the new startup"); passed++;
+
         Reset(); OrdinaryRoot().CommandLine += " --remote-debugging-port=50001";
         Check(InspectCodexStartup(), "Existing debug session must be ready");
         Check(Kills == 0 && Queries == 0 && Launches == 0, "Existing CDP startup must be passed through"); passed++;
@@ -133,7 +177,7 @@ public static class LauncherRegressions
             if (change == 0) current.ProcessId++;
             if (change == 1) current.CreationDate = ManagementDateTimeConverter.ToDmtfDateTime(ProcessStart.AddMinutes(1));
             if (change == 2) current.ExecutablePath = @"C:\Packages\OpenAI.Codex_3\app\ChatGPT.exe";
-            RelaunchWithRemoteDebugging(expected);
+            RelaunchWithRemoteDebugging(expected, CurrentLogin);
             Check(Queries == 0 && Opens == 0 && Kills == 0 && Launches == 0, "Stale discovered identity cannot kill a replacement");
         } passed++;
 

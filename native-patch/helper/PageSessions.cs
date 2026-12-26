@@ -483,7 +483,6 @@ internal static partial class CodexNativeQuotaPatch
         double cycleResetValue;
         double? cycleResetAt = !sparkbar && range != null && NumberValue(range, "cycleResetAt", out cycleResetValue) && cycleResetValue > 0 ? (double?)cycleResetValue : null;
         var referencePlan = range == null ? "" : StringValue(range, "referencePlan");
-        var proTier = ReferencePlans.Tier(referencePlan);
         var target = socket.Endpoint;
         var scope = socket.Scope;
         var accountKey = socket.Login.AccountKey;
@@ -518,13 +517,17 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (CurrentLogin != socket.Login || accountKey == null) throw new IOException("Login session changed");
                 UsageSync.SaveReferencePlan(AppDomain.CurrentDomain.BaseDirectory, accountKey, referencePlan, () => CurrentLogin == socket.Login);
-                InvalidatePreviewForTierChange(socket.Login, cycleResetAt, alreadyInvalidated: true);
             }
             catch { saveFailed = true; }
+            if (!saveFailed) InvalidatePreviewForTierChange(socket.Login, cycleResetAt, alreadyInvalidated: true);
         }
         Task.Run(async () => {
             if (CurrentLogin != socket.Login || socket.Login.Dormant) return;
             var root = AppDomain.CurrentDomain.BaseDirectory;
+            // A new range can supersede a pending save reply. Price and acknowledge the
+            // same persisted selection even on that next read or after a rejected write.
+            var persistedPlan = sparkbar || accountKey == null ? null : ReferencePlans.Read(root, accountKey);
+            var proTier = ReferencePlans.Tier(persistedPlan ?? referencePlan);
             UsageSync.PeerView previous = null;
             string previousRefRevision = null;
             string previousLocalRevision = null;
@@ -539,6 +542,7 @@ internal static partial class CodexNativeQuotaPatch
             {
                 if (savePlan) data["referencePlanSaved"] = !saveFailed;
                 if (saveFailed) data["referencePlanSaveError"] = true;
+                if (persistedPlan != null) data["persistedReferencePlan"] = persistedPlan;
                 if (CurrentLogin != socket.Login || (requireLatest && socket.LatestUsageRequest != requestId)) return false;
                 try
                 {
@@ -1041,7 +1045,7 @@ internal static partial class CodexNativeQuotaPatch
                 "CacheMismatch", "CacheUnreadable", "Attention", "Manual", "RecentPresence", "NoRecentPresence",
                 "READ", "HISTORY", "CONFLICT", "NETWORK", "TIMEOUT", "AUTH", "OTHER", "SCAN_INCOMPLETE", "UPLOAD_PENDING",
                 "HISTORY_HELD", "ACCOUNT_UNCONFIRMED", "SOURCE_UNCONFIRMED", "BILLING_PARTIAL", "PEER_ERROR", "PEER_COVERAGE_STALE", "LOCAL_USAGE_UNAVAILABLE",
-                "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
+                "SYNC_AUTH_FAILED", "SYNC_NETWORK_ERROR", "SYNC_PROVIDER_UNSUPPORTED", "REQUEST_TIMEOUT", "HISTORY_READ_FAILED", "HISTORY_CORRUPT" });
             var summaries = new List<string[]>();
             foreach (var account in sync.OfType<Dictionary<string,object>>())
             {

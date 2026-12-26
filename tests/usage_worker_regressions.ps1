@@ -1,5 +1,5 @@
 ﻿# Exercise the shipped process and its real stdin/stdout protocol with no user data.
-param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper, [string]$Rule19Helper)
+param([string]$PreviousHelper, [string]$Rule15Helper, [string]$Rule16Helper, [string]$Rule19Helper, [string]$Rule21Helper)
 $ErrorActionPreference='Stop'
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('card-worker-'+[guid]::NewGuid())
 $dir=New-Item -ItemType Directory -Path "$tmp\home\sessions" -Force
@@ -558,7 +558,7 @@ function Test-WorkerInitialBalanceCalibration([string]$tmp,[string]$previousExe)
     $ownerRoot="$tmp\owner"
     [void]$calParent.GetNestedType('ReferencePlans','NonPublic').GetMethod('Write').Invoke($null,@([string]$ownerRoot,$acctKey,'pro200'))
     $cfg=$codec.DeserializeObject('{"groupId":"grp","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
-    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$cfg))
+    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$cfg,$null))
     $cachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@([string]$ownerRoot,$acctHash))
 
     function Run-OwnerCycle([string]$rootDir,[DateTimeOffset]$when,$peerSnap,[int]$workDays,[double]$extraDay3Pts=0.0) {
@@ -627,7 +627,7 @@ function Test-WorkerInitialBalanceCalibration([string]$tmp,[string]$previousExe)
     }
     # Owner has NO prior proven samples -> fresh Peer A initial balance must NOT produce Days or Holdouts on Days 0..2.
     $w1OwnerCfg=$codec.DeserializeObject('{"groupId":"grp","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
-    $calSync.GetMethod('SaveConfig',$flags).Invoke($null,@("$w1Dir\owner",$acctHash,$w1OwnerCfg))
+    $calSync.GetMethod('SaveConfig',$flags).Invoke($null,@("$w1Dir\owner",$acctHash,$w1OwnerCfg,$null))
     $w1CachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@("$w1Dir\owner",$acctHash))
     $w1Cache=$codec.DeserializeObject(('{"groupId":"grp","memberId":"owner","etag":"w1","lastSyncAt":"'+$first.AddDays(3).AddHours(2).ToString('o')+'"}'))
     $w1Cache['peers']=[object[]]@($w1Peer)
@@ -1355,7 +1355,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 21) { throw 'F4 ledger did not upgrade from rules 17 to 21' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 22) { throw 'F4 ledger did not upgrade from rules 17 to 22' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
@@ -1374,7 +1374,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     $calSync=$calParent.GetNestedType('UsageSync','NonPublic')
     [void]$calParent.GetNestedType('ReferencePlans','NonPublic').GetMethod('Write').Invoke($null,@([string]$ownerRoot,$acctKey,'pro200'))
     $ownerCfg=$codec.DeserializeObject('{"groupId":"grp-f","memberId":"owner","role":"admin","enabled":true,"shareSamples":true,"estimateMode":"rolling"}')
-    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$ownerCfg))
+    [void]$calSync.GetMethod('SaveConfig',$flags).Invoke($null,@([string]$ownerRoot,$acctHash,$ownerCfg,$null))
     $ownerCachePath=$calSync.GetMethod('CachePath',$flags).Invoke($null,@([string]$ownerRoot,$acctHash))
     # Seed owner official history and local logs for closed period (days -11..-8) AND live period (days -4..-1).
     $ownerHist="$ownerRoot\account-usage-history\$acctHash"
@@ -1529,7 +1529,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
         $reinstatedForecasts -ne $savedForecastRates) {
         throw "F4 Step 4b same-plan pre-membership recovery failed or fabricated Proof (Days=$($planMatchF4.Book.Days.Count) Pre=$($reinstatedPre.Count) Susp=$($planMatchF4.Book.SuspendedDays.Count))"
     }
-    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, 17->20 upgrade and closed-period recovery passed'
+    Write-Host 'Worker fork inheritance boundary, ancestor risk isolation, negative controls, multi-fork, upgrade from rule 17 and closed-period recovery passed'
 }
 function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     # Real packaged --usage-worker, v3 sync, ledger upgrades and evidence revocation.
@@ -1648,7 +1648,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'R19 P1 expected rules=21' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'R19 P1 expected rules=22' } } finally { $st.Dispose() }
         $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
         $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
         try {
@@ -1718,7 +1718,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbVerify.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'R19 P5 ledger did not upgrade from rules 18 to 21' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'R19 P5 ledger did not upgrade from rules 18 to 22' } } finally { $st.Dispose() }
     } finally { $dbVerify.Dispose() }
     $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
     if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
@@ -1910,7 +1910,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $st=$db.Prepare('SELECT payload,owner,(SELECT rules FROM meta) FROM events ORDER BY at')
         try {
             foreach ($tokens in '164422/163792/2864','328638967/325053355/642244','95960/95178/98','96575/95957/118','98836/95872/84') {
-                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 21) { throw 'Rule 20 lost usage or owner' }
+                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 22) { throw 'Rule 22 lost usage or owner' }
                 $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
                 if (!$entry.Response -or $entry.Usage.Key -ne $tokens -or $entry.Model -ne 'gpt-6.3-astra' -or
                     $entry.ServiceTier -ne 0 -or ($entry.At -eq $p2At -and $entry.HasBaseline)) {
@@ -1935,7 +1935,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $codec.Serialize($restored.Forecasts) -cne $codec.Serialize($resumed.Forecasts)) {
         throw 'Rule 20 did not restore the 10:38 sample under the original forecast'
     }
-    Write-Host 'Worker paginated segment and prefix reconciliation, v3 sync, restart, revocation, 18/19->20 upgrades, negative controls and calibration recovery passed'
+    Write-Host 'Worker paginated segment and prefix reconciliation, v3 sync, restart, revocation, upgrades from rules 18/19, negative controls and calibration recovery passed'
 }
 function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
     $utf8NoBom=[Text.UTF8Encoding]::new($false)
@@ -2190,12 +2190,12 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         $w1Recv.gapInfo.slots.Count -ne 1 -or $w1Recv.partialDays.Count -ne 1) {
         throw "W1 6-page 4082-response chain failed: sum=$(Sum-R21Tokens $w1Recv) exp=$expectedW1Total partial=$($w1Recv.partialDays.Count) open=$($w1Recv.gapInfo.openUntil)"
     }
-    # Verify rules=21, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
+    # Verify rules=22, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
     $w1Db=(Get-ChildItem -LiteralPath $w1Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($w1Db,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 21) { throw 'W1 expected rules=21' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'W1 expected rules=22' } } finally { $st.Dispose() }
         $st=$dbCheck.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
         try {
             if (!$st.Step()) { throw 'W1 missing first event on page 6' }
@@ -2235,6 +2235,71 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         $end=New-R21Bjt 12 $day $h2 $m2 59
         if (!(Test-R21IntervalBlocked $simOldWrap.Peer $start $end) -or
              (Test-R21IntervalBlocked $reupWrap.Peer $start $end)) { throw "W1b stale receiver protection for $start" }
+    }
+
+    # A previously indexed plain file may disappear before the complete archive
+    # arrives. A matching prefix is not a competing cut. A different response
+    # of the same length is, even though every offset and token total agrees.
+    $early=Seed-R21Case 'early-parent' $w1Hist
+    $earlyPath=Join-Path "$early\home\sessions" (Split-Path -Leaf $p5PlainPath)
+    $earlyText=([IO.File]::ReadAllLines($p5PlainPath)[0..2299] -join [char]10)+[char]10
+    [IO.File]::WriteAllText($earlyPath,$earlyText,$utf8NoBom)
+    $earlyExe=Join-Path $early (Split-Path -Leaf $exe)
+    if ($Rule21Helper) { Copy-Item -LiteralPath $Rule21Helper -Destination $earlyExe -Force }
+    $null=Run-R21Upload $early $acctKey $scanW1
+    Remove-Item -LiteralPath $earlyPath
+    Get-ChildItem -LiteralPath "$w1Dir\home\archived_sessions" -File | Copy-Item -Destination "$early\home\archived_sessions"
+    Copy-Item -LiteralPath $p6Path -Destination "$early\home\sessions"
+    $receipts=@{}
+    if ($Rule21Helper) {
+        $before=Run-R21Upload $early $acctKey $scanW1 $receipts
+        if ($before.snapshot.gapInfo.openUntil -ne $e1Slot) { throw 'Expected rule 21 to reject the earlier retained copy' }
+        Copy-Item -LiteralPath $exe -Destination $earlyExe -Force
+    }
+    foreach ($pass in 1..2) {
+        $after=Run-R21Upload $early $acctKey $scanW1 $receipts
+        $peer=(Wrap-R21V3 $after.snapshot $scanW1).Peer
+        if ($peer.gapInfo.ContainsKey('openUntil') -or $peer.gapInfo.ContainsKey('ranges') -or
+            $peer.gapInfo.slots.Count -ne 1 -or $peer.partialDays.Count -ne 1 -or
+            $codec.Serialize($peer.buckets) -cne $codec.Serialize($w1Recv.buckets)) {
+            throw "Earlier retained page prefix blocked a complete archive or changed usage on scan $pass (partial=$($peer.partialDays.Count))"
+        }
+    }
+    # A nearly complete copy can contain the anchor yet end just before the
+    # cut. It must still match every observed response in the complete page.
+    $lines=[IO.File]::ReadAllLines($p5PlainPath)
+    foreach ($last in 12180,12181) {
+        $almost=($lines[0..$last] -join [char]10)+[char]10
+        [IO.File]::WriteAllText($earlyPath,$almost,$utf8NoBom)
+        $near=(Wrap-R21V3 (Run-R21Upload $early $acctKey $scanW1 $receipts).snapshot $scanW1).Peer
+        if ($near.gapInfo.ContainsKey('openUntil') -or $near.gapInfo.ContainsKey('ranges') -or
+            $near.gapInfo.slots.Count -ne 1 -or $near.partialDays.Count -ne 1 -or
+            $codec.Serialize($near.buckets) -cne $codec.Serialize($w1Recv.buckets)) {
+            throw "Almost complete copy at line $($last+1) blocked the archived cut"
+        }
+    }
+    # Same response ID and amounts but a different model in the last record,
+    # before the matching token_count appears. Its details cannot be ignored.
+    $pendingLines=$lines[0..12180]
+    $pendingLines[-1]=$pendingLines[-1].Replace('gpt-6.3-astra','gpt-6.2-astra')
+    [IO.File]::WriteAllText($earlyPath,($pendingLines -join [char]10)+[char]10,$utf8NoBom)
+    $pendingConflict=Run-R21Upload $early $acctKey $scanW1
+    if ((Wrap-R21V3 $pendingConflict.snapshot $scanW1).Peer.gapInfo.openUntil -ne $e1Slot) {
+        throw 'An unfinished response conflicting with the archived model was ignored'
+    }
+    # Restore the actual disputed response. Truncating before it would leave
+    # the previous generation as the last evidence for this part of the page.
+    [IO.File]::WriteAllText($earlyPath,($lines[0..12180] -join [char]10)+[char]10,$utf8NoBom)
+    $restored=(Wrap-R21V3 (Run-R21Upload $early $acctKey $scanW1).snapshot $scanW1).Peer
+    if ($restored.gapInfo.ContainsKey('openUntil') -or $restored.gapInfo.ContainsKey('ranges') -or
+        $restored.gapInfo.slots.Count -ne 1 -or $codec.Serialize($restored.buckets) -cne $codec.Serialize($w1Recv.buckets)) {
+        throw 'Correcting the conflicting model failed to clear the isolated page conflict'
+    }
+    $changed=[regex]::new('"response_id":"resp-').Replace($earlyText,'"response_id":"diff-',1)
+    [IO.File]::WriteAllText($earlyPath,$changed,$utf8NoBom)
+    $bad=Run-R21Upload $early $acctKey $scanW1
+    if ((Wrap-R21V3 $bad.snapshot $scanW1).Peer.gapInfo.openUntil -ne $e1Slot) {
+        throw 'A same-length contradictory parent response failed to protect the page boundary'
     }
 
     # W2: E5 compressed .jsonl.zst fork parent (compressed << cut bytes) + plain & zst +1 byte negative controls!
@@ -2327,6 +2392,13 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
     if ((Sum-R21Tokens $w3Recv) -ne 25358406 -or $w3Recv.gapInfo.ContainsKey('openUntil') -or !$w3Recv.gapInfo.ContainsKey('ranges')) {
         throw "W3 E3/E4 empty-page replay failed: sum=$(Sum-R21Tokens $w3Recv) open=$($w3Recv.gapInfo.openUntil) ranges=$($w3Recv.gapInfo.ranges.Count)"
     }
+    # Add a matching copy containing only the first response of the first page.
+    $shortP1=($s2p1Text.Split([char]10)[0..1] -join [char]10)+[char]10
+    [IO.File]::WriteAllText("$w3Dir\home\sessions\rollout-2026-12-08T18-00-00-$s2Id.jsonl",$shortP1,$utf8NoBom)
+    $withCopy=Run-R21Upload $w3Dir $acctKey $scanW1 $receipts
+    if ($withCopy.hash -cne $again.hash -or $withCopy.echoes -cne $again.echoes -or (Sum-R21Tokens $withCopy.snapshot) -ne 25358406) {
+        throw "W3 matching partial copy reintroduced previously corrected replays: $(Sum-R21Tokens $withCopy.snapshot)"
+    }
 
     # W4: Cross-account switch between Page 5 and Page 6 keeps bounded gap protecting BOTH A and B (no open prefix, no clearing)!
     $swHist=@(
@@ -2354,7 +2426,7 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         (Sum-R21Tokens $swUpA.snapshot) -ne 6030 -or (Sum-R21Tokens $swUpB.snapshot) -ne 0) {
         throw 'W4 cross-account switch between paginated pages must keep bounded range protecting both A and B'
     }
-    Write-Host 'Worker Rule 21 multi-page 4082-response chain, compressed E5 fork, empty-page E3/E4 replay, v3 gap-only re-upload and negative controls passed'
+    Write-Host 'Worker Rule 22 multi-page 4082-response chain, retained prefixes, compressed E5 fork, empty-page E3/E4 replay, v3 gap-only re-upload and negative controls passed'
 }
 try {
     foreach ($i in 1..129) {

@@ -3,8 +3,38 @@ const {test} = require('node:test');
 const {createRuntimeFixture} = require('./_fixture.cjs');
 
 const {
-  shell, officialPayload, close, pageFor,
+  shell, officialPayload, close, pageFor, showLocalUsage,
 } = createRuntimeFixture();
+
+test('conversation title stays live with reply badges off and container scrolling is safe',async()=>{
+ const page=await pageFor();
+ try{
+  await showLocalUsage(page);
+  await page.locator('.cq-settings-button').click();
+  await page.locator('[name=turnBadges]').uncheck();
+  await page.locator('#cq-settings header button').click();
+  await page.evaluate(()=>{
+   const info=console.info;
+   globalThis.reads=[];
+   console.info=(...args)=>{
+    if(args[0]==='__codexQuotaTurnUsageRequest__') reads.push({id:args[1],query:structuredClone(__codexQuotaTurnUsageQuery)});
+    info.apply(console,args);
+   };
+   document.querySelector('#chat').innerHTML='<div data-app-shell-header-toolbar="true"><button class="text-conversation-title">第一条</button></div>'+
+     '<div data-thread-find-target><div data-content-search-turn-key="turn-a"><div class="text-size-chat text-secondary"><button>用时 1m</button></div></div></div>';
+  });
+  const trigger=page.locator('#cq-conversation-trigger');
+  await trigger.waitFor({state:'visible',timeout:3000});
+  await page.evaluate(()=>document.querySelector('#chat').dispatchEvent(new Event('scroll')));
+  await trigger.click();
+  await page.waitForFunction(()=>reads.length>0,null,{timeout:3000});
+  assert.deepEqual(await page.evaluate(()=>reads.map(r=>r.query.conversationTurnIds)),[['turn-a']]);
+  await page.evaluate(()=>document.querySelector('.text-conversation-title').firstChild.data='第二条');
+  await page.waitForFunction(()=>!document.querySelector('#cq-conversation-total').matches(':popover-open'),null,{timeout:2000});
+  assert.equal(await trigger.innerText(),'累计用量');
+  assert.equal(await page.evaluate(()=>reads.length),1);
+ } finally { await close(page); }
+});
 
 test('conversation totals are on demand, anchored to the title and discard stale views',async()=>{
  const page=await pageFor(officialPayload(),{width:1024,height:720},{deviceScaleFactor:1.25});try{

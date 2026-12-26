@@ -69,7 +69,7 @@ function Unregister-ScheduledTask {
 }
 function Get-CimInstance {
   param($ClassName)
-  if ($global:installerTest_scenario -in @('migration-failure', 'without-launcher', 'shortcut-existing', 'shortcut-target', 'shortcut-arguments', 'shortcut-working-directory', 'startup-prompt', 'helper-window', 'startup-launcher', 'helper-multiple', 'network-legacy-existing', 'network-legacy-migration') -and $global:installerTest_running) {
+  if ($global:installerTest_running -and ($global:installerTest_scenario -like 'doctor-*' -or $global:installerTest_scenario -in @('migration-failure', 'without-launcher', 'shortcut-existing', 'shortcut-target', 'shortcut-arguments', 'shortcut-working-directory', 'startup-prompt', 'helper-window', 'startup-launcher', 'helper-multiple', 'network-legacy-existing', 'network-legacy-migration'))) {
     [pscustomobject]@{ ExecutablePath = (Join-Path $global:installerTest_destination 'native-patch\CodexNativeQuotaPatch.next.exe'); ProcessId = 123 }
     if ($global:installerTest_scenario -in @('startup-launcher', 'helper-multiple')) {
       [pscustomobject]@{
@@ -145,7 +145,15 @@ throw 'Injected nested installer failure'
   }
 }
 try {
-  foreach ($global:installerTest_scenario in @('identity', 'legacy-identity', 'arguments', 'working-directory', 'legacy-arguments', 'legacy-working-directory', 'copy-failure', 'module-copy-failure', 'startup', 'fresh-startup', 'skip-success', 'migration-failure', 'shortcut-target', 'shortcut-arguments', 'shortcut-working-directory', 'without-launcher', 'shortcut-existing', 'shortcut-rollback', 'startup-prompt', 'helper-window', 'startup-launcher', 'helper-multiple', 'official-failure', 'official-undo-failure', 'network-legacy-existing', 'network-legacy-migration')) {
+  $doctorCases = [ordered]@{
+    'doctor-exit' = @('HelperNotRunning','HELPER_NOT_RUNNING',0)
+    'doctor-duplicate' = @('HelperMultipleProcesses','HELPER_MULTIPLE_PROCESSES',2)
+    'doctor-task' = @('TaskNotRunning','TASK_NOT_RUNNING',1)
+    'doctor-wait' = @('InstalledWaitingForCodex','CODEX_NOT_RUNNING',1)
+    'doctor-port' = @('InstalledWaitingForDebugPort','CDP_PORT_UNAVAILABLE',1)
+    'doctor-page' = @('InspectionFailed','CDP_INSPECTION_FAILED',1)
+  }
+  foreach ($global:installerTest_scenario in (@($doctorCases.Keys) + @('identity', 'legacy-identity', 'arguments', 'working-directory', 'legacy-arguments', 'legacy-working-directory', 'copy-failure', 'module-copy-failure', 'startup', 'fresh-startup', 'skip-success', 'migration-failure', 'shortcut-target', 'shortcut-arguments', 'shortcut-working-directory', 'without-launcher', 'shortcut-existing', 'shortcut-rollback', 'startup-prompt', 'helper-window', 'startup-launcher', 'helper-multiple', 'official-failure', 'official-undo-failure', 'network-legacy-existing', 'network-legacy-migration'))) {
     $caseRoot = Join-Path $testRoot $global:installerTest_scenario
     $global:installerTest_destination = Join-Path $caseRoot 'installed'
     $global:installerTest_legacyRoot = Join-Path $caseRoot 'legacy'
@@ -222,8 +230,13 @@ function Restore-CodexOfficialShortcuts {
     Set-Content -LiteralPath (Join-Path $scripts 'doctor.ps1') -Value 'new doctor'
     $successExpected = $global:installerTest_scenario -in @('skip-success', 'without-launcher', 'shortcut-existing', 'shortcut-target', 'shortcut-arguments', 'shortcut-working-directory', 'startup-prompt', 'startup-launcher', 'network-legacy-existing', 'network-legacy-migration')
     $readyDoctor = "param(`$TaskName, `$InstallRoot); [pscustomobject]@{ ActivationState = 'ready' }"
+    $diagnostic=$doctorCases[$global:installerTest_scenario]
+    if ($diagnostic) {
+      $successExpected=$global:installerTest_scenario -in @('doctor-wait','doctor-port','doctor-page')
+      $readyDoctor="param(`$TaskName, `$InstallRoot); [pscustomobject]@{ ActivationState='$($diagnostic[0])'; StageCodes=@('$($diagnostic[1])'); HelperProcessCount=$($diagnostic[2]) }"
+    }
     Set-Content -LiteralPath (Join-Path $scripts 'configure_network.ps1') -Value 'new network configuration utility'
-    if (($successExpected -and $global:installerTest_scenario -ne 'skip-success') -or $global:installerTest_scenario -eq 'migration-failure') {
+    if (($successExpected -and $global:installerTest_scenario -ne 'skip-success') -or $global:installerTest_scenario -eq 'migration-failure' -or $diagnostic) {
       Set-Content -LiteralPath (Join-Path $scripts 'doctor.ps1') -Value $readyDoctor
     }
     $promptDoctor = "param(`$TaskName, `$InstallRoot); [pscustomobject]@{ ActivationState = 'AwaitingStartupDecision'; StartupPromptVisible = `$true; HelperWindowless = `$false }"
@@ -257,6 +270,11 @@ function Restore-CodexOfficialShortcuts {
       Assert (-not $failure) ('Installation failed: ' + $failure)
     } else {
       Assert ($null -ne $failure) ('Expected failure: ' + $global:installerTest_scenario)
+      if ($diagnostic) {
+        Assert ($failure -like ('*'+$diagnostic[1]+'*')) 'Installer must retain the failing Doctor code'
+        Assert ($global:installerTest_restoredXml -eq '<Task>old definition</Task>' -and $global:installerTest_started -eq 2) 'Failed diagnosis did not restore the old task'
+        Assert (-not (Get-ChildItem -LiteralPath $global:installerTest_destination -File -Recurse -Force -Filter '.complete')) 'Failed diagnosis left a successful update marker'
+      }
     }
     $officialExpected = if (($successExpected -and $global:installerTest_scenario -ne 'skip-success') -or $global:installerTest_scenario -eq 'official-undo-failure') { 'configured official shortcut' } else { 'original official shortcut' }
     Assert ((Get-Content -LiteralPath $global:installerTest_officialPath -Raw).Trim() -ceq $officialExpected) 'Official shortcut configuration or rollback was not preserved'
@@ -576,7 +594,7 @@ function Restore-CodexOfficialShortcuts {
     }
     Remove-Variable -Name installerIdentity_kills, installerIdentity_disposed -Scope Global
   }
-  Write-Output 'Installer regressions: 38 scenarios, 6 uninstall identity checks and 10 process identity checks passed, 0 failed.'
+  Write-Output ('Installer regressions: {0} scenarios, 6 uninstall identity checks and 10 process identity checks passed, 0 failed.' -f (38 + $doctorCases.Count))
 } finally {
   $resolved = [IO.Path]::GetFullPath($testRoot)
   if (-not $resolved.StartsWith($workspace + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe test cleanup path' }

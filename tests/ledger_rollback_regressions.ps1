@@ -891,29 +891,31 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
     Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
     $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
-    $before=[LedgerRollbackSqlite]::ReadAsRules($db,21,$true)
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,22,$true)
     if ($PreviousHelper) {
-      Assert ($before -match ' rules=(14|15|16|17|18|19|20) ') 'Expected a v3.7.3, v3.7.4, v3.7.5, v3.7.6, v3.7.7, v3.7.8 or v3.7.9 worker'
+      Assert ($before -match ' rules=(14|15|16|17|18|19|20|21) ') 'Expected a worker with ledger rules 14 through 21'
       $oldRules=[int]$Matches[1]
     } else {
-      Assert ($before -match ' rules=21 ') 'Unexpected current ledger rules'
-      $oldRules=20
+      Assert ($before -match ' rules=22 ') 'Unexpected current ledger rules'
+      $oldRules=21
     }
     [LedgerRollbackSqlite]::StagePreviousWal($db,$oldRules)
-    $expected=$before.Replace('rules=21',"rules=$oldRules")
+    $expected=$before.Replace('rules=22',"rules=$oldRules")
     Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) 'Failed to stage previous WAL'
     $calRoot=Join-Path $case.Runtime ('account-calibration\' + ('B' * 43))
-    $calFiles=@('team-rates.json','pro200\rolling-v1.json','pro200\weekly-1800000000.json','plus\rolling-legacy-v1.json')
+    $calFiles=@('team-rates.json','plan-changes.json','pro200\rolling-v1.json','pro200\weekly-1800000000.json','plus\rolling-legacy-v1.json')
     foreach($name in $calFiles) {
       $target=Join-Path $calRoot $name
       [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
       [IO.File]::WriteAllText($target,'{"snapshot":"previous"}')
     }
     [IO.File]::WriteAllText((Join-Path $calRoot 'pro200\notes.json'),'keep')
+    [void][IO.Directory]::CreateDirectory((Join-Path $calRoot 'pro100'))
+    $newAccount=Join-Path $case.Runtime ('account-calibration\' + ('C' * 43))
     $global:ledgerTest_ctx = [pscustomobject]@{
       HasTask=$true; Registered=$false; Running=$false; StartStamp=[DateTime]::UtcNow
       Executable=$case.Executable; Runtime=$case.Runtime; FixtureHome=$fixtureHome; Db=$db
-      Calibration=$calRoot; CalibrationFiles=$calFiles
+      Calibration=$calRoot; CalibrationFiles=$calFiles; NewAccount=$newAccount
       StopTaskCount=0; StartTaskCount=0; UnregisteredCount=0; RestoredXml=$null
       Events=(New-Object 'System.Collections.Generic.List[string]')
       KilledPids=(New-Object 'System.Collections.Generic.List[int]')
@@ -923,11 +925,21 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
         $ctx=$global:ledgerTest_ctx
         if ($n -eq 1) {
           $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
-          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,21,$true) -match ' rules=21 '
+          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,22,$true) -match ' rules=22 '
           foreach($name in $ctx.CalibrationFiles) {
             [IO.File]::WriteAllText((Join-Path $ctx.Calibration $name),'{"snapshot":"updated"}')
           }
           [IO.File]::WriteAllText((Join-Path $ctx.Calibration 'pro200\early-1800000001.json'),'{}')
+          [void][IO.Directory]::CreateDirectory((Join-Path $ctx.Calibration 'pro500'))
+          [IO.File]::WriteAllText((Join-Path $ctx.Calibration 'pro500\rolling-v1.json'),'{}')
+          $partial='pro500\rolling-v1.json.' + [guid]::NewGuid().ToString('N')
+          foreach ($ext in '.tmp','.bak') { [IO.File]::WriteAllText((Join-Path $ctx.Calibration ($partial + $ext)),'incomplete') }
+          [void][IO.Directory]::CreateDirectory((Join-Path $ctx.NewAccount 'pro100'))
+          [void][IO.Directory]::CreateDirectory((Join-Path $ctx.NewAccount 'pro200'))
+          [IO.File]::WriteAllText((Join-Path $ctx.NewAccount 'plan-changes.json'),'[{"Plan":"pro200","At":0}]')
+          [IO.File]::WriteAllText((Join-Path $ctx.NewAccount 'membership.json'),'keep')
+          [IO.File]::WriteAllText((Join-Path $ctx.NewAccount 'pro200\notes.json'),'keep')
+          [IO.File]::WriteAllText((Join-Path $ctx.NewAccount 'pro200\notes.tmp'),'keep')
         }
       }
     }
@@ -943,6 +955,13 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
       Assert ([IO.File]::ReadAllText((Join-Path $calRoot $name)) -ceq '{"snapshot":"previous"}') "Rollback lost calibration state $name"
     }
     Assert (-not [IO.File]::Exists((Join-Path $calRoot 'pro200\early-1800000001.json'))) 'Rollback left a new cycle quote in the previous version'
+    Assert ([IO.Directory]::Exists((Join-Path $calRoot 'pro100'))) 'Rollback must preserve pre-existing empty plan directories'
+    Assert (-not [IO.Directory]::Exists((Join-Path $calRoot 'pro500'))) 'Rollback left false Pro500 plan evidence after moving the new book'
+    Assert (-not [IO.Directory]::Exists((Join-Path $newAccount 'pro100'))) 'Rollback left an empty plan created during startup'
+    Assert (-not [IO.File]::Exists((Join-Path $newAccount 'plan-changes.json'))) 'Rollback left a new plan history in the previous version'
+    Assert ([IO.File]::ReadAllText((Join-Path $newAccount 'membership.json')) -ceq 'keep') 'Rollback removed a membership boundary'
+    Assert ([IO.File]::ReadAllText((Join-Path $newAccount 'pro200\notes.json')) -ceq 'keep') 'Rollback removed a user file in a new directory'
+    Assert ([IO.File]::ReadAllText((Join-Path $newAccount 'pro200\notes.tmp')) -ceq 'keep') 'Rollback removed unrelated temporary files'
     Assert ([IO.File]::ReadAllText((Join-Path $calRoot 'pro200\notes.json')) -ceq 'keep') 'Rollback changed an unrelated file'
     [IO.File]::WriteAllText("$sessions\later.jsonl",$sample.Replace('fixture-one','fixture-two').Replace('11:02','11:04')+[char]10)
     $again=Invoke-RollbackScan $case.Executable $fixtureHome

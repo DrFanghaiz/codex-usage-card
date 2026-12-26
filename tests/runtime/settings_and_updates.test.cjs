@@ -772,6 +772,55 @@ test('update settings queue sequential patches, ignore stale revisions, preserve
   } finally {await close(page);}
 });
 
+test('saved custom proxy edits survive blur and late replies while Escape restores the latest saved address',async()=>{
+  const page=await pageFor();
+  try {
+    const saved={route:'proxy',proxy:'custom',customProxy:'https://mirror.example.com/a',revision:1};
+    await replyRelease(page,{...releasePayload(),updateSettings:saved},await releaseProbe(page));
+    await openMaintenance(page);
+    const custom=page.locator('[name=updateCustomProxy]');
+    await page.evaluate(()=>{
+      const info=console.info;
+      globalThis.saves=[];
+      console.info=(...args)=>{
+        if (args[0]==='__codexQuotaUpdateSettingsRequest__') saves.push(args.slice(1));
+        info.apply(console,args);
+      };
+    });
+    await custom.fill('https://mirror.example.com/cancel');
+    await custom.press('Escape');
+    assert.equal(await custom.inputValue(),saved.customProxy);
+    assert.equal(await page.evaluate(()=>saves.length),0);
+    const b='https://mirror.example.com/b', c='https://mirror.example.com/c';
+    await custom.fill(b);
+    await custom.blur();
+    await page.evaluate(s=>__codexQuotaUpdateSettingsChanged(s),{...saved,route:'auto',revision:2});
+    assert.equal(await custom.inputValue(),b);
+    await custom.press('Enter');
+    await custom.fill(c);
+    await custom.blur();
+    await page.evaluate(s=>__codexQuotaUpdateSettingsReply(s,saves[0][0]),{...saved,route:'auto',customProxy:b,revision:3});
+    assert.equal(await custom.inputValue(),c);
+    await custom.press('Escape');
+    assert.equal(await custom.inputValue(),b);
+    assert.equal(await page.evaluate(()=>saves.length),1);
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'auto',proxy:'gh-proxy.com',customProxy:null,revision:4}));
+    const proxy=page.locator('[name=updateProxy]');
+    await proxy.selectOption('gh-proxy.org');
+    await proxy.selectOption('custom');
+    await page.evaluate(()=>__codexQuotaUpdateSettingsReply({route:'auto',proxy:'gh-proxy.org',customProxy:null,revision:5},saves[1][0]));
+    assert.equal(await proxy.inputValue(),'custom');
+    assert.equal(await custom.isVisible(),true);
+    await custom.fill(c);
+    await custom.blur();
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'direct',proxy:'gh-proxy.org',customProxy:null,revision:6}));
+    assert.equal(await custom.isVisible(),false);
+    await page.evaluate(()=>__codexQuotaUpdateSettingsChanged({route:'auto',proxy:'gh-proxy.org',customProxy:null,revision:7}));
+    assert.equal(await custom.inputValue(),c);
+    assert.equal(await page.evaluate(()=>saves.length),2);
+  } finally {await close(page);}
+});
+
 test('self-update queries passive status past 135s without false failure, handles route-switch byte reset and ignores duplicate clicks',async()=>{
   const page=await pageFor();
   try {

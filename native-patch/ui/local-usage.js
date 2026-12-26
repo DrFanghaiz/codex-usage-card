@@ -223,7 +223,8 @@ export function createLocalUsage(ui) {
       ...(panel.cqPeriod === "custom" ? {period:"custom"} : {}),
       ...(panel.cqPeriod === "week" && !localOnly ? {period:"cycle", ...(Number.isFinite(weeklyResetAt) && weeklyResetAt > 0 ? {cycleResetAt:weeklyResetAt} : {})} : {}),
       ...(ui.config.preferences.timeZone ? {timeZone:ui.config.preferences.timeZone} : {}),
-      referencePlan:turnPlan(), ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
+      referencePlan:saveReferencePlan ? panel.cqReferenceRow.querySelector("select").value : turnPlan(),
+      ...(saveReferencePlan ? {saveReferencePlan:true} : {}),
       ...(refreshReference ? {refreshReference:true} : {}),
       ...(skipSync ? {skipSync:true} : {})};
   };
@@ -330,9 +331,19 @@ export function createLocalUsage(ui) {
     const result = panel.querySelector(".cq-local-result"), status = panel.querySelector(".cq-local-status");
     const query=panel.querySelector('.cq-interval-actions [type=submit]');query.textContent=words("应用", "Apply");query.setAttribute("aria-busy","false");
     const range = globalThis.__codexQuotaLocalUsageRange;
-    if (reply?.referencePlanSaveError || range?.saveReferencePlan && reply?.errorCode && reply?.referencePlanSaved !== true) {
-      const note=document.querySelector('.cq-local-reference-status');
-      if(note) {note.textContent=reply?.referencePlanSaveError ? words('套餐保存失败，请重新选择。','Could not save tier; choose it again.') : words('套餐保存状态未知，请重新选择。','Tier save status unknown; choose it again.');note.setAttribute('data-cq-warning','');}
+    if (!localOnly && (range?.saveReferencePlan || typeof reply?.persistedReferencePlan === "string")) {
+      const current = turnPlan();
+      const failed = reply?.referencePlanSaveError || reply?.referencePlanSaved === false;
+      const saved = !failed && (reply?.referencePlanSaved === true || !reply?.errorCode && reply?.interval?.local);
+      const confirmed = reply?.persistedReferencePlan ?? (saved ? range.referencePlan : current);
+      const stale = localUsagePlanStale();
+      ui.pricing.selectPlan(confirmed);
+      panel.cqReferenceRow.querySelector("select").value = ui.pricing.localReferencePlan;
+      if (ui.pricing.localReferencePlan !== current) ui.turns.resetTurnUsage();
+      if (!stale) localUsageRequestPlan = sparkbarPlanKey();
+      if (range.saveReferencePlan) panel.cqPlanStatus.textContent = saved ? "" : failed
+        ? words("套餐保存失败，请重新选择。", "Could not save tier. Choose it again.")
+        : words("套餐保存状态未知，请重新选择。", "Tier save status unknown. Choose it again.");
     }
     const panelVisible = !result.hidden && !panel.hidden && panel.closest(":popover-open");
     const settingsPane = document.getElementById("cq-settings");
@@ -496,8 +507,7 @@ export function createLocalUsage(ui) {
         : words("更新失败","Update failed");
       const unsupportedPlan=source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase());
       const warnings = [...(policy?.suspect || [])].map(name=>name.replace(/^gpt-/,""));
-      note.textContent=reply.referencePlanSaveError ? words("套餐保存失败，请重新选择", "Could not save tier. Choose it again.")
-        :unsupportedPlan
+      note.textContent=unsupportedPlan
           ? words("该套餐暂无可核验的周额度参考。", "No verified weekly reference for this plan.")
         : policy?.basis === "unverified" ? words("缺少可靠的周期基准，暂停周额度估算。", "No reliable cycle reference. Weekly estimates paused.")
         : warnings.length ? words("基准偏差较大 · ", "Reference mismatch · ") + warnings.join(", ")
@@ -1129,6 +1139,9 @@ export function createLocalUsage(ui) {
     planRow.hidden=globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase()!=="pro";
     const planChoice=referenceText("select","cq-local-reference-plan","",planRow);
     planChoice.setAttribute("aria-label",words("Pro 参考套餐", "Pro reference tier"));
+    panel.cqPlanStatus=document.createElement("p");
+    panel.cqPlanStatus.className="cq-plan-save-status";
+    panel.cqPlanStatus.setAttribute("role","status");
     for(const [value,label] of [["",words("请选择", "Select tier")],["pro100","Pro $100"],["pro200","Pro $200"],["pro500","Pro $500"]]) {
       const option=document.createElement("option");option.value=value;option.textContent=label;
       if(!value){option.disabled=true;option.hidden=true;}
@@ -1136,9 +1149,7 @@ export function createLocalUsage(ui) {
     }
     planChoice.value=ui.pricing.localReferencePlan;
     planChoice.onchange=()=>{
-      ui.pricing.selectPlan(planChoice.value);
-      ui.turns.resetTurnUsage();
-      globalThis.__codexQuotaReferencePlan=ui.pricing.localReferencePlan;
+      panel.cqPlanStatus.textContent="";
       requestLocalUsage(panel,()=>{},true);
     };
     referenceText("section","cq-local-reference-section cq-local-api-reference","");

@@ -76,7 +76,7 @@ export function createMemoryStore({ dataFile } = {}) {
       });
       return now;
     },
-    putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, activity = null, expectedHash }) {
+    putSnapshot(groupId, memberId, { updatedAt, contentHash, blob, blobDigest, activity = null, expectedHash }) {
       if (!active(groupId, memberId)) return false;
       if (expectedHash !== undefined) {
         const previous = state.snapshots.find(s => s.groupId === groupId && s.memberId === memberId);
@@ -87,7 +87,7 @@ export function createMemoryStore({ dataFile } = {}) {
         m.groupId === groupId && m.memberId === memberId && m.revokedAt === null
           ? { ...m, scan: null, scanReceivedAt: null, joinBlob: null, lastSeenAt: updatedAt, activity: activity ?? m.activity ?? null }
           : m);
-      commit({ members, snapshots: [...others, { groupId, memberId, updatedAt, contentHash, blob }] });
+      commit({ members, snapshots: [...others, { groupId, memberId, updatedAt, contentHash, blob, blobDigest }] });
       return true;
     },
     listSnapshots(groupId, memberId, presenceTouch = null) {
@@ -105,7 +105,7 @@ export function createMemoryStore({ dataFile } = {}) {
         if (claim) joinBlob = presenceTouch.joinBlob;
         const status = presenceTouch.status ?? (nextActivity ? null : current.status);
         const statusChanged = status?.split(':', 2).join(':') !== current.status?.split(':', 2).join(':');
-        if (stale || changed || statusChanged || claim || (scan && !current.scan)) {
+        if (stale || changed || statusChanged || (scan && scan !== current.scan)) {
           commit({
             members: state.members.map(m =>
               m === current ? {
@@ -117,7 +117,7 @@ export function createMemoryStore({ dataFile } = {}) {
         }
       }
       const snapshots = state.snapshots.filter(s => s.groupId === groupId && active(groupId, s.memberId))
-        .map(({ memberId, updatedAt, contentHash, blob }) => ({ memberId, updatedAt, contentHash, blob }))
+        .map(({ memberId, updatedAt, contentHash, blob, blobDigest }) => ({ memberId, updatedAt, contentHash, blob, blobDigest }))
         .sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0);
       const presence = state.members.filter(m => m.groupId === groupId && m.revokedAt === null)
         .map(({ memberId, lastSeenAt = null, activity = null, scan = null, scanReceivedAt = null, status }) => ({ memberId, lastSeenAt, activity, ...(status ? { status } : {}), ...(scan ? { scan, scanReceivedAt } : {}) }));

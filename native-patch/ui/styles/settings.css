@@ -28,6 +28,8 @@
 #cq-settings .cq-local-reference summary { min-height:28px; padding:4px 0; font-size:11px; line-height:16px; }
 #cq-settings .cq-local-reference-section { margin:6px 0 12px; font-size:11px; }
 #cq-settings .cq-local-reference-plan { width:auto; min-width:0; max-width:63%; margin:0; padding:0; border:0; background:transparent; color:var(--cq-muted); font-size:11px; }
+#cq-settings .cq-plan-save-status { margin:0; padding:0 10px 6px; color:var(--cq-warning); font-size:11px; line-height:16px; }
+#cq-settings .cq-plan-save-status:empty, #cq-settings .cq-setting-row[hidden] + .cq-plan-save-status { display:none; }
 #cq-settings .cq-reference-links > a { display:flex; align-items:center; justify-content:space-between; gap:4px; color:var(--cq-ink); text-decoration:none; }
 #cq-settings :is(.cq-modeldial-status,.cq-local-price-date) { margin-inline-start:auto; color:var(--p-ink-2); font-size:11px; text-align:right; }
 #cq-settings .cq-local-reference > summary { gap:4px; }
