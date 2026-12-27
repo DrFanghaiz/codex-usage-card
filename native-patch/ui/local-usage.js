@@ -625,7 +625,7 @@ export function createLocalUsage(ui) {
     const cycleKindText = data.cycle?.kind === "in_cycle" ? words("周期内重置","In-cycle reset") :
       data.cycle?.kind === "early" ? words("提前重置","Early reset") : words("自然重置","Weekly reset");
     const periodName = {hour:words("近 10 分钟","Last 10 min"),today:words("今日","Today"),
-      week:cycleActive ? words("本周期","This cycle") : words("本周","This week")}[period];
+      week:words("本周","This week")}[period];
     const showDates = period === "custom" || (period === "hour" && data.start !== data.end);
     const caption=addText("span","cq-range-caption","",editRange);
     const calendar=toolIcon("calendar","");
@@ -647,7 +647,8 @@ export function createLocalUsage(ui) {
       const startTime=startText.slice(startText.indexOf(" ")+1),endTime=endText.slice(endText.indexOf(" ")+1);
       const dateText=data.start===data.end ? `${startText}–${endTime}` : `${startText} – ${endText}`;
       editRange.setAttribute("aria-label",words(`编辑查询时间：${dateText}`, `Edit time range: ${dateText}`));
-      if (periodName) caption.replaceChildren(periodName,calendar);
+      if (cycleActive) caption.replaceChildren(calendar);
+      else if (periodName) caption.replaceChildren(periodName,calendar);
       else caption.replaceChildren(calendar,datedTime(row.start,startText));
       const days = period === "week" && (!cycleActive || data.start !== data.end);
       if (days) rangeValue.textContent=`${data.start.slice(5).replace("-",".")}–${data.end.slice(5).replace("-",".")}`;

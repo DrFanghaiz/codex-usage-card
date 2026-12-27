@@ -104,7 +104,7 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       await page.locator('.cq-group-usage > summary').click();
       assert.match(await page.locator('.cq-group-total').innerText(),/3M tokens/);
       const memberBilling = page.locator('.cq-member-billing');
-      assert.match(await memberBilling.locator('.cq-billing-plan').innerText(),/≈ 1%/);
+      assert.equal(await memberBilling.locator('.cq-billing-plan').innerText(),'1%');
       assert.doesNotMatch(await memberBilling.innerText(),/Credits/);
       assert.equal(await page.locator('.cq-local-recent .cq-billing-pending,.cq-group-member .cq-billing-pending').count(),0);
       assert.match(await memberBilling.getAttribute('title'),/1M tokens/);
@@ -160,7 +160,7 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       assert.match(await page.locator('.cq-group-member[data-self] .cq-billing-plan').textContent(),/1\.5%/);
       const memberTotal=page.locator('.cq-member-estimate-total');
       assert.equal(await memberTotal.locator('.cq-member-total-icon').count(),1);
-      assert.equal(await memberTotal.locator('.cq-member-total-value').innerText(),'≈ 3%');
+      assert.equal(await memberTotal.locator('.cq-member-total-value').innerText(),'3%');
       assert.equal(await memberTotal.getAttribute('aria-label'),zh ? '成员合计 ≈ 3%（部分）' : 'Members ≈ 3% (partial)');
       const box=await badge.boundingBox(), sumBox=await memberTotal.boundingBox(), heroBox=await page.locator('.cq-local-primary-estimate').boundingBox();
       assert.ok(sumBox.y>=box.y+box.height && Math.abs(sumBox.x+sumBox.width-box.x-box.width)<1);
@@ -169,7 +169,16 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       peer.billing.planSlices=[slices[1]];
       await updateLocalUsage(page,data,id);
       assert.match(await memberTotal.innerText(),/2\.5%/);
-      assert.match(await peerPlan.textContent(),zh ? /1%（部分）/ : /1% \(partial\)/);
+      assert.equal(await peerPlan.textContent(),'1%');
+      const marker = page.locator('.cq-group-member:not([data-self]) .cq-member-billing small');
+      assert.equal(await marker.innerText(),zh ? '部分' : 'Partial');
+      assert.ok(await marker.evaluate(el => parseFloat(getComputedStyle(el).fontSize) < parseFloat(getComputedStyle(el.parentElement).fontSize)));
+      const headers = await page.locator('.cq-group-heading').evaluateAll(rows => rows.map(row => {
+        const name = row.querySelector('.cq-member-name').getBoundingClientRect();
+        const value = row.querySelector('.cq-billing-plan').getBoundingClientRect();
+        return {right:value.right, sameLine:name.bottom > value.top && value.bottom > name.top};
+      }));
+      assert.ok(headers.every(h => h.sameLine && Math.abs(headers[0].right - h.right) < 1));
       peer.billing={included:[],credits:[],unknown:peer.models,planSlices:[]};
       await updateLocalUsage(page,data,id);
       assert.equal(await page.locator('.cq-group-member:not([data-self]) .cq-member-billing').textContent(),zh ? '待确认' : 'Pending');
@@ -374,7 +383,12 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       assert.match(await fold.locator('summary').innerText(), zh ? /合计 ≈ 8%/ : /Total ≈ 8%/);
       assert.equal(await fold.locator('summary small').innerText(), zh ? '部分' : 'Partial');
       const entries = fold.locator('.cq-local-detail-body > .cq-group-drawer > .cq-group-member');
-      assert.deepEqual(await entries.locator('strong').allTextContents(), ['≈ 4%', '≈ 2%', '≈ 2%', zh ? '待同步' : 'Pending sync']);
+      assert.deepEqual(await entries.locator('strong').allTextContents(), ['4%', '2%', '2%', zh ? '待同步' : 'Pending sync']);
+      assert.ok(await entries.first().evaluate(row => {
+        const name = row.querySelector('.cq-member-nickname').getBoundingClientRect();
+        const value = row.querySelector('strong').getBoundingClientRect();
+        return name.right <= value.left && value.bottom <= name.bottom + 1;
+      }), 'a long nickname wraps beside its value');
       assert.equal(await entries.nth(1).locator('.cq-mini-tag').innerText(), zh ? '本机' : 'You');
       assert.deepEqual(await entries.nth(2).locator('.cq-group-meta > span').allTextContents(),
         zh ? ['25% · 1M','6分钟前'] : ['25% · 1M','6 min ago']);
@@ -1455,13 +1469,15 @@ test('sync timeouts restore confirmed switches and late replies cannot cross pan
   } finally { await close(page); }
 });
 test('open members refresh cached presence without changing applied dates or polling while collapsed', async () => {
-  const page = await pageFor();
+  const page = await pageFor(officialPayload(), undefined, {timezoneId:'Asia/Shanghai'});
   try {
-    await page.clock.install();
+    // Several refresh ticks must stay on the same day, even when the suite runs near midnight.
+    const now = Date.parse('2026-12-24T12:00:00+08:00');
+    await page.clock.install({time:new Date(now)});
     await showLocalUsage(page);
     const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
     const peer = {nickname:'Peer', memberId:'other', models:data.models, eventCount:3, presence:'offline',
-      lastSeenAt:new Date(Date.now()-1200000).toISOString(), updatedAt:new Date(Date.now()-3600000).toISOString()};
+      lastSeenAt:new Date(now-1200000).toISOString(), updatedAt:new Date(now-3600000).toISOString()};
     data.interval.account = {status:'ok', usedPercent:2.75, sampledStartAt:range.intervalStart, sampledEndAt:range.intervalEnd};
     data.interval.group = {enabled:true, members:[peer], combined:{models:data.models, eventCount:3}};
     await updateLocalUsage(page, data, id);
@@ -1566,6 +1582,26 @@ test('open members refresh cached presence without changing applied dates or pol
     await page.clock.fastForward(61000);
     assert.equal(await page.evaluate(()=>cacheQueries.length),beforeIdle + 1);
     assert.equal(await page.evaluate(()=>cacheQueries.at(-1).membersOpen),false);
+  } finally { await close(page); }
+});
+
+test('an open member list rolls Today to local midnight when the interval is refreshed overnight', async () => {
+  const page = await pageFor(officialPayload(), undefined, {timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-12-24T23:59:30+08:00')});
+    await showLocalUsage(page);
+    const {range,id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const peer = {nickname:'Peer',memberId:'other',models:data.models,eventCount:3,presence:'online'};
+    data.interval.group = {enabled:true,members:[peer],combined:{models:data.models,eventCount:3}};
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-group-usage > summary').click();
+    await page.clock.fastForward(60001);
+    const check = await localUsageRequest(page);
+    assert.deepEqual(check.range,range);
+    await updateLocalUsage(page,{refreshInterval:true},check.id);
+    const rolled = await localUsageRequest(page);
+    assert.equal(rolled.range.intervalStart,'2026-12-24T16:00:00.000Z');
+    assert.deepEqual([rolled.range.start,rolled.range.end],['2026-12-25','2026-12-25']);
   } finally { await close(page); }
 });
 

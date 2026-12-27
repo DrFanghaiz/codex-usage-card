@@ -85,33 +85,34 @@ test('usage details breakdown sums strictly to total tokens and member rows labe
         await settle(page);
         const memberByName = name => page.locator('.cq-group-member').filter({hasText: name});
 
-        // Self (Credits + Pending): header labels both + visible breakdown without relying on title.
+        // Member rows keep phase amounts available on demand, without a second breakdown below the bar.
         const selfRow = memberByName('Self');
         assert.match(await selfRow.locator('.cq-member-billing').innerText(), zh ? /Credits.*待确认/ : /Credits.*Pending/);
-        const selfBreakdown = await selfRow.locator('.cq-member-breakdown').innerText();
+        assert.doesNotMatch(await selfRow.innerText(), /5\.49M|1\.52M/);
+        const selfBreakdown = await selfRow.locator('.cq-member-billing').getAttribute('title');
         assert.match(selfBreakdown, /Credits 5\.49M/);
         assert.match(selfBreakdown, zh ? /待确认 1\.52M/ : /Pending 1\.52M/);
 
         // Pure Credits member: explicitly labeled Credits (never blank, never .cq-billing-paid).
         const creditsRow = memberByName('PeerCredits');
         assert.equal(await creditsRow.locator('.cq-member-billing').innerText(), 'Credits');
-        assert.equal(await creditsRow.locator('.cq-member-breakdown').count(), 0);
 
         // Pure Pending member: explicitly labeled 待确认 / Pending (never bare '3M tokens').
         const pendingRow = memberByName('PeerPending');
         assert.equal(await pendingRow.locator('.cq-member-billing').innerText(), zh ? '待确认' : 'Pending');
         assert.doesNotMatch(await pendingRow.locator('.cq-member-billing').innerText(), /^3M tokens$/);
-        assert.equal(await pendingRow.locator('.cq-member-breakdown').count(), 0);
 
-        // Mixed member: preserves plan estimate + Partial tag + visible breakdown of all 4 phases without needing title!
+        // The estimate and interval warning remain visible. All four phases are described on hover.
         const mixedRow = memberByName('PeerMixed');
-        assert.match(await mixedRow.locator('.cq-member-billing .cq-billing-plan').innerText(), zh ? /套餐 ≈ 1%/ : /Plan ≈ 1%/);
+        const mixedAmount = mixedRow.locator('.cq-member-billing');
+        assert.equal(await mixedAmount.innerText(), '1%');
         assert.equal(await mixedRow.locator('.cq-member-name .cq-mini-tag').innerText(), zh ? '部分' : 'Partial');
-        const mixedPhases = await mixedRow.locator('.cq-member-breakdown .cq-member-phase').evaluateAll(els =>
-          els.map(el => ({phase: el.dataset.billingPhase, tokens: Number(el.dataset.tokens), text: el.innerText.trim()}))
-        );
-        assert.deepEqual(mixedPhases.map(p => p.phase), ['plan', 'credits', 'pending', 'exempt']);
-        assert.equal(mixedPhases.reduce((sum, p) => sum + p.tokens, 0), 3000000);
+        assert.doesNotMatch(await mixedRow.innerText(), /套餐|免计费|待确认|Plan|Exempt|Pending|Credits|≈/);
+        const description = await mixedAmount.getAttribute('title');
+        assert.match(description, zh ? /套餐内 1M tokens · Credits 1M tokens · 待确认 500K tokens · 免计费 500K tokens/
+          : /Plan 1M tokens · Credits 1M tokens · Pending 500K tokens · Exempt 500K tokens/);
+        assert.equal(await mixedAmount.getAttribute('aria-description'), description);
+        assert.equal(await page.locator('.cq-group-member .cq-member-breakdown').count(), 0);
         assert.equal(await page.locator('.cq-local-result').evaluate(el => el.scrollWidth <= el.clientWidth), true, `no horizontal overflow at width=${width}`);
 
         // 2. Balance arrives: entire 7,015,951 moves to Credits -> Details shows only Credits, Self member shows pure Credits!
@@ -124,7 +125,7 @@ test('usage details breakdown sums strictly to total tokens and member rows labe
         );
         assert.deepEqual(rowsAfter, [{phase: 'credits', tokens: 7015951}]);
         assert.equal(await selfRow.locator('.cq-member-billing').innerText(), 'Credits');
-        assert.equal(await selfRow.locator('.cq-member-breakdown').count(), 0);
+        assert.doesNotMatch(await selfRow.locator('.cq-member-billing').getAttribute('title'), /待确认|Pending/);
 
         // 3. Mixed local day (Plan + Credits + Pending + Exempt): keeps Plan estimate on card + all 4 rows in Details!
         const mixedLocalModels = [makeModel(2500000), makeModel(500000, 'codex-auto-review')];
@@ -161,7 +162,7 @@ test('usage details breakdown sums strictly to total tokens and member rows labe
         await updateLocalUsage(page, legacyData, id);
         await page.locator('.cq-group-usage > summary').click();
         await settle(page);
-        assert.equal(await page.locator('.cq-group-member .cq-group-heading strong').innerText(), '≈ 1%');
+        assert.equal(await page.locator('.cq-group-member .cq-group-heading strong').innerText(), '1%');
       } finally { await close(page); }
     }
   }

@@ -79,7 +79,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
     ["exempt", words("免计费", "Exempt"), exemptTokens],
   ].filter(([,, count]) => count > 0).map(([key, label, count]) => {
     const compact = compactLocalTokens(count).text;
-    return {key, label, tokens:count, compact, text:`${compact} tokens`};
+    return {key, label, tokens:count, text:`${compact} tokens`};
   });
   return {
     plan, estimate, hasPaid:creditsTokens > 0, pending,
@@ -266,9 +266,10 @@ export function createPricing() {
       exemptOnly,
     };
   };
-  const localEstimateText = estimate => {
-    if(!estimate.range)return "—";
-    const [low,high]=estimate.range.map(localPercent);return `≈ ${low}${low===high ? "" : `–${high}`}%`;
+  const localEstimateText = (estimate, prefix = "≈ ") => {
+    if (!estimate.range) return "—";
+    const [low, high] = estimate.range.map(localPercent);
+    return `${prefix}${low}${low === high ? "" : `–${high}`}%`;
   };
   const referenceMaps = reference => {
     if (![null,"plus",...proReferencePlans].includes(reference.selectedPlan) ||

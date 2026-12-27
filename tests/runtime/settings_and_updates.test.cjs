@@ -820,7 +820,8 @@ test('update download route and mirror proxy controls save, validate custom URLs
     await route.click();
     assert.ok(await route.locator('option').evaluateAll(options=>options.every(el=>el.scrollWidth<=el.clientWidth+1)));
     await page.keyboard.press('Escape');
-    assert.match(await page.locator('.cq-update-route-hint').innerText(),/GitHub.*代理.*IP.*SHA-256.*版本/);
+    const visibleControls = () => page.locator('.cq-update-route > :visible').evaluateAll(rows => rows.map(row => row.querySelector('select')?.name));
+    assert.deepEqual(await visibleControls(),['updateRoute','updateProxy']);
     assert.equal(await proxy.isVisible(),true);
     assert.equal(await proxy.inputValue(),'gh-proxy.com');
     assert.equal(await custom.isVisible(),false);
@@ -831,12 +832,14 @@ test('update download route and mirror proxy controls save, validate custom URLs
     assert.deepEqual(JSON.parse(raw),{route:'direct'});
     await page.evaluate(({reqId})=>__codexQuotaUpdateSettingsReply({route:'direct',proxy:'gh-proxy.com',customProxy:null,revision:2},reqId),{reqId});
     assert.equal(await proxy.isVisible(),false);
+    assert.deepEqual(await visibleControls(),['updateRoute']);
 
     await route.selectOption('proxy');
     [reqId, raw]=await page.evaluate(()=>__updateSettingsArgs.at(-1));
     assert.deepEqual(JSON.parse(raw),{route:'proxy'});
     await page.evaluate(({reqId})=>__codexQuotaUpdateSettingsReply({route:'proxy',proxy:'gh-proxy.com',customProxy:null,revision:3},reqId),{reqId});
     assert.equal(await proxy.isVisible(),true);
+    assert.deepEqual(await visibleControls(),['updateRoute','updateProxy']);
 
     await proxy.selectOption('custom');
     assert.equal(await custom.isVisible(),true);

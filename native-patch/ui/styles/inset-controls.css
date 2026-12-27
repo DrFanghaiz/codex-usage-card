@@ -62,14 +62,11 @@
   border-radius:6px; background:var(--p-bg); color:var(--p-ink); font-size:10px; font-weight:600; white-space:nowrap;
 }
 #cq-settings .cq-update-custom-save:hover { background:var(--p-surface-hover); }
-#cq-settings .cq-update-route .cq-update-route-hint {
-  margin:0; padding:4px 10px 8px; font-size:11px; line-height:1.45; color:var(--p-ink-2); text-wrap:pretty;
-}
 #cq-settings .cq-update-route .cq-update-route-status {
-  margin:0; padding:0 10px 8px; font-size:11px; line-height:1.45; color:var(--cq-warning); overflow-wrap:anywhere;
+  margin:0; padding:4px 10px 8px; font-size:11px; line-height:1.45; color:var(--cq-warning); overflow-wrap:anywhere;
 }
 #cq-settings .cq-update-route .cq-update-route-status:empty { display:none; }
-#cq-settings .cq-update-route > :is(.cq-update-route-hint,.cq-update-route-status)::before { display:none; }
+#cq-settings .cq-update-route > .cq-update-route-status::before { display:none; }
 #cq-settings :is(.cq-budget,.cq-reference-links > .cq-local-reference) { margin:0; }
 #cq-settings .cq-budget > summary { position:relative; flex-wrap:wrap; justify-content:flex-end; row-gap:1px; padding:6px 27px 6px 10px; }
 #cq-settings .cq-budget[open] > summary > span:not(:first-child), #cq-settings .cq-budget > summary > span:empty { display:none; }

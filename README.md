@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.13，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.14，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.13/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.14/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -46,6 +46,8 @@ The card hides and pauses tracking and sync during API login, custom provider us
 | **≈ 6.99%** | 双人图标旁是成员估算合计，已包含本机，排除 Credits 和未确认的用量。 |
 | **Week +7 pp** | 官方采样显示，账号的周额度已用比例增加了 7 个百分点。 |
 | **≈ $30.76** | 按 API 价格折算的本机用量，仅作参考。实际扣费请查看官方账单。 |
+
+本机与成员合计并排时共用一个「≈」。本机百分比后的 `*` 表示只有部分用量可估算，悬停可查看原因。「部分实测」指账号采样未覆盖整个时段，点击可查看采样详情。
 
 选择「本周期」后，点任意一天的柱子查看当天用量，展开「用量明细」按模型查看并导出 CSV 或 JSON。「自选」可以精确到秒，适合核对一次任务的消耗。
 
@@ -129,7 +131,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - 同一账号在同一限额周期内，顶部的 Credits 状态从最近一次确认扣费起最多保留 10 分钟。仅报告限额的采样和未变化的余额都不会延长这段时间。余额耗尽、额度恢复、周期重置、证据冲突或切换账号后，卡片会重新判断。
 - 周额度用满后，某台设备偶尔报出的截止时间差几秒，不会单独触发周重置或更换团队报价。等待后续采样确认时，顶部可能仍显示 Credits，明细中的待确认用量不会因此计入扣费。
 - 用量明细分别列出套餐内、Credits、待确认和免计费的 tokens。待确认用量已经计入总量，补证后只调整分类。账号 Credits 显示采样覆盖时段的余额净变化，不分摊给成员。
-- 展开成员列表可查看各成员的计费构成和在线状态。最近 3 分钟有新增用量时上报运行中。其他设备收到的运行中记录保留 7 分钟。中继数据有效时，最后心跳超过 12 分钟显示离线。本机断网或状态过期时显示状态未知。停用同步、退组或认证失效后清除旧成员显示。
+- 展开成员列表可查看各成员的周额度估算、用量占比和在线状态。将鼠标悬停在成员右侧的读数上，可查看计费构成。最近 3 分钟有新增用量时上报运行中。其他设备收到的运行中记录保留 7 分钟。中继数据有效时，最后心跳超过 12 分钟显示离线。本机断网或状态过期时显示状态未知。停用同步、退组或认证失效后清除旧成员显示。
 - 日志被其他程序锁定或读取出错时，保留中继上的上一次用量，休眠期间约 15 分钟后重试。官方额度历史文件损坏或读取失败时，仍可上传完整的 Token 统计，本次不共享实测采样，并单独提示历史异常。
 - 无可用网络接口时保留本地统计。有待补传用量时监听网络恢复，接口可用但服务不可达时每 15 分钟重试。网络检测不依赖特定 VPN 进程。
 - 切换登录时重新检查 `auth.json` 和 `config.toml`。使用默认 Codex 目录时也监听 CC Switch 的 `live-state.json`。检测到 API 登录、自定义提供方或 CC Switch 代理接管后，用量卡会从窗口移除，暂停日志扫描、额度查询、校准和多人同步。Helper 保留配置监听，切回官方登录后自动恢复。未登录时仍可查看本地统计。订阅账号的 API 等值估算保留。代理内部未反映到本机的上游切号无法识别。
@@ -144,7 +146,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.13'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.14'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。

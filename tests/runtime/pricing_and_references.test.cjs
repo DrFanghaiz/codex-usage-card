@@ -26,22 +26,21 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
     const render=()=>updateLocalUsage(page,data,id);
     await render();
     await page.locator('.cq-group-usage > summary').click();
-    const checkSplit = async plan => {
-      for (const line of [local,peer]) {
-        assert.ok((await line.locator('.cq-billing-plan').innerText()).endsWith(plan));
-        assert.equal(await line.locator('.cq-billing-paid').count(),0);
-      }
+    const checkSplit = async (plan, memberValue) => {
+      assert.ok((await local.locator('.cq-billing-plan').innerText()).endsWith(plan));
+      assert.equal(await peer.locator('.cq-billing-plan').innerText(),memberValue);
+      assert.equal(await page.locator('.cq-billing-paid').count(),0);
     };
-    await checkSplit('≈ 1%');
+    await checkSplit('≈ 1%', '1%');
     assert.match(await note.innerText(),zh ? /初始参考/ : /Initial reference/);
     reference.estimateMode='modeldial';
     await render();
-    await checkSplit('≈ 1%');
+    await checkSplit('≈ 1%', '1%');
     assert.equal(await note.innerText(),'ModelDial');
     reference.suspect=[model];
     reference.trialApiModels={[model]:1600};
     await render();
-    await checkSplit('1M tokens');
+    await checkSplit('1M tokens', '1M tokens');
     const trial=page.locator('.cq-billing-trial');
     assert.equal(await trial.isHidden(),true);
     assert.match(await trial.textContent(),/≈ 0.5%/);
@@ -65,7 +64,7 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
     Object.assign(reference,{basis:'account',suspect:[model],calibrated:[model],evidence:{[model]:{points:18,windows:3}}});
     reference.apiModels[model]=1600;
     await render();
-    await checkSplit('≈ 0.5%');
+    await checkSplit('≈ 0.5%', '0.5%');
     assert.match(await note.innerText(),zh ? /账号校准.*偏差/ : /Account calibrated.*mismatch/);
     assert.equal(await page.locator('.cq-local-result').evaluate(el=>el.scrollWidth<=el.clientWidth),true);
     await openReferences(page);
@@ -97,7 +96,8 @@ test('one paused model leaves the calibrated share visible for the local device 
     assert.match(await headline.textContent(),/^≈ 0\.4%/);
     assert.equal(await headline.locator('.cq-mini-tag').innerText(),zh?'部分':'Partial');
     const plan=page.locator('.cq-member-billing .cq-billing-plan');
-    assert.ok((await plan.innerText()).endsWith(zh ? '≈ 0.4%（部分）' : '≈ 0.4% (partial)'));
+    assert.equal(await plan.innerText(),'0.4%');
+    assert.equal(await page.locator('.cq-member-billing small').innerText(),zh ? '部分' : 'Partial');
     const note=page.locator('.cq-weekly-basis');
     assert.match(await note.innerText(),zh ? /账号校准.*部分模型暂停/ : /Account calibrated.*Some models paused/);
     assert.match(await page.locator('.cq-local-estimate-methods > summary').textContent(),zh ? /部分周额度/ : /Partial weekly/);

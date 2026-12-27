@@ -335,8 +335,9 @@ export function renderSyncMembers(ui, {
     for (const item of sorted) {
       const {member, count, split} = item;
       const entry = addText("div", "cq-group-member", "", drawer);
+      const hasEvents = member.eventCount !== 0;
       entry.toggleAttribute("data-self", member.isLocal === true);
-      entry.toggleAttribute("data-empty", member.eventCount === 0);
+      entry.toggleAttribute("data-empty", !hasEvents);
       if (sorted.length > limit && !visibleSet.has(item)) {
         entry.hidden = !expanded;
         extraEntries.push(entry);
@@ -364,7 +365,7 @@ export function renderSyncMembers(ui, {
         boundary.push(words("起点跨界，未计入 ", "Start bucket excluded · ") + numberText(member.boundaryExcludedTokens) + " tokens");
       if (member.boundaryIncludedTokens > 0)
         boundary.push(words("终点跨界，已计入 ", "End bucket included · ") + numberText(member.boundaryIncludedTokens) + " tokens");
-      if (member.eventCount === 0 && !count) {
+      if (!hasEvents && !count) {
         if (boundary.length) {
           addText("strong","",words("区间不完整", "Partial interval"),header).title = [...boundary, title].filter(Boolean).join(" · ");
           continue;
@@ -376,25 +377,29 @@ export function renderSyncMembers(ui, {
         else if (presence) status.dataset.presence = presence;
         continue;
       }
-      if (boundary.length) addText("small","cq-mini-tag",words("部分","Partial"),name).title = boundary.join(" · ");
-      if (split && member.eventCount !== 0) {
-        if (split.status || split.plan || split.hasPaid || split.pending) {
-          const amounts = addText("strong","cq-member-billing",split.status || "",header);
-          if (!split.status) {
-            if (split.plan) addText("span","cq-billing-plan",words("套餐 ", "Plan ") + split.plan,amounts);
-            else {
-              if (split.hasPaid) addText("span","cq-billing-credits","Credits",amounts);
-              if (split.hasPaid && split.pending) addText("span","cq-member-billing-sep"," · ",amounts).setAttribute("aria-hidden","true");
-              if (split.pending) addText("span","cq-billing-phase-pending",words("待确认", "Pending"),amounts);
-            }
-          }
-          if (split.breakdown?.length) {
-            amounts.title = split.breakdown.map(part => `${part.label} ${part.text}`).join(" · ");
-            amounts.setAttribute("aria-description", amounts.title);
-          }
-        }
-      } else addText("strong","",member.eventCount === 0 ? words("无记录", "No records") :
-        memberEstimate(member.models), header);
+      const estimate = !hasEvents ? null : split ? split.estimate : localQuotaEstimate(member.models);
+      const amounts = addText("strong", split && hasEvents ? "cq-member-billing" : "", "", header);
+      const partial = estimate?.range && estimate.partial;
+      if (partial || boundary.length) {
+        const tag = addText("small", partial ? "cq-member-partial" : "cq-mini-tag",
+          words("部分", "Partial"), partial ? amounts : name);
+        if (boundary.length) tag.title = boundary.join(" · ");
+      }
+      if (!hasEvents) amounts.textContent = words("无记录", "No records");
+      else if (estimate?.range || split?.plan) {
+        addText("span", "cq-billing-plan", estimate?.range ? localEstimateText(estimate, "") : split.plan, amounts);
+      } else if (!split || split.status) amounts.textContent = split?.status || "—";
+      else {
+        if (split.hasPaid) addText("span","cq-billing-credits","Credits",amounts);
+        if (split.hasPaid && split.pending) addText("span","cq-member-billing-sep"," · ",amounts).setAttribute("aria-hidden","true");
+        if (split.pending) addText("span","cq-billing-phase-pending",words("待确认", "Pending"),amounts);
+      }
+      if (hasEvents && (estimate?.range || split?.breakdown?.length)) {
+        const description = (split?.breakdown || []).map(part => `${part.label} ${part.text}`);
+        if (estimate?.range) description.unshift(words("周额度估算", "Estimated weekly quota"));
+        amounts.title = description.join(" · ");
+        amounts.setAttribute("aria-description", amounts.title);
+      }
       const share = total ? count / total * 100 : 0;
       const track = addText("div", "cq-group-track", "", entry);
       const fill = addText("i", "", "", track);
@@ -458,16 +463,6 @@ export function renderSyncMembers(ui, {
       if (fault || (!presence && member.stale)) age.setAttribute("data-cq-warning", "");
       else if (presence === "active" || presence === "online") age.dataset.presence = presence;
       if (title) age.title = title;
-      if (split?.breakdown?.length > 1 && member.eventCount !== 0) {
-        const phases = addText("div", "cq-member-breakdown", "", entry);
-        split.breakdown.forEach((part, idx) => {
-          if (idx) addText("span", "cq-member-phase-sep", " · ", phases).setAttribute("aria-hidden", "true");
-          const tag = addText("span", "cq-member-phase", `${part.label} ${part.compact}`, phases);
-          tag.dataset.billingPhase = part.key;
-          tag.dataset.tokens = String(part.tokens);
-          tag.title = `${part.label} ${numberText(part.tokens)} token`;
-        });
-      }
     }
     if (extraEntries.length) {
       const moreBtn = addText("button", "cq-group-more",

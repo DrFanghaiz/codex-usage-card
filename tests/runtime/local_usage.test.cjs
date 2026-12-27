@@ -46,7 +46,9 @@ test('today and week produce one exact local-time range and refresh advances onl
   assert.ok(Math.abs(Date.parse(r.range.intervalEnd)-Date.parse('2026-11-04T04:30:00Z'))<1000);
   await updateLocalUsage(page,localUsagePayload(r.range),r.id);await page.locator('[data-period=week]').click();r=await localUsageRequest(page);
   assert.equal(r.range.start,'2026-11-02');assert.equal(r.range.intervalStart,'2026-11-01T16:00:00.000Z');assert.equal(r.range.end,'2026-11-04');
-  await updateLocalUsage(page,localUsagePayload(r.range),r.id);await page.clock.runFor(2000);await page.locator('.cq-local-refresh').click();const next=await localUsageRequest(page);
+  await updateLocalUsage(page,localUsagePayload(r.range),r.id);
+  assert.match(await page.locator('.cq-range-dates').innerText(),/^本周\s*11\.02–11\.04$/,'calendar-week fallback stays explicit');
+  await page.clock.runFor(2000);await page.locator('.cq-local-refresh').click();const next=await localUsageRequest(page);
   assert.equal(next.range.intervalStart,r.range.intervalStart);assert.ok(Date.parse(next.range.intervalEnd)>Date.parse(r.range.intervalEnd));
  }finally{await close(page);}
 });
@@ -857,7 +859,7 @@ test('cycle period sends reset context and renders reset-anchored cycle days cle
   const cycleRange={...req.range,start:'2026-11-03',intervalStart:cycleStart};
   const payload=localUsagePayload(cycleRange,{cycle:{startAt:cycleStart,resetAt,kind:'in_cycle'}});
   await updateLocalUsage(page,payload,req.id);
-  assert.match(await page.locator('.cq-range-dates').innerText(),/^本周期\s*11\.03–11\.05$/);
+  assert.equal(await page.locator('.cq-range-dates').innerText(),'11.03–11.05');
   assert.match(await page.locator('.cq-local-interval-range').getAttribute('title'),/周期内重置/);
   assert.equal(await page.locator('.cq-local-day').count(),3);
   await page.locator('.cq-local-highlights').click();
@@ -875,6 +877,48 @@ test('cycle period sends reset context and renders reset-anchored cycle days cle
     assert.ok(!report.includes(req.range.intervalStart));
   }
  }finally{await close(page);}
+});
+
+test('narrow cycle summary aligns both estimates and distinguishes incomplete sampling from pending usage',async()=>{
+ const resetAt=Date.parse('2027-01-03T06:00:00Z')/1000;
+ const model=n=>({model:'gpt-6.3-astra',inputTokens:n,cachedInputTokens:n,outputTokens:0,totalTokens:n});
+ for(const locale of ['zh-CN','en-US']){
+  const page=await pageFor({planName:'pro',windows:[{label:'Weekly',usedPercent:79,resetAt}]},
+   {width:252,height:604},{locale,deviceScaleFactor:1.25,timezoneId:'Asia/Shanghai'});
+  try{
+   await page.clock.install({time:new Date('2026-12-28T00:09:30+08:00')});
+   await page.evaluate(()=>{__codexQuotaSessionScope='cycle';__codexQuotaReferencePlan='pro200-current'});
+   await showLocalUsage(page);
+   await page.locator('[data-period=week]').click();
+   const {range,id}=await localUsageRequest(page), startAt='2026-12-27T06:00:00.000Z';
+   const data=localUsagePayload({...range,start:'2026-12-27',intervalStart:startAt},{
+    cycle:{startAt,resetAt,kind:'weekly'},models:[model(24690000)]});
+   data.reference.apiModels={'gpt-6.3-astra':40};
+   const row=data.interval, peer=[model(58490000)];
+   row.billing={included:[model(24680000)],unknown:[model(10000)],credits:[],state:'included',stateAt:Math.floor(Date.parse(row.end)/1000)};
+   row.account={status:'partial',hasGaps:true,usedPercent:79,sampledStartAt:row.start,sampledEndAt:row.end,mergedFromSync:true};
+   row.group={enabled:true,combined:{models:[model(83180000)],eventCount:5},members:[
+    {memberId:'a',nickname:'Lab',isLocal:true,models:data.models,eventCount:3,billing:row.billing},
+    {memberId:'b',nickname:'Office',isLocal:false,models:peer,eventCount:2,billing:{included:peer,credits:[],unknown:[]}}]};
+   await updateLocalUsage(page,data,id);
+   const local=page.locator('.cq-local-primary-estimate'), total=page.locator('.cq-member-estimate-total');
+   const badge=page.locator('.cq-account-sampling > summary'), dates=page.locator('.cq-range-dates');
+   assert.match(await local.innerText(),/24\.68%/);
+   assert.match(await total.innerText(),/83\.17%/);
+   const a=await local.boundingBox(), b=await total.boundingBox(), chip=await badge.boundingBox();
+   assert.ok(a.x+a.width<b.x && b.y>=a.y && b.y+b.height<=a.y+a.height+1,'both numbers share a line');
+   assert.ok(Math.abs(b.x+b.width-chip.x-chip.width)<1,'member total aligns with measurement');
+   assert.equal(await dates.innerText(),'12.27–12.28');
+   assert.ok((await dates.boundingBox()).height<=chip.height,'calendar and dates stay together');
+   assert.match(await badge.innerText(),/^(部分实测|Partial) \+79 pp$/);
+   assert.equal(await local.locator('.cq-mini-tag').evaluate(fullyVisible),false);
+   assert.match(await local.ariaSnapshot(),/部分|Partial/);
+   assert.match(await local.getAttribute('aria-description'),/仅计已确认|Confirmed plan usage only/);
+   assert.match(await total.getAttribute('aria-label'),/83\.17%.*(部分|partial)/);
+   await badge.click();
+   assert.match(await page.locator('.cq-account-coverage').innerText(),/采样有间断|Sampling gaps/);
+  }finally{await close(page);}
+ }
 });
 
 test('v2 layout keeps 252px width, cancel action, in-place copy feedback, and pinned status footer',async()=>{

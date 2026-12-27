@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.14 用量读数对齐与成员列表精简（必更）
+
+修复窄窗口下本机估算与成员合计错行的问题，精简周期标题、成员计费明细和加速代理说明。悬停可查看未计入估算的原因及成员计费构成。详见 [v3.7.14 发布记录](docs/releases/v3.7.14.md)。
+
 ## v3.7.13 用量面板与设置页优化（必更）
 
 修复切换统计区间时标题与读数短暂不一致的问题。改善窄窗口和放大显示下的排版，保留图表选中日期和键盘焦点。同步设置更清楚地呈现估算误差、成员状态和操作结果。详见 [v3.7.13 发布记录](docs/releases/v3.7.13.md)。

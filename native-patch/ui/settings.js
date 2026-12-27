@@ -537,12 +537,10 @@ export function createSettings(ui) {
     updateCustomSave.className = "cq-update-custom-save";
     updateCustomSave.textContent = words("保存", "Save");
     updateCustomRow.append(updateCustomInput, updateCustomSave);
-    const updateRouteHint = document.createElement("p");
-    updateRouteHint.className = "cq-update-route-hint";
     const updateRouteStatus = document.createElement("p");
     updateRouteStatus.className = "cq-update-route-status";
     updateRouteStatus.setAttribute("role", "status");
-    updateRouteCard.append(updateCustomRow, updateRouteHint, updateRouteStatus);
+    updateRouteCard.append(updateCustomRow, updateRouteStatus);
     let customProxyDraft = false, draftRevision = 0, pendingRoute = null, pendingProxy = null;
     const warningMessageFor = settings => settings?.fallbackDirect
       ? words("更新配置异常，已临时仅使用 GitHub，请重新选择线路以恢复。", "Update settings unavailable; using GitHub only until you save a route.")
@@ -560,11 +558,6 @@ export function createSettings(ui) {
       if (!customProxyDraft) {
         updateCustomInput.value = settings.customProxy || "";
       }
-      updateRouteHint.textContent = route === "direct"
-        ? words("仅从 GitHub 获取安装包，安装前校验 SHA-256 与版本号。", "Downloads directly from GitHub; SHA-256 and version are verified.")
-        : route === "proxy"
-        ? words("优先使用所选代理，失败时依次尝试其他内置代理。第三方代理可见 IP 和文件；安装前校验 SHA-256 与版本号。", "Uses the selected mirror first, then other built-in mirrors. Third-party proxies see your IP and file; SHA-256 and version are verified.")
-        : words("GitHub 失败时依次尝试所选代理及其他内置代理。第三方代理可见 IP 和文件；安装前校验 SHA-256 与版本号。", "Falls back to the selected and built-in mirrors if GitHub fails. Third-party proxies see your IP and file; SHA-256 and version are verified.");
       if (statusText !== null) updateRouteStatus.textContent = statusText;
       else updateRouteStatus.textContent = warningMessageFor(settings);
     };
