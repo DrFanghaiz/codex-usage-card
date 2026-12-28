@@ -313,7 +313,17 @@ function New-ScheduledTaskAction { param($Execute, $WorkingDirectory) [pscustomo
 function New-ScheduledTaskTrigger { param([switch]$AtLogOn, $User) 'trigger' }
 function New-ScheduledTaskPrincipal { param($UserId, $LogonType, $RunLevel) 'principal' }
 function New-ScheduledTaskSettingsSet { param([switch]$AllowStartIfOnBatteries, [switch]$DontStopIfGoingOnBatteries, [switch]$StartWhenAvailable, $MultipleInstances, $RestartCount, $RestartInterval, $ExecutionTimeLimit) 'settings' }
-function Start-Sleep { param($Milliseconds) }
+function Start-Sleep {
+  param($Milliseconds)
+  $ctx=$global:ledgerTest_ctx
+  if ($ctx.ExecutableLock) {
+    $ctx.ExecutableLock.Dispose()
+    $ctx.ExecutableLock=$null
+    $ctx.LockReleased=$true
+  } elseif ($ctx.Migrated) {
+    Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $Milliseconds
+  }
+}
 function Get-CimInstance {
   param($ClassName)
   if ($global:ledgerTest_ctx.CimProcesses) {
@@ -919,7 +929,15 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
       StopTaskCount=0; StartTaskCount=0; UnregisteredCount=0; RestoredXml=$null
       Events=(New-Object 'System.Collections.Generic.List[string]')
       KilledPids=(New-Object 'System.Collections.Generic.List[int]')
-      OnStopTask=$null; CimProcesses=$null; GetProcessHook=$null; Migrated=$false
+      CimProcesses=$null; GetProcessHook=$null; Migrated=$false
+      ExecutableLock=$null; LockReleased=$false
+      OnStopTask={
+        $ctx=$global:ledgerTest_ctx
+        if ($ctx.Migrated) {
+          # A reader outlives the failed startup. Release it on the first rollback wait.
+          $ctx.ExecutableLock=[IO.File]::Open($ctx.Executable,'Open','Read','Read')
+        }
+      }
       OnStartTask={
         param($n)
         $ctx=$global:ledgerTest_ctx
@@ -946,8 +964,10 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     $err=$null
     try { & (Join-Path $case.Scripts 'install.ps1') -InstallRoot $case.InstallRoot -ShortcutPath $case.ShortcutPath | Out-Null }
     catch { $err=$_.Exception.Message }
+    finally { if ($global:ledgerTest_ctx.ExecutableLock) { $global:ledgerTest_ctx.ExecutableLock.Dispose() } }
     Assert ($err -like '*Injected post-startup doctor failure*' -and $global:ledgerTest_ctx.Migrated) "Expected worker migration before installation failure. $err"
     Assert ($err -like 'Installation failed; previous files and task restored:*') "Installer did not complete rollback. $err"
+    Assert $global:ledgerTest_ctx.LockReleased 'Rollback did not wait for the transient executable lock'
     Assert ((Get-RealSha256 $case.Executable) -eq (Get-RealSha256 $seed)) 'Wrong worker restored'
     $restored=[LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)
     Assert ($restored -ceq $expected) "Rule $oldRules ledger differs after rollback. Expected [$expected], got [$restored]. $err"

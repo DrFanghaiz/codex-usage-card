@@ -87,6 +87,23 @@ $stopExactProcesses = {
   }
 }
 
+# A short-lived reader can still hold the helper image after the process exits.
+# Retry only Windows sharing and lock violations, for at most two seconds.
+$copyDeploymentFile = {
+  param([string]$SourcePath, [string]$DestinationPath)
+  for ($attempt = 0; ; $attempt++) {
+    try {
+      Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force
+      return
+    } catch {
+      $cause = $_.Exception.GetBaseException()
+      if ($DestinationPath -ine $executable -or $attempt -ge 20 -or
+          $cause -isnot [IO.IOException] -or ($cause.HResult -band 0xffff) -notin 32, 33) { throw }
+      Start-Sleep -Milliseconds 100
+    }
+  }
+}
+
 $taskActionMatches = {
   param($Task, [string]$ExpectedExecutable)
   if ($Task.Actions.Count -ne 1) { return $false }
@@ -455,7 +472,7 @@ try {
   foreach ($file in $deploymentFiles) {
     $installedPath = Join-Path $InstallRoot $file.Relative
     New-Item -ItemType Directory -Path (Split-Path -Parent $installedPath) -Force | Out-Null
-    Copy-Item -LiteralPath $file.Source -Destination $installedPath -Force
+    & $copyDeploymentFile $file.Source $installedPath
   }
 
   if (-not (Test-Path -LiteralPath $networkPath)) {
@@ -614,7 +631,7 @@ try {
         $savedPath = Join-Path $backupDirectory $file.Relative
         $installedPath = Join-Path $InstallRoot $file.Relative
         if (Test-Path -LiteralPath $savedPath -PathType Leaf) {
-          Copy-Item -LiteralPath $savedPath -Destination $installedPath -Force
+          & $copyDeploymentFile $savedPath $installedPath
         } elseif (Test-Path -LiteralPath $installedPath -PathType Leaf) {
           Remove-Item -LiteralPath $installedPath -Force
         }
