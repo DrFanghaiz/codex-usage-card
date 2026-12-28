@@ -1355,7 +1355,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 22) { throw 'F4 ledger did not upgrade from rules 17 to 22' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 23) { throw 'F4 ledger did not upgrade from rules 17 to 23' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
@@ -1648,7 +1648,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'R19 P1 expected rules=22' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'R19 P1 expected rules=23' } } finally { $st.Dispose() }
         $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
         $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
         try {
@@ -1718,7 +1718,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbVerify.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'R19 P5 ledger did not upgrade from rules 18 to 22' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'R19 P5 ledger did not upgrade from rules 18 to 23' } } finally { $st.Dispose() }
     } finally { $dbVerify.Dispose() }
     $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
     if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
@@ -1910,7 +1910,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $st=$db.Prepare('SELECT payload,owner,(SELECT rules FROM meta) FROM events ORDER BY at')
         try {
             foreach ($tokens in '164422/163792/2864','328638967/325053355/642244','95960/95178/98','96575/95957/118','98836/95872/84') {
-                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 22) { throw 'Rule 22 lost usage or owner' }
+                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 23) { throw 'Rule 23 lost usage or owner' }
                 $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
                 if (!$entry.Response -or $entry.Usage.Key -ne $tokens -or $entry.Model -ne 'gpt-6.3-astra' -or
                     $entry.ServiceTier -ne 0 -or ($entry.At -eq $p2At -and $entry.HasBaseline)) {
@@ -2190,12 +2190,12 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         $w1Recv.gapInfo.slots.Count -ne 1 -or $w1Recv.partialDays.Count -ne 1) {
         throw "W1 6-page 4082-response chain failed: sum=$(Sum-R21Tokens $w1Recv) exp=$expectedW1Total partial=$($w1Recv.partialDays.Count) open=$($w1Recv.gapInfo.openUntil)"
     }
-    # Verify rules=22, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
+    # Verify rules=23, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
     $w1Db=(Get-ChildItem -LiteralPath $w1Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($w1Db,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 22) { throw 'W1 expected rules=22' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'W1 expected rules=23' } } finally { $st.Dispose() }
         $st=$dbCheck.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
         try {
             if (!$st.Step()) { throw 'W1 missing first event on page 6' }
@@ -2427,6 +2427,194 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         throw 'W4 cross-account switch between paginated pages must keep bounded range protecting both A and B'
     }
     Write-Host 'Worker Rule 22 multi-page 4082-response chain, retained prefixes, compressed E5 fork, empty-page E3/E4 replay, v3 gap-only re-upload and negative controls passed'
+
+    # W5: Real Codex double-UUID rollout filenames (<ThreadUUID>_<PageUUID>) on W1 pages 2-6
+    #     (pure new ledger + restart + Doctor quality.pagination + v3 gap-only clearance).
+    $w5Dir=Seed-R21Case 'w5' $w1Hist
+    $w5P5ZstName="rollout-$($pageStarts[4].ToString('yyyy-MM-ddTHH-mm-ss'))-${s1Id}_$($pageIds[4]).jsonl.zst"
+    $w5P5PlainName="rollout-$($pageStarts[4].ToString('yyyy-MM-ddTHH-mm-ss'))-${s1Id}_$($pageIds[4]).jsonl"
+    $w5P6Name="rollout-$($pageStarts[5].ToString('yyyy-MM-ddTHH-mm-ss'))-${s1Id}_$($pageIds[5]).jsonl"
+    for ($pi=0;$pi -lt 5;$pi++) {
+        $tsStr=$pageStarts[$pi].ToString('yyyy-MM-ddTHH-mm-ss')
+        $srcZst=Join-Path "$w1Dir\home\archived_sessions" "rollout-$tsStr-$($pageIds[$pi]).jsonl.zst"
+        $dstName=if ($pi -eq 0) { "rollout-$tsStr-$s1Id.jsonl.zst" } else { "rollout-$tsStr-${s1Id}_$($pageIds[$pi]).jsonl.zst" }
+        Copy-Item -LiteralPath $srcZst -Destination (Join-Path "$w5Dir\home\archived_sessions" $dstName) -Force
+    }
+    Copy-Item -LiteralPath $p6Path -Destination (Join-Path "$w5Dir\home\sessions" $w5P6Name) -Force
+    # Force an intermediate flush on first installation. A fresh batch must not
+    # be mistaken for pre-upgrade staging and reprojected on the next launch.
+    for ($i=0; $i -lt 48; $i++) {
+        $f=Join-Path "$w5Dir\home\sessions" ("rollout-2026-12-15T13-00-00-"+[guid]::NewGuid()+".jsonl")
+        [IO.File]::WriteAllText($f,'{"type":"thread_settings_applied","payload":{}}'+[Environment]::NewLine,$utf8NoBom)
+        [IO.File]::SetLastWriteTimeUtc($f,[datetime]::UtcNow.AddMinutes(-2))
+    }
+    $w5Up=Run-R21Upload $w5Dir $acctKey $scanW1
+    $w5Again=Run-R21Upload $w5Dir $acctKey $scanW1
+    if (!$w5Up.ledgerRevision -or $w5Again.ledgerRevision -ne $w5Up.ledgerRevision) {
+        throw "Fresh ledger was rewritten on restart: $($w5Up.ledgerRevision) -> $($w5Again.ledgerRevision)"
+    }
+    $w5Recv=(Wrap-R21V3 $w5Up.snapshot $scanW1).Peer
+    if ((Sum-R21Tokens $w5Up.snapshot) -ne $expectedW1Total -or (Sum-R21Tokens $w5Recv) -ne $expectedW1Total -or
+        $w5Recv.gapInfo.ContainsKey('openUntil') -or $w5Recv.gapInfo.ContainsKey('ranges') -or
+        $w5Recv.gapInfo.slots.Count -ne 1 -or $w5Recv.partialDays.Count -ne 1 -or
+        $w5Up.hash -cne $w5Again.hash -or
+        $codec.Serialize($w5Up.snapshot.buckets) -cne $codec.Serialize($w1Up.snapshot.buckets)) {
+        throw "W5 real double-UUID 6-page chain failed: sum=$(Sum-R21Tokens $w5Recv) partial=$($w5Recv.partialDays.Count) open=$($w5Recv.gapInfo.openUntil)"
+    }
+    if ($w5Up.snapshot.ContainsKey('pagination') -or !$w5Up.quality.ContainsKey('pagination') -or
+        [long]$w5Up.quality.pagination.reconciled -ne 5 -or [long]$w5Up.quality.pagination.unrecognizedFiles -ne 0 -or
+        [long]$w5Up.quality.pagination.bounded -ne 0 -or [long]$w5Up.quality.pagination.copyConflict -ne 0) {
+        throw "W5 pagination diagnostics mismatch: $($codec.Serialize($w5Up.quality.pagination))"
+    }
+    $w5Db=(Get-ChildItem -LiteralPath $w5Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+    $dbCheck5=[Activator]::CreateInstance($ledgerDbType,@($w5Db,$true))
+    try {
+        $st=$dbCheck5.Prepare('SELECT rules FROM meta')
+        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'W5 expected rules=23' } } finally { $st.Dispose() }
+        $st=$dbCheck5.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
+        try {
+            if (!$st.Step()) { throw 'W5 missing E1 opening event' }
+            $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
+            if ($entry.HasBaseline -or $entry.Usage.Total -ne 136073) { throw 'W5 altered E1 opening response' }
+        } finally { $st.Dispose() }
+        $st=$dbCheck5.Prepare("SELECT count(*) FROM events WHERE reason='source' AND owner IS NULL")
+        try { if (!$st.Step() -or $st.Int(0) -ne 1) { throw 'W5 expected 10-30 source compaction preserved' } } finally { $st.Dispose() }
+        $st=$dbCheck5.Prepare("SELECT count(*) FROM events WHERE reason='turn' AND owner=?")
+        [void]$st.Bind($acctKey)
+        try { if (!$st.Step() -or $st.Int(0) -ne 1) { throw 'W5 expected 11-22 turn compaction preserved' } } finally { $st.Dispose() }
+    } finally { $dbCheck5.Dispose() }
+
+    # W6: Legacy Rule 22 DB with deleted P5_legacy.jsonl (verify=-1, extV3, PageId=null, LineEnds=null,
+    #     FileId=PathId(P5_zst without .zst), 12192 lines, 1605 snapshots, 1 non-anchor entry lacking Response/ResponseAt)
+    #     -> upgraded by real Rule 23 Worker -> reconciles E1 completely, preserves P5_legacy row & extV3 frame,
+    #     triggers gap-only v3 re-upload (identical buckets, changed contentHash/scanBinding), unblocks calibration samples,
+    #     and stays idempotent across Worker restart!
+    $pathIdFn=$localType.GetMethod('PathId',$flags)
+    $readFrameFn=$localType.GetMethod('ReadFrame',$flags)
+    $ledgerBytesFn=$localType.GetMethod('LedgerBytes',$flags)
+    $if=[Reflection.BindingFlags]'Public,NonPublic,Instance'
+    function Set-LegacyP5ExtV3([string]$dir,[string]$plainPath,[int]$stripIdx,[bool]$stripRanges,[string]$tamperResp=$null) {
+        $dbFile=(Get-ChildItem -LiteralPath $dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+        $plainId=[string]$pathIdFn.Invoke($null,[object[]]@([string]$plainPath))
+        $db=[Activator]::CreateInstance($ledgerDbType,[object[]]@([string]$dbFile,$false))
+        try {
+            $st=$db.Prepare('SELECT frame FROM observations WHERE id=?').Bind([object[]]@([string]$plainId))
+            try {
+                if (!$st.Step()) { throw 'Missing P5 plain observation' }
+                $log=$readFrameFn.Invoke($null,[object[]]@([string]$plainId,[byte[]]$st.Blob(0)))
+            } finally { $st.Dispose() }
+            $lt=$log.GetType()
+            $lt.GetField('PageId',$if).SetValue($log,$null)
+            $lt.GetField('LineEnds',$if).SetValue($log,$null)
+            $lt.GetField('FrameExtVersion',$if).SetValue($log,[byte]3)
+            $entries=$lt.GetField('Entries',$if).GetValue($log)
+            if ($stripIdx -ge 0) {
+                $e=$entries[$stripIdx]
+                $e.GetType().GetField('Response',$if).SetValue($e,$null)
+                $e.GetType().GetField('ResponseAt',$if).SetValue($e,0L)
+            }
+            if ($tamperResp) {
+                $e=$entries[10]
+                $dig=[Convert]::ToBase64String([Security.Cryptography.SHA256]::Create().ComputeHash($utf8NoBom.GetBytes($tamperResp)))
+                $e.GetType().GetField('Response',$if).SetValue($e,$dig)
+            }
+            if ($stripRanges) {
+                $lt.GetField('Ranges',$if).GetValue($log).Clear()
+            }
+            $v3=[byte[]]$ledgerBytesFn.Invoke($null,[object[]]@($log,$null,$null,$false))
+            $db.Exec('BEGIN IMMEDIATE')
+            $u1=$db.Prepare('UPDATE observations SET frame=? WHERE id=?'); try { $u1.Run([object[]]@($v3,[string]$plainId)) } finally { $u1.Dispose() }
+            $u2=$db.Prepare('UPDATE sources SET verify=-1 WHERE id=?'); try { $u2.Run([object[]]@([string]$plainId)) } finally { $u2.Dispose() }
+            $d1=$db.Prepare("DELETE FROM links WHERE id=? AND link LIKE 'p%'"); try { $d1.Run([object[]]@([string]$plainId)) } finally { $d1.Dispose() }
+            $db.Exec('DELETE FROM tails; DELETE FROM page_aliases; DELETE FROM page_diag; UPDATE meta SET rules=22; PRAGMA user_version=0;')
+            $db.Exec('COMMIT')
+        } finally { $db.Dispose() }
+    }
+
+    foreach ($lMode in @('reconcile','no-ranges-bounded','tamper-conflict')) {
+        $w6Case=if ($lMode -eq 'reconcile') { 'w6-ok' } elseif ($lMode -eq 'no-ranges-bounded') { 'w6-bnd' } else { 'w6-bad' }
+        $w6Dir=Seed-R21Case $w6Case $w1Hist
+        foreach ($folder in 'sessions','archived_sessions') {
+            Get-ChildItem -LiteralPath "$w5Dir\home\$folder" -File | Copy-Item -Destination "$w6Dir\home\$folder" -Force
+        }
+        $w6PlainPath=Join-Path "$w6Dir\home\archived_sessions" $w5P5PlainName
+        Copy-Item -LiteralPath $p5PlainPath -Destination $w6PlainPath -Force
+        $null=Run-R21Upload $w6Dir $acctKey $scanW1
+        $stripIdxArg = if ($lMode -eq 'reconcile') { 10 } else { -1 }
+        $tamperArg = if ($lMode -eq 'tamper-conflict') { 'tampered-w6-resp' } else { $null }
+        Set-LegacyP5ExtV3 $w6Dir $w6PlainPath $stripIdxArg ($lMode -eq 'no-ranges-bounded') $tamperArg
+        Remove-Item -LiteralPath $w6PlainPath -Force
+        $w6Up=Run-R21Upload $w6Dir $acctKey $scanW1
+        $w6Recv=(Wrap-R21V3 $w6Up.snapshot $scanW1).Peer
+        if ((Sum-R21Tokens $w6Up.snapshot) -ne $expectedW1Total -or (Sum-R21Tokens $w6Recv) -ne $expectedW1Total) {
+            throw "W6 ($lMode) altered confirmed usage totals"
+        }
+        # Verify P5_legacy row was NEVER deleted and retains verify=-1 and original extV3 frame!
+        $w6Db=(Get-ChildItem -LiteralPath $w6Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
+        $w6PlainId=[string]$pathIdFn.Invoke($null,[object[]]@([string]$w6PlainPath))
+        $db6=[Activator]::CreateInstance($ledgerDbType,[object[]]@([string]$w6Db,$true))
+        try {
+            $st=$db6.Prepare('SELECT s.verify,o.frame FROM sources s JOIN observations o USING(id) WHERE s.id=?').Bind([object[]]@([string]$w6PlainId))
+            try {
+                if (!$st.Step() -or $st.Int(0) -ne -1) { throw "W6 ($lMode) lost P5_legacy source or verify=-1" }
+                $lf=$readFrameFn.Invoke($null,[object[]]@([string]$w6PlainId,[byte[]]$st.Blob(1)))
+                $lt=$lf.GetType()
+                if ([byte]$lt.GetField('FrameExtVersion',$if).GetValue($lf) -ne 3 -or
+                    $null -ne $lt.GetField('PageId',$if).GetValue($lf) -or
+                    $null -ne $lt.GetField('LineEnds',$if).GetValue($lf)) {
+                    throw "W6 ($lMode) mutated P5_legacy extV3 observation blob"
+                }
+            } finally { $st.Dispose() }
+        } finally { $db6.Dispose() }
+
+        if ($lMode -eq 'reconcile') {
+            if ($w6Recv.gapInfo.ContainsKey('openUntil') -or $w6Recv.gapInfo.ContainsKey('ranges') -or
+                $w6Recv.gapInfo.slots.Count -ne 1 -or $w6Recv.partialDays.Count -ne 1 -or
+                $codec.Serialize($w6Up.snapshot.buckets) -cne $codec.Serialize($w5Up.snapshot.buckets)) {
+                throw "W6 reconcile failed: open=$($w6Recv.gapInfo.openUntil) ranges=$($codec.Serialize($w6Recv.gapInfo.ranges)) partial=$($w6Recv.partialDays.Count)"
+            }
+            $w6Reup=Wrap-R21V3 $w6Up.snapshot $scanW1 $simOldWrap.Wire.contentHash
+            if ($null -eq $w6Reup.Wire -or $w6Reup.Wire.contentHash -eq $simOldWrap.Wire.contentHash -or
+                $w6Reup.Peer.scanBinding -eq $simOldWrap.Peer.scanBinding) {
+                throw 'W6 gap-only clearance did not trigger v3 contentHash/scanBinding update'
+            }
+            if ((Test-R21IntervalBlocked $w6Reup.Peer (New-R21Bjt 12 15 13 0 0) (New-R21Bjt 12 15 13 14 59)) -or
+                (Test-R21IntervalBlocked $w6Reup.Peer (New-R21Bjt 12 14 22 45 0) (New-R21Bjt 12 14 23 54 59))) {
+                throw 'W6 cleared receiver still blocked calibration intervals'
+            }
+            $w6Restart=Run-R21Upload $w6Dir $acctKey $scanW1
+            if ($w6Restart.hash -cne $w6Up.hash -or [long]$w6Restart.quality.pagination.reconciled -ne 5) {
+                throw 'W6 worker restart was not idempotent'
+            }
+        } elseif ($lMode -eq 'no-ranges-bounded') {
+            if ($w6Recv.gapInfo.ContainsKey('openUntil') -or !$w6Recv.gapInfo.ContainsKey('ranges') -or
+                $w6Recv.gapInfo.ranges.Count -ne 1 -or [long]$w6Recv.gapInfo.ranges[0][0] -ne 1797310800 -or
+                [long]$w6Recv.gapInfo.ranges[0][1] -ne 1797311400 -or [long]$w6Up.quality.pagination.bounded -ne 1) {
+                throw "W6 no-ranges should stay bounded [1797310800,1797311400]: $($codec.Serialize($w6Recv.gapInfo))"
+            }
+        } else {
+            if (!$w6Recv.gapInfo.ContainsKey('openUntil') -or [long]$w6Recv.gapInfo.openUntil -ne $e1Slot) {
+                throw "W6 tampered P5_legacy failed to protect E1: $($codec.Serialize($w6Recv.gapInfo))"
+            }
+        }
+    }
+
+    # W7: Wrong thread prefix on double-UUID Page 5 stays hard open and reports unrecognizedFiles=1!
+    $w7Dir=Seed-R21Case 'w7' $w1Hist
+    $wrongThread='019a0500-0000-7000-8000-0000000000ff'
+    foreach ($folder in 'sessions','archived_sessions') {
+        Get-ChildItem -LiteralPath "$w5Dir\home\$folder" -File | Copy-Item -Destination "$w7Dir\home\$folder" -Force
+    }
+    $w7P5Old=Join-Path "$w7Dir\home\archived_sessions" $w5P5ZstName
+    $w7P5Bad=Join-Path "$w7Dir\home\archived_sessions" ("rollout-$($pageStarts[4].ToString('yyyy-MM-ddTHH-mm-ss'))-${wrongThread}_$($pageIds[4]).jsonl.zst")
+    Move-Item -LiteralPath $w7P5Old -Destination $w7P5Bad -Force
+    $w7Up=Run-R21Upload $w7Dir $acctKey $scanW1
+    $w7Recv=(Wrap-R21V3 $w7Up.snapshot $scanW1).Peer
+    if (!$w7Recv.gapInfo.ContainsKey('openUntil') -or [long]$w7Recv.gapInfo.openUntil -ne $e1Slot -or
+        [long]$w7Up.quality.pagination.unrecognizedFiles -ne 1) {
+        throw "W7 wrong thread prefix failed to block reconciliation: open=$($w7Recv.gapInfo.openUntil) diag=$($codec.Serialize($w7Up.quality.pagination))"
+    }
+    Write-Host 'Worker Rule 23 real double-UUID 4082-response chain, legacy extV3 P5 alias/bounded/tamper, v3 gap-only clearance, restart idempotency and pagination diagnostics passed'
 }
 try {
     foreach ($i in 1..129) {

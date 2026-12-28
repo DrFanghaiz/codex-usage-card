@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.15 分页日志识别与旧账本修复（必更）
+
+修复分页文件和压缩归档无法匹配前页、导致历史训练样本暂停的问题。账本升级至规则 23 时自动重扫本机日志，保留离线记录。Doctor 新增本机分页诊断。详见 [v3.7.15 发布记录](docs/releases/v3.7.15.md)。
+
 ## v3.7.14 用量读数对齐与成员列表精简（必更）
 
 修复窄窗口下本机估算与成员合计错行的问题，精简周期标题、成员计费明细和加速代理说明。悬停可查看未计入估算的原因及成员计费构成。详见 [v3.7.14 发布记录](docs/releases/v3.7.14.md)。

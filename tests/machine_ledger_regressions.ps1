@@ -382,6 +382,120 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 db.Exec("COMMIT");
             }
         }
+        public static void SimulateRules22DoubleUuidLedger(string root, string stageFile=null, string[] stripPageIdFiles=null)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                db.Exec("BEGIN IMMEDIATE");
+                var stripIds=new HashSet<string>((stripPageIdFiles ?? new string[0]).Select(PathId),StringComparer.Ordinal);
+                var rows=new List<Tuple<string,byte[],long,long,long>>();
+                using (var r=db.Prepare("SELECT s.id,o.frame,s.size,s.created,s.written FROM sources s JOIN observations o USING(id) WHERE s.id NOT LIKE 'g:%'"))
+                    while (r.Step()) rows.Add(Tuple.Create(r.Text(0),r.Blob(1),r.Int(2),r.Int(3),r.Int(4)));
+                using (var up=db.Prepare("UPDATE observations SET frame=? WHERE id=?"))
+                using (var st=db.Prepare("INSERT OR REPLACE INTO staging VALUES(?,?,?,?,?,?)"))
+                foreach (var row in rows)
+                {
+                    var page=ReadFrame(row.Item1,row.Item2);
+                    if (stripIds.Count==0 || stripIds.Contains(row.Item1)) page.PageId=null;
+                    page.FrameExtVersion=5;
+                    var v5=LedgerBytes(page);
+                    var check=ReadFrame(row.Item1,v5);
+                    if (check.FrameExtVersion!=5 || check.LineEnds==null)
+                        throw new Exception("Fixture requires real Rule 22 extV5 frame with LineEnds");
+                    up.Run(v5,row.Item1);
+                    if (stageFile!=null && row.Item1==PathId(stageFile))
+                        st.Run(row.Item1,row.Item3,row.Item4,row.Item5,0L,v5);
+                }
+                db.Exec("DELETE FROM tails; DELETE FROM page_aliases; DELETE FROM page_diag; DELETE FROM links WHERE link LIKE 'p%'; UPDATE meta SET rules=22; PRAGMA user_version=0;");
+                db.Exec("COMMIT");
+            }
+        }
+        public static void SimulateInterruptedRule23Upgrade(string root, string freshFile, string staleFile)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                db.Exec("BEGIN IMMEDIATE");
+                string freshId=PathId(freshFile), staleId=PathId(staleFile);
+                using (var r=db.Prepare("SELECT id,size,created,written,frame FROM sources JOIN observations USING(id) WHERE id=?"))
+                using (var st=db.Prepare("INSERT OR REPLACE INTO staging VALUES(?,?,?,?,?,?)"))
+                {
+                    if (!r.Bind(freshId).Step()) throw new Exception("Missing fresh file row");
+                    st.Run(r.Text(0),r.Int(1),r.Int(2),r.Int(3),0L,r.Blob(4));
+                    if (!r.Bind(staleId).Step()) throw new Exception("Missing stale file row");
+                    var stalePage=ReadFrame(staleId,r.Blob(4));
+                    stalePage.PageId=null;
+                    stalePage.FrameExtVersion=5;
+                    st.Run(staleId,r.Int(1),r.Int(2),r.Int(3),-1L,LedgerBytes(stalePage));
+                }
+                db.Exec("UPDATE meta SET rules=22; PRAGMA user_version=23;");
+                db.Exec("COMMIT");
+            }
+        }
+        public static void SimulateLegacyExtV3Source(string root, string filePath, int stripResponseEntryIndex=-1, bool stripRanges=false, string tamperResponse=null, int tamperIndex=-1)
+        {
+            CloseLedgerQuery();
+            string id=PathId(filePath);
+            using (var db=new LedgerDb(LedgerPath(root)))
+            {
+                db.Exec("BEGIN IMMEDIATE");
+                Log page;
+                using (var r=db.Prepare("SELECT frame FROM observations WHERE id=?").Bind(id))
+                {
+                    if (!r.Step()) throw new Exception("Missing source observation for legacy extV3 fixture");
+                    page=ReadFrame(id,r.Blob(0));
+                }
+                page.PageId=null;
+                page.LineEnds=null;
+                page.FrameExtVersion=3;
+                if (stripResponseEntryIndex>=0 && stripResponseEntryIndex<page.Entries.Count)
+                {
+                    page.Entries[stripResponseEntryIndex].Response=null;
+                    page.Entries[stripResponseEntryIndex].ResponseAt=0;
+                }
+                if (tamperResponse!=null && tamperIndex>=0 && tamperIndex<page.Entries.Count)
+                {
+                    page.Entries[tamperIndex].Response=Convert.ToBase64String(Digest(Encoding.UTF8.GetBytes(tamperResponse)));
+                }
+                if (stripRanges) page.Ranges.Clear();
+                var v3=LedgerBytes(page);
+                var check=ReadFrame(id,v3);
+                if (check.FrameExtVersion!=3 || check.PageId!=null || check.LineEnds!=null)
+                    throw new Exception("Legacy extV3 fixture verification failed");
+                using (var up=db.Prepare("UPDATE observations SET frame=? WHERE id=?")) up.Run(v3,id);
+                using (var uv=db.Prepare("UPDATE sources SET verify=-1 WHERE id=?")) uv.Run(id);
+                using (var dl=db.Prepare("DELETE FROM links WHERE id=? AND link LIKE 'p%'")) dl.Run(id);
+                db.Exec("DELETE FROM tails; DELETE FROM page_aliases; DELETE FROM page_diag; UPDATE meta SET rules=22; PRAGMA user_version=0;");
+                db.Exec("COMMIT");
+            }
+        }
+        public static Tuple<long, byte, string, bool> InspectSourceFrame(string root, string filePath)
+        {
+            CloseLedgerQuery();
+            string id=PathId(filePath);
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT s.verify,o.frame FROM sources s JOIN observations o USING(id) WHERE s.id=?").Bind(id))
+            {
+                if (!r.Step()) return null;
+                var frame=ReadFrame(id,r.Blob(1));
+                return Tuple.Create(r.Int(0),frame.FrameExtVersion,frame.PageId,frame.LineEnds!=null);
+            }
+        }
+        public static long UserVersion(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("PRAGMA user_version"))
+                return r.Step() ? r.Int(0) : -1;
+        }
+        public static int PageAliasCount(string root)
+        {
+            CloseLedgerQuery();
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var r=db.Prepare("SELECT count(*) FROM page_aliases"))
+                return r.Step() ? (int)r.Int(0) : 0;
+        }
         public static long SourceVerify(string root, string filePath,string expectedPage=null)
         {
             CloseLedgerQuery();
@@ -655,7 +769,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),22,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),23,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -695,7 +809,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),22,"Ledger upgrades RulesVersion from 11 to 22");
+        Expect(LocalUsage.LedgerRulesVersion(home),23,"Ledger upgrades RulesVersion from 11 to 23");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -867,7 +981,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),22,"Upgraded ledger to RulesVersion 22");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),23,"Upgraded ledger to RulesVersion 23");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -907,7 +1021,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),22,"Upgraded ledger from RulesVersion 14 to 22");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),23,"Upgraded ledger from RulesVersion 14 to 23");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1584,7 +1698,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),22,"Upgraded ledger from RulesVersion 17 to 22 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),23,"Upgraded ledger from RulesVersion 17 to 23 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
             Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
@@ -1707,7 +1821,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 File.Delete(p1Path);
                 File.Delete(p2Path);
                 if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
-                Expect(LocalUsage.LedgerRulesVersion(rHome),22,"Upgraded Rule 18 ledger to Rule 22 without raw logs");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),23,"Upgraded Rule 18 ledger to Rule 23 without raw logs");
                 var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
                 Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
                 Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
@@ -2120,7 +2234,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.WriteAllText(p3Path,p3Text);
 
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 multipage scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 22 sets meta.rules=22");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 23 sets meta.rules=23");
             var view=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
             var gInfo=view["gapInfo"] as Dictionary<string,object>;
             Expect(gInfo!=null && !gInfo.ContainsKey("openUntil") && !gInfo.ContainsKey("ranges") && gInfo.ContainsKey("slots") ? 1 : 0,1,
@@ -2160,8 +2274,8 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             LocalUsage.SimulateRules20Ledger(mHome,p3Path);
             string detZst=Path.Combine(mHome,"p2.zst.off"), detPlain=Path.Combine(mHome,"p2.plain.off");
             File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
-            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->22 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 20->22 upgraded to 22 with Page 2 offline");
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->23 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 20->23 upgraded to 23 with Page 2 offline");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath)==-1 ? 1 : 0,1,
                 "Offline Page 2 frames retain verify=-1 for rescan on return");
             Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
@@ -2177,16 +2291,15 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             Expect(retInfo!=null && !retInfo.ContainsKey("openUntil") && !retInfo.ContainsKey("ranges") && ((long[])retInfo["slots"]).Length==1 ? 1 : 0,1,
                 "Returning Page 2 with identical timestamps rescans via verify=-1 and clears Page 3 open gap");
 
-            // Rule 21 frames already contain page coordinates, including for offline archives.
-            long zstVerify=LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id);
-            long plainVerify=LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id);
+            // Upgrading from Rule 21/22 to Rule 23 marks offline archives verify=-1
+            // so double-UUID names get rebuilt on return, while preserving stored
+            // single-ID observations; a Rule 23 restart stays idempotent.
             LocalUsage.SimulatePriorRules(mHome,21);
             File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
-            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21->22 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),22,"Rule 21 is reprojected while both copies are offline");
-            Expect(zstVerify>=0 && plainVerify>=0 && LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)==zstVerify &&
-                LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id)==plainVerify ? 1 : 0,1,
-                "Rule 21 archives do not need a forced rescan on their return");
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21->23 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 21 is reprojected while both copies are offline");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id)==-1 ? 1 : 0,1,
+                "Rule 21->23 marks offline sources verify=-1 for rescan on return");
             var upgraded=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
             var gaps=upgraded["gapInfo"] as Dictionary<string,object>;
             Expect(((List<long[]>)upgraded["buckets"]).Sum(r=>r[2]+r[6]),6485,"Rule 21 stored observations restore confirmed usage");
@@ -2194,6 +2307,14 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 ((long[])gaps["slots"]).SequenceEqual((long[])retInfo["slots"]) ? 1 : 0,1,
                 "Rule 21 offline upgrade preserves the exact unconfirmed slot");
             File.Move(detZst,p2ZstPath); File.Move(detPlain,p2PlainPath);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 23 return scan failed");
+            long zstVerify=LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id);
+            long plainVerify=LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id);
+            Expect(zstVerify>=0 && plainVerify>=0 ? 1 : 0,1,"Returning offline copies clear verify=-1 on Rule 23");
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 23 idempotent restart failed");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)==zstVerify &&
+                LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id)==plainVerify ? 1 : 0,1,
+                "Rule 23 restart is idempotent");
         }
 
         // 2. E5 Compressed .jsonl.zst fork parent (compressedLen << cutBytes) + plain & zst +1 byte negative controls!
@@ -2367,6 +2488,495 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             }
         }
     }
+    private static void Rule23Regressions()
+    {
+        var tz8=TimeSpan.FromHours(8);
+        Func<int,int,int,int,DateTimeOffset> bjt=(day,h,m,s)=>new DateTimeOffset(2026,12,day,h,m,s,0,tz8);
+        long r23Reset=bjt(18,12,0,0).ToUnixTimeSeconds(), r23ResetB=r23Reset+3600;
+        var r23Now=bjt(15,13,30,0);
+        Action clearHistory=()=>{
+            var hDir=Path.Combine(TestIndexDirectory,"account-usage-history");
+            if (Directory.Exists(hDir)) Directory.Delete(hDir,true);
+            Directory.CreateDirectory(hDir);
+        };
+        Action<string,DateTimeOffset,double,long,string> writeHist=(acctKey,at,used,reset,seg)=>{
+            var dir=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"account-usage-history",
+                acctKey.TrimEnd('=').Replace('+','-').Replace('/','_'))).FullName;
+            var file=Path.Combine(dir,at.UtcDateTime.ToString("yyyy-MM-dd")+".jsonl");
+            File.AppendAllText(file,Json.Serialize(new {at=at.ToString("o"),used=used,reset=reset,segment=seg})+"\n");
+        };
+        Func<DateTimeOffset,string,object,string> jLine=(at,type,payload)=>
+            Json.Serialize(new {timestamp=at.ToString("o"),type=type,payload=payload})+"\n";
+        Func<long,long,long,long,object> tok=(inp,cac,cw,outp)=>cw>=0
+            ? (object)new {input_tokens=inp,cached_input_tokens=cac,cache_write_input_tokens=cw,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp}
+            : (object)new {input_tokens=inp,cached_input_tokens=cac,output_tokens=outp,reasoning_output_tokens=0,total_tokens=inp+outp};
+        Func<DateTimeOffset,object,object,double,long,string,string> cnt=(at,tot,lst,used,res,plan)=>{
+            var info=new Map { {"total_token_usage",tot} };
+            if (lst!=null) info["last_token_usage"]=lst;
+            object lim=plan==null ? null : (object)new Map {
+                {"limit_id","codex"}, {"plan_type",plan},
+                {"primary",new {used_percent=used,window_minutes=10080,resets_at=res}}
+            };
+            return jLine(at,"event_msg",new {type="token_count",info=info,rate_limits=lim});
+        };
+        Action seedHistory=()=>{
+            clearHistory();
+            writeHist(KeyA,bjt(12,9,0,0),10,r23Reset,"seg1");
+            writeHist(KeyA,bjt(12,11,0,0),12,r23Reset,"seg1");
+            writeHist(KeyA,bjt(13,9,0,0),15,r23Reset,"seg2");
+            writeHist(KeyA,bjt(13,11,0,0),18,r23Reset,"seg2");
+            writeHist(KeyA,bjt(15,12,50,0),25,r23Reset,"seg3");
+            writeHist(KeyA,bjt(15,13,5,0),25,r23Reset,"seg3");
+            writeHist(KeyA,bjt(15,13,12,0),26,r23Reset,"seg4");
+            writeHist(KeyA,bjt(15,13,25,0),27,r23Reset,"seg4");
+        };
+        Func<Map,string,long> pagStat=(q,k)=>Convert.ToInt64(((Map)q["pagination"])[k]);
+
+        // 1. Real Codex double-UUID filenames (<ThreadUUID>_<PageUUID>), Rule 22->23 upgrade
+        //    (stale extV5 staging ignored, offline verify=-1 return, interrupted Rule 23 resume,
+        //    orphan preservation, idempotent restart) + Doctor pagination counts!
+        seedHistory();
+        {
+            var mHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-double-uuid")).FullName;
+            var mSess=Directory.CreateDirectory(Path.Combine(mHome,"sessions")).FullName;
+            var mArch=Directory.CreateDirectory(Path.Combine(mHome,"archived_sessions")).FullName;
+            string s1="019b0000-0000-7000-8000-000000000001";
+            string p2Id="019b0000-0000-7000-8000-000000000002";
+            string p3Id="019b0000-0000-7000-8000-000000000003";
+            string orphanId="019b0000-0000-7000-8000-000000000099";
+
+            string orphanPath=Path.Combine(mSess,"rollout-2026-12-12T09-05-00-"+orphanId+".jsonl");
+            File.WriteAllText(orphanPath,
+                jLine(bjt(12,9,5,0),"session_meta",new {id=orphanId,session_id=orphanId,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(12,9,6,0),tok(100,0,-1,10),tok(100,0,-1,10),10,r23Reset,"pro"));
+
+            string p1Text=
+                jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id="sess-a",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                jLine(bjt(12,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+                jLine(bjt(12,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-1",response_id="r23-p1-1",model="gpt-6.3-astra",usage=tok(1000,200,100,50)})+
+                cnt(bjt(12,9,13,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r23Reset,"pro")+
+                jLine(bjt(12,9,20,0),"event_msg",new {type="task_started",root_turn_id="rt-u",turn_id="rt-u"})+
+                jLine(bjt(12,9,21,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-u",response_id="r23-p1-unk",model="gpt-6.3-astra",usage=tok(300,100,-1,10)})+
+                jLine(bjt(12,9,22,0),"compacted",new {message="ctx"})+
+                cnt(bjt(12,9,23,0),tok(1000,200,100,50),tok(0,0,-1,0),10,0,null)+
+                jLine(bjt(12,10,0,0),"event_msg",new {type="task_started",root_turn_id="rt-2",turn_id="rt-2"})+
+                jLine(bjt(12,10,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-2",response_id="r23-p1-2",model="gpt-6.3-astra",usage=tok(2000,400,200,100)})+
+                cnt(bjt(12,10,2,0),tok(3000,600,300,150),tok(2000,400,200,100),11,r23Reset,"pro")+
+                "{\"type\":\"response_item\",\"payload\":{}}\n";
+            int p1Lines=p1Text.Count(c=>c=='\n');
+            long p1Bytes=Encoding.UTF8.GetByteCount(p1Text);
+            string p1Path=Path.Combine(mSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl");
+            File.WriteAllText(p1Path,p1Text);
+
+            string p2Head=
+                jLine(bjt(13,9,10,0),"session_meta",new {id=s1,session_id="sess-b",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=s1,session_id="sess-a",end_ordinal_exclusive=p1Lines,end_byte_offset=p1Bytes}})+
+                jLine(bjt(13,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-3",turn_id="rt-3"})+
+                jLine(bjt(13,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r23-p2-1",model="gpt-6.3-astra",usage=tok(500,100,50,20)})+
+                cnt(bjt(13,9,13,0),tok(3500,700,350,170),tok(500,100,-1,20),15,r23Reset,"pro")+
+                jLine(bjt(13,9,15,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r23-p2-turnc",model="gpt-6.3-astra",usage=tok(400,50,-1,15)})+
+                jLine(bjt(13,9,16,0),"compacted",new {message="ctx"})+
+                cnt(bjt(13,9,17,0),tok(3500,700,350,170),tok(0,0,-1,0),15,0,null)+
+                jLine(bjt(13,9,20,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="r23-p2-2",model="gpt-6.3-astra",usage=tok(600,100,60,30)})+
+                cnt(bjt(13,9,21,0),tok(4100,800,410,200),tok(600,100,60,30),16,r23Reset,"pro")+
+                jLine(bjt(15,13,0,0),"event_msg",new {type="task_started",root_turn_id="rt-4",turn_id="rt-4"})+
+                jLine(bjt(15,13,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-4",response_id="r23-p2-anchor",model="gpt-6.3-astra",usage=tok(900,200,90,40)})+
+                cnt(bjt(15,13,2,0),tok(5000,1000,500,240),tok(900,200,90,40),25,r23Reset,"pro");
+            string p2PadPre="{\"type\":\"response_item\",\"payload\":{\"pad\":\"";
+            string p2PadSuf="\"}}\n";
+            int padLen=20000;
+            string p2CutText=p2Head+p2PadPre+new string(' ',padLen)+p2PadSuf;
+            int p2CutLines=p2CutText.Count(c=>c=='\n');
+            long p2CutBytes=Encoding.UTF8.GetByteCount(p2CutText);
+            string p2Suffix=jLine(bjt(15,13,4,0),"event_msg",new {type="task_complete",root_turn_id="rt-4",turn_id="rt-4"});
+            string p2ZstPath=Path.Combine(mArch,"rollout-2026-12-13T09-10-00-"+s1+"_"+p2Id+".jsonl.zst");
+            File.WriteAllBytes(p2ZstPath,MakeZstdRleFrame(p2Head+p2PadPre,padLen,p2PadSuf+p2Suffix));
+
+            string p3Path=Path.Combine(mSess,"rollout-2026-12-15T13-13-00-"+s1+"_"+p3Id+".jsonl");
+            string p3Text=
+                jLine(bjt(15,13,13,0),"session_meta",new {id=s1,session_id="sess-b",creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=p2Id,end_ordinal_exclusive=p1Lines+p2CutLines,end_byte_offset=p2CutBytes}})+
+                jLine(bjt(15,13,14,0),"event_msg",new {type="task_started",root_turn_id="rt-5",turn_id="rt-5"})+
+                jLine(bjt(15,13,14,10),"token_usage_record",new {thread_id=s1,root_turn_id="rt-5",response_id="r23-p3-1",model="gpt-6.3-astra",usage=tok(800,100,80,30)})+
+                cnt(bjt(15,13,14,20),tok(5800,1100,580,270),tok(800,100,-1,30),26,r23Reset,"pro");
+            File.WriteAllText(p3Path,p3Text);
+
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 23 double-UUID clean scan failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 23 clean scan sets meta.rules=23");
+            Expect(LocalUsage.UserVersion(mHome),0,"Committed Rule 23 scan resets PRAGMA user_version=0");
+            var qClean=new Map();
+            var viewClean=LocalUsage.ReadSyncBuckets(mHome,r23Now,KeyA,quality:qClean);
+            var gClean=viewClean["gapInfo"] as Map;
+            Expect(gClean!=null && !gClean.ContainsKey("openUntil") && !gClean.ContainsKey("ranges") && ((long[])gClean["slots"]).Length==1 ? 1 : 0,1,
+                "Double-UUID 3-page chain reconciles cleanly while preserving 12-12 SOURCE_UNCONFIRMED slot");
+            Expect(((List<long[]>)viewClean["buckets"]).Sum(r=>r[2]+r[6]),6595,"Double-UUID total = 110 (orphan) + 6485 (thread with turn compaction)");
+            Expect(viewClean.ContainsKey("pagination") ? 1 : 0,0,"Pagination diagnostics never enter sync snapshot");
+            Expect(pagStat(qClean,"reconciled"),2,"Clean 3-page chain records 2 reconciled seams");
+            Expect(pagStat(qClean,"unrecognizedFiles")+pagStat(qClean,"missingPredecessor")+pagStat(qClean,"coordinateMismatch")+pagStat(qClean,"copyConflict")+pagStat(qClean,"bounded"),0,
+                "Clean 3-page chain records 0 pagination errors");
+
+            // Rule 22 -> Rule 23 upgrade with stale extV5 staging (has LineEnds, PageId=null!),
+            // Page 2 offline, and orphan deleted:
+            var oldWrite=DateTime.UtcNow.AddMinutes(-5);
+            File.SetLastWriteTimeUtc(p1Path,oldWrite);
+            File.SetLastWriteTimeUtc(p2ZstPath,oldWrite);
+            File.SetLastWriteTimeUtc(p3Path,oldWrite);
+            File.Delete(orphanPath);
+            LocalUsage.SimulateRules22DoubleUuidLedger(mHome,stageFile:p3Path,stripPageIdFiles:new[]{p2ZstPath,p3Path});
+            string detP2=Path.Combine(mHome,"p2.zst.off");
+            File.Move(p2ZstPath,detP2);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 22->23 offline upgrade failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 22->23 upgraded to 23");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath),-1,"Offline double-UUID Page 2 retains verify=-1");
+            Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
+                "Stale Rule 22 extV5 staging with LineEnds and null PageId was NOT skipped; Page 3 rebuilt PageId");
+            Expect(LocalUsage.SourceVerify(mHome,orphanPath),-1,"Deleted orphan source preserved with verify=-1");
+            var qOff=new Map();
+            var offView=LocalUsage.ReadSyncBuckets(mHome,r23Now,KeyA,quality:qOff);
+            var offInfo=offView["gapInfo"] as Map;
+            Expect(offInfo!=null && offInfo.ContainsKey("openUntil") ? 1 : 0,1,"Page 3 stays protected while Rule 22 Page 2 is offline");
+            Expect(((List<long[]>)offView["buckets"]).Sum(r=>r[2]+r[6]),6595,"Rule 22->23 offline upgrade preserves orphan + committed usage");
+            Expect(pagStat(qOff,"missingPredecessor"),1,"Offline Page 2 without PageId reports missingPredecessor=1");
+
+            // Page 2 returns with original timestamps -> verify=-1 rescans -> clears gap!
+            File.Move(detP2,p2ZstPath);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 23 Page 2 return scan failed");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)>=0 ? 1 : 0,1,"Returning Page 2 rebuilt PageId via verify=-1");
+            var retView=LocalUsage.ReadSyncBuckets(mHome,r23Now,KeyA);
+            var retInfo=retView["gapInfo"] as Map;
+            Expect(retInfo!=null && !retInfo.ContainsKey("openUntil") && !retInfo.ContainsKey("ranges") && ((long[])retInfo["slots"]).Length==1 ? 1 : 0,1,
+                "Returning Page 2 clears Page 3 open gap");
+
+            // Interrupted Rule 23 upgrade resume: fresh staged Rule 23 row (verify=0) reused, stale row (verify=-1) rescanned!
+            LocalUsage.SimulateInterruptedRule23Upgrade(mHome,freshFile:p2ZstPath,staleFile:p3Path);
+            if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Interrupted Rule 23 resume failed");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Interrupted Rule 23 upgrade finished to rules=23");
+            Expect(LocalUsage.UserVersion(mHome),0,"Interrupted Rule 23 resume resets PRAGMA user_version=0");
+            Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)>=0 && LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
+                "Interrupted Rule 23 resume preserved fresh Page 2 and rescanned stale Page 3");
+        }
+
+        // 2. Legacy offline P5_legacy.jsonl (extV3, verify=-1, PageId=null, LineEnds=null) alongside double-UUID .jsonl.zst:
+        //    reconcilable (exact + 1 non-anchor missing Response/ResponseAt, strict prefix),
+        //    bounded-only (missing Ranges, unrelated path, anchor missing Response, independent suffix),
+        //    contradiction (tampered response_id), revocation & return, and early orphan non-expansion!
+        seedHistory();
+        {
+            string s1="019b0000-0000-7000-8000-000000000101";
+            string p2Id="019b0000-0000-7000-8000-000000000102";
+            string p3Id="019b0000-0000-7000-8000-000000000103";
+            foreach (var mode in new[]{"exact-nonanchor-noresp","prefix-ok","no-ranges","other-path","anchor-noresp","independent-suffix","tamper-resp"})
+            {
+                var lHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-legacy-"+mode)).FullName;
+                var lSess=Directory.CreateDirectory(Path.Combine(lHome,"sessions")).FullName;
+                var lArch=Directory.CreateDirectory(Path.Combine(lHome,"archived_sessions")).FullName;
+                string p1Text=
+                    jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    jLine(bjt(12,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-1",turn_id="rt-1"})+
+                    jLine(bjt(12,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-1",response_id="rl-p1-1",model="gpt-6.3-astra",usage=tok(1000,200,100,50)})+
+                    cnt(bjt(12,9,13,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r23Reset,"pro")+
+                    jLine(bjt(12,9,20,0),"event_msg",new {type="task_started",root_turn_id="rt-u",turn_id="rt-u"})+
+                    jLine(bjt(12,9,21,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-u",response_id="rl-p1-unk",model="gpt-6.3-astra",usage=tok(250,50,-1,10)})+
+                    jLine(bjt(12,9,22,0),"compacted",new {message="ctx"})+
+                    cnt(bjt(12,9,23,0),tok(1000,200,100,50),tok(0,0,-1,0),10,0,null)+
+                    jLine(bjt(12,10,0,0),"event_msg",new {type="task_started",root_turn_id="rt-1b",turn_id="rt-1b"})+
+                    jLine(bjt(12,10,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-1b",response_id="rl-p1-2",model="gpt-6.3-astra",usage=tok(500,100,50,20)})+
+                    cnt(bjt(12,10,2,0),tok(1500,300,150,70),tok(500,100,50,20),11,r23Reset,"pro");
+                int p1Lines=p1Text.Count(c=>c=='\n');
+                long p1Bytes=Encoding.UTF8.GetByteCount(p1Text);
+                File.WriteAllText(Path.Combine(lSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1Text);
+
+                string p2First=
+                    jLine(bjt(13,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=s1,end_ordinal_exclusive=p1Lines,end_byte_offset=p1Bytes}})+
+                    jLine(bjt(13,9,11,0),"event_msg",new {type="task_started",root_turn_id="rt-2",turn_id="rt-2"})+
+                    jLine(bjt(13,9,12,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-2",response_id="rl-p2-1",model="gpt-6.3-astra",usage=tok(500,100,50,20)})+
+                    cnt(bjt(13,9,13,0),tok(2000,400,200,90),tok(500,100,50,20),15,r23Reset,"pro")+
+                    jLine(bjt(13,9,14,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-2",response_id="rl-p2-2",model="gpt-6.3-astra",usage=tok(600,100,60,30)})+
+                    cnt(bjt(13,9,15,0),tok(2600,500,260,120),tok(600,100,60,30),16,r23Reset,"pro");
+                string p2Anchor=
+                    jLine(bjt(15,13,0,0),"event_msg",new {type="task_started",root_turn_id="rt-3",turn_id="rt-3"})+
+                    jLine(bjt(15,13,1,0),"token_usage_record",new {thread_id=s1,root_turn_id="rt-3",response_id="rl-p2-anchor",model="gpt-6.3-astra",usage=tok(900,200,90,40)})+
+                    cnt(bjt(15,13,2,0),tok(3500,700,350,160),tok(900,200,90,40),25,r23Reset,"pro")+
+                    "{\"type\":\"response_item\",\"payload\":{}}\n";
+                string p2CutText=p2First+p2Anchor;
+                int p2CutLines=p2CutText.Count(c=>c=='\n');
+                long p2CutBytes=Encoding.UTF8.GetByteCount(p2CutText);
+                string p2Trail=jLine(bjt(15,13,4,0),"event_msg",new {type="task_complete",root_turn_id="rt-3",turn_id="rt-3"});
+                string p2Full=p2CutText+p2Trail;
+
+                string p2ZstPath=Path.Combine(lArch,"rollout-2026-12-13T09-10-00-"+s1+"_"+p2Id+".jsonl.zst");
+                string p2LegacyPath=mode=="other-path"
+                    ? Path.Combine(lSess,"unrelated-legacy-copy.jsonl")
+                    : Path.Combine(lArch,"rollout-2026-12-13T09-10-00-"+s1+"_"+p2Id+".jsonl");
+                string legacyBody=mode=="prefix-ok" ? p2First :
+                    mode=="independent-suffix" ? p2Full+
+                        jLine(bjt(15,13,5,0),"event_msg",new {type="task_started",root_turn_id="rt-suf",turn_id="rt-suf"})+
+                        jLine(bjt(15,13,5,5),"token_usage_record",new {thread_id=s1,root_turn_id="rt-suf",response_id="rl-p2-suf",model="gpt-6.3-astra",usage=tok(400,50,20,10)})+
+                        cnt(bjt(15,13,5,10),tok(3900,750,370,170),tok(400,50,20,10),25,r23Reset,"pro") :
+                    p2Full;
+
+                // Seed legacy plain file first, convert it to an offline extV3 frame, then place .jsonl.zst and Page 3!
+                File.WriteAllText(p2LegacyPath,legacyBody);
+                if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Legacy seed scan failed: "+mode);
+                int stripIdx=mode=="exact-nonanchor-noresp" || mode=="prefix-ok" ? 1 : mode=="anchor-noresp" ? 2 : -1;
+                LocalUsage.SimulateLegacyExtV3Source(lHome,p2LegacyPath,
+                    stripResponseEntryIndex:stripIdx,
+                    stripRanges:mode=="no-ranges",
+                    tamperResponse:mode=="tamper-resp" ? "tampered-resp-id" : null,
+                    tamperIndex:mode=="tamper-resp" ? 1 : -1);
+                File.Delete(p2LegacyPath);
+
+                File.WriteAllBytes(p2ZstPath,MakeZstdRleFrame(p2First,0,p2Anchor+p2Trail));
+                string p3Path=Path.Combine(lSess,"rollout-2026-12-15T13-13-00-"+s1+"_"+p3Id+".jsonl");
+                File.WriteAllText(p3Path,
+                    jLine(bjt(15,13,13,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=p2Id,end_ordinal_exclusive=p1Lines+p2CutLines,end_byte_offset=p2CutBytes}})+
+                    jLine(bjt(15,13,14,0),"event_msg",new {type="task_started",root_turn_id="rt-4",turn_id="rt-4"})+
+                    jLine(bjt(15,13,14,10),"token_usage_record",new {thread_id=s1,root_turn_id="rt-4",response_id="rl-p3-1",model="gpt-6.3-astra",usage=tok(800,100,80,30)})+
+                    cnt(bjt(15,13,14,20),tok(4300,800,430,190),tok(800,100,80,30),26,r23Reset,"pro"));
+
+                if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Rule 23 legacy upgrade scan failed: "+mode);
+                var infoBefore=LocalUsage.InspectSourceFrame(lHome,p2LegacyPath);
+                Expect(infoBefore!=null && infoBefore.Item1==-1 && infoBefore.Item2==3 && infoBefore.Item3==null && !infoBefore.Item4 ? 1 : 0,1,
+                    "Legacy offline source row and original extV3 frame remain intact (never deleted or overwritten): "+mode);
+                var qLeg=new Map();
+                var lView=LocalUsage.ReadSyncBuckets(lHome,r23Now,KeyA,quality:qLeg);
+                var lGap=lView["gapInfo"] as Map;
+                long expectedTok=mode=="independent-suffix" ? 4900 : 4490;
+                Expect(((List<long[]>)lView["buckets"]).Sum(r=>r[2]+r[6]),expectedTok,"All confirmed usage (including independent suffix) preserved: "+mode);
+
+                if (mode=="exact-nonanchor-noresp" || mode=="prefix-ok")
+                {
+                    Expect(LocalUsage.PageAliasCount(lHome),1,"Verified legacy copy created 1 page_alias: "+mode);
+                    Expect(lGap!=null && !lGap.ContainsKey("openUntil") && !lGap.ContainsKey("ranges") && ((long[])lGap["slots"]).Length==1 ? 1 : 0,1,
+                        "Verified legacy extV3 copy reconciles Page 3 cleanly: "+mode);
+                    Expect(pagStat(qLeg,"reconciled"),2,"Verified legacy extV3 reports reconciled=2: "+mode);
+                    // Restart + new Page 4 reprojection must keep alias & reconciliation intact without rescanning P2 zst!
+                    string p4Id="019b0000-0000-7000-8000-000000000104";
+                    string p3Raw=File.ReadAllText(p3Path);
+                    File.WriteAllText(Path.Combine(lSess,"rollout-2026-12-15T13-16-00-"+s1+"_"+p4Id+".jsonl"),
+                        jLine(bjt(15,13,16,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                            history_mode="paginated",history_base=new {thread_id=p3Id,end_ordinal_exclusive=p1Lines+p2CutLines+p3Raw.Count(c=>c=='\n'),end_byte_offset=Encoding.UTF8.GetByteCount(p3Raw)}})+
+                        cnt(bjt(15,13,17,0),tok(4500,850,450,210),tok(200,50,20,20),26,r23Reset,"pro"));
+                    if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Post-alias Page 4 scan failed: "+mode);
+                    var afterP4=LocalUsage.ReadSyncBuckets(lHome,r23Now,KeyA);
+                    var gP4=afterP4["gapInfo"] as Map;
+                    Expect(gP4!=null && !gP4.ContainsKey("openUntil") && !gP4.ContainsKey("ranges") && ((long[])gP4["slots"]).Length==1 ? 1 : 0,1,
+                        "Alias survives subsequent reprojection without rescanning archive: "+mode);
+                    if (mode=="exact-nonanchor-noresp")
+                    {
+                        // Returning legacy plain file with conflicting response_id revokes alias via verify=-1!
+                        File.WriteAllText(p2LegacyPath,p2Full.Replace("rl-p2-anchor","rl-p2-conflict"));
+                        if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Legacy conflict return scan failed");
+                        Expect(LocalUsage.PageAliasCount(lHome),0,"Returned legacy file removes page_alias");
+                        var revView=LocalUsage.ReadSyncBuckets(lHome,r23Now,KeyA);
+                        var revGap=revView["gapInfo"] as Map;
+                        Expect(revGap!=null && revGap.ContainsKey("openUntil") ? 1 : 0,1,"Conflicting returned legacy file protects Page 3");
+                    }
+                    else
+                    {
+                        // Rewriting .jsonl.zst inside the aliased prefix invalidates old alias!
+                        string changedP2First=p2First.Replace("rl-p2-2","rl-p2-zst-changed");
+                        File.WriteAllBytes(p2ZstPath,MakeZstdRleFrame(changedP2First,0,p2Anchor+p2Trail));
+                        File.SetLastWriteTimeUtc(p2ZstPath,DateTime.UtcNow.AddSeconds(5));
+                        if (!LocalUsage.Prewarm(lHome,false)) throw new Exception("Archive overwrite scan failed");
+                        Expect(LocalUsage.PageAliasCount(lHome),0,"Overwritten archive invalidates stale alias");
+                    }
+                }
+                else if (mode=="no-ranges" || mode=="other-path" || mode=="anchor-noresp" || mode=="independent-suffix")
+                {
+                    Expect(lGap!=null && !lGap.ContainsKey("openUntil") && lGap.ContainsKey("ranges") ? 1 : 0,1,
+                        "Unproven/anchor-mismatch/independent-suffix legacy copy keeps Page 3 bounded (not reconciled, not expanded to openUntil): "+mode);
+                    Expect(pagStat(qLeg,"bounded"),1,"Bounded legacy mode reports bounded=1: "+mode);
+                }
+                else // tamper-resp
+                {
+                    Expect(LocalUsage.PageAliasCount(lHome),0,"Tampered legacy response fails Ranges SHA-256 and never aliases");
+                    Expect(lGap!=null && lGap.ContainsKey("openUntil") ? 1 : 0,1,"Tampered legacy response keeps Page 3 protected (openUntil)");
+                }
+            }
+        }
+
+        // 3. Filename validation, prefix contradiction, malformed names (no thread fallback!),
+        //    fork negative/positive, PageId collisions (cross-thread/cross-account/provider), cut errors, and non-ledger omission!
+        seedHistory();
+        {
+            string s1="019b0000-0000-7000-8000-000000000201";
+            string s2="019b0000-0000-7000-8000-000000000202";
+            string p2="019b0000-0000-7000-8000-000000000203";
+            string p3="019b0000-0000-7000-8000-000000000204";
+            string fk="019b0000-0000-7000-8000-000000000205";
+
+            // 3a. Valid fork from double-UUID parent page!
+            {
+                var fHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-fork-double-ok")).FullName;
+                var fSess=Directory.CreateDirectory(Path.Combine(fHome,"sessions")).FullName;
+                var fArch=Directory.CreateDirectory(Path.Combine(fHome,"archived_sessions")).FullName;
+                string p1=jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    cnt(bjt(12,9,11,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r23Reset,"pro");
+                int p1L=p1.Count(c=>c=='\n'); long p1B=Encoding.UTF8.GetByteCount(p1);
+                File.WriteAllText(Path.Combine(fSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                string p2Text=jLine(bjt(15,12,51,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=s1,end_ordinal_exclusive=p1L,end_byte_offset=p1B}})+
+                    cnt(bjt(15,12,52,0),tok(2000,400,200,100),tok(1000,200,100,50),25,r23Reset,"pro");
+                int p2L=p2Text.Count(c=>c=='\n'); long p2B=Encoding.UTF8.GetByteCount(p2Text);
+                File.WriteAllBytes(Path.Combine(fArch,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+".jsonl.zst"),MakeZstdRleFrame(p2Text,0,""));
+                File.WriteAllText(Path.Combine(fSess,"rollout-2026-12-15T13-00-00-"+fk+".jsonl"),
+                    jLine(bjt(15,13,0,0),"session_meta",new {id=fk,session_id=fk,forked_from_id=p2,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                        history_mode="paginated",history_base=new {thread_id=p2,end_ordinal_exclusive=p1L+p2L,end_byte_offset=p2B}})+
+                    cnt(bjt(15,13,2,0),tok(2500,500,250,120),tok(500,100,50,20),25,r23Reset,"pro"));
+                if (!LocalUsage.Prewarm(fHome,false)) throw new Exception("Double-UUID fork scan failed");
+                var qf=new Map();
+                var fv=LocalUsage.ReadSyncBuckets(fHome,r23Now,KeyA,quality:qf);
+                Expect(((string[])fv["partialDays"]).Length,0,"Fork from double-UUID parent page reconciles cleanly");
+                Expect(((List<long[]>)fv["buckets"]).Sum(r=>r[2]+r[6]),2620,"Double-UUID fork total = 2100 + 520");
+                Expect(pagStat(qf,"reconciled"),2,"Double-UUID parent + fork both reconciled");
+            }
+
+            // 3b. Negative controls: malformed rollout names, prefix mismatch, fork thread fallback veto,
+            //     cross-thread / cross-account / provider PageId collisions, self-ref PageId, cut +1 byte!
+            foreach (var neg in new[]{"malformed-pred","malformed-child","prefix-mismatch-pred","prefix-mismatch-child",
+                "fork-no-thread-fallback","fork-prefix-mismatch","self-ref-pageid","no-meta-double-uuid",
+                "collision-thread","collision-account","collision-provider","cut-plus1-byte"})
+            {
+                var nHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-neg-"+neg)).FullName;
+                var nSess=Directory.CreateDirectory(Path.Combine(nHome,"sessions")).FullName;
+                string p1=jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                    cnt(bjt(12,9,11,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r23Reset,"pro");
+                int p1L=p1.Count(c=>c=='\n'); long p1B=Encoding.UTF8.GetByteCount(p1);
+                string p2Body=jLine(bjt(15,12,51,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=s1,end_ordinal_exclusive=p1L,end_byte_offset=p1B}})+
+                    cnt(bjt(15,12,52,0),tok(2000,400,200,100),tok(1000,200,100,50),25,r23Reset,"pro");
+                int p2L=p2Body.Count(c=>c=='\n'); long p2B=Encoding.UTF8.GetByteCount(p2Body);
+                string p3Body=jLine(bjt(15,13,13,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                    history_mode="paginated",history_base=new {thread_id=neg=="self-ref-pageid" ? p3 : p2,end_ordinal_exclusive=p1L+p2L,end_byte_offset=neg=="cut-plus1-byte" ? p2B+1 : p2B}})+
+                    cnt(bjt(15,13,14,0),tok(2500,500,250,120),tok(500,100,50,20),26,r23Reset,"pro");
+
+                if (neg=="malformed-pred")
+                {
+                    // Malformed rollout Page 1 (<s1>_notauuid) must NOT fall back to candidate.Thread == s1!
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+"_notauuid.jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+".jsonl"),p2Body);
+                }
+                else if (neg=="malformed-child")
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+"_extra.jsonl"),p2Body);
+                }
+                else if (neg=="prefix-mismatch-pred")
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s2+"_"+p2+".jsonl"),p2Body);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T13-13-00-"+s1+"_"+p3+".jsonl"),p3Body);
+                }
+                else if (neg=="prefix-mismatch-child")
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s2+"_"+p2+".jsonl"),p2Body);
+                }
+                else if (neg=="fork-no-thread-fallback")
+                {
+                    // Page 1 is missing; Page 2 has PageId=p2 (not s1). Fork targeting s1 must NOT match Page 2 via byThread!
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+".jsonl"),
+                        jLine(bjt(15,12,51,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                        cnt(bjt(15,12,52,0),tok(1000,200,100,50),tok(1000,200,100,50),25,r23Reset,"pro"));
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T13-00-00-"+fk+".jsonl"),
+                        jLine(bjt(15,13,0,0),"session_meta",new {id=fk,session_id=fk,forked_from_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                            history_mode="paginated",history_base=new {thread_id=s1,end_ordinal_exclusive=2,end_byte_offset=p1B}})+
+                        cnt(bjt(15,13,2,0),tok(1500,300,150,70),tok(500,100,50,20),25,r23Reset,"pro"));
+                }
+                else if (neg=="fork-prefix-mismatch")
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T13-00-00-"+s1+"_"+fk+".jsonl"),
+                        jLine(bjt(15,13,0,0),"session_meta",new {id=fk,session_id=fk,forked_from_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai",
+                            history_mode="paginated",history_base=new {thread_id=s1,end_ordinal_exclusive=p1L,end_byte_offset=p1B}})+
+                        cnt(bjt(15,13,2,0),tok(1500,300,150,70),tok(500,100,50,20),25,r23Reset,"pro"));
+                }
+                else if (neg=="no-meta-double-uuid")
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+".jsonl"),
+                        cnt(bjt(15,12,52,0),tok(1000,200,100,50),tok(1000,200,100,50),25,r23Reset,"pro"));
+                }
+                else
+                {
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-12T09-10-00-"+s1+".jsonl"),p1);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-51-00-"+s1+"_"+p2+".jsonl"),p2Body);
+                    File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T13-13-00-"+s1+"_"+p3+".jsonl"),p3Body);
+                    if (neg=="collision-thread")
+                        File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-55-00-"+s2+"_"+p2+".jsonl"),
+                            jLine(bjt(15,12,55,0),"session_meta",new {id=s2,session_id=s2,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                            cnt(bjt(15,12,56,0),tok(100,0,-1,10),tok(100,0,-1,10),25,r23Reset,"pro"));
+                    else if (neg=="collision-account")
+                        File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-55-00-"+p2+".jsonl"),
+                            jLine(bjt(15,12,55,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-b",account_scoped=true,model_provider="openai"})+
+                            cnt(bjt(15,12,56,0),tok(100,0,-1,10),tok(100,0,-1,10),25,r23ResetB,"pro"));
+                    else if (neg=="collision-provider")
+                        File.WriteAllText(Path.Combine(nSess,"rollout-2026-12-15T12-55-00-"+p2+".jsonl"),
+                            jLine(bjt(15,12,55,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="custom"})+
+                            cnt(bjt(15,12,56,0),tok(100,0,-1,10),tok(100,0,-1,10),25,r23Reset,"pro"));
+                }
+                if (!LocalUsage.Prewarm(nHome,false)) throw new Exception("Rule 23 neg scan failed: "+neg);
+                var qNeg=new Map();
+                var nView=LocalUsage.ReadSyncBuckets(nHome,r23Now,KeyA,quality:qNeg);
+                if (neg=="no-meta-double-uuid")
+                {
+                    Expect(pagStat(qNeg,"unrecognizedFiles"),1,"Double-UUID without session_meta counted as unrecognizedFiles=1");
+                    continue;
+                }
+                Expect(((string[])nView["partialDays"]).Length>0 ? 1 : 0,1,"Rule 23 negative must stay protected: "+neg);
+                var nGap=nView["gapInfo"] as Map;
+                Expect(nGap!=null && nGap.ContainsKey("openUntil") ? 1 : 0,1,"Rule 23 negative must stay hard-open (no thread/session fallback): "+neg);
+                if (neg=="malformed-pred" || neg=="malformed-child" || neg=="prefix-mismatch-pred" ||
+                    neg=="prefix-mismatch-child" || neg=="fork-prefix-mismatch" || neg=="self-ref-pageid")
+                    Expect(pagStat(qNeg,"unrecognizedFiles")>=1 ? 1 : 0,1,"Malformed/contradictory filename counted in unrecognizedFiles: "+neg);
+                if (neg=="malformed-pred")
+                    Expect(pagStat(qNeg,"missingPredecessor")>=1 ? 1 : 0,1,"Missing valid predecessor counted in missingPredecessor: "+neg);
+                if (neg=="collision-thread" || neg=="collision-account" || neg=="collision-provider" || neg=="fork-no-thread-fallback")
+                    Expect(pagStat(qNeg,"copyConflict")>=1 ? 1 : 0,1,"PageId collision/mismatch recorded as copyConflict: "+neg);
+                if (neg=="cut-plus1-byte")
+                    Expect(pagStat(qNeg,"coordinateMismatch")>=1 ? 1 : 0,1,"Cut mismatch recorded as coordinateMismatch: "+neg);
+            }
+
+            // 3c. Legacy non-paginated normal path (custom name, bare UUID, single-ID rollout) remains intact with 0 unrecognizedFiles.
+            var legHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-legacy-normal")).FullName;
+            var legSess=Directory.CreateDirectory(Path.Combine(legHome,"sessions")).FullName;
+            string l1="019b0000-0000-7000-8000-000000000301";
+            string l2="019b0000-0000-7000-8000-000000000302";
+            File.WriteAllText(Path.Combine(legSess,"custom_legacy_session.jsonl"),
+                jLine(bjt(15,12,51,0),"session_meta",new {id="leg-custom",session_id="leg-custom",creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(15,12,52,0),tok(100,20,-1,10),tok(100,20,-1,10),25,r23Reset,"pro"));
+            File.WriteAllText(Path.Combine(legSess,l1+".jsonl"),
+                jLine(bjt(15,12,53,0),"session_meta",new {id=l1,session_id=l1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(15,12,54,0),tok(200,40,-1,20),tok(200,40,-1,20),25,r23Reset,"pro"));
+            File.WriteAllText(Path.Combine(legSess,"rollout-2026-12-15T12-55-00-"+l2+".jsonl"),
+                jLine(bjt(15,12,55,0),"session_meta",new {id=l2,session_id=l2,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(15,12,56,0),tok(300,60,-1,30),tok(300,60,-1,30),25,r23Reset,"pro"));
+            if (!LocalUsage.Prewarm(legHome,false)) throw new Exception("Legacy normal scan failed");
+            var qLeg=new Map();
+            var legView=LocalUsage.ReadSyncBuckets(legHome,r23Now,KeyA,quality:qLeg);
+            Expect(((string[])legView["partialDays"]).Length,0,"Legacy non-paginated sessions stay completely clean");
+            Expect(((List<long[]>)legView["buckets"]).Sum(r=>r[2]+r[6]),660,"Legacy non-paginated sessions preserve full token totals (110+220+330)");
+            Expect(pagStat(qLeg,"unrecognizedFiles"),0,"Legacy custom/bare-UUID/single-ID filenames are not flagged unrecognized");
+
+            // 3d. Non-ledger mode omits quality["pagination"] (never reports unexecuted ledger checks as 0/success).
+            var nonLedgerHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-non-ledger")).FullName;
+            var nlSess=Directory.CreateDirectory(Path.Combine(nonLedgerHome,"sessions")).FullName;
+            File.WriteAllText(Path.Combine(nlSess,"rollout-2026-12-15T12-51-00-"+s1+".jsonl"),
+                jLine(bjt(15,12,51,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
+                cnt(bjt(15,12,52,0),tok(1000,200,100,50),tok(1000,200,100,50),25,r23Reset,"pro"));
+            LocalUsage.ReleaseIdle();
+            LocalUsage.UseLedger=false;
+            try
+            {
+                var qNl=new Map();
+                LocalUsage.ReadSyncBuckets(nonLedgerHome,r23Now,KeyA,quality:qNl);
+                Expect(qNl.ContainsKey("pagination") ? 1 : 0,0,"Non-ledger mode omits quality.pagination");
+            }
+            finally { LocalUsage.ReleaseIdle(); LocalUsage.UseLedger=true; }
+        }
+    }
     public static int Main(string[] args)
     {
         LocalUsage.UseLedger=true;
@@ -2384,6 +2994,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             else if (args[1]=="baseline") CrossPageBaseline();
             else if (args[1]=="hardening") HardeningRegressions();
             else if (args[1]=="rule21") Rule21Regressions();
+            else if (args[1]=="rule23") Rule23Regressions();
             else Switch(args[2]);
         }
         catch (Exception error)
@@ -2406,7 +3017,7 @@ try {
     & $compiler /nologo /optimize+ /codepage:65001 /r:System.Web.Extensions.dll /r:System.Management.dll /r:System.Runtime.Serialization.dll "/out:$exe" $source
     if ($LASTEXITCODE -ne 0) { throw 'Machine ledger harness compilation failed' }
     foreach ($phase in 'switch initial','switch resume','switch removed','legacy head','legacy tail','legacy restart',
-            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger','hardening ledger','rule21 ledger') {
+            'evidence future','evidence recover','evidence conflict','recovery scan','boundary ledger','segments evidence','guardian evidence','baseline ledger','hardening ledger','rule21 ledger','rule23 ledger') {
         $argv = $phase.Split(' ')
         & $exe $stage @argv
         if ($LASTEXITCODE -ne 0) { throw "Machine ledger phase $phase failed" }

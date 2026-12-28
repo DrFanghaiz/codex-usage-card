@@ -155,6 +155,9 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     else reset = true;
                 }
+                string parsedPageId, parsedThreadPrefix;
+                bool invalidRollout;
+                ParseRolloutName(path, out parsedPageId, out parsedThreadPrefix, out invalidRollout);
                 if (reset)
                 {
                     log.ColdFrame=null;
@@ -165,7 +168,7 @@ internal static partial class CodexNativeQuotaPatch
                     log.VerifyAfter = 0;
                     log.Length = 0;
                     log.Offset = 0; log.Anchor = null; log.Entries.Clear(); log.Issues.Clear(); log.Snapshots.Clear(); log.TurnRecords.Clear(); log.TurnIssues.Clear(); log.StartedTurns.Clear(); log.CompletedTurns.Clear(); log.AbortedTurns.Clear(); log.TurnActivities.Clear(); log.Previous = null; log.RootTurn = null;
-                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.PageId = RolloutPageId(path); log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
+                    log.Model = "unknown"; log.Provider = null; log.Session = null; log.Thread = null; log.PageId = invalidRollout ? "" : parsedPageId; log.Parent = null; log.ForkedFrom = null; log.HistoryBaseThread = null; log.HistoryBaseSession = null; log.LineageConflict = false; log.CurrentTurn = null; log.HistoryStart = 0; log.Subagent = false; log.SeenCounts = false; log.NewRequestSeen = false; log.MetadataAt = null; log.Line = 0;
                     log.InTurn = false; log.TurnSawToken = false; log.PendingTier = TierDefault; log.ActiveTier = TierDefault; log.PendingTierTicks = 0; log.ActiveTierTicks = 0;
                     log.WeeklySamples = null;
                     log.TierChanges = null;
@@ -183,7 +186,9 @@ internal static partial class CodexNativeQuotaPatch
                     log.Compacted = false;
                     log.CompleteTokenTail = false;
                 }
-                if (log.PageId == null) log.PageId = RolloutPageId(path);
+                log.RolloutThreadPrefix = parsedThreadPrefix;
+                log.RolloutNameInvalid = invalidRollout;
+                if (log.PageId == null) log.PageId = invalidRollout ? "" : parsedPageId;
                 if (log.Neutral) log.FrameExtVersion = 5;
                 if (log.Neutral && log.Line==0) log.LineEnds=new List<long>();
                 log.Tail = null;
@@ -304,6 +309,14 @@ internal static partial class CodexNativeQuotaPatch
                                 log.CompleteTokenTail = true;
                             }
                         }
+                    }
+                    if (log.RolloutThreadPrefix != null && (log.Line > 0 || log.Tail != null) && log.Thread != log.RolloutThreadPrefix)
+                    {
+                        log.LineageConflict = true;
+                        log.PageId = "";
+                        log.ForkedFrom = null;
+                        log.HistoryBaseThread = null;
+                        log.HistoryBaseSession = null;
                     }
                     if (packed)
                     {
@@ -635,7 +648,8 @@ internal static partial class CodexNativeQuotaPatch
                     if (String.IsNullOrEmpty(session)) session = StringValue(data, "id");
                     log.Session = Regex.IsMatch(session, @"\A[A-Za-z0-9-]{1,80}\z") ? session : null;
                     var thread = StringValue(data, "id");
-                    log.Thread = Regex.IsMatch(thread, @"\A[A-Za-z0-9-]{1,80}\z") ? thread : log.Session;
+                    bool hasValidThread = Regex.IsMatch(thread, @"\A[A-Za-z0-9-]{1,80}\z");
+                    log.Thread = hasValidThread ? thread : log.Session;
                     object rawParent = null;
                     bool parentPresent = data.TryGetValue("parent_thread_id", out rawParent) && rawParent != null;
                     var parent = rawParent as string ?? "";
@@ -719,6 +733,15 @@ internal static partial class CodexNativeQuotaPatch
                         prevBaseSession != baseSession || prevSubagent != log.Subagent ||
                         log.HistoryEndOrdinal!=endOrdinal || log.HistoryEndOffset!=endByte))
                         lineageConflict = true;
+                    bool filenameConflict = false;
+                    if (log.RolloutThreadPrefix != null && (!hasValidThread || thread != log.RolloutThreadPrefix))
+                        filenameConflict = true;
+                    if (!String.IsNullOrEmpty(log.PageId) && (baseThread == log.PageId || forked == log.PageId || log.Parent == log.PageId))
+                        filenameConflict = true;
+                    if (log.RolloutNameInvalid && (baseThread != null || forked != null || log.Parent != null ||
+                        StringValue(data, "history_mode") == "paginated"))
+                        filenameConflict = true;
+                    if (filenameConflict) lineageConflict = true;
                     log.HistoryEndOrdinal=endOrdinal;
                     log.HistoryEndOffset=endByte;
                     log.LineageConflict = lineageConflict;
@@ -727,6 +750,8 @@ internal static partial class CodexNativeQuotaPatch
                         log.ForkedFrom = null;
                         log.HistoryBaseThread = null;
                         log.HistoryBaseSession = null;
+                        if (filenameConflict || log.RolloutThreadPrefix != null || log.RolloutNameInvalid)
+                            log.PageId = "";
                     }
                     else
                     {

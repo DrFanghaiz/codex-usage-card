@@ -22,10 +22,11 @@ internal static partial class CodexNativeQuotaPatch
         // A frame is the filtered observation stream of a single physical page,
         // including its cursor. IndexCodec never serializes chat text or raw tails.
         // The staging area is resumable and invisible to normal readers.
-        // Rule 22 changes only the projection. Rule 21 already captured page
-        // coordinates and response IDs, so do not decompress those files again.
-        private const int RulesVersion=22;
-        private const int PageCoordinatesVersion=21;
+        // Rule 23 parses Codex's <ThreadUUID>_<PageUUID> rollout filenames, validates
+        // the thread prefix, and verifies offline legacy plain frames against their
+        // compressed archives. Force an on-disk rescan so PageId and links are rebuilt.
+        private const int RulesVersion=23;
+        private const int PageCoordinatesVersion=23;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY);
@@ -55,7 +56,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS sample_identity ON samples(family,at,owner,ifn
 CREATE TABLE IF NOT EXISTS corrections(family TEXT, kind INTEGER, owner TEXT, at INTEGER, prior BLOB, current BLOB);
 CREATE INDEX IF NOT EXISTS corrections_family ON corrections(family);
 CREATE TABLE IF NOT EXISTS changes(owner TEXT, slot INTEGER, rev INTEGER, PRIMARY KEY(owner,slot)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER, PRIMARY KEY(owner,stamp)) WITHOUT ROWID;";
+CREATE TABLE IF NOT EXISTS transfers(owner TEXT, stamp TEXT, k TEXT, at INTEGER, PRIMARY KEY(owner,stamp)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS page_aliases(id TEXT PRIMARY KEY, canonical TEXT NOT NULL, line_limit INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS page_aliases_canonical ON page_aliases(canonical);
+CREATE TABLE IF NOT EXISTS page_diag(family TEXT PRIMARY KEY, unrecognized INTEGER NOT NULL, missing INTEGER NOT NULL, mismatch INTEGER NOT NULL, conflict INTEGER NOT NULL, bounded INTEGER NOT NULL, reconciled INTEGER NOT NULL);";
 
         private static byte[] LedgerBytes(Log log=null,Entry entry=null,Issue issue=null,bool suffix=false)
         {
@@ -258,6 +262,289 @@ FROM events CROSS JOIN meta"))
             }
         }
 
+        private static List<string> LegacyPlainCandidateIds(FileInfo zstFile)
+        {
+            var ids = new List<string>();
+            if (zstFile == null || !zstFile.Name.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase)) return ids;
+            string full = zstFile.FullName;
+            string plainFull = full.Substring(0, full.Length - 4);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            Action<string> addPath = p => {
+                var id = PathId(p);
+                if (seen.Add(id)) ids.Add(id);
+            };
+            addPath(plainFull);
+            var dir = zstFile.Directory;
+            for (int depth = 0; depth < 4 && dir != null; depth++, dir = dir.Parent)
+            {
+                if (!String.Equals(dir.Name, "archived_sessions", StringComparison.OrdinalIgnoreCase) || dir.Parent == null) continue;
+                string plainName = Path.GetFileName(plainFull);
+                string sessionsDir = Path.Combine(dir.Parent.FullName, "sessions");
+                addPath(Path.Combine(sessionsDir, plainName));
+                var dateMatch = System.Text.RegularExpressions.Regex.Match(plainName, @"^rollout-(\d{4})-(\d{2})-(\d{2})T",
+                    System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+                if (dateMatch.Success)
+                    addPath(Path.Combine(sessionsDir, dateMatch.Groups[1].Value, dateMatch.Groups[2].Value, dateMatch.Groups[3].Value, plainName));
+                break;
+            }
+            return ids;
+        }
+
+        private static bool SameAliasCompatibleEntry(Log legacy, Entry a, Entry b)
+        {
+            if (a == null || b == null) return false;
+            if (a.Key != b.Key || a.At != b.At || a.Thread != b.Thread ||
+                a.Origin != b.Origin || a.Reset != b.Reset || a.ObservedAt != b.ObservedAt ||
+                a.LastKey != b.LastKey || a.RootTurn != b.RootTurn || a.HasBaseline != b.HasBaseline ||
+                !a.Usage.SameTokens(b.Usage) ||
+                (a.Usage.WriteKnown && b.Usage.WriteKnown && a.Usage.Written != b.Usage.Written))
+                return false;
+            if (a.Response != null)
+                return a.Response == b.Response && (a.ResponseAt == 0 || a.ResponseAt == b.ResponseAt) &&
+                    a.Model == b.Model && a.ServiceTier == b.ServiceTier;
+            if (a.ResponseAt != 0) return false;
+            if (b.Response == null)
+                return a.Model == b.Model && a.ServiceTier == b.ServiceTier;
+            // Older frames (pre-Rule 20) could lose response pairing across an
+            // intervening settings update while retaining the TurnRecord on identical bytes.
+            if (a.Model != b.Model && a.Model != "unknown") return false;
+            if (a.ServiceTier != b.ServiceTier && a.ServiceTier != TierUnknown && a.ServiceTier != TierDefault) return false;
+            for (int i = 0; i < legacy.TurnRecords.Count; i++)
+            {
+                var tr = legacy.TurnRecords[i];
+                if (tr.Response == b.Response && tr.Thread == a.Thread && tr.Key == a.Usage.Key &&
+                    (a.RootTurn == null || tr.Root == a.RootTurn))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool LegacyCompatibleWithArchive(Log legacy, Log canonical)
+        {
+            if (legacy == null || canonical == null || legacy == canonical) return false;
+            if (legacy.PageId != null || String.IsNullOrEmpty(canonical.PageId)) return false;
+            if (legacy.FrameExtVersion < 3 || canonical.LineEnds == null || canonical.LineEnds.Count != canonical.Line) return false;
+            if (legacy.LineageConflict || legacy.PrefixCorrupt || legacy.Tail != null || legacy.TurnIssues.Count != 0) return false;
+            if (canonical.LineageConflict || canonical.PrefixCorrupt || canonical.Tail != null || canonical.TurnIssues.Count != 0) return false;
+            if (legacy.Line <= 0 || legacy.Line > canonical.Line || legacy.Length <= 0 || legacy.Offset <= 0 || legacy.Offset > legacy.Length) return false;
+            if (legacy.Offset != canonical.LineEnds[legacy.Line - 1]) return false;
+            if (legacy.Length > legacy.Offset && legacy.Line < canonical.Line && legacy.Length >= canonical.LineEnds[legacy.Line]) return false;
+            if (legacy.Thread == null || legacy.Thread != canonical.Thread || legacy.Session == null ||
+                !SamePageMetadata(legacy, canonical) || legacy.LegacyOwner != canonical.LegacyOwner) return false;
+            if (legacy.LineEnds != null)
+            {
+                if (legacy.LineEnds.Count != legacy.Line) return false;
+                for (int i = 0; i < legacy.Line; i++)
+                    if (legacy.LineEnds[i] != canonical.LineEnds[i]) return false;
+            }
+            int lineLimit = legacy.Line;
+            int snapCount = 0;
+            for (int i = 0; i < canonical.Snapshots.Count; i++)
+            {
+                var b = canonical.Snapshots[i];
+                if (b.Line <= 0) return false;
+                if (b.Line > lineLimit) break;
+                if (snapCount >= legacy.Snapshots.Count) return false;
+                var a = legacy.Snapshots[snapCount++];
+                if (a.Line != b.Line || a.EndOffset != b.EndOffset || a.At != b.At ||
+                    a.EventKey != b.EventKey || a.Key != b.Key || a.Fingerprint != b.Fingerprint ||
+                    a.ConfirmedConsumption != b.ConfirmedConsumption || a.ZeroOrigin != b.ZeroOrigin ||
+                    a.Startup != b.Startup || a.HistoryKey != b.HistoryKey ||
+                    a.TotalWritten != b.TotalWritten ||
+                    (a.LastWritten.HasValue ? a.LastWritten != b.LastWritten : snapCount > 1 && b.LastWritten.HasValue))
+                    return false;
+            }
+            if (snapCount != legacy.Snapshots.Count) return false;
+            int turnCount = 0;
+            for (int i = 0; i < canonical.TurnRecords.Count; i++)
+            {
+                var b = canonical.TurnRecords[i];
+                if (b.Line <= 0) return false;
+                if (b.Line > lineLimit) break;
+                if (turnCount >= legacy.TurnRecords.Count) return false;
+                var a = legacy.TurnRecords[turnCount++];
+                if ((a.Line > 0 && a.Line != b.Line) || a.Root != b.Root || a.Thread != b.Thread ||
+                    a.Response != b.Response || a.Key != b.Key)
+                    return false;
+            }
+            if (turnCount != legacy.TurnRecords.Count) return false;
+            int entryCount = 0;
+            for (int i = 0; i < canonical.Entries.Count; i++)
+            {
+                var b = canonical.Entries[i];
+                if (!EntryInCutPrefix(canonical, b, lineLimit)) continue;
+                if (entryCount >= legacy.Entries.Count) return false;
+                if (!SameAliasCompatibleEntry(legacy, legacy.Entries[entryCount++], b)) return false;
+            }
+            if (entryCount != legacy.Entries.Count) return false;
+            int issueCount = 0;
+            for (int i = 0; i < canonical.Issues.Count; i++)
+            {
+                var b = canonical.Issues[i];
+                if (b.Line > 0 && b.Line > lineLimit) continue;
+                if (issueCount >= legacy.Issues.Count) return false;
+                var a = legacy.Issues[issueCount++];
+                if (a.Code != b.Code || a.Key != b.Key || a.At != b.At || a.Missing != b.Missing ||
+                    a.Excluded != b.Excluded || a.NeedsBaseline != b.NeedsBaseline || a.Before != b.Before ||
+                    a.BaselineKey != b.BaselineKey)
+                    return false;
+            }
+            if (issueCount != legacy.Issues.Count) return false;
+            if (legacy.PendingRecord != null)
+            {
+                if (lineLimit == canonical.Line)
+                {
+                    var cp = canonical.PendingRecord;
+                    if (cp == null || legacy.Compacted != canonical.Compacted ||
+                        legacy.PendingRecord.Response != cp.Response || legacy.PendingRecord.At != cp.At ||
+                        legacy.PendingRecord.Model != cp.Model || legacy.PendingRecord.Thread != cp.Thread ||
+                        legacy.PendingRecord.RootTurn != cp.RootTurn || legacy.PendingRecord.ServiceTier != cp.ServiceTier ||
+                        !legacy.PendingRecord.Usage.SameTokens(cp.Usage))
+                        return false;
+                }
+                else
+                {
+                    if (legacy.Compacted || legacy.Entries.Count >= canonical.Entries.Count ||
+                        legacy.Snapshots.Count >= canonical.Snapshots.Count)
+                        return false;
+                    var pending = legacy.PendingRecord;
+                    var next = canonical.Snapshots[legacy.Snapshots.Count];
+                    var paired = canonical.Entries[legacy.Entries.Count];
+                    if (next.EventKey != paired.Key || paired.Response != pending.Response ||
+                        paired.ResponseAt != pending.At.UtcTicks || paired.Model != pending.Model ||
+                        paired.Thread != pending.Thread || paired.RootTurn != pending.RootTurn ||
+                        paired.ServiceTier != pending.ServiceTier || !paired.Usage.SameTokens(pending.Usage) ||
+                        (pending.Usage.WriteKnown && (!paired.Usage.WriteKnown || paired.Usage.Written != pending.Usage.Written)))
+                        return false;
+                }
+            }
+            if (legacy.WeeklySamples != null && legacy.WeeklySamples.Count > 0)
+            {
+                if (canonical.WeeklySamples == null || legacy.WeeklySamples.Count > canonical.WeeklySamples.Count)
+                    return false;
+                for (int i = 0; i < legacy.WeeklySamples.Count; i++)
+                    if (!legacy.WeeklySamples[i].Equals(canonical.WeeklySamples[i])) return false;
+            }
+            return true;
+        }
+
+        private sealed class LegacyArchiveVerifier : IDisposable
+        {
+            public readonly Log Legacy;
+            public readonly System.Security.Cryptography.SHA256 Hash;
+            public readonly byte[] AnchorBuf;
+            public int AnchorFilled;
+            public int RangeIndex;
+            public bool Failed;
+            public LegacyArchiveVerifier(Log legacy)
+            {
+                Legacy = legacy;
+                Hash = new System.Security.Cryptography.SHA256CryptoServiceProvider();
+                AnchorBuf = new byte[(int)Math.Min(AnchorBytes, legacy.Offset)];
+            }
+            public void Dispose() { Hash.Dispose(); }
+        }
+
+        // Stream the decompressed archive once and verify every stored SHA-256
+        // segment digest and tail anchor of each offline legacy plain-file candidate.
+        private static List<Log> VerifyArchiveLegacyCandidates(string zstPath, Log zstLog, List<Log> candidates)
+        {
+            var verified = new List<Log>();
+            if (candidates == null || candidates.Count == 0) return verified;
+            var active = new List<LegacyArchiveVerifier>();
+            try
+            {
+                foreach (var legacy in candidates)
+                {
+                    if (!LegacyCompatibleWithArchive(legacy, zstLog)) continue;
+                    if (legacy.Ranges == null || legacy.Ranges.Count == 0 ||
+                        legacy.Ranges[legacy.Ranges.Count - 1].End != legacy.Length) continue;
+                    if (legacy.Anchor == null || legacy.Anchor.Length != 32 || !legacy.AnchorHashed) continue;
+                    long prevEnd = 0;
+                    bool rangesOk = true;
+                    for (int i = 0; i < legacy.Ranges.Count; i++)
+                    {
+                        var r = legacy.Ranges[i];
+                        if (r.End <= prevEnd || r.Hash == null || r.Hash.Length != 32) { rangesOk = false; break; }
+                        prevEnd = r.End;
+                    }
+                    if (!rangesOk) continue;
+                    active.Add(new LegacyArchiveVerifier(legacy));
+                }
+                if (active.Count == 0) return verified;
+                var buffer = new byte[65536];
+                long pos = 0;
+                using (var archive = new ZstdReader(zstPath))
+                {
+                    int read;
+                    while ((read = archive.Read(buffer)) > 0)
+                    {
+                        long chunkStart = pos;
+                        long chunkEnd = pos + read;
+                        for (int i = 0; i < active.Count; i++)
+                        {
+                            var v = active[i];
+                            if (v.Failed) continue;
+                            if (chunkStart < v.Legacy.Offset)
+                            {
+                                long anchorStart = v.Legacy.Offset - v.AnchorBuf.Length;
+                                long ovStart = Math.Max(chunkStart, anchorStart);
+                                long ovEnd = Math.Min(chunkEnd, v.Legacy.Offset);
+                                if (ovEnd > ovStart)
+                                {
+                                    int copyLen = (int)(ovEnd - ovStart);
+                                    Buffer.BlockCopy(buffer, (int)(ovStart - chunkStart), v.AnchorBuf, (int)(ovStart - anchorStart), copyLen);
+                                    v.AnchorFilled += copyLen;
+                                }
+                            }
+                            int offsetInChunk = 0;
+                            while (v.RangeIndex < v.Legacy.Ranges.Count && chunkStart + offsetInChunk < chunkEnd)
+                            {
+                                long rangeEnd = v.Legacy.Ranges[v.RangeIndex].End;
+                                long remainingChunk = chunkEnd - (chunkStart + offsetInChunk);
+                                long remainingRange = rangeEnd - (chunkStart + offsetInChunk);
+                                if (remainingRange <= 0) { v.Failed = true; break; }
+                                int take = (int)Math.Min(remainingChunk, remainingRange);
+                                v.Hash.TransformBlock(buffer, offsetInChunk, take, null, 0);
+                                offsetInChunk += take;
+                                if (chunkStart + offsetInChunk == rangeEnd)
+                                {
+                                    v.Hash.TransformFinalBlock(buffer, 0, 0);
+                                    if (!v.Hash.Hash.SequenceEqual(v.Legacy.Ranges[v.RangeIndex].Hash))
+                                    {
+                                        v.Failed = true;
+                                        break;
+                                    }
+                                    v.RangeIndex++;
+                                    if (v.RangeIndex < v.Legacy.Ranges.Count) v.Hash.Initialize();
+                                }
+                            }
+                        }
+                        pos = chunkEnd;
+                    }
+                }
+                long totalDecompressed = pos;
+                for (int i = 0; i < active.Count; i++)
+                {
+                    var v = active[i];
+                    if (v.Failed || v.RangeIndex != v.Legacy.Ranges.Count || v.Legacy.Length > totalDecompressed) continue;
+                    if (v.Legacy.Line == zstLog.Line && v.Legacy.Length != totalDecompressed) continue;
+                    if (v.AnchorFilled != v.AnchorBuf.Length) continue;
+                    bool anchorOk = Digest(v.AnchorBuf).SequenceEqual(v.Legacy.Anchor) ||
+                        (v.AnchorBuf.Length > 64 && Digest(v.AnchorBuf.Skip(v.AnchorBuf.Length - 64).ToArray()).SequenceEqual(v.Legacy.Anchor));
+                    if (!anchorOk) continue;
+                    verified.Add(v.Legacy);
+                }
+            }
+            catch (IOException) { verified.Clear(); }
+            catch (UnauthorizedAccessException) { verified.Clear(); }
+            finally
+            {
+                for (int i = 0; i < active.Count; i++) active[i].Dispose();
+            }
+            return verified;
+        }
+
         private static bool ScanLedger(string root)
         {
             var path=LedgerPath(root);
@@ -284,41 +571,65 @@ FROM events CROSS JOIN meta"))
                         using (var rows=db.Prepare("SELECT id,size,created,written,verify FROM sources UNION ALL SELECT id,size,created,written,verify FROM staging"))
                             while (rows.Step()) cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
                         // Any page can become the predecessor of a future continuation.
-                        // Rebuild line positions and response pairings once, including
-                        // pages that have not yet acquired a child.
+                        // Rebuild line positions, rollout page IDs and links once on upgrade.
+                        long currentRules;
+                        long stagingRules = 0;
+                        using (var uv=db.Prepare("PRAGMA user_version"))
+                            if (uv.Step()) stagingRules=uv.Int(0);
+                        // A fresh database has no committed revision yet, but it can
+                        // already contain a checkpoint from an interrupted first scan.
                         using (var version=db.Prepare("SELECT rules FROM meta"))
-                            if (version.Step())
-                            {
-                                long currentRules = version.Int(0);
-                                if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
-                                if (currentRules<PageCoordinatesVersion)
-                                {
-                                    cursors.Clear();
-                                    // Resume a partially completed upgrade, but never
-                                    // mistake a staged legacy frame for a fresh scan.
-                                    using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging"))
-                                        while (rows.Step())
-                                        {
-                                            var staged=ReadFrame(rows.Text(0),rows.Blob(5));
-                                            if (staged.LineEnds!=null && staged.FrameExtVersion>=5)
-                                                cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
-                                        }
-                                }
-                            }
+                            currentRules=version.Step() ? version.Int(0) : 0;
+                        if (currentRules>RulesVersion) throw new IOException("Usage ledger migration required");
+                        if (currentRules<PageCoordinatesVersion)
+                        {
+                            cursors.Clear();
+                            // Only resume checkpoints produced by this rule. Older
+                            // frames may contain line ends but lack the page identity.
+                            if (stagingRules==RulesVersion)
+                                using (var rows=db.Prepare("SELECT id,size,created,written,verify,frame FROM staging WHERE verify>=0"))
+                                    while (rows.Step())
+                                    {
+                                        var staged=ReadFrame(rows.Text(0),rows.Blob(5));
+                                        if (staged.LineEnds!=null && staged.FrameExtVersion>=5)
+                                            cursors[rows.Text(0)]=new[]{rows.Int(1),rows.Int(2),rows.Int(3),rows.Int(4)};
+                                    }
+                        }
+                        var onDiskIds=new HashSet<string>(files.Select(f=>PathId(f.FullName)),StringComparer.Ordinal);
                         var seen=new HashSet<string>();
                         var archives=new HashSet<string>();
                         var batch=new List<Log>();
+                        var batchAliases=new List<Tuple<string,string,long>>();
+                        bool stagingPrepared=stagingRules==RulesVersion;
                         long batchBytes=0;
                         using (var get=db.Prepare(@"SELECT frame,NULL,1 FROM staging WHERE id=?1
 UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(id) WHERE id=?1 LIMIT 1"))
+                        using (var getOffline=db.Prepare(@"SELECT verify,frame,NULL FROM staging WHERE id=?1
+UNION ALL SELECT s.verify,o.frame,t.frame FROM sources s JOIN observations o USING(id) LEFT JOIN tails t USING(id) WHERE s.id=?1 AND s.id NOT LIKE 'g:%' LIMIT 1"))
                         using (var put=db.Prepare("INSERT OR REPLACE INTO staging VALUES(?,?,?,?,?,?)"))
+                        using (var dropAliasId=db.Prepare("DELETE FROM page_aliases WHERE id=?"))
+                        using (var dropAliasCanon=db.Prepare("DELETE FROM page_aliases WHERE canonical=?"))
+                        using (var putAlias=db.Prepare("INSERT OR REPLACE INTO page_aliases VALUES(?,?,?)"))
                         {
                             Action flush=()=>{
                                 if (batch.Count==0) return;
                                 db.Exec("BEGIN IMMEDIATE");
-                                foreach (var item in batch) put.Run(item.FileId,item.Length,item.Created.Ticks,item.Written.Ticks,item.VerifyAfter,LedgerBytes(item));
+                                if (currentRules<PageCoordinatesVersion && !stagingPrepared)
+                                {
+                                    db.Exec("UPDATE staging SET verify=-1");
+                                    db.Exec("PRAGMA user_version="+RulesVersion.ToString(CultureInfo.InvariantCulture));
+                                    stagingPrepared=true;
+                                }
+                                foreach (var item in batch)
+                                {
+                                    put.Run(item.FileId,item.Length,item.Created.Ticks,item.Written.Ticks,item.VerifyAfter,LedgerBytes(item));
+                                    dropAliasId.Run(item.FileId);
+                                    dropAliasCanon.Run(item.FileId);
+                                }
+                                foreach (var a in batchAliases) putAlias.Run(a.Item1,a.Item2,a.Item3);
                                 db.Exec("COMMIT");
                                 batch.Clear();
+                                batchAliases.Clear();
                                 batchBytes=0;
                             };
                             using (var built=db.Prepare("SELECT 1 FROM meta"))
@@ -343,6 +654,29 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                                 catch (UnauthorizedAccessException) { db.Exec("INSERT OR IGNORE INTO scan_errors VALUES(1)"); throw; }
                                 if (changed)
                                 {
+                                    if (file.Name.EndsWith(".jsonl.zst",StringComparison.OrdinalIgnoreCase) &&
+                                        !String.IsNullOrEmpty(log.PageId) && !log.LineageConflict && !log.PrefixCorrupt &&
+                                        log.Tail==null && log.LineEnds!=null && log.LineEnds.Count==log.Line)
+                                    {
+                                        var candIds=LegacyPlainCandidateIds(file);
+                                        var candLogs=new List<Log>();
+                                        foreach (var candId in candIds)
+                                        {
+                                            if (onDiskIds.Contains(candId)) continue;
+                                            if (!getOffline.Bind(candId).Step()) continue;
+                                            long candVerify=getOffline.Int(0);
+                                            if (candVerify>=0 && currentRules>=PageCoordinatesVersion) continue;
+                                            try
+                                            {
+                                                var candLog=LedgerPage(candId,getOffline.Blob(1),getOffline.Blob(2));
+                                                if (candLog.PageId==null) candLogs.Add(candLog);
+                                            }
+                                            catch (InvalidDataException) { }
+                                        }
+                                        if (candLogs.Count>0)
+                                            foreach (var verifiedLegacy in VerifyArchiveLegacyCandidates(file.FullName,log,candLogs))
+                                                batchAliases.Add(Tuple.Create(verifiedLegacy.FileId,log.FileId,(long)verifiedLegacy.Line));
+                                    }
                                     batch.Add(log);
                                     batchBytes+=log.Length;
                                     if (batch.Count>=48 || batchBytes>=32*1024*1024 && (batch.Count>1 || log.BaseEntries==0)) flush();
@@ -358,7 +692,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
                         try { RefreshCycles(null); }
                         catch (IOException) { db.Exec("INSERT OR IGNORE INTO scan_errors VALUES(1)"); throw; }
                         catch (UnauthorizedAccessException) { db.Exec("INSERT OR IGNORE INTO scan_errors VALUES(1)"); throw; }
-                        PublishLedger(db,archives,batch);
+                        PublishLedger(db,archives,batch,batchAliases);
                         LastScanComplete=true;
                         return true;
                     }
@@ -556,7 +890,7 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
             if (log.Parent != null) link.Run("t" + log.Parent, id);
             if (log.ForkedFrom != null) link.Run("t" + log.ForkedFrom, id);
             if (log.HistoryBaseThread != null) link.Run("t" + log.HistoryBaseThread, id);
-            if (log.PageId != null) link.Run("p" + log.PageId, id);
+            if (!String.IsNullOrEmpty(log.PageId)) link.Run("p" + log.PageId, id);
             if (log.Parent != null) link.Run("p" + log.Parent, id);
             if (log.ForkedFrom != null) link.Run("p" + log.ForkedFrom, id);
             if (log.HistoryBaseThread != null) link.Run("p" + log.HistoryBaseThread, id);
@@ -583,10 +917,12 @@ UNION ALL SELECT o.frame,t.frame,0 FROM observations o LEFT JOIN tails t USING(i
 
         // A source can be related by rollout page, subagent ancestry or response.
         // Relink both sides on replacement; a missing file alone never deletes usage.
-        private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch)
+        private static void PublishLedger(LedgerDb db,HashSet<string> archives,List<Log> batch,List<Tuple<string,string,long>> batchAliases=null)
         {
             bool reproject=false;
-            long rev=0, prevRules=0;
+            long rev=0, prevRules=0, stagingRules=0;
+            using (var uv=db.Prepare("PRAGMA user_version"))
+                if (uv.Step()) stagingRules=uv.Int(0);
             using (var r=db.Prepare("SELECT rev,rules FROM meta"))
                 if (r.Step())
                 {
@@ -705,7 +1041,7 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     }
                 }
             }
-            using (var stage=db.Prepare("SELECT id,frame FROM staging"))
+            using (var stage=db.Prepare("SELECT id,frame,verify FROM staging"))
             using (var loadExisting=db.Prepare("SELECT o.frame,t.frame FROM observations o LEFT JOIN tails t USING(id) WHERE id=?"))
             using (var existsObs=db.Prepare("SELECT 1 FROM observations WHERE id=?"))
             using (var basePage=db.Prepare("INSERT OR REPLACE INTO observations VALUES(?,?)"))
@@ -715,11 +1051,16 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
             using (var clear=db.Prepare("DELETE FROM links WHERE id=?"))
             using (var link=db.Prepare("INSERT OR IGNORE INTO links VALUES(?,?)"))
             using (var save=db.Prepare("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?,?,?,?)"))
+            using (var dropAliasId=db.Prepare("DELETE FROM page_aliases WHERE id=?"))
+            using (var dropAliasCanon=db.Prepare("DELETE FROM page_aliases WHERE canonical=?"))
+            using (var putAlias=db.Prepare("INSERT OR REPLACE INTO page_aliases VALUES(?,?,?)"))
             {
                 int index=0;
                 while (index<batch.Count || stage.Step())
                 {
-                    var log=index<batch.Count ? batch[index++] : ReadFrame(stage.Text(0),stage.Blob(1));
+                    bool fromLive=index<batch.Count;
+                    long stageVerify=fromLive ? 0L : stage.Int(2);
+                    var log=fromLive ? batch[index++] : ReadFrame(stage.Text(0),stage.Blob(1));
                     var id=log.FileId;
                     log.FileKey=id;
                     if (log.BaseEntries>0 && log.Entries.Count-log.BaseEntries<128 &&
@@ -755,7 +1096,7 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                             }
                         }
                         dropTail.Run(id);
-                        basePage.Run(id,live.ContainsKey(id) ? LedgerBytes(log) : stage.Blob(1));
+                        basePage.Run(id,fromLive ? LedgerBytes(log) : stage.Blob(1));
                     }
                     prior.Bind(id);
                     int previousPages=0;
@@ -764,18 +1105,33 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                         appendSamples[id]=log.PreviousSamples;
                     clear.Run(id);
                     WriteSourceLinks(link,id,log);
+                    if (fromLive)
+                    {
+                        dropAliasId.Run(id);
+                        dropAliasCanon.Run(id);
+                    }
                     long firstAt,lastAt;
                     ComputeSourceSpan(log,out firstAt,out lastAt);
                     // A staged legacy page can be absent throughout the upgrade.
                     // Keep its receipts, and still rescan if it returns unchanged.
-                    long verify=log.LineEnds==null || log.FrameExtVersion<5 ? -1 : log.VerifyAfter;
+                    bool staleStage=!fromLive && prevRules<PageCoordinatesVersion && (stagingRules!=RulesVersion || stageVerify<0);
+                    long verify=staleStage || log.LineEnds==null || log.FrameExtVersion<5 ? -1 : log.VerifyAfter;
                     save.Run(id,log.Length,log.Created.Ticks,log.Written.Ticks,verify,id,firstAt,lastAt);
                 }
+                if (batchAliases!=null)
+                    foreach (var a in batchAliases)
+                    {
+                        putAlias.Run(a.Item1,a.Item2,a.Item3);
+                        dirty.Add(a.Item1);
+                        dirty.Add(a.Item2);
+                    }
             }
-            db.Exec("DELETE FROM staging");
+            db.Exec("DELETE FROM staging; PRAGMA user_version=0; DELETE FROM page_aliases WHERE id NOT IN (SELECT id FROM sources) OR canonical NOT IN (SELECT id FROM sources)");
             var visited=new HashSet<string>();
             var groups=new List<List<string>>();
-            using (var adjacent=db.Prepare("SELECT DISTINCT b.id FROM links a JOIN links b ON a.link=b.link WHERE a.id=? AND a.id<>b.id"))
+            using (var adjacent=db.Prepare(@"SELECT DISTINCT b.id FROM links a JOIN links b ON a.link=b.link WHERE a.id=?1 AND a.id<>b.id
+UNION SELECT canonical FROM page_aliases WHERE id=?1
+UNION SELECT id FROM page_aliases WHERE canonical=?1"))
             foreach (var id in dirty)
             {
                 if (!visited.Add(id)) continue;
@@ -803,7 +1159,7 @@ HAVING count(*)>1 AND min(firstAt)<=? AND (max(lastAt)>=? OR min(firstAt)=0)"))
                     log.Snapshots.Count!=log.Entries.Count || start==0 || start>=log.Entries.Count) continue;
                 if (!prior.Bind(id).Step() || prior.Int(0)!=start || prior.Int(2)!=0) continue;
                 long last=prior.Int(1);
-                var suffix=new Log {FileId=id,FileKey=id,Neutral=true,Session=log.Session,Thread=log.Thread,
+                var suffix=new Log {FileId=id,FileKey=id,Neutral=true,Session=log.Session,Thread=log.Thread,PageId=log.PageId,
                     Provider=log.Provider,AccountKey=log.AccountKey,LegacyOwner=log.LegacyOwner,WeeklySamples=log.WeeklySamples};
                 var responses=new HashSet<string>();
                 for (int i=start;i<log.Entries.Count;i++)
@@ -828,9 +1184,11 @@ CREATE TEMP TABLE affected(id TEXT PRIMARY KEY);");
             using (var a=db.Prepare("INSERT INTO affected VALUES(?)")) foreach (var id in visited) a.Run(id);
             db.Exec(@"INSERT INTO old_events SELECT k,owner,stamp,at FROM events WHERE family IN (SELECT id FROM affected);
 DELETE FROM gaps WHERE family IN (SELECT id FROM affected);
+DELETE FROM page_diag WHERE family IN (SELECT id FROM affected);
 CREATE TEMP TABLE kept_samples(rowid INTEGER PRIMARY KEY);
 DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
             using (var get=db.Prepare("SELECT o.frame,t.frame,written FROM observations o JOIN sources USING(id) LEFT JOIN tails t USING(id) WHERE id=?"))
+            using (var getAliases=db.Prepare("SELECT id,canonical,line_limit FROM page_aliases WHERE id=?"))
             using (var set=db.Prepare("UPDATE sources SET family=? WHERE id=? AND family<>?"))
             using (var spanStart=db.Prepare("UPDATE sources SET firstAt=? WHERE id=? AND firstAt>?"))
             foreach (var group in groups)
@@ -858,6 +1216,31 @@ DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
                     set.Run(group[0],id,group[0]);
                 }
                 ResolveGenerations(revisions);
+                foreach (var id in group)
+                {
+                    getAliases.Bind(id);
+                    while (getAliases.Step())
+                    {
+                        Log legacy, canonical;
+                        string aliasId=getAliases.Text(0), canonId=getAliases.Text(1);
+                        long lineLimit=getAliases.Int(2);
+                        if (!Logs.TryGetValue(aliasId,out legacy) || !Logs.TryGetValue(canonId,out canonical)) continue;
+                        if (legacy.Line!=lineLimit || !LegacyCompatibleWithArchive(legacy,canonical)) continue;
+                        legacy.PageId=canonical.PageId;
+                        if (legacy.LineEnds==null)
+                            legacy.LineEnds=canonical.LineEnds.Count==legacy.Line
+                                ? canonical.LineEnds : canonical.LineEnds.GetRange(0,legacy.Line);
+                        int ti=0;
+                        for (int k=0;k<canonical.TurnRecords.Count && ti<legacy.TurnRecords.Count;k++)
+                        {
+                            var ctr=canonical.TurnRecords[k];
+                            if (ctr.Line>legacy.Line) break;
+                            if (legacy.TurnRecords[ti].Line<=0) legacy.TurnRecords[ti].Line=ctr.Line;
+                            ti++;
+                        }
+                        legacy.AliasedCanonical=canonical;
+                    }
+                }
                 int kept;
                 if (group.Count!=1 || !appendSamples.TryGetValue(group[0],out kept)) kept=0;
                 ProjectFamily(db,group[0],kept);
@@ -1178,17 +1561,30 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                 var pureOtherLogs=new HashSet<Log>();
                 foreach (var log in Logs.Values)
                     if (IsPureOtherThread(log,Logs.Values)) pureOtherLogs.Add(log);
+                var seamCleared=new HashSet<string>(StringComparer.Ordinal);
+                if (PaginationClearedInMerge!=null) seamCleared.UnionWith(PaginationClearedInMerge);
+                var seamUnresolved=new HashSet<string>(StringComparer.Ordinal);
+                var seamUnbounded=new HashSet<string>(StringComparer.Ordinal);
+                var seamFinalKind=new Dictionary<string,PaginationLookupIssue>(StringComparer.Ordinal);
+                if (PaginationSeamIssues!=null)
+                    foreach (var kv in PaginationSeamIssues) seamFinalKind[kv.Key]=kv.Value;
                 foreach (var issue in Issues)
                 {
                     if (ResolvedIssue(issue,OriginalEventKey(History,issue.Key))) continue;
                     var projected = issue;
+                    bool trackedSeam = PaginationSeamIssues != null && PaginationSeamIssues.ContainsKey(issue.Key);
                     PaginatedReconciliationCandidate paginated;
                     if (PaginatedReconciliations != null && PaginatedReconciliations.TryGetValue(issue, out paginated))
                     {
                         bool contradicted;
                         if (FinalizePaginatedReconciliation(paginated, Selected, scoped, finalSources, emittedSourceUnconfirmed, conflict, Issues, out contradicted))
+                        {
+                            if (trackedSeam) seamCleared.Add(issue.Key);
                             continue;
+                        }
                         if (contradicted) projected = projected.WithoutSince();
+                        if (trackedSeam && (contradicted || !projected.Since.HasValue))
+                            seamFinalKind[issue.Key] = PaginationLookupIssue.CopyConflict;
                     }
                     else if (BoundedPriorUnknowns != null && projected.Since.HasValue)
                     {
@@ -1196,7 +1592,15 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         if (BoundedPriorUnknowns.TryGetValue(issue, out boundCheck) &&
                             !PriorUnknownsCleanInProjection(boundCheck.PriorAt, boundCheck.ExpectedOwner, boundCheck.PriorUnknowns,
                                 scoped, finalSources, emittedSourceUnconfirmed, conflict))
+                        {
                             projected = projected.WithoutSince();
+                            if (trackedSeam) seamFinalKind[issue.Key] = PaginationLookupIssue.CopyConflict;
+                        }
+                    }
+                    if (trackedSeam)
+                    {
+                        seamUnresolved.Add(issue.Key);
+                        if (!projected.Since.HasValue) seamUnbounded.Add(issue.Key);
                     }
                     string owner=null;
                     bool pureOther=false;
@@ -1266,6 +1670,26 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     gap.Run(family,projected.Since.HasValue ? projected.Since.Value.UtcTicks : projected.Before ? 0 : projected.At.UtcTicks,
                         projected.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : projected.At.UtcTicks,owner,LedgerBytes(issue:projected));
                 }
+                long diagUnrecognized=0, diagMissing=0, diagMismatch=0, diagConflict=0, diagBounded=0, diagReconciled=0;
+                foreach (var log in Logs.Values)
+                    if (!log.FileId.StartsWith("g:",StringComparison.Ordinal) && log.PageId!=null && log.PageId.Length==0)
+                        diagUnrecognized++;
+                if (PaginationSeamIssues!=null)
+                    foreach (var seamKey in PaginationSeamIssues.Keys)
+                    {
+                        if (seamUnresolved.Contains(seamKey))
+                        {
+                            var kind=seamFinalKind[seamKey];
+                            if (kind==PaginationLookupIssue.CopyConflict) diagConflict++;
+                            else if (kind==PaginationLookupIssue.CoordinateMismatch) diagMismatch++;
+                            else if (!seamUnbounded.Contains(seamKey)) diagBounded++;
+                            else if (kind==PaginationLookupIssue.MissingPredecessor) diagMissing++;
+                        }
+                        else if (seamCleared.Contains(seamKey)) diagReconciled++;
+                    }
+                if (diagUnrecognized+diagMissing+diagMismatch+diagConflict+diagBounded+diagReconciled>0)
+                    using (var pd=db.Prepare("INSERT OR REPLACE INTO page_diag VALUES(?,?,?,?,?,?,?)"))
+                        pd.Run(family,diagUnrecognized,diagMissing,diagMismatch,diagConflict,diagBounded,diagReconciled);
             }
             using (var save=db.Prepare("INSERT INTO corrections VALUES(?,?,?,?,?,?)"))
             foreach (var kind in new[]{0,1})
@@ -1330,11 +1754,13 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
             try
             {
                 db.Exec("BEGIN");
-                using (var r=db.Prepare("SELECT rev,EXISTS(SELECT 1 FROM sources),EXISTS(SELECT 1 FROM staging) OR EXISTS(SELECT 1 FROM scan_errors) FROM meta"))
+                long ledgerRules=0;
+                using (var r=db.Prepare("SELECT rev,EXISTS(SELECT 1 FROM sources),EXISTS(SELECT 1 FROM staging) OR EXISTS(SELECT 1 FROM scan_errors),rules FROM meta"))
                 {
                     if (!r.Step()) throw new IOException("Usage ledger not yet built");
                     ScanVersion=r.Int(0);
                     LastScanComplete=r.Int(2)==0;
+                    ledgerRules=r.Int(3);
                     if (sync && !LastScanComplete) throw new IOException("Incomplete usage scan");
                     if (r.Int(1)!=0 && turns==null) present.Add("summary");
                 }
@@ -1427,7 +1853,21 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                                 reasons.TryGetValue(reason,out count);
                                 reasons[reason]=count+1;
                             }
-                        if (quality!=null) quality["pendingReasons"]=reasons;
+                        if (quality!=null)
+                        {
+                            quality["pendingReasons"]=reasons;
+                            if (ledgerRules>=RulesVersion)
+                                using (var pd=db.Prepare("SELECT coalesce(sum(unrecognized),0),coalesce(sum(missing),0),coalesce(sum(mismatch),0),coalesce(sum(conflict),0),coalesce(sum(bounded),0),coalesce(sum(reconciled),0) FROM page_diag"))
+                                    if (pd.Step())
+                                        quality["pagination"]=new Dictionary<string,object> {
+                                            {"unrecognizedFiles",pd.Int(0)},
+                                            {"missingPredecessor",pd.Int(1)},
+                                            {"coordinateMismatch",pd.Int(2)},
+                                            {"copyConflict",pd.Int(3)},
+                                            {"bounded",pd.Int(4)},
+                                            {"reconciled",pd.Int(5)}
+                                        };
+                        }
                         using (var r=db.Prepare("SELECT kind,prior,current FROM corrections WHERE owner=? AND at>=? AND at<?").Bind(key,left,right))
                             while (r.Step()) (r.Int(0)==0 ? Reclassified : RepeatedReadings).Add(new KeyValuePair<Entry,Entry>(LedgerEntry(r.Blob(1)),LedgerEntry(r.Blob(2))));
                     }

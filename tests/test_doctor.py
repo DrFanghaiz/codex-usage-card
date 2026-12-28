@@ -125,6 +125,12 @@ ConvertTo-Json -Compress -InputObject $results
             cache = dict(config, lastError='LOCAL_USAGE_UNAVAILABLE', syncDetail='HISTORY', presenceReceivedAt=stamp,
                          usageQuality=dict(accountEvents=3,sourceEvents=2,accountTokens=7239742,extra='private-x',
                                            heldSlots=2,deferredEvents=9,deferredTokens=726127,
+                                           openBaselineGaps=5,boundedBaselineGaps=11,
+                                           gapReasons={'baseline-open':4,'baseline-zero-last':1,'baseline-bounded':11,
+                                                       'invalid-token':-1,'other':'private-value','private-label':1},
+                                           pagination=dict(unrecognizedFiles=0,missingPredecessor=1,coordinateMismatch=2,
+                                                           copyConflict=3,bounded=1,reconciled=4,filename='private-file',
+                                                           unknown=9),
                                            pendingReasons={'no-confirmation':2,'unseen-reset':1,'private-x':1,'source':'private-x'}),
                          ownBlob='private-data', peers=[dict(memberId='private-peer', relayUpdatedAt=stamp, updatedAt=now-3600)],
                          presence={'private-peer': dict(lastSeenAt=stamp, activity='idle', clientVersion='3.4.1',
@@ -142,6 +148,11 @@ ConvertTo-Json -Compress -InputObject $results
                     self.assertEqual(report['Detail'], 'HISTORY')
                     self.assertEqual(report['UsageQuality']['accountTokens'],7239742)
                     self.assertEqual(report['UsageQuality']['pendingReasons'],{'no-confirmation':2,'unseen-reset':1})
+                    quality = report['UsageQuality']
+                    self.assertEqual((quality['openBaselineGaps'], quality['boundedBaselineGaps']), (5, 11))
+                    self.assertEqual(quality['gapReasons'], {'baseline-open':4,'baseline-zero-last':1,'baseline-bounded':11})
+                    self.assertEqual(quality['pagination'], dict(unrecognizedFiles=0,missingPredecessor=1,
+                        coordinateMismatch=2,copyConflict=3,bounded=1,reconciled=4))
                     self.assertEqual(report['UsageQuality']['heldSlots'],2)
                     self.assertEqual(report['UsageQuality']['deferredTokens'],726127)
                     self.assertIn('HISTORY_DEFERRED',report['Warnings'])
@@ -153,7 +164,8 @@ ConvertTo-Json -Compress -InputObject $results
                     self.assertEqual(report['Peers'][0]['Version'], '3.4.1')
                     self.assertEqual(report['Peers'][0]['Error'], 'UNKNOWN')
                     self.assertTrue(report['Peers'][0]['Online'])
-                live = dict(cache, account=account, lastError=None, syncDetail=None)
+                live = dict(cache, account=account, lastError=None, syncDetail=None,
+                            usageQuality=dict(openBaselineGaps=0,pagination=dict(reconciled='private-data',copyConflict=-1)))
                 for group, source in [('private-group', 'Helper'), ('other', 'Disk')]:
                     live['groupId'] = group
                     query = command.replace(' | ConvertTo-Json -Depth 6', " -Live (ConvertFrom-Json '" +
@@ -161,6 +173,10 @@ ConvertTo-Json -Compress -InputObject $results
                     report = json.loads(subprocess.check_output([shell, '-NoProfile', '-Command', query], text=True, timeout=15))
                     self.assertEqual(report['Source'], source)
                     self.assertEqual(report['Detail'], None if source == 'Helper' else 'HISTORY')
+                    if source == 'Helper':
+                        self.assertEqual(report['UsageQuality'], {'openBaselineGaps':0})
+                    else:
+                        self.assertEqual(report['UsageQuality']['pagination']['reconciled'], 4)
                 # A newer provider may leave the same member and group fields on disk.
                 # Do not attribute its predecessor's healthy cache to an unreadable group.
                 for selector in ('future-private-provider', None):

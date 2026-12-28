@@ -571,16 +571,26 @@ function Get-SyncDiagnosis($Directory, $Live) {
       }
       $warnings = @()
       $quality = @{}
-      foreach ($key in 'accountEvents','accountTokens','sourceEvents','sourceTokens','partialDays','compressedFiles','heldSlots','deferredEvents','deferredTokens') {
+      foreach ($key in 'accountEvents','accountTokens','sourceEvents','sourceTokens','partialDays','compressedFiles','heldSlots','deferredEvents','deferredTokens','openBaselineGaps','boundedBaselineGaps') {
         $value = $cache.usageQuality.$key
         if (($value -is [int] -or $value -is [long]) -and $value -ge 0) { $quality[$key] = $value }
       }
-      $reasons = @{}
-      foreach ($reason in 'no-confirmation','no-history','no-reset','unseen-reset','ambiguous-reset','login-mismatch','blocked','aggregate','account','source') {
-        $value = $cache.usageQuality.pendingReasons.$reason
-        if (($value -is [int] -or $value -is [long]) -and $value -gt 0) { $reasons[$reason] = $value }
+      # Diagnostic labels are public. Never echo arbitrary keys, file names or account data.
+      $allowedCounts = @{
+        pendingReasons = 'no-confirmation','no-history','no-reset','unseen-reset','ambiguous-reset','login-mismatch','blocked','aggregate','account','source'
+        gapReasons = 'account-unconfirmed','source-unconfirmed','baseline-zero-last','baseline-open','baseline-bounded','invalid-token','invalid-timestamp','counter-reset','malformed-line','other'
+        pagination = 'unrecognizedFiles','missingPredecessor','coordinateMismatch','copyConflict','bounded','reconciled'
       }
-      if ($reasons.Count) { $quality.pendingReasons = $reasons }
+      foreach ($category in $allowedCounts.Keys) {
+        $counts = @{}
+        foreach ($key in $allowedCounts[$category]) {
+          $value = $cache.usageQuality.$category.$key
+          if (($value -is [int] -or $value -is [long]) -and $value -ge 0 -and ($value -gt 0 -or $category -eq 'pagination')) {
+            $counts[$key] = $value
+          }
+        }
+        if ($counts.Count) { $quality[$category] = $counts }
+      }
       if ($quality.deferredEvents -gt 0) { $warnings += 'HISTORY_DEFERRED' }
       if ($quality.accountEvents -gt 0) { $warnings += 'ACCOUNT_UNCONFIRMED' }
       if ($quality.sourceEvents -gt 0) { $warnings += 'SOURCE_UNCONFIRMED' }

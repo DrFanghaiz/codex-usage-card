@@ -243,6 +243,10 @@ internal static partial class CodexNativeQuotaPatch
             public string PendingFrame;
             public DateTime Written, Created;
             public string Model = "unknown", Provider, Session, Thread, PageId, Parent, ForkedFrom, HistoryBaseThread, HistoryBaseSession, FileKey, FileId, RootTurn, AccountKey, CurrentTurn;
+            // Transient per-scan/per-projection helpers (never serialized into binary frames).
+            public string RolloutThreadPrefix;
+            public bool RolloutNameInvalid;
+            public Log AliasedCanonical;
             public byte FrameExtVersion;
             public int HistoryStart;
             public long? HistoryEndOrdinal, HistoryEndOffset;
@@ -1387,8 +1391,11 @@ internal static partial class CodexNativeQuotaPatch
         }
         private static List<KeyValuePair<Entry,Entry>> Reclassified;
         private static List<KeyValuePair<Entry,Entry>> RepeatedReadings;
+        private enum PaginationLookupIssue { None, MissingPredecessor, CoordinateMismatch, CopyConflict }
         private static Dictionary<Issue, PaginatedReconciliationCandidate> PaginatedReconciliations;
         private static Dictionary<Issue, BoundedPriorUnknownCheck> BoundedPriorUnknowns;
+        private static Dictionary<string, PaginationLookupIssue> PaginationSeamIssues;
+        private static HashSet<string> PaginationClearedInMerge;
         private static HashSet<string> reassigned, pendingStamps;
         private static SyncEvidence Evidence;
         private static int BucketStart, BucketEnd;
@@ -1414,6 +1421,8 @@ internal static partial class CodexNativeQuotaPatch
             RepeatedReadings = null;
             PaginatedReconciliations = null;
             BoundedPriorUnknowns = null;
+            PaginationSeamIssues = null;
+            PaginationClearedInMerge = null;
             Evidence = null;
             BucketRows = null;
             BucketBoundaries = null;
@@ -3137,26 +3146,90 @@ internal static partial class CodexNativeQuotaPatch
             public List<Entry> PriorUnknowns;
         }
 
-        private static readonly Regex RolloutFilenamePattern = new Regex(
-            @"^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}-?\d{2})?-([A-Za-z0-9-]{1,80})$",
+        private static readonly Regex RolloutTimestampPrefixPattern = new Regex(
+            @"^rollout-(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}-?\d{2})?-(.+)$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex RolloutSingleIdPattern = new Regex(
+            @"^[A-Za-z0-9-]{1,80}$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
         private static readonly Regex BareUuidPattern = new Regex(
             @"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
             RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex RolloutDoubleUuidPattern = new Regex(
+            @"^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})_([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        private static readonly Regex RolloutLikePrefixPattern = new Regex(
+            @"^rollout-(?:\d|.*_)",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
-        private static string RolloutPageId(string path)
+        private static void ParseRolloutName(string path, out string pageId, out string threadPrefix, out bool invalidRollout)
         {
-            if (String.IsNullOrEmpty(path)) return null;
+            pageId = null;
+            threadPrefix = null;
+            invalidRollout = false;
+            if (String.IsNullOrEmpty(path)) return;
             var name = Path.GetFileName(path);
-            if (String.IsNullOrEmpty(name)) return null;
+            if (String.IsNullOrEmpty(name)) return;
             string stem;
             if (name.EndsWith(".jsonl.zst", StringComparison.OrdinalIgnoreCase)) stem = name.Substring(0, name.Length - 10);
             else if (name.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)) stem = name.Substring(0, name.Length - 6);
-            else return null;
-            var match = RolloutFilenamePattern.Match(stem);
-            if (match.Success) return match.Groups[1].Value;
-            if (BareUuidPattern.IsMatch(stem)) return stem;
-            return null;
+            else return;
+            var tsMatch = RolloutTimestampPrefixPattern.Match(stem);
+            if (tsMatch.Success)
+            {
+                DateTime parsedTs;
+                if (!DateTime.TryParseExact(tsMatch.Groups[1].Value, "yyyy-MM-dd'T'HH-mm-ss",
+                    CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedTs))
+                {
+                    invalidRollout = true;
+                    return;
+                }
+                var rest = tsMatch.Groups[2].Value;
+                if (rest.IndexOf('_') >= 0)
+                {
+                    var pair = RolloutDoubleUuidPattern.Match(rest);
+                    if (pair.Success)
+                    {
+                        threadPrefix = pair.Groups[1].Value;
+                        pageId = pair.Groups[2].Value;
+                        return;
+                    }
+                    invalidRollout = true;
+                    return;
+                }
+                if (RolloutSingleIdPattern.IsMatch(rest))
+                {
+                    pageId = rest;
+                    return;
+                }
+                invalidRollout = true;
+                return;
+            }
+            if (BareUuidPattern.IsMatch(stem))
+            {
+                pageId = stem;
+                return;
+            }
+            if (RolloutLikePrefixPattern.IsMatch(stem))
+            {
+                invalidRollout = true;
+                return;
+            }
+            int sep = stem.IndexOf('_');
+            if (sep >= 0)
+            {
+                string left = stem.Substring(0, sep), right = stem.Substring(sep + 1);
+                if (BareUuidPattern.IsMatch(left) || BareUuidPattern.IsMatch(right))
+                    invalidRollout = true;
+            }
+        }
+
+        private static string RolloutPageId(string path)
+        {
+            string pageId, threadPrefix;
+            bool invalidRollout;
+            ParseRolloutName(path, out pageId, out threadPrefix, out invalidRollout);
+            return invalidRollout ? "" : pageId;
         }
 
         private struct PageOrdinalInfo { public bool Valid, VerifiedRoot; public long Start; }
@@ -3175,7 +3248,7 @@ internal static partial class CodexNativeQuotaPatch
             if (a == b) return true;
             string sa = PhysicalSourceId(a), sb = PhysicalSourceId(b);
             if (sa != null && sa == sb) return true;
-            return a.PageId != null && b.PageId != null && a.PageId == b.PageId;
+            return !String.IsNullOrEmpty(a.PageId) && a.PageId == b.PageId;
         }
 
         private static long CutEndOffset(Log page, int cut)
@@ -3189,9 +3262,36 @@ internal static partial class CodexNativeQuotaPatch
         private static bool MatchesHistoryBasePage(Log candidate, Log child)
         {
             if (candidate == null || child == null || candidate == child || child.HistoryBaseThread == null) return false;
-            if (candidate.PageId != null && child.PageId != null && candidate.PageId == child.PageId) return false;
-            if (candidate.PageId != null) return candidate.PageId == child.HistoryBaseThread;
+            if (child.PageId != null && child.PageId.Length == 0) return false;
+            if (candidate.PageId != null)
+            {
+                if (candidate.PageId.Length == 0) return false;
+                if (child.PageId != null && candidate.PageId == child.PageId) return false;
+                return candidate.PageId == child.HistoryBaseThread;
+            }
             return candidate.Thread == child.HistoryBaseThread;
+        }
+
+        private static bool HasPageIdCollision(string targetPageId, Log child, string expectedSession, bool isFork, ILookup<string, Log> byPageId)
+        {
+            if (String.IsNullOrEmpty(targetPageId) || byPageId == null) return false;
+            string firstThread = null, firstSession = null;
+            foreach (var p in byPageId[targetPageId])
+            {
+                if (p == child || p.LineageConflict || p.PrefixCorrupt || p.Tail != null) return true;
+                if (p.Provider != child.Provider || p.AccountKey != child.AccountKey || p.LegacyOwner != child.LegacyOwner) return true;
+                if (!isFork)
+                {
+                    if (p.Thread != child.Thread || p.Session != expectedSession) return true;
+                }
+                else
+                {
+                    if (child.HistoryBaseSession != null && p.Session != child.HistoryBaseSession) return true;
+                    if (firstThread == null) { firstThread = p.Thread; firstSession = p.Session; }
+                    else if (p.Thread != firstThread || p.Session != firstSession) return true;
+                }
+            }
+            return false;
         }
 
         private static bool EntryInCutPrefix(Log page, Entry entry, int cutLine)
@@ -3371,8 +3471,13 @@ internal static partial class CodexNativeQuotaPatch
             {
                 bool isFork = page.ForkedFrom != null || page.Parent != null;
                 var target = page.HistoryBaseThread;
-                var pool = byPageId[target].Any() ? byPageId[target] : byThread[target];
                 string expectedSession = page.HistoryBaseSession ?? page.Session;
+                if (page.PageId != null && page.PageId.Length == 0)
+                    return cache[page] = new PageOrdinalInfo { Valid = false };
+                var byId = byPageId[target];
+                if (byId.Any() && HasPageIdCollision(target, page, expectedSession, isFork, byPageId))
+                    return cache[page] = new PageOrdinalInfo { Valid = false };
+                var pool = byId.Any() ? byId : byThread[target];
                 var eligible = new List<Log>();
                 foreach (var cand in pool)
                 {
@@ -3457,7 +3562,8 @@ internal static partial class CodexNativeQuotaPatch
         private static bool MatchesRetainedPrefix(Log prefix, Log page, int cut)
         {
             if (prefix.Line <= 0 || prefix.Line >= cut || prefix.LineEnds == null || page.LineEnds == null ||
-                prefix.LineEnds.Count != prefix.Line || page.LineEnds.Count < cut || prefix.PageId != page.PageId ||
+                prefix.LineEnds.Count != prefix.Line || page.LineEnds.Count < cut ||
+                String.IsNullOrEmpty(page.PageId) || prefix.PageId != page.PageId ||
                 prefix.LineageConflict || prefix.PrefixCorrupt || prefix.Tail != null || prefix.TurnIssues.Count != 0 ||
                 !SamePageMetadata(prefix, page) || prefix.Entries.Count > page.Entries.Count ||
                 prefix.Snapshots.Count > page.Snapshots.Count || prefix.TurnRecords.Count > page.TurnRecords.Count ||
@@ -3478,8 +3584,10 @@ internal static partial class CodexNativeQuotaPatch
                 if (a.Line <= 0 || a.Line != b.Line || a.EndOffset != b.EndOffset || a.ZeroOrigin != b.ZeroOrigin ||
                     !SameCounterReading(a, b)) return false;
             }
+            bool aliased = prefix.AliasedCanonical == page;
             for (int i = 0; i < prefix.Entries.Count; i++)
-                if (!SamePaginatedEntryDetail(prefix.Entries[i], page.Entries[i])) return false;
+                if (!(aliased ? SameAliasCompatibleEntry(prefix, prefix.Entries[i], page.Entries[i])
+                    : SamePaginatedEntryDetail(prefix.Entries[i], page.Entries[i]))) return false;
             // A file may have stopped between token_usage_record and token_count.
             // TurnRecords alone do not contain the model or the response time.
             var pending = prefix.PendingRecord;
@@ -3504,7 +3612,8 @@ internal static partial class CodexNativeQuotaPatch
             List<Log> initialCandidates, ILookup<string, Log> byThread, ILookup<string, Log> byPageId,
             Dictionary<Log, PageOrdinalInfo> ordinalCache,
             out Log anchorPage, out Snapshot anchor, out int anchorCut,
-            out Dictionary<Log, int> chainCuts, out List<Log> anchorPrefixes, out bool ambiguous)
+            out Dictionary<Log, int> chainCuts, out List<Log> anchorPrefixes, out bool ambiguous,
+            out PaginationLookupIssue lookupIssue)
         {
             anchorPage = null;
             anchor = null;
@@ -3512,40 +3621,73 @@ internal static partial class CodexNativeQuotaPatch
             chainCuts = new Dictionary<Log, int>();
             anchorPrefixes = null;
             ambiguous = false;
+            lookupIssue = PaginationLookupIssue.None;
             var visited = new HashSet<Log> { child };
             var current = child;
             while (true)
             {
+                if (current.PageId != null && current.PageId.Length == 0)
+                {
+                    ambiguous = true;
+                    lookupIssue = PaginationLookupIssue.CopyConflict;
+                    return;
+                }
                 string expectedSession = current.HistoryBaseSession ?? current.Session;
+                var byId = byPageId[current.HistoryBaseThread];
+                if (byId.Any() && HasPageIdCollision(current.HistoryBaseThread, current, expectedSession, false, byPageId))
+                {
+                    ambiguous = true;
+                    lookupIssue = PaginationLookupIssue.CopyConflict;
+                    return;
+                }
                 IEnumerable<Log> pool;
                 if (current == child) pool = initialCandidates;
-                else
-                {
-                    var byId = byPageId[current.HistoryBaseThread];
-                    pool = byId.Any() ? byId : byThread[current.HistoryBaseThread];
-                }
+                else pool = byId.Any() ? byId : byThread[current.HistoryBaseThread];
                 var matches = new List<Tuple<Log, int, long>>();
                 var incomplete = new List<Log>();
+                bool sawCandidate = false;
                 foreach (var page in pool)
                 {
                     if (page == current || page.Thread != current.Thread || page.Session != expectedSession ||
                         !MatchesHistoryBasePage(page, current))
                         continue;
+                    // A prior-generation snapshot row emptied by ResolveGenerations was
+                    // already superseded in full by the live revision of the same file.
+                    if (page.FileId != null && page.FileId.StartsWith("g:", StringComparison.Ordinal) &&
+                        page.Snapshots.Count == 0 && page.Entries.Count == 0 &&
+                        (page.BaselineRecords == null || page.BaselineRecords.Count == 0) &&
+                        page.Issues.Count == 0 && page.Tail == null)
+                        continue;
+                    sawCandidate = true;
+                    if (page.LineageConflict || page.PrefixCorrupt || page.Tail != null)
+                    {
+                        ambiguous = true;
+                        lookupIssue = PaginationLookupIssue.CopyConflict;
+                        return;
+                    }
                     var ord = ResolvePageStartOrdinal(page, byThread, byPageId, ordinalCache, new HashSet<Log>());
                     int cut = PaginationCutWithStart(page, current, ord);
                     if (cut <= 0)
                     {
-                        if (page.PageId == current.HistoryBaseThread) incomplete.Add(page);
+                        if (!String.IsNullOrEmpty(page.PageId) && page.PageId == current.HistoryBaseThread) incomplete.Add(page);
                         continue;
                     }
                     matches.Add(Tuple.Create(page, cut, CutEndOffset(page, cut)));
                 }
-                if (matches.Count == 0) { ambiguous = incomplete.Count != 0; return; }
+                if (matches.Count == 0)
+                {
+                    ambiguous = incomplete.Count != 0;
+                    lookupIssue = sawCandidate ? PaginationLookupIssue.CoordinateMismatch : PaginationLookupIssue.MissingPredecessor;
+                    return;
+                }
                 var best = matches[0];
                 for (int i = 1; i < matches.Count; i++)
                 {
-                    if (matches[i].Item1.LineEnds != null && best.Item1.LineEnds == null)
-                        best = matches[i];
+                    var cand = matches[i];
+                    if (cand.Item1.AliasedCanonical == null && best.Item1.AliasedCanonical != null ||
+                        (cand.Item1.AliasedCanonical == null) == (best.Item1.AliasedCanonical == null) &&
+                        cand.Item1.LineEnds != null && best.Item1.LineEnds == null)
+                        best = cand;
                 }
                 Snapshot bestAnchor;
                 bool bestHasSnap;
@@ -3554,6 +3696,7 @@ internal static partial class CodexNativeQuotaPatch
                     !TryPaginationAnchorAtCut(best.Item1, best.Item2, out bestAnchor, out bestHasSnap))
                 {
                     ambiguous = true;
+                    lookupIssue = PaginationLookupIssue.CopyConflict;
                     return;
                 }
                 for (int i = 0; i < matches.Count; i++)
@@ -3568,6 +3711,7 @@ internal static partial class CodexNativeQuotaPatch
                         (bestHasSnap && (mAnchor == null || bestAnchor == null || mAnchor.EventKey != bestAnchor.EventKey)))
                     {
                         ambiguous = true;
+                        lookupIssue = PaginationLookupIssue.CopyConflict;
                         return;
                     }
                     if (m.Item1.HistoryBaseThread != best.Item1.HistoryBaseThread ||
@@ -3577,12 +3721,17 @@ internal static partial class CodexNativeQuotaPatch
                         !bestHasSnap && !IsEmptyPrefixClean(m.Item1, m.Item2, childFirstAt))
                     {
                         ambiguous = true;
+                        lookupIssue = PaginationLookupIssue.CopyConflict;
                         return;
                     }
                 }
                 if (bestHasSnap)
                 {
-                    if (bestAnchor == null || bestAnchor.At >= childFirstAt || visited.Contains(best.Item1)) return;
+                    if (bestAnchor == null || bestAnchor.At >= childFirstAt || visited.Contains(best.Item1))
+                    {
+                        lookupIssue = PaginationLookupIssue.CopyConflict;
+                        return;
+                    }
                     chainCuts[best.Item1] = best.Item2;
                     anchorPage = best.Item1;
                     anchor = bestAnchor;
@@ -3594,10 +3743,14 @@ internal static partial class CodexNativeQuotaPatch
                 if (!IsEmptyPrefixClean(best.Item1, best.Item2, childFirstAt) ||
                     best.Item1.HistoryBaseThread == null ||
                     (!best.Item1.HistoryEndOrdinal.HasValue && !best.Item1.HistoryEndOffset.HasValue))
+                {
+                    lookupIssue = best.Item1.HistoryBaseThread == null ? PaginationLookupIssue.MissingPredecessor : PaginationLookupIssue.CopyConflict;
                     return;
+                }
                 if (!visited.Add(best.Item1))
                 {
                     ambiguous = true;
+                    lookupIssue = PaginationLookupIssue.CopyConflict;
                     return;
                 }
                 chainCuts[best.Item1] = best.Item2;
@@ -3722,6 +3875,7 @@ internal static partial class CodexNativeQuotaPatch
             // proof can discharge the gap, never verify an entry.
             if (baseline == null || log.Subagent || log.Parent != null || log.ForkedFrom != null ||
                 log.LineageConflict || log.PrefixCorrupt || log.BaselineRecords != null ||
+                (log.PageId != null && log.PageId.Length == 0) ||
                 !log.MetadataAt.HasValue || log.MetadataAt.Value > first.At ||
                 first.Startup || first.HistoryKey != null ||
                 pending.Code != "BASELINE_MISSING" || !pending.Before || !pending.NeedsBaseline || pending.Excluded ||
@@ -3829,6 +3983,7 @@ internal static partial class CodexNativeQuotaPatch
                     else if (s.At == pending.At)
                     {
                         if (p.Snapshots.Count == 0 || p.Snapshots[0] != s ||
+                            (p.PageId != null && p.PageId.Length == 0) ||
                             (p.PageId != null && log.PageId != null && p.PageId != log.PageId) ||
                             !SamePaginatedSnapshotCopy(p, s, log, first, verifiedEntry))
                             return null;
@@ -3999,7 +4154,7 @@ internal static partial class CodexNativeQuotaPatch
                 entryCount += log.Entries.Count;
             }
             var byThread = logs.Where(l=>l.Thread!=null).ToLookup(l=>l.Thread, StringComparer.Ordinal);
-            var byPageId = logs.Where(l=>l.PageId!=null).ToLookup(l=>l.PageId, StringComparer.Ordinal);
+            var byPageId = logs.Where(l=>!String.IsNullOrEmpty(l.PageId)).ToLookup(l=>l.PageId, StringComparer.Ordinal);
             var pageOrdinalCache = new Dictionary<Log, PageOrdinalInfo>();
             // Only index pages actually used in a timeline. The first entry
             // for each event wins, exactly as in SnapshotEntry. A later merge
@@ -4036,11 +4191,20 @@ internal static partial class CodexNativeQuotaPatch
             var forkCandidates = new List<ForkInheritanceCandidate>();
             var paginatedCandidates = machine ? new Dictionary<Issue, PaginatedReconciliationCandidate>() : null;
             var boundedUnknowns = machine ? new Dictionary<Issue, BoundedPriorUnknownCheck>() : null;
+            var seamIssues = machine ? new Dictionary<string, PaginationLookupIssue>(StringComparer.Ordinal) : null;
+            var clearedSeams = machine ? new HashSet<string>(StringComparer.Ordinal) : null;
+            Action<string, PaginationLookupIssue> noteSeam = (seamKey, kind) => {
+                if (seamIssues == null || String.IsNullOrEmpty(seamKey)) return;
+                PaginationLookupIssue existing;
+                if (!seamIssues.TryGetValue(seamKey, out existing) || kind > existing) seamIssues[seamKey] = kind;
+            };
             foreach (var log in logs)
             foreach (var issue in log.Issues)
             {
                 if (issue.NeedsBaseline && log.Snapshots.Count>0 && log.Snapshots[0].EventKey==issue.Key && issue.At!=default(DateTimeOffset))
                 {
+                    bool trackPaginationSeam = machine && !log.Subagent && log.Parent == null && log.HistoryBaseThread != null;
+                    var seamDiag = PaginationLookupIssue.None;
                     var first=log.Snapshots[0];
                     var firstCounts=Entry.Counter(first.Key);
                     var entry=first.ConfirmedConsumption ? log.Entries.FirstOrDefault(e=>e.Key==issue.Key) : null;
@@ -4072,6 +4236,7 @@ internal static partial class CodexNativeQuotaPatch
                                 var other=copy.Snapshots[0];
                                 var copiedEntry=SnapshotEntry(copy,other);
                                 if (copy.LineageConflict || copy.PrefixCorrupt || copy.MetadataAt!=log.MetadataAt ||
+                                    (copy.PageId!=null && copy.PageId.Length==0) || (log.PageId!=null && log.PageId.Length==0) ||
                                     (copy.PageId!=null && log.PageId!=null && copy.PageId!=log.PageId) ||
                                     copy.ForkedFrom!=log.ForkedFrom || copy.HistoryBaseThread!=log.HistoryBaseThread ||
                                     copy.HistoryBaseSession!=log.HistoryBaseSession || copy.HistoryEndOrdinal!=log.HistoryEndOrdinal ||
@@ -4083,7 +4248,10 @@ internal static partial class CodexNativeQuotaPatch
                                      copiedEntry.Reset!=entry.Reset || copiedEntry.LastKey!=entry.LastKey) ||
                                     other.TotalWritten!=first.TotalWritten || other.LastWritten!=first.LastWritten ||
                                     SnapshotOrigin(copy,other)!=firstOrigin)
+                                {
                                     rejectedAncestor=true;
+                                    seamDiag=PaginationLookupIssue.CopyConflict;
+                                }
                                 else allSessionPages.RemoveAt(k);
                             }
                         }
@@ -4095,14 +4263,19 @@ internal static partial class CodexNativeQuotaPatch
                             !allSessionPages.Any(p=>p.Snapshots.Any(s=>s.At<=first.At) ||
                                 p.Issues.Any(i=>i.At==default(DateTimeOffset) || i.At<=first.At)))
                         {
-                            var targetPool = byPageId[target].Any() ? byPageId[target] : byThread[target];
-                            var candidates=targetPool.Where(p=>p!=log &&
-                                (log.HistoryBaseSession==null || p.Session==log.HistoryBaseSession)).ToList();
                             fork=log.Parent!=null || log.ForkedFrom!=null;
+                            var byId=byPageId[target];
+                            bool hasById=byId.Any();
+                            bool pageIdCollision=hasById && log.HistoryBaseThread!=null &&
+                                HasPageIdCollision(target,log,log.HistoryBaseSession ?? log.Session,fork,byPageId);
+                            var targetPool = hasById ? byId : byThread[target];
+                            var candidates=pageIdCollision ? new List<Log>() : targetPool.Where(p=>p!=log &&
+                                (log.HistoryBaseSession==null || p.Session==log.HistoryBaseSession) &&
+                                (log.HistoryBaseThread!=null ? MatchesHistoryBasePage(p,log) : p.PageId==null || p.PageId.Length>0)).ToList();
                             if (candidates.Count>0 && candidates[0].Session!=null &&
                                 candidates.All(p=>p.Session==candidates[0].Session && !p.LineageConflict &&
                                     p.Parent!=log.Thread && p.ForkedFrom!=log.Thread &&
-                                    (log.PageId==null || p.HistoryBaseThread!=log.PageId) &&
+                                    (String.IsNullOrEmpty(log.PageId) || p.HistoryBaseThread!=log.PageId) &&
                                     (target==log.Thread || p.Thread==log.Thread || p.HistoryBaseThread!=log.Thread)) &&
                                 (!fork || log.MetadataAt.HasValue && log.MetadataAt.Value<=first.At && baseline!=null) &&
                                 (verifiedEntry==null || verifiedEntry.Response==null ||
@@ -4110,13 +4283,17 @@ internal static partial class CodexNativeQuotaPatch
                                         p.TurnRecords.Any(r=>r.Response==verifiedEntry.Response) ||
                                         (p.BaselineRecords!=null && p.BaselineRecords.Any(r=>r.Response==verifiedEntry.Response)))))
                             {
+                                bool forkCutFailed = false;
                                 if (fork) candidates=candidates.ConvertAll(p=>{
                                     var ord=ResolvePageStartOrdinal(p,byThread,byPageId,pageOrdinalCache,new HashSet<Log>());
-                                    return p.InheritedPrefix(log,PaginationCutWithStart(p,log,ord));
+                                    int cut=PaginationCutWithStart(p,log,ord);
+                                    if (cut<=0 && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue)) forkCutFailed=true;
+                                    return p.InheritedPrefix(log,cut);
                                 });
                                 if (candidates.Contains(null))
                                 {
                                     rejectedAncestor=true;
+                                    seamDiag=forkCutFailed ? PaginationLookupIssue.CoordinateMismatch : PaginationLookupIssue.CopyConflict;
                                     fork=false;
                                 }
                                 else
@@ -4127,11 +4304,20 @@ internal static partial class CodexNativeQuotaPatch
                             }
                             else
                             {
-                                if (candidates.Count>0 || fork && (byPageId[target].Any() || byThread[target].Any(p=>p!=log))) rejectedAncestor=true;
+                                if (pageIdCollision || candidates.Count>0 || fork && (hasById || byThread[target].Any(p=>p!=log)))
+                                {
+                                    rejectedAncestor=true;
+                                    seamDiag=PaginationLookupIssue.CopyConflict;
+                                }
+                                else if (log.HistoryBaseThread!=null) seamDiag=PaginationLookupIssue.MissingPredecessor;
                                 fork=false;
                             }
                         }
+                        else if (trackPaginationSeam && allSessionPages.Count==0 && seamDiag==PaginationLookupIssue.None)
+                            seamDiag=PaginationLookupIssue.MissingPredecessor;
                     }
+                    else if (trackPaginationSeam && log.LineageConflict)
+                        seamDiag=PaginationLookupIssue.CopyConflict;
                     if (allSessionPages!=null && allSessionPages.Count>0)
                     {
                     // Collect malformed events up to issue.At on this session. An older
@@ -4156,7 +4342,8 @@ internal static partial class CodexNativeQuotaPatch
                     // Verify a single monotonic, conflict-free and reset-free session counter
                     // chain up to issue.At before accepting baseline proof or overlap vetoes.
                     sessionTimeline=new List<Tuple<Snapshot,Counts,Log>>();
-                    sessionMonotonic=firstCounts!=null && !allSessionPages.Any(p=>p.LineageConflict);
+                    sessionMonotonic=firstCounts!=null && !allSessionPages.Any(p=>p.LineageConflict ||
+                        (trackPaginationSeam && p.PageId!=null && p.PageId.Length==0));
                     bool positioned=machine && !fork && !log.Subagent && log.Parent==null &&
                         log.HistoryBaseThread!=null && (log.HistoryEndOrdinal.HasValue || log.HistoryEndOffset.HasValue);
                     Log predecessor=null;
@@ -4167,11 +4354,13 @@ internal static partial class CodexNativeQuotaPatch
                     if (positioned)
                     {
                         bool ambiguousPred;
+                        PaginationLookupIssue predIssue;
                         // Locate the cut before comparing amounts. A real residual
                         // must never be compared with the independent suffix.
                         ResolvePaginationPredecessor(log, issue.At, allSessionPages, byThread, byPageId, pageOrdinalCache,
-                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out anchorPrefixes, out ambiguousPred);
-                        if (ambiguousPred) rejectedAncestor = true;
+                            out predecessor, out cutAnchor, out anchorCut, out chainCuts, out anchorPrefixes, out ambiguousPred, out predIssue);
+                        if (ambiguousPred) { rejectedAncestor = true; sessionMonotonic = false; }
+                        if (predIssue > seamDiag) seamDiag = predIssue;
                         if (predecessor != null && !allSessionPages.Contains(predecessor))
                         {
                             allSessionPages = new List<Log>(allSessionPages);
@@ -4240,6 +4429,59 @@ internal static partial class CodexNativeQuotaPatch
                             }
                             if (sessionPrior!=null && c.Minus(sessionPriorCounts)==null) { sessionMonotonic=false; break; }
                             sessionPrior=s; sessionPriorCounts=c;
+                        }
+                    }
+                    // When a predecessor cut is located, unaliased sibling copies in the
+                    // same session that directly contradict counters or response identity
+                    // at/before the cut still veto the timeline, while non-conflicting
+                    // early pages or independent post-cut suffixes do not widen a valid bound.
+                    if (sessionMonotonic && predecessor != null && cutAnchor != null && sessionPriorCounts != null)
+                    {
+                        Dictionary<string, Entry> predEntries = null;
+                        foreach (var other in allSessionPages)
+                        {
+                            if (other == predecessor || SamePhysicalPage(other, predecessor)) continue;
+                            for (int si = 0; si < other.Snapshots.Count; si++)
+                            {
+                                var os = other.Snapshots[si];
+                                if (os.At == cutAnchor.At)
+                                {
+                                    if (os.Key != cutAnchor.Key) { sessionMonotonic = false; break; }
+                                }
+                                else if (os.At == issue.At)
+                                {
+                                    if (os.Key != first.Key) { sessionMonotonic = false; break; }
+                                }
+                            }
+                            if (!sessionMonotonic) { seamDiag = PaginationLookupIssue.CopyConflict; break; }
+                            if (other.Entries.Count > 0 && predecessor.Entries.Count > 0)
+                            {
+                                if (predEntries == null)
+                                {
+                                    predEntries = new Dictionary<string, Entry>(predecessor.Entries.Count, StringComparer.Ordinal);
+                                    for (int ei = predecessor.Entries.Count - 1; ei >= 0; ei--)
+                                    {
+                                        var pe = predecessor.Entries[ei];
+                                        if (pe.At <= cutAnchor.At && EntryInCutPrefix(predecessor, pe, anchorCut))
+                                            predEntries[pe.Key] = pe;
+                                    }
+                                }
+                                for (int ei = 0; ei < other.Entries.Count; ei++)
+                                {
+                                    var oe = other.Entries[ei];
+                                    if (oe.At > cutAnchor.At) continue;
+                                    Entry pe;
+                                    if (predEntries.TryGetValue(oe.Key, out pe) &&
+                                        (oe.Origin != pe.Origin || oe.Reset != pe.Reset || !oe.Usage.SameTokens(pe.Usage) ||
+                                         oe.Response != null && pe.Response != null && oe.Response != pe.Response))
+                                    {
+                                        sessionMonotonic = false;
+                                        seamDiag = PaginationLookupIssue.CopyConflict;
+                                        break;
+                                    }
+                                }
+                                if (!sessionMonotonic) break;
+                            }
                         }
                     }
 
@@ -4432,6 +4674,7 @@ internal static partial class CodexNativeQuotaPatch
                                 !issue.Missing.HasValue && priorCounts.SameTokens(firstCounts) && WrittenCompatible(prior,first,verifiedEntry,firstCounts,priorCounts) && SnapshotConfirmed(priorPage,prior,machine,firstOrigin)))
                             {
                                 if (verifiedEntry!=null) verified.Add(verifiedEntry);
+                                if (trackPaginationSeam) { noteSeam(issue.Key, PaginationLookupIssue.None); clearedSeams.Add(issue.Key); }
                                 continue;
                             }
                             if (baseline!=null)
@@ -4474,6 +4717,8 @@ internal static partial class CodexNativeQuotaPatch
                                             p.Snapshots.Any(s => s.Line == prior.Line && SamePaginatedSnapshotCopy(p,s,priorPage,prior,priorEnt))) &&
                                         allSessionPages.All(p => !p.Snapshots.Any(s => s.At == issue.At) ||
                                             (p.Snapshots.Count > 0 && p.Snapshots[0].At == issue.At &&
+                                             (p.PageId == null || p.PageId.Length > 0) &&
+                                             (log.PageId == null || log.PageId.Length > 0) &&
                                              (p.PageId == null || log.PageId == null || p.PageId == log.PageId) &&
                                              SamePaginatedSnapshotCopy(p, p.Snapshots[0], log, first, verifiedEntry)));
                                     if (replayCopiesOk)
@@ -4592,6 +4837,7 @@ internal static partial class CodexNativeQuotaPatch
                     }
                     // Track sparse copies even if all other pages belong to different sessions.
                     if (log.Thread!=null && shared.ContainsKey(log.Thread)) pageOwners[pending]=log;
+                    if (trackPaginationSeam) noteSeam(pending.Key, seamDiag);
                     queryIssues.Add(pending);
                     continue;
                 }
@@ -4772,6 +5018,8 @@ internal static partial class CodexNativeQuotaPatch
                     if (selected.TryGetValue(cand.Pending.Key, out childSel))
                         selected[cand.Pending.Key] = childSel.WithRange(childSel.Usage);
                 }
+                if (clearedSeams != null && seamIssues != null && seamIssues.ContainsKey(cand.Pending.Key))
+                    clearedSeams.Add(cand.Pending.Key);
                 queryIssues.Remove(cand.Pending);
             }
             // Resolve the same sparse reading consistently for totals, turns,
@@ -4821,6 +5069,8 @@ internal static partial class CodexNativeQuotaPatch
             Selected = selected; History = history; Inherited = inherited; Issues = queryIssues;
             PaginatedReconciliations = paginatedCandidates != null && paginatedCandidates.Count > 0 ? paginatedCandidates : null;
             BoundedPriorUnknowns = boundedUnknowns != null && boundedUnknowns.Count > 0 ? boundedUnknowns : null;
+            PaginationSeamIssues = seamIssues != null && seamIssues.Count > 0 ? seamIssues : null;
+            PaginationClearedInMerge = clearedSeams != null && clearedSeams.Count > 0 ? clearedSeams : null;
             Timeline = selected.Values.ToArray();
             SortTimeline();
             BucketRows = null;

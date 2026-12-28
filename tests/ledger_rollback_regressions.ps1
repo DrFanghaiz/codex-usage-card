@@ -891,16 +891,16 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
     [IO.File]::WriteAllText("$sessions\first.jsonl",$sample+[char]10)
     Assert ((Invoke-RollbackScan $case.Executable $fixtureHome).Events -eq 1) 'Missing initial event'
     $db=(Get-ChildItem -LiteralPath $case.Runtime -Filter 'machine-usage.*.v1.sqlite').FullName
-    $before=[LedgerRollbackSqlite]::ReadAsRules($db,22,$true)
+    $before=[LedgerRollbackSqlite]::ReadAsRules($db,23,$true)
     if ($PreviousHelper) {
-      Assert ($before -match ' rules=(14|15|16|17|18|19|20|21) ') 'Expected a worker with ledger rules 14 through 21'
+      Assert ($before -match ' rules=(14|15|16|17|18|19|20|21|22) ') 'Expected a worker with ledger rules 14 through 22'
       $oldRules=[int]$Matches[1]
     } else {
-      Assert ($before -match ' rules=22 ') 'Unexpected current ledger rules'
-      $oldRules=21
+      Assert ($before -match ' rules=23 ') 'Unexpected current ledger rules'
+      $oldRules=22
     }
     [LedgerRollbackSqlite]::StagePreviousWal($db,$oldRules)
-    $expected=$before.Replace('rules=22',"rules=$oldRules")
+    $expected=$before.Replace('rules=23',"rules=$oldRules")
     Assert (([LedgerRollbackSqlite]::ReadAsRules($db,$oldRules,$true)) -ceq $expected) 'Failed to stage previous WAL'
     $calRoot=Join-Path $case.Runtime ('account-calibration\' + ('B' * 43))
     $calFiles=@('team-rates.json','plan-changes.json','pro200\rolling-v1.json','pro200\weekly-1800000000.json','plus\rolling-legacy-v1.json')
@@ -925,7 +925,7 @@ function Limit-CodexBackups { param($InstallRoot, $Keep = 5) }
         $ctx=$global:ledgerTest_ctx
         if ($n -eq 1) {
           $result=Invoke-RollbackScan $ctx.Executable $ctx.FixtureHome
-          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,22,$true) -match ' rules=22 '
+          $ctx.Migrated=$result.Events -eq 1 -and $result.Tokens -eq 30 -and [LedgerRollbackSqlite]::ReadAsRules($ctx.Db,23,$true) -match ' rules=23 '
           foreach($name in $ctx.CalibrationFiles) {
             [IO.File]::WriteAllText((Join-Path $ctx.Calibration $name),'{"snapshot":"updated"}')
           }
