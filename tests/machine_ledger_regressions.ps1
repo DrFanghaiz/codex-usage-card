@@ -2665,9 +2665,12 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string s1="019b0000-0000-7000-8000-000000000101";
             string p2Id="019b0000-0000-7000-8000-000000000102";
             string p3Id="019b0000-0000-7000-8000-000000000103";
+            // Keep the real two-UUID filenames intact on .NET Framework, even
+            // under a long runner TEMP. Only the disposable case folders vary.
+            int legacyCase=0;
             foreach (var mode in new[]{"exact-nonanchor-noresp","prefix-ok","no-ranges","other-path","anchor-noresp","independent-suffix","tamper-resp"})
             {
-                var lHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-legacy-"+mode)).FullName;
+                var lHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"l"+legacyCase++)).FullName;
                 var lSess=Directory.CreateDirectory(Path.Combine(lHome,"sessions")).FullName;
                 var lArch=Directory.CreateDirectory(Path.Combine(lHome,"archived_sessions")).FullName;
                 string p1Text=
@@ -2810,7 +2813,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
 
             // 3a. Valid fork from double-UUID parent page!
             {
-                var fHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-fork-double-ok")).FullName;
+                var fHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"fork")).FullName;
                 var fSess=Directory.CreateDirectory(Path.Combine(fHome,"sessions")).FullName;
                 var fArch=Directory.CreateDirectory(Path.Combine(fHome,"archived_sessions")).FullName;
                 string p1=jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
@@ -2836,11 +2839,12 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
 
             // 3b. Negative controls: malformed rollout names, prefix mismatch, fork thread fallback veto,
             //     cross-thread / cross-account / provider PageId collisions, self-ref PageId, cut +1 byte!
+            int negativeCase=0;
             foreach (var neg in new[]{"malformed-pred","malformed-child","prefix-mismatch-pred","prefix-mismatch-child",
                 "fork-no-thread-fallback","fork-prefix-mismatch","self-ref-pageid","no-meta-double-uuid",
                 "collision-thread","collision-account","collision-provider","cut-plus1-byte"})
             {
-                var nHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"r23-neg-"+neg)).FullName;
+                var nHome=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"n"+negativeCase++)).FullName;
                 var nSess=Directory.CreateDirectory(Path.Combine(nHome,"sessions")).FullName;
                 string p1=jLine(bjt(12,9,10,0),"session_meta",new {id=s1,session_id=s1,creator_account_id="fixture-a",account_scoped=true,model_provider="openai"})+
                     cnt(bjt(12,9,11,0),tok(1000,200,100,50),tok(1000,200,100,50),10,r23Reset,"pro");
@@ -3007,7 +3011,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
     }
 }
 '@
-$stage = Join-Path ([IO.Path]::GetTempPath()) ('codex-machine-ledger-' + [guid]::NewGuid().ToString('N'))
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('cml-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -Path $stage -ItemType Directory
 try {
     $source = Join-Path $stage 'tests.cs'
@@ -3025,7 +3029,7 @@ try {
 } finally {
     $path = [IO.Path]::GetFullPath($stage)
     if ([IO.Path]::GetDirectoryName($path) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
-        [IO.Path]::GetFileName($path) -match '^codex-machine-ledger-[0-9a-f]{32}$') {
+        [IO.Path]::GetFileName($path) -match '^cml-[0-9a-f]{32}$') {
         Remove-Item -LiteralPath $path -Recurse -Force
     }
 }
