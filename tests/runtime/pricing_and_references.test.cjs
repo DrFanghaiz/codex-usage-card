@@ -76,6 +76,161 @@ test('weekly estimates honor the account cycle, quarantine suspect models and pr
  }
 });
 
+test('self-check explains the selected interval without copying its usage or retaining a resolved warning',async()=>{
+  const page=await pageFor(officialPayload(),{width:320,height:720},{offline:true});
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page), models=[sparkbarModel(997000)];
+    const ref={planName:'plus',selectedPlan:'plus',status:'ok',basis:'cycle',apiModels:{'gpt-6.2-sol':52.80}};
+    const data=localUsagePayload(range,{models,reference:{...ref,basis:'unverified'}});
+    const billing=data.interval.billing={included:models,credits:[],unknown:[],planSlices:[],estimateReason:'cycle_pending'};
+    await updateLocalUsage(page,data,id);
+    await openReferences(page);
+    await page.evaluate(()=>{
+      const debug=console.debug;
+      console.debug=(event,key,...rest)=>{if(event==='__codexQuotaDoctorRequest__')globalThis.diag=key;debug(event,key,...rest);};
+    });
+    const diagnose=async()=>{
+      await page.locator('.cq-doctor').click();
+      await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:true},globalThis.diag));
+      return page.locator('#cq-diagnosis').textContent();
+    };
+    const warning=await diagnose();
+    assert.match(warning,/周期待确认/);
+    assert.doesNotMatch(warning,/997000|997K/);
+    billing.planSlices=[{models,reference:ref}];
+    await updateLocalUsage(page,data,id);
+    assert.doesNotMatch(await diagnose(),/周期待确认/);
+  } finally {await close(page);}
+});
+
+test('standalone Plus keeps its high-cache estimate separate from account movement',async()=>{
+  const page=await pageFor({...officialPayload(),planName:'plus'},{width:252,height:800},{offline:true});
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const model='gpt-6.2-sol';
+    const models=[{model,inputTokens:26100000,cachedInputTokens:25500000,outputTokens:124000,totalTokens:26224000}];
+    const reference={planName:'plus',selectedPlan:'plus',status:'ok',basis:'cycle',estimateMode:'modeldial',
+      standalone:true,referenceSnapshotAt:'2026-12-28',apiModels:{[model]:52.8}};
+    const data=localUsagePayload(range,{models,reference,eventCount:120});
+    data.interval.billing={included:models,credits:[],unknown:[],planSlices:[{models,reference}]};
+    data.interval.account={status:'partial',sampledStartAt:range.intervalStart,sampledEndAt:range.intervalEnd,usedPercent:22};
+    await updateLocalUsage(page,data,id);
+    assert.equal(await page.locator('.cq-local-primary-estimate').textContent(),'≈ 9.45%');
+    assert.equal(await page.locator('.cq-weekly-basis').innerText(),'ModelDial');
+    const account=page.locator('.cq-local-recent-account');
+    assert.match(await account.innerText(),/\+22 pp/);
+    assert.match(await account.getAttribute('title'),/账号.*其他客户端/);
+    assert.match(await page.locator('.cq-local-weekly-reference dt span').getAttribute('title'),/2026-12-28/);
+  } finally {await close(page);}
+});
+
+test('Plus distinguishes unavailable windows from unsupported and paused models without losing recorded tokens',async()=>{
+ for (const locale of ['zh-CN','en-US']) {
+  const page=await pageFor(officialPayload(),{width:252,height:850},{locale,offline:true});
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page), zh=locale==='zh-CN';
+    const model='gpt-6.3-astra', models=[sparkbarModel(1e6,model)];
+    const quote={planName:'plus',selectedPlan:'plus',status:'ok',basis:'cycle',apiModels:{[model]:800}};
+    const data=localUsagePayload(range,{models,reference:{...quote,basis:'unverified'}});
+    const billing=data.interval.billing={included:models,credits:[],unknown:[],planSlices:[],unpricedTokens:1e6};
+    const primary=page.locator('.cq-local-primary-estimate'), basis=page.locator('.cq-weekly-basis');
+    const status=page.locator('.cq-local-reference-status'), detail=page.locator('.cq-billing-split-plan');
+    const render=()=>updateLocalUsage(page,data,id);
+    for (const [estimateReason,reason] of [
+      ['cycle_pending', zh ? /周期待确认/ : /Cycle pending/],
+      ['history_unavailable', zh ? /官方历史不可用/ : /Official history unavailable/],
+      ['quote_missing', zh ? /缺少适用报价/ : /No applicable quote/],
+      ['boundary', zh ? /跨界用量待确认/ : /Unconfirmed boundary/],
+    ]) {
+      Object.assign(billing,{estimateReason,boundaryTokens:estimateReason==='boundary'?1e6:0});
+      await render();
+      assert.match(await primary.textContent(),/^1M\s*tokens/);
+      assert.match(await primary.getAttribute('title'),reason);
+      assert.match(await primary.locator('.cq-reading-amount').getAttribute('title'),reason);
+      assert.match(await detail.getAttribute('aria-description'),reason);
+      assert.match(await basis.innerText(),reason);
+      assert.match(await status.textContent(),reason);
+    }
+    const slice={models,reference:{...quote,apiModels:{'gpt-6.2-sol':200}}};
+    Object.assign(billing,{planSlices:[slice],unpricedTokens:0,boundaryTokens:0});
+    await render();
+    assert.match(await basis.innerText(),zh ? /模型.*参考/ : /model.*reference/i);
+    assert.match(await primary.getAttribute('title'),zh ? /模型.*参考/ : /model.*reference/i);
+    assert.doesNotMatch(await status.textContent(),/跨界|boundary/i);
+    delete billing.estimateReason;
+    slice.reference={...quote,suspect:[model]};
+    await render();
+    assert.match(await basis.innerText(),zh ? /偏差大.*暂停估算/ : /Reference mismatch.*Estimate paused/);
+    assert.match(await status.textContent(),zh ? /偏差/ : /mismatch/);
+    slice.reference=quote;
+    await render();
+    assert.equal(await primary.textContent(),'≈ 1%');
+    assert.equal(await basis.innerText(),zh ? '初始参考' : 'Initial reference');
+    await openReferences(page);
+    assert.doesNotMatch(await status.textContent(),/暂停|缺少|不可用|paused|unavailable/i);
+    assert.equal(await page.locator('.cq-local-estimate-methods').isVisible(),true);
+  } finally {await close(page);}
+ }
+});
+
+test('Pro keeps usable rolling quotes and reports only each member’s own missing windows',async()=>{
+ const page=await pageFor({...officialPayload(),planName:'pro'},{width:252,height:850},{offline:true});
+ try {
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const model='gpt-6.3-astra', rows=n=>[sparkbarModel(n,model)];
+  const quote={planName:'pro',selectedPlan:'pro200',referenceKind:'current',status:'ok',basis:'account',
+    calibrated:[model],apiModels:{[model]:800},rollingEvidence:{[model]:{weekly:800,weights:{recent:1,history:0,modeldial:0}}}};
+  const data=localUsagePayload(range,{models:rows(2e6),persistedReferencePlan:'pro200',reference:{...quote,basis:'unverified'}});
+  const slice={window:0,plan:'pro200',models:rows(1e6),reference:quote};
+  const billing=data.interval.billing={included:data.models,credits:[],unknown:[],planSlices:[slice],unpricedTokens:1e6,estimateReason:'quote_missing'};
+  const primary=page.locator('.cq-local-primary-estimate'), status=page.locator('.cq-local-reference-status');
+  const render=()=>updateLocalUsage(page,data,id);
+  await render();
+  assert.equal(await primary.textContent(),'≈ 1%部分');
+  assert.equal(await page.locator('.cq-weekly-basis').innerText(),'滑动校准');
+  assert.match(await primary.getAttribute('title'),/1M tokens 未计入估算.*缺少适用报价/);
+  assert.match(await status.textContent(),/缺少适用报价/);
+  assert.doesNotMatch(await status.textContent(),/暂停|缺少周期基准/);
+  assert.equal(await page.locator('.cq-local-method-values dd').first().textContent(),'≈ 1%');
+  const self={memberId:'self',nickname:'Local',isLocal:true,eventCount:2,models:data.models,billing};
+  const peer={memberId:'peer',nickname:'Peer',isLocal:false,eventCount:1,models:rows(1e6),
+    billing:{included:rows(1e6),credits:[],unknown:[],planSlices:[],unpricedTokens:1e6,estimateReason:'history_unavailable'}};
+  data.interval.group={enabled:true,members:[self,peer],combined:{models:rows(3e6)}};
+  await render();
+  await page.locator('.cq-group-usage > summary').click();
+  const total=page.locator('.cq-member-estimate-total'), peerValue=page.locator('.cq-group-member:not([data-self]) .cq-member-billing');
+  assert.equal(await total.innerText(),'1%');
+  const totalTitle=await total.getAttribute('title');
+  assert.match(totalTitle,/2M tokens 未计入估算/);
+  assert.match(totalTitle,/缺少适用报价/);
+  assert.match(totalTitle,/官方历史不可用/);
+  assert.match(await peerValue.getAttribute('title'),/1M tokens 未计入估算.*官方历史不可用/);
+  assert.doesNotMatch(await peerValue.getAttribute('title'),/缺少适用报价/);
+  assert.doesNotMatch(await primary.getAttribute('title'),/官方历史不可用/);
+  Object.assign(peer.billing,{planSlices:[slice],unpricedTokens:0});
+  await render();
+  assert.equal(await total.innerText(),'2%');
+  assert.doesNotMatch(await total.getAttribute('title'),/官方历史不可用/);
+  delete data.interval.group;
+  data.interval.billing={included:rows(1e6),credits:rows(1e6),unknown:[],planReference:quote};
+  await render();
+  assert.equal(await page.locator('.cq-local-billing .cq-billing-plan strong').textContent(),'≈ 1%');
+  assert.equal(await page.locator('.cq-weekly-basis').innerText(),'滑动校准');
+  assert.doesNotMatch(await status.textContent(),/暂停|缺少周期基准/);
+  delete data.interval.billing.planReference;
+  data.interval.billing.estimateReason='history_unavailable';
+  await render();
+  assert.equal(await page.locator('.cq-weekly-basis').innerText(),'官方历史不可用');
+  delete data.interval.billing.estimateReason;
+  await render();
+  assert.equal(await page.locator('.cq-weekly-basis').innerText(),'缺少周期基准');
+ } finally {await close(page);}
+});
+
 test('one paused model leaves the calibrated share visible for the local device and peers',async()=>{
  for(const locale of ['zh-CN','en-US']) {
   const page=await pageFor(officialPayload(),{width:252,height:850},{locale});

@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $code = (Get-HelperUsings) + "internal static class UsageSyncRegressions {" +
-    (Get-HelperModuleBody UsageSync,SyncProviders,RelaySyncProvider,AccountCalibration,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger,JsonHelpers) +
+    (Get-HelperModuleBody UsageSync,SyncProviders,RelaySyncProvider,AccountCalibration,IntervalQuotes,RollingCalibration,TokenCalibration,LocalUsage,LocalUsageIndex,LocalUsageScanner,LedgerSqlite,MachineLedger,JsonHelpers) +
     (Get-HelperModuleSection PageSessions 'Sync requests','Console requests') +
     (Get-HelperModuleSection CdpClient 'Page URL') +
     (Get-HelperModuleSection RecentUsage 'Reference plans','Account history') +
@@ -18,6 +18,8 @@ foreach ($anchor in @('new RelayProvider()', 'presenceHeader = null;', 'if (snap
 $code = $code.Replace('new RelayProvider()', 'new RelayProvider(), new MemoryProvider()')
 $code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/MemorySyncProvider.cs'))
 $code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/SyncProviderChecks.cs'))
+$code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/IntervalQuoteChecks.cs'))
+$code += [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/ArchivedSampleChecks.cs'))
 # Keep handoff proofs inside this run's temporary directory.
 $code = $code.Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'baseRoot')
 # Inject the network state and a counter at the real HTTP request boundary.
@@ -66,6 +68,12 @@ $code += @'
     }
     private static partial class UsageSync
     {
+        public static Map BackgroundForecast(DateTimeOffset at)
+        {
+            return RollingSelection(activeBook,activeReference,activeSuspect,at,
+                activeStart.ToUnixTimeSeconds(),activeReset,CalendarDay(at.UtcTicks));
+        }
+
         public static void EstimateChoices(string root,string plan)
         {
             const string model="gpt-6.3-astra";
@@ -1482,6 +1490,8 @@ $code += @'
             start,stop,stop,revisedSamples,revised,new List<UsageSync.Charge>(),new Map[0],true,new HashSet<string>());
         Check((string)invalidated["basis"]=="cycle" && ((string[])invalidated["suspect"]).Length==0,
             "Revised complete cycle removes unsupported calibration and warnings");
+        File.WriteAllText(Path.Combine(home,"sync-config.json"),Json.Serialize(new { version=1,accounts=new Map{{account,false}} }));
+        Check(new UsageSync.PeerView(home,keyA).Error!=null,"A malformed membership must not activate solo mode");
         File.WriteAllText(Path.Combine(home,"sync-config.json"),"{bad");
         var damaged=new UsageSync.PeerView(home,keyA);
         var result=new Map{{"local",new Map{{"eventCount",8}}}};
@@ -1568,6 +1578,12 @@ $code += @'
         shared["plan"]="plus";
         Check(UsageSync.TeamReference(shared,local,stampAt,ts+3600)==local,"Another plan cannot reprice usage");
         var padding=new byte[140000]; new Random(33).NextBytes(padding); offer["padding"]=Convert.ToBase64String(padding);
+        var bigHistory=new Map(offer);
+        bigHistory.Remove("padding");
+        bigHistory["history"]=new[]{offer};
+        var reduced=pull(new Map(priorCore){{"teamRates",bigHistory}});
+        Check(!((Map)reduced["teamRates"]).ContainsKey("history") && (string)reduced["phases"]=="1",
+            "Oversized price history drops before the current team offer or billing phases");
         var boundedOffer=pull(new Map(priorCore){{"teamRates",offer}});
         Check(!boundedOffer.ContainsKey("teamRates") && (string)boundedOffer["phases"]=="1","Usage survives oversized optional rates");
         var data=new Map(priorCore){{"priorRanges",new[]{new[]{early,early+60}}},{"paidRanges",new[]{new[]{late,late+60}}}};
@@ -3564,7 +3580,14 @@ $code += @'
             File.WriteAllLines(Path.Combine(sessions,"events.jsonl"),lines,new UTF8Encoding(false));
             LocalUsage.Prewarm(logs);
             var view=new UsageSync.PeerView(home,keyA);
-            Func<DateTimeOffset,Map> read=at=>UsageSync.IntervalReference(home,logs,keyA,source,view,at,at,at);
+            Func<DateTimeOffset,Map> read=at=>{
+                var shown=UsageSync.IntervalReference(home,logs,keyA,source,view,at,at,at);
+                if (view.ConfigData!=null) return shown;
+                Check(Object.Equals(shown["estimateMode"],"modeldial") && ((Map)shown["rollingEvidence"]).Count==0 &&
+                    Convert.ToDouble(((Map)shown["apiModels"])[model])==2000,
+                    "Solo Pro preserves the displayed price across roster changes");
+                return UsageSync.BackgroundForecast(at);
+            };
             read(start.AddDays(2).AddHours(frozen?5:0).AddMinutes(10));
             UsageSync.ReplacePeers(home,account,new Map{{"peers",new[]{new Map{{"memberId","peer"}}}}},new Map[0],start.AddDays(2).AddHours(frozen?5.5:3));
             read(start.AddDays(2).AddHours(6));
@@ -4086,6 +4109,8 @@ $code += @'
         CurrentNetworkDiagnosis=new Map{{"fixture",true}};
         keyA=AccountFingerprint("fixture-account-a");keyOther=AccountFingerprint("fixture-account-b");
         account=B64(Convert.FromBase64String(keyA));
+        UsageSync.CheckGapCopies();
+        UsageSync.CheckIntervalQuotes();
         Ipc();
         var beforeProviderChecks=requests;
         foreach (object unknown in new object[]{"not-installed", "", "Relay", null, 7, false})
@@ -4101,6 +4126,7 @@ $code += @'
         SuspectChecks(baseRoot);
         RollingChecks(baseRoot);
         UsageSync.RollingEvidenceChecks(Path.Combine(baseRoot,"rolling-evidence"));
+        UsageSync.ArchivedSampleChecks(Path.Combine(baseRoot,"archived-samples"));
         // Round-trip worker DTOs through the production serializer, including history repairs.
         if(Environment.GetEnvironmentVariable("CARD_WORKER_TEST")=="1")
             UsageSync.Compute=(root,logs,request,open)=>{

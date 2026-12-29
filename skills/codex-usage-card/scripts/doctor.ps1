@@ -663,7 +663,7 @@ function Get-CalibrationDiagnosis($Directory, $Account) {
       try {
         $book = ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($file))
         $counts = @{}
-        foreach ($reason in 'small','partial','conflict','invalid','empty','mixed','edge','paid') {
+        foreach ($reason in 'small','partial','conflict','invalid','empty','mixed','edge','paid','unattributed') {
           $n = $book.Rejections.$reason
           if ($n -is [int] -or $n -is [long]) { if ($n -gt 0) { $counts[$reason] = $n } }
         }

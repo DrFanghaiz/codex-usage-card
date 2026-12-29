@@ -427,11 +427,12 @@ test('diagnostic copy reports failures at the button and ignores replies for obs
       await page.locator('.cq-doctor').click();
       await page.evaluate(()=>__codexQuotaUpdateDiagnosis({CardVisible:true,Calibration:[{Plan:'Pro',
         Models:Array.from({length:5},(_,i)=>({Model:'gpt-6.'+i,Recent:20,History:60,ModelDial:20,ValidDays:20,FitDays:17})),
-        Rejections:{partial:4}}]},doctorId));
+        Rejections:{partial:4,unattributed:2}}]},doctorId));
       await settle(page);
     };
     const copy=page.locator('.cq-copy'),failure=page.getByText(/复制失败/);
     await run();
+    assert.match(await page.locator('#cq-diagnosis').textContent(),/后台校准.*账号增量未匹配 2/s);
     await copy.evaluate(el=>el.scrollIntoView({block:'end'}));
     await copy.press('Enter');
     assert.equal(await page.evaluate(()=>copies[0].text),await page.locator('#cq-diagnosis').textContent());

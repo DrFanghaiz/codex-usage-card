@@ -578,9 +578,11 @@ internal static partial class CodexNativeQuotaPatch
         }
         private static Map Config(string root, string account)
         {
-            Map cfg;
-            lock (StoreGate) cfg = Field(Accounts(root), account) as Map;
-            if (cfg != null) ValidateMembership(cfg);
+            object saved;
+            lock (StoreGate) if (!Accounts(root).TryGetValue(account,out saved)) return null;
+            var cfg=saved as Map;
+            if (cfg==null) throw new SyncError("SYNC_CACHE_UNAVAILABLE");
+            ValidateMembership(cfg);
             return cfg;
         }
         // Auxiliary checks must not wake the usage scanner or report a stale group
@@ -611,6 +613,9 @@ internal static partial class CodexNativeQuotaPatch
                 if (offer == null) { Write(path, data); return; }
                 if (Str(cfg,"role")!="admin" || Str(cfg,"groupId")!=Str(offer,"group") || Str(offer,"account")!=account)
                     throw new InvalidDataException("Offer does not belong to this group owner");
+                var group=Str(cfg,"groupId");
+                var owner=Str(cfg,"memberId");
+                offer=WithRateHistory(offer,ReadOffer(root,account,group,owner),account,group,owner,DateTimeOffset.UtcNow);
                 // A failed switch must leave both the selected mode and its quote
                 // intact. Readers use StoreGate for configuration and ReferenceGate
                 // for estimates, both held by the owner during this change.
@@ -1422,11 +1427,11 @@ internal static partial class CodexNativeQuotaPatch
             {
                 ScannedAt = now;
                 // Do not relay another member's paid evidence back as our own.
-                var timeline = new LocalUsage.Billing();
+                var timeline = new LocalUsage.Billing { WeekDecisions=new Dictionary<long,WeeklyClassification>() };
                 object[][] readings;
                 var gaps=new List<long>();
                 try { readings = RecentUsage.SharedSamples(root, accountKey, now,
-                    timeline.Observe, timeline.ObserveLimit, timeline.ObserveBoundary, gaps.Add); }
+                    timeline.Observe, timeline.ObserveLimit, timeline.ObserveBoundary, gaps.Add, timeline.WeekDecisions.Add); }
                 catch (Exception error) when (error is IOException || error is UnauthorizedAccessException || error is System.Security.SecurityException)
                 {
                     HistoryError = error.Message == "HISTORY_CORRUPT" ? "HISTORY_CORRUPT" : "HISTORY_READ_FAILED";
@@ -1878,6 +1883,14 @@ internal static partial class CodexNativeQuotaPatch
             bool plainOverflow = Utf8.GetByteCount(attachment) > MaxPlaintext;
             string paidBlob = plainOverflow ? null : Encrypt(attachment, key, group, member);
             bool sizeOverflow = plainOverflow || paidBlob.Length > 131072 || blob.Length + paidBlob.Length > 524288;
+            // Old prices are optional. Drop them before the live quote, usage or evidence.
+            if (sizeOverflow && Field(snapshot,"teamRates") is Map rates && rates.ContainsKey("history"))
+            {
+                var current=new Map(rates);
+                current.Remove("history");
+                return UploadBodyCore(new Map(snapshot) { ["teamRates"]=current },updated,key,group,member,previous,
+                    out omitted,out hasRates,compacted);
+            }
             if (sizeOverflow && !compacted && (snapshot.ContainsKey("gapSlots") || snapshot.ContainsKey("gapInfo") || snapshot.ContainsKey("gapEvidence")))
             {
                 // Merge both gap formats losslessly and coalesce contiguous slots into
@@ -2361,6 +2374,8 @@ internal static partial class CodexNativeQuotaPatch
                         var peer=OpenSnapshot(row,key,group,account);
                         var previous = Peers(cache).FirstOrDefault(p=>Str(p,"memberId")==id);
                         RetainPaid(peer,previous);
+                        if (id==read.OwnerMemberId && id==Str(cache,"ownerMemberId"))
+                            RetainTeamPrices(peer,previous,account,group,id,receivedAt);
                         peer["scanBinding"] = B64(DigestBlob(Str(row,"blob") + "|" + Str(row,"paidBlob")));
                         peer["relayUpdatedAt"] = Stamp(row["updatedAt"]);
                         if (Str(previous,"scanBinding") == Str(peer,"scanBinding") && previous.ContainsKey("scanClaim"))
@@ -2787,7 +2802,7 @@ internal static partial class CodexNativeQuotaPatch
                 {
                     var points = Peers(cache).SelectMany(p => ArrayField(p,"accountSamples")).Cast<object[]>().ToArray();
                     if (points.Length == 0) return pending;
-                    var merged = RecentUsage.Read(root, key, start, end, points);
+                    var merged = view!=null ? view.MeasureMembers(root,key,start,end) : RecentUsage.Read(root,key,start,end,points);
                     if (merged["usedPercent"] != null && (local["usedPercent"] == null ||
                         (double)merged["coveredSeconds"] > (double)local["coveredSeconds"] || (bool)merged["fullWindow"] && !(bool)local["fullWindow"]))
                     { merged["mergedFromSync"] = true; interval["account"] = merged; }
@@ -2899,8 +2914,9 @@ internal static partial class CodexNativeQuotaPatch
             if (billing != null) self["billing"] = new Map { { "included", billing.Summary["included"] },
                 { "currentPlan", billing.PlanReferenceStart>0 && billing.FirstIncluded>=billing.PlanReferenceStart && billing.FirstIncluded<=end.UtcTicks },
                 { "credits", billing.Summary["credits"] }, { "unknown", billing.Summary["unknown"] } };
-            if (billing!=null && billing.Summary.ContainsKey("planSlices"))
-                ((Map)self["billing"])["planSlices"]=billing.Summary["planSlices"];
+            if (billing!=null)
+                foreach (var field in new[]{"planSlices","unpricedTokens","boundaryTokens","estimateReason"})
+                    if (billing.Summary.ContainsKey(field)) ((Map)self["billing"])[field]=billing.Summary[field];
             var members = new List<Map> { self };
             const long bucketTicks = 300 * TimeSpan.TicksPerSecond;
             foreach (var peer in Peers(cache))
@@ -2908,7 +2924,8 @@ internal static partial class CodexNativeQuotaPatch
                 var id = Str(peer,"memberId");
                 var stats = new Totals();
                 var split = billing == null ? null : new[] { new Totals(), new Totals(), new Totals() };
-                var slices = billing==null || billing.PlanWindows.Count==0 ? null : new Totals[billing.PlanWindows.Count];
+                var slices = billing==null || !billing.ResolvedPrices && billing.PlanWindows.Count==0 ? null : new Totals[billing.PlanWindows.Count];
+                long unpriced=0,boundary=0,missingAt=long.MaxValue;
                 var scoped = AccountScopedSnapshot(peer);
                 var partial = !scoped || start.ToUnixTimeSeconds() < Count(peer["updatedAt"]) - 90 * 86400L;
                 var names = ArrayField(peer,"models");
@@ -2953,11 +2970,17 @@ internal static partial class CodexNativeQuotaPatch
                         split[phase].AddModel(model, input, cached, written, writeKnown, output, tier, ticks);
                         if (slices!=null && phase==0 && model!="codex-auto-review")
                         {
-                            int i=billing.PlanWindow(ticks,bucketTicks);
+                            int i=billing.PlanWindow(ticks,bucketTicks,out bool straddles);
                             if (i>=0)
                             {
                                 if (slices[i]==null) slices[i]=new Totals();
                                 slices[i].AddModel(model,input,cached,written,writeKnown,output,tier,ticks);
+                            }
+                            else
+                            {
+                                unpriced+=input+output;
+                                if (straddles) boundary+=input+output;
+                                else missingAt=Math.Min(missingAt,ticks);
                             }
                         }
                     }
@@ -2976,9 +2999,12 @@ internal static partial class CodexNativeQuotaPatch
                     { "currentPlan", billing.PlanReferenceStart>0 && firstIncluded>=billing.PlanReferenceStart && firstIncluded<=end.UtcTicks },
                     { "credits", split[1].Payload()["models"] }, { "unknown", split[2].Payload()["models"] } };
                 if (slices!=null)
-                    ((Map)item["billing"])["planSlices"]=slices.Select((slice,i)=>slice==null ? null : new Map {
-                        {"models",slice.Payload()["models"]},{"reference",billing.PlanWindows[i].Item3}
-                    }).Where(slice=>slice!=null).ToArray();
+                {
+                    var summary=(Map)item["billing"];
+                    summary["planSlices"]=slices.Select((slice,i)=>slice==null ? null : billing.Slice(i,slice.Payload()["models"]))
+                        .Where(slice=>slice!=null).ToArray();
+                    billing.Coverage(summary,unpriced,boundary,missingAt);
+                }
                 item["memberId"] = id; item["nickname"] = peer["nickname"]; item["isLocal"] = false;
                 item["updatedAt"] = peer["relayUpdatedAt"];
                 AttachPresence(item, cache, false, localActive, now, fresh);

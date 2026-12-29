@@ -271,6 +271,8 @@ public static class ApiModeRegressions
         {
             public string Revision = "rev-1";
             public List<object[]> Samples = new List<object[]>();
+            public RecentUsage.Timeline History(string root,string key,DateTimeOffset from,DateTimeOffset now)
+            { return new RecentUsage.Timeline(root,key,from,now,Samples); }
             public PeerView(string root, string key) { }
             public LocalUsage.RetainedUsage Retained(long from, long to) { return new LocalUsage.RetainedUsage(); }
         }

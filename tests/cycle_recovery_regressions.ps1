@@ -98,6 +98,7 @@ try {
     } -as $compute.FieldType))
     # A blocked offer replacement must not publish a half-recovered book or preview.
     $before = [IO.File]::ReadAllText($bookFile)
+    $priceFile = "$cal\prices-$original.json"
     $blocked = [IO.File]::Open($offerFile,'Open','Read','Read')
     $rejected = $false
     try {
@@ -105,7 +106,7 @@ try {
     } catch [IO.IOException] { $rejected = $true }
     finally { $blocked.Dispose() }
     $prior = $sync.GetMethod('PreviewReference').Invoke($null,@($root,$key,$source,$dated.UtcTicks,$now.UtcTicks))
-    if (!$rejected -or [IO.File]::ReadAllText($bookFile) -cne $before -or $prior.basis -ne 'unverified') {
+    if (!$rejected -or [IO.File]::Exists($priceFile) -or [IO.File]::ReadAllText($bookFile) -cne $before -or $prior.basis -ne 'unverified') {
         throw 'Failed offer replacement leaked a partially committed calibration'
     }
     foreach ($iteration in 1..2) {
@@ -113,6 +114,12 @@ try {
         if (!$ok) { throw 'Worker failed to commit' }
         $book = $codec.DeserializeObject([IO.File]::ReadAllText($bookFile))
         $rates = $codec.DeserializeObject([IO.File]::ReadAllText($offerFile))
+        $prices = $codec.DeserializeObject([IO.File]::ReadAllText($priceFile))
+        if ($prices.owner -ne 'owner' -or $prices.group -ne 'cycle-group' -or
+            $prices.reset -ne $reset -or $codec.Serialize($prices.days) -cne $codec.Serialize($rates.days) -or
+            [IO.File]::Exists("$cal\prices-$falseStart.json")) {
+            throw 'Display archive did not preserve the recovered daily prices and scope'
+        }
         if ($book.CycleStart -ne $original -or $book.CycleReset -ne $reset -or $rates.days[0].from -ne $original) {
             throw "Incorrect recovered cycle or offer start: $($book.CycleStart) / $($rates.days[0].from), expected $original"
         }
@@ -188,7 +195,25 @@ try {
             throw "Disputed weekly deadline was not respected by $mode"
         }
     }
-    Write-Host 'PASS v3 cycle recovery, write rollback, Worker restarts, team prices, previews and Credits'
+    # A new confirmed cycle supersedes the live offer. Its attachment must
+    # retain the actual earlier prices without carrying the false early cycle.
+    $boundary=$now.AddMinutes(5)
+    $nextReset=$boundary.AddDays(7).ToUnixTimeSeconds()
+    Add-OfficialReading $boundary.AddSeconds(12) 0 $nextReset
+    Add-OfficialReading $boundary.AddMinutes(3) 1 $nextReset
+    $frozen=[IO.File]::ReadAllText($priceFile)
+    foreach ($i in 1..2) {
+        if (!$sync.GetMethod('RunWorkerCalibration',$flags).Invoke($null,@($root,$key,$source,$boundary.AddMinutes(4),$null))) {
+            throw 'Closing a cycle failed to publish the replacement offer'
+        }
+        $next=$codec.DeserializeObject([IO.File]::ReadAllText($offerFile))
+        if ($next.reset -ne $nextReset -or $next.history.Length -ne 1 -or
+            $next.history[0].days[0].from -ne $original -or $next.history[0].days[-1].apiModels.'gpt-6-astra' -ne 1525 -or
+            $frozen -cne [IO.File]::ReadAllText($priceFile)) {
+            throw 'A repeated Worker rollover lost or repriced the previous offer'
+        }
+    }
+    Write-Host 'PASS v3 cycle recovery, write rollback, Worker restarts, archived prices, team prices, previews and Credits'
 } finally {
     if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).Path -eq $root -and
         (Split-Path $root -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and (Split-Path $root -Leaf) -like 'card-cycle-*') {

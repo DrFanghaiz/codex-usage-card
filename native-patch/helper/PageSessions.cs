@@ -576,7 +576,7 @@ internal static partial class CodexNativeQuotaPatch
                         DateTimeOffset endInstant;
                         var endAt = DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out endInstant) ? endInstant : now;
                         if (endAt > now) endAt = now;
-                        cycle = RecentUsage.CurrentCycle(root, accountKey, endAt, cycleResetAt, peers.Samples);
+                        cycle = peers.History(root, accountKey, endAt, now).Current(cycleResetAt);
                         if (cycle != null)
                         {
                             var cycleStart = DateTimeOffset.Parse((string)cycle["startAt"], CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
@@ -596,8 +596,10 @@ internal static partial class CodexNativeQuotaPatch
                         DateTimeOffset.TryParse(resolvedIntervalStart, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedStart) &&
                         DateTimeOffset.TryParse(intervalEnd, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out parsedEnd))
                     {
-                        histFrom = period == "cycle" && parsedStart.AddDays(-1) > now.AddDays(-14) ? now.AddDays(-14) : parsedStart.AddDays(-1);
-                        histToLimit = period == "custom" ? parsedEnd.AddDays(1) : DateTimeOffset.MaxValue;
+                        // QuoteCycles uses adjacent readings to confirm resets, including
+                        // a delayed first observation after a historical selection.
+                        histFrom = parsedStart.AddDays(-14);
+                        histToLimit = period == "custom" ? parsedEnd.AddDays(14) : DateTimeOffset.MaxValue;
                         previousHistFrom = histFrom;
                         previousHistToLimit = histToLimit;
                         previousLocalRevision = LocalEvidenceRevision(root, ConfigurationRoot(), accountKey, histFrom, histToLimit, now);
@@ -1069,7 +1071,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (StringValue(item,"Error")=="Unreadable") { check["Error"]="Unreadable"; continue; }
                 var counts = new Dictionary<string,int>();
                 var rawCounts = item.ContainsKey("Rejections") ? item["Rejections"] as Dictionary<string,object> : null;
-                if (rawCounts!=null) foreach (var key in new[] {"small","partial","conflict","invalid","empty","mixed","edge","paid"})
+                if (rawCounts!=null) foreach (var key in new[] {"small","partial","conflict","invalid","empty","mixed","edge","paid","unattributed"})
                     if (rawCounts.ContainsKey(key) && rawCounts[key] is int && (int)rawCounts[key]>0) counts[key]=(int)rawCounts[key];
                 check["Rejections"]=counts;
                 var models = new List<Dictionary<string,object>>();

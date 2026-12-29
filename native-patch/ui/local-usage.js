@@ -1,5 +1,5 @@
 import { releaseDate, compactLocalTokens, decimalText, numberText, localDayIndex, localDayKey, validLocalModels } from "./config.js";
-import { billingEstimate, moneyText, localPercent, weeklyBasisText } from "./pricing.js";
+import { billingEstimate, moneyText, localPercent, unpricedHint, weeklyBasisText } from "./pricing.js";
 import { renderSyncMembers } from "./sync-members.js";
 
 export function createLocalUsage(ui) {
@@ -450,10 +450,11 @@ export function createLocalUsage(ui) {
     const reference=document.querySelector("#codex-quota-popover .cq-reference-pane");
     reference.querySelector(".cq-local-estimate-methods")?.remove();
     reference.querySelectorAll(".cq-local-excluded").forEach(node=>node.remove());
+    const source=data.reference || {models:null,status:"unavailable",selectedPlan:null,planName:""};
+    const validReference=["ok","stale","snapshot","needs_plan","unavailable"].includes(source.status) && referenceMaps(source);
+    const [localUsageBaselines, localApiBaselines, policy] = ui.pricing.setBaselines(validReference);
+    const unsupportedPlan=source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase());
     {
-      const source=data.reference || {models:null,status:"unavailable",selectedPlan:null,planName:""};
-      const validReference=["ok","stale","snapshot","needs_plan","unavailable"].includes(source.status) && referenceMaps(source);
-      const [localUsageBaselines, localApiBaselines, policy] = ui.pricing.setBaselines(validReference);
       // Completed turns are cached indefinitely. Re-read them when the helper activates a new baseline.
       if (policy && policy.basis !== "unverified" && data.end === localDate(new Date())) {
         const key = JSON.stringify([scope, plan, source.models, source.apiModels, source.calibrated, source.suspect]);
@@ -485,6 +486,9 @@ export function createLocalUsage(ui) {
             ? words(`沿用 ${rolling.asOf} 校准值`, `Using ${rolling.asOf} estimate`) :
             rolling ? words("滑动校准", "Rolling calibration") :
             calibrated ? words("账号校准","Account calibrated") : "ModelDial";
+          if (policy.website && source.standalone && /^\d{4}-\d{2}-\d{2}$/.test(source.referenceSnapshotAt))
+            basis.title=words(`本机估算 · 基准核对日期 ${source.referenceSnapshotAt}`,
+              `Local estimate · Reference checked ${source.referenceSnapshotAt}`);
           name.append(basis);
           if (rolling) {
             const {recent, history, modeldial} = rolling.weights;
@@ -513,21 +517,12 @@ export function createLocalUsage(ui) {
       const planRow=panel.cqReferenceRow;
       planRow.hidden=(source.planName || globalThis.__codexQuotaOfficialPayload?.planName)?.toLowerCase()!=="pro";
       planRow.querySelector("select").value=ui.pricing.localReferencePlan;
-      const note=reference.querySelector(".cq-local-reference-status");
       const retry=reference.querySelector(".cq-reference-retry");
       const referenceFailed=source.status==="stale" || Boolean(source.referenceCheckFailed || source.referenceErrorCode);
       const reason=source.referenceErrorCode==="REFERENCE_NETWORK" ? words("网络异常","Network error")
         : source.referenceErrorCode==="REFERENCE_SOURCE" ? words("未找到数据源","Source not found")
         : source.referenceErrorCode==="REFERENCE_INVALID" ? words("校验失败","Invalid data")
         : words("更新失败","Update failed");
-      const unsupportedPlan=source.status === "unavailable" && ["team","business","enterprise","go"].includes(source.planName?.toLowerCase());
-      const warnings = [...(policy?.suspect || [])].map(name=>name.replace(/^gpt-/,""));
-      note.textContent=unsupportedPlan
-          ? words("该套餐暂无可核验的周额度参考。", "No verified weekly reference for this plan.")
-        : policy?.basis === "unverified" ? words("缺少可靠的周期基准，暂停周额度估算。", "No reliable cycle reference. Weekly estimates paused.")
-        : warnings.length ? words("基准偏差较大 · ", "Reference mismatch · ") + warnings.join(", ")
-        :!validReference || source.status==="unavailable" ? words("参考数据暂不可用", "References unavailable") : "";
-      note.toggleAttribute('data-cq-warning',Boolean(note.textContent));
       if(retry) {
         retry.hidden=Boolean(unsupportedPlan) || !(!validReference || source.status==="unavailable" || referenceFailed);
         retry.disabled=false;
@@ -545,7 +540,7 @@ export function createLocalUsage(ui) {
     result.replaceChildren();
     const totals = data.models.reduce((sum,row) => ({input:sum.input+row.inputTokens, cache:sum.cache+row.cachedInputTokens,
       output:sum.output+row.outputTokens, tokens:sum.tokens+row.totalTokens}), {input:0,cache:0,output:0,tokens:0});
-    const hasBaselines=ui.pricing.localUsageBaselines.size || ui.pricing.localApiBaselines.size;
+    const hasBaselines=localUsageBaselines.size || localApiBaselines.size;
     const overall=localQuotaEstimate(data.models);
     const excluded=overall.excluded;
     const {cost, unpriced, unsupported, missingWrites, partial:apiPartial} = apiPricing(data.models);
@@ -569,7 +564,23 @@ export function createLocalUsage(ui) {
       lastState !== "credits" && lastState !== "capped");
     const planEstimate = planView ? split?.estimate : null;
     const primary = billing ? planEstimate : overall;
-    const estimate = Array.isArray(billing?.planSlices) && split?.estimate || overall;
+    const sliced = billing?.planSlices !== undefined || billing?.unpricedTokens != null;
+    const estimate = sliced || planMaps ? split?.estimate || {basis:"unverified", token:null} : overall;
+    const needsProTier = !localOnly && !ui.pricing.localReferencePlan && (data.reference?.status === "needs_plan" ||
+      globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
+    const coverageNote = !needsProTier && !unsupportedPlan && split?.estimate && unpricedHint(words, split.estimate);
+    // Only the allowlisted reason labels belong in the copyable self-check.
+    displayedUsage.estimateIssue = coverageNote ? split.estimate.reasons.join(" · ") : "";
+    // A single reference can be unavailable even when the interval has valid prices.
+    const referenceStatus=reference.querySelector(".cq-local-reference-status");
+    const warnings = [...(policy?.suspect || [])].map(name=>name.replace(/^gpt-/,""));
+    referenceStatus.textContent=unsupportedPlan
+        ? words("该套餐暂无可核验的周额度参考。", "No verified weekly reference for this plan.")
+      : coverageNote ? coverageNote
+      : policy?.basis === "unverified" ? ""
+      : warnings.length ? words("基准偏差较大 · ", "Reference mismatch · ") + warnings.join(", ")
+      : !validReference || source.status==="unavailable" ? words("参考数据暂不可用", "References unavailable") : "";
+    referenceStatus.toggleAttribute("data-cq-warning",Boolean(referenceStatus.textContent));
     const tokenHeadline = billing && !planEstimate?.range;
     const {budgetPeriod,budgetUnit,budgetLimit,timeZone} = ui.config.preferences;
     const budgetAmount = budgetUnit === "api" ? cost?.[0] : totals.tokens;
@@ -660,8 +671,6 @@ export function createLocalUsage(ui) {
       footer.hidden = !panel.querySelector(".cq-interval-controls").hidden;
     }
     syncLocalClock();
-    const needsProTier = !localOnly && !ui.pricing.localReferencePlan && (data.reference?.status === "needs_plan" ||
-      globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
     if (period === "today" && Array.isArray(data.daily)) {
       const official = sparkbarOfficialPlan();
       const matched = !needsProTier && data.reference?.planName === official &&
@@ -674,7 +683,7 @@ export function createLocalUsage(ui) {
     intervalValue.hidden=localOnly && Boolean(data.eventCount);
     if (tokenHeadline && data.eventCount) {
       const amount=addText("span","cq-reading-amount",compactLocalTokens(totals.tokens).text,intervalValue);
-      amount.title=`${numberText(totals.tokens)} token`;
+      amount.title=`${numberText(totals.tokens)} token` + (coverageNote ? " · " + coverageNote : "");
       addText("span", "cq-local-estimate-unit", "tokens", amount);
     } else if(needsProTier) {
       intervalValue.textContent="—";
@@ -704,10 +713,12 @@ export function createLocalUsage(ui) {
       choose.onclick=()=>openSettings(choose,".cq-local-reference-plan");
     }
     if(primary?.exemptOnly) intervalValue.title=words("自动审核不占周额度","Automatic review uses no weekly quota");
-    const partialEstimate=!localOnly && !needsProTier && data.eventCount && (hasBaselines || planMaps || planEstimate?.range) && primary?.partial;
+    const partialEstimate=!localOnly && !needsProTier && data.eventCount && (hasBaselines || planMaps || planEstimate?.range || coverageNote) && primary?.partial;
     if (primary && (partialEstimate || primary.range && (data.partial || primary.partial || split?.pending))) {
       const count=(billing ? billing.included : data.models).length;
-      const note=split?.pending || (planEstimate?.partial && billing.planSlices) ? words("仅计已确认的套餐用量","Confirmed plan usage only") : primary.covered<count
+      let note=coverageNote;
+      if (split?.pending) note=[note,words("仅计已确认的套餐用量","Confirmed plan usage only")].filter(Boolean).join(" · ");
+      if (!note) note=primary.covered<count
         ? words(`${primary.covered} / ${count} 个模型可估算`,`${primary.covered} / ${count} models estimated`) +
           (data.partial ? words(" · 日志不完整"," · Incomplete logs") : "")
         : words("统计不完整","Incomplete");
@@ -760,7 +771,9 @@ export function createLocalUsage(ui) {
       coverage.open=foldStates.get("cq-account-sampling") ?? false;
       const accountRow=addText("summary","cq-local-recent-account","",coverage);
       const sampling=addText("div","cq-account-coverage","",coverage);
-      accountRow.title=words("官方周进度实测变化","Measured change in official weekly usage");
+      accountRow.title=source.standalone && policy?.website
+        ? words("账号周用量变化，可能包含其他客户端","Account weekly usage change, including possible activity on other clients")
+        : words("官方周进度实测变化","Measured change in official weekly usage");
       const incomplete = account.status === "partial";
       const measurement = (incomplete ? words("部分实测 ","Partial ") : billing ? words("周实测 ","Week ") : words("实测 ","Measured "))+
         change+(billing ? " pp" : "%");
@@ -846,6 +859,7 @@ export function createLocalUsage(ui) {
         if (split.status) support.textContent = split.status;
         if (split.plan) {
           const line = addText("div", "cq-billing-plan", "", support);
+          if (coverageNote) line.title = coverageNote;
           addText("span", "", words("套餐内", "Plan"), line);
           addText("strong", "", split.plan, line);
         }
@@ -871,11 +885,11 @@ export function createLocalUsage(ui) {
         partialShown=!billing && data.partial;
       }
     }
-    if (!localOnly && data.reference?.basis && !needsProTier) {
+    if (!localOnly && (data.reference?.basis || sliced) && !needsProTier) {
       const models = billing ? [billing, ...peers.map(member=>member.billing)]
         .flatMap(part => validLocalModels(part?.included) ? part.included : []) : row.group?.enabled && row.group.combined?.models;
-      const basis = planEstimate || (validLocalModels(models) ? localQuotaEstimate(models) : estimate);
-      const label = billing && !models.length ? "" : weeklyBasisText(words, basis);
+      const basis = split?.estimate || (validLocalModels(models) ? localQuotaEstimate(models) : estimate);
+      const label = billing && (!models.length || sliced && !split?.estimate) ? "" : weeklyBasisText(words, basis);
       if (label) addText("div","cq-weekly-basis",label,recent)
         .toggleAttribute("data-cq-warning",basis.suspect || basis.basis === "unverified");
     }
@@ -938,11 +952,12 @@ export function createLocalUsage(ui) {
               ? words(`自动审核不占周额度 · ${numberText(item.tokens)} token`,
                   `Automatic review uses no weekly quota · ${numberText(item.tokens)} tokens`)
               : `${numberText(item.tokens)} token`;
+          if (item.key === "plan" && coverageNote) line.title += " · " + coverageNote;
           line.setAttribute("aria-description",line.title);
         }
       }
       if (split && !split.status) {
-        const trial=data.reference?.trialApiModels;
+        const trial=(!sliced || data.reference?.basis!=="unverified" && !coverageNote) && data.reference?.trialApiModels;
         const included=billing.included.filter(item=>item.model!==ui.pricing.quotaExemptModel && item.totalTokens>0);
         if (trial && included.length && !data.partial && included.every(item=>
           Number.isFinite(trial[item.model]) && trial[item.model]>0 && trial[item.model]<1e9 && !item.cacheWriteInputTokens)) {
@@ -1044,7 +1059,7 @@ export function createLocalUsage(ui) {
       }
     }
     // Reference coverage never changes which recorded tokens are counted.
-    if(excluded && hasBaselines) {
+    if(excluded && hasBaselines && !sliced && !coverageNote) {
       const tokens = compactLocalTokens(excluded).text;
       addText("p","cq-local-excluded",unsupported ? words(`${tokens} token 未计入周估算`,`${tokens} tokens excluded from weekly estimate`) :
         words(`${tokens} token 无周参考`,`${tokens} tokens without weekly references`),reference.querySelector(".cq-local-weekly-reference"));
@@ -1319,6 +1334,7 @@ export function createLocalUsage(ui) {
 
   return {
     get readingUsage() { return !!localUsageTimer; },
+    get estimateIssue() { return currentDisplay() ? displayedUsage.estimateIssue : ""; },
     get localUsagePlanStale() { return localUsagePlanStale(); },
     syncLocalRefresh, warmSparkbar, showSparkbarSummary, requestLocalUsage, showPendingUsage, sparkbarPlanKey,
     sparkbarDays, renderSparkbar, openLocalUsage,

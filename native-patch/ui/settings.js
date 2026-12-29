@@ -150,8 +150,9 @@ export function createSettings(ui) {
     };
     const syncChecks = Array.isArray(data.SyncChecks) ? data.SyncChecks.filter(Array.isArray) : [];
     const calibration = [];
+    if (ui.usage.estimateIssue) calibration.push([words("所选时段估算","Selected interval estimate"),ui.usage.estimateIssue]);
     for (const check of data.Calibration || []) {
-      const label = words("校准 ", "Calibration ") + check.Plan;
+      const label = words("后台校准 ", "Background calibration ") + check.Plan;
       if (check.Error) {
         calibration.push([label,words("记录读取失败","Ledger unavailable")]);
         continue;
@@ -165,7 +166,7 @@ export function createSettings(ui) {
         const weights = m.Recent || m.History || m.ModelDial
           ? words(`近期 ${m.Recent}% · 历史 ${m.History}% · ModelDial ${m.ModelDial}%`,
                   `Recent ${m.Recent}% · History ${m.History}% · ModelDial ${m.ModelDial}%`)
-          : words("暂停估算","Paused");
+          : words("校准暂停","Calibration paused");
         const sample = m.CarriedDays
           ? words(`有效 ${m.ValidDays} 天 · 沿用 ${m.CarriedDays} 天前的校准值`,
               `${m.ValidDays} valid days · Using calibration from ${m.CarriedDays}d ago`)
@@ -177,7 +178,7 @@ export function createSettings(ui) {
       if (initial.length) calibration.push([label+" · ModelDial 100%",initial.join(" · ")]);
       const reasons = {small:words("增量小","Small"),partial:words("缺记录","Gaps"),conflict:words("采样冲突","Conflicts"),
         invalid:words("计费不明","Unpriced"),empty:words("无用量","Empty"),mixed:words("混合模型","Mixed"),
-        edge:words("边界误差","Edges"),paid:"Credits"};
+        edge:words("边界误差","Edges"),paid:"Credits",unattributed:words("账号增量未匹配","Unmatched account usage")};
       const excluded=Object.entries(check.Rejections).map(([key,n])=>reasons[key]+" "+n);
       if (excluded.length) calibration.push([words("截断或跳过次数 ","Cuts or skips ")+check.Plan,excluded.join(" · ")]);
     }

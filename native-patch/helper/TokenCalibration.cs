@@ -62,7 +62,7 @@ internal static partial class CodexNativeQuotaPatch
                     var p=period.Samples[sample++];
                     if (p.UtcTicks>before && ConflictingReading(p,billing,period.Reset,trial.Official)) broken=true;
                 }
-                if (!broken && (MissingUsage(period.Partial,before,end) ||
+                if (!broken && (MissingUsage(period.Partial,before,end) || trial.Unexplained(before,end) ||
                     !weeklyOnly && billing.Phase(before+1,end)!=0 ||
                     billing.OverlapsPaid(before+1,end) || billing.ReportedPaid(before+1,end))) broken=true;
                 if (broken)

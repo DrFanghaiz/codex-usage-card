@@ -25,7 +25,9 @@ internal static partial class CodexNativeQuotaPatch
         // Rule 23 parses Codex's <ThreadUUID>_<PageUUID> rollout filenames, validates
         // the thread prefix, and verifies offline legacy plain frames against their
         // compressed archives. Force an on-disk rescan so PageId and links are rebuilt.
-        private const int RulesVersion=23;
+        // Rule 24 reprojects the stored frames. The wire format and page
+        // coordinates have not changed; offline sources remain available.
+        private const int RulesVersion=24;
         private const int PageCoordinatesVersion=23;
         private const string LedgerSchema=@"
 CREATE TABLE IF NOT EXISTS meta(rev INTEGER NOT NULL, rules INTEGER NOT NULL);
@@ -49,6 +51,8 @@ CREATE INDEX IF NOT EXISTS by_turn ON events(turn);
 CREATE TABLE IF NOT EXISTS gaps(family TEXT, at INTEGER, untilAt INTEGER, scope TEXT, payload BLOB);
 CREATE INDEX IF NOT EXISTS gaps_family ON gaps(family);
 CREATE INDEX IF NOT EXISTS gaps_until ON gaps(untilAt);
+CREATE TABLE IF NOT EXISTS baseline_diag(family TEXT, at INTEGER, untilAt INTEGER, kind TEXT, reason TEXT, attribution TEXT);
+CREATE INDEX IF NOT EXISTS baseline_family ON baseline_diag(family);
 CREATE TABLE IF NOT EXISTS samples(family TEXT, at INTEGER, owner TEXT, used REAL, reset REAL, shortReset REAL, balance REAL, noCredits INTEGER);
 CREATE INDEX IF NOT EXISTS samples_family ON samples(family);
 CREATE INDEX IF NOT EXISTS samples_owner ON samples(owner,at);
@@ -1184,6 +1188,7 @@ CREATE TEMP TABLE affected(id TEXT PRIMARY KEY);");
             using (var a=db.Prepare("INSERT INTO affected VALUES(?)")) foreach (var id in visited) a.Run(id);
             db.Exec(@"INSERT INTO old_events SELECT k,owner,stamp,at FROM events WHERE family IN (SELECT id FROM affected);
 DELETE FROM gaps WHERE family IN (SELECT id FROM affected);
+DELETE FROM baseline_diag WHERE family IN (SELECT id FROM affected);
 DELETE FROM page_diag WHERE family IN (SELECT id FROM affected);
 CREATE TEMP TABLE kept_samples(rowid INTEGER PRIMARY KEY);
 DELETE FROM corrections WHERE family IN (SELECT id FROM affected);");
@@ -1421,6 +1426,7 @@ AND ifnull(used,-1)=ifnull(?,-1) AND reset=? AND shortReset=? AND ifnull(balance
             var finalSources=new Dictionary<string,byte>();
             var emittedSourceUnconfirmed=new HashSet<string>(StringComparer.Ordinal);
             using (var gap=db.Prepare("INSERT INTO gaps VALUES(?,?,?,?,?)"))
+            using (var decision=db.Prepare("INSERT INTO baseline_diag VALUES(?,?,?,?,?,?)"))
             using (var old=db.Prepare(@"SELECT o.owner,o.stamp,o.at,e.family=? AND e.origin=? AND e.reason=? AND e.payload=?
 FROM old_events o JOIN events e ON o.k=e.k WHERE o.k=?"))
             using (var forget=db.Prepare("DELETE FROM old_events WHERE k=?"))
@@ -1590,8 +1596,13 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                     {
                         BoundedPriorUnknownCheck boundCheck;
                         if (BoundedPriorUnknowns.TryGetValue(issue, out boundCheck) &&
+                            (boundCheck.PlainEndpoints != null && boundCheck.PlainEndpoints.Any(endpoint => {
+                                Entry kept;
+                                return conflict.Contains(endpoint.Key) || !Selected.TryGetValue(endpoint.Key, out kept) ||
+                                    !SamePaginatedEntryDetail(endpoint, kept);
+                            }) ||
                             !PriorUnknownsCleanInProjection(boundCheck.PriorAt, boundCheck.ExpectedOwner, boundCheck.PriorUnknowns,
-                                scoped, finalSources, emittedSourceUnconfirmed, conflict))
+                                scoped, finalSources, emittedSourceUnconfirmed, conflict)))
                         {
                             projected = projected.WithoutSince();
                             if (trackedSeam) seamFinalKind[issue.Key] = PaginationLookupIssue.CopyConflict;
@@ -1618,6 +1629,7 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         }
                         if (matched && pure) { owner="!"; pureOther=true; }
                     }
+                    string attribution = "unattributed";
                     if (!pureOther && scoped.TryGetValue(projected.Key,out owner) && owner!=null)
                     {
                         // Ownership of the final response alone does not prove the missing
@@ -1627,14 +1639,16 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         if (projected.NeedsBaseline || projected.Before)
                         {
                             Log issueLog;
-                            bool soleOwner = projected.Since.HasValue && projected.At != default(DateTimeOffset) &&
-                                facts.TryGetValue(projected.Key, out issueLog) && issueLog.AccountKey == owner &&
-                                !PageContradictsAccount(issueLog, owner, projected.At) &&
-                                ActiveLedgerOwner(projected.Since.Value.UtcTicks, true) == owner &&
-                                ActiveLedgerOwner(projected.At.UtcTicks, true) == owner &&
-                                ObservationRun(projected.Since.Value.UtcTicks, owner) == ObservationRun(projected.At.UtcTicks, owner) &&
-                                !HasObservationConflictBetween(projected.Since.Value.UtcTicks, projected.At.UtcTicks);
-                            if (!soleOwner) owner = null;
+                            attribution = !projected.Since.HasValue ? "unknown-start" :
+                                projected.At==default(DateTimeOffset) || !facts.TryGetValue(projected.Key, out issueLog) ||
+                                issueLog.AccountKey!=owner || PageContradictsAccount(issueLog,owner,projected.At)
+                                    ? "owner-conflict" :
+                                ActiveLedgerOwner(projected.Since.Value.UtcTicks,true)!=owner ||
+                                ActiveLedgerOwner(projected.At.UtcTicks,true)!=owner ? "unconfirmed-endpoints" :
+                                ObservationRun(projected.Since.Value.UtcTicks,owner)!=ObservationRun(projected.At.UtcTicks,owner) ||
+                                HasObservationConflictBetween(projected.Since.Value.UtcTicks,projected.At.UtcTicks)
+                                    ? "interrupted-auth" : "account";
+                            if (attribution!="account") owner=null;
                         }
                     }
                     if (projected.InitialBalance)
@@ -1667,8 +1681,21 @@ OR events.reason<>excluded.reason OR events.payload<>excluded.payload"))
                         }
                         if (!ok) projected = projected.WithInitialBalance(false);
                     }
-                    gap.Run(family,projected.Since.HasValue ? projected.Since.Value.UtcTicks : projected.Before ? 0 : projected.At.UtcTicks,
-                        projected.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : projected.At.UtcTicks,owner,LedgerBytes(issue:projected));
+                    long left = projected.Since.HasValue ? projected.Since.Value.UtcTicks : projected.Before ? 0 : projected.At.UtcTicks;
+                    long right = projected.At==default(DateTimeOffset) ? DateTime.MaxValue.Ticks : projected.At.UtcTicks;
+                    gap.Run(family,left,right,owner,LedgerBytes(issue:projected));
+                    // Local diagnostics follow the same family transaction as the
+                    // gap. No identity, raw response, or source path is exported.
+                    if (projected.NeedsBaseline && projected.AffectsTotals && !pureOther)
+                    {
+                        string kind=projected.InitialBalance ? "initial" : projected.Since.HasValue ? "bounded" : "open";
+                        string reason=projected.InitialBalance ? "verified-initial" :
+                            projected.Since.HasValue ? "prior-counter" :
+                            issue.Since.HasValue ? "conflicting-copy" :
+                            issue.InitialBalance ? "owner-conflict" :
+                            projected.BaselineReason ?? "missing-prior";
+                        decision.Run(family,left,right,kind,reason,attribution);
+                    }
                 }
                 long diagUnrecognized=0, diagMissing=0, diagMismatch=0, diagConflict=0, diagBounded=0, diagReconciled=0;
                 foreach (var log in Logs.Values)

@@ -5,6 +5,7 @@ param(
   [switch]$SkipHelperBuild,
   [switch]$SkipWindowsRegressions,
   [switch]$CiWindowsOnly,
+  [string]$RollbackHelper,
   [string[]]$Only
 )
 
@@ -101,6 +102,9 @@ $windowsRegressions = @(
   'calibration_gap_regressions.ps1',
   'calibration_concurrency_regressions.ps1',
   'cycle_recovery_regressions.ps1',
+  'weekly_cycle_context_regressions.ps1',
+  'weekly_cycle_path_regressions.ps1',
+  'rule24_calibration_regressions.ps1',
   'usage_sync_regressions.ps1',
   'usage_worker_regressions.ps1',
   'billing_phase_refresh_regressions.ps1'
@@ -203,7 +207,11 @@ try {
       }
       Invoke-Suite ("ps51:" + $scriptName) {
         $global:LASTEXITCODE = 0
-        & $ps51 -NoProfile -ExecutionPolicy Bypass -File $scriptPath
+        $extra = @()
+        if ($scriptName -eq 'ledger_rollback_regressions.ps1' -and $RollbackHelper) {
+          $extra = @('-PreviousHelper', (Resolve-Path -LiteralPath $RollbackHelper).Path)
+        }
+        & $ps51 -NoProfile -ExecutionPolicy Bypass -File $scriptPath @extra
       }
     }
   }

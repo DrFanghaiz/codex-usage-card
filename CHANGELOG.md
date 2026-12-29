@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.17 独立账号估算与跨周期计价（必更）
+
+独立使用的 Plus 和 Pro 在新周期默认按 ModelDial 估算。查询跨越额度重置时，分别使用各段已确认的报价。修复采样冲突造成的估算暂停，账本规则 24 支持在证据补齐后复核历史校准样本。详见 [v3.7.17 发布记录](docs/releases/v3.7.17.md)。
+
 ## v3.7.16 成员额度对比与签名更新（必更）
 
 成员排序、横条和模型分段统一按估算额度显示。改进缓存命中率、跨页日图和部分估算提示。新增两条官方签名清单备用线路、自动重试和可复制的更新诊断。详见 [v3.7.16 发布记录](docs/releases/v3.7.16.md)。

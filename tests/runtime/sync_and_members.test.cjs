@@ -191,6 +191,103 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
     } finally { await close(page); }
   }
 });
+test('cross-cycle estimates use both pinned tiers through a member refresh and the Today preview', async () => {
+  const page = await pageFor(officialPayload(), {width:252,height:850}, {timezoneId:'Asia/Shanghai'});
+  try {
+    await page.clock.install({time:new Date('2026-12-29T10:18:00+08:00')});
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const model='gpt-6.3-astra', rows=n=>[fixture.sparkbarModel(n,model)];
+    const old={planName:'pro',selectedPlan:'pro100',basis:'cycle',status:'snapshot',apiModels:{[model]:400}};
+    const current={planName:'plus',selectedPlan:'plus',basis:'cycle',status:'ok',apiModels:{[model]:800}};
+    const data=localUsagePayload(range,{models:rows(2e6),reference:{...current,basis:'unverified'}});
+    const first={window:0,plan:old.selectedPlan,reference:old,models:rows(1e6)};
+    const second={window:2,plan:current.selectedPlan,reference:current,models:rows(1e6)};
+    const split=data.interval.billing={included:data.models,credits:[],unknown:[],planSlices:[first,second]};
+    const self={memberId:'self',nickname:'Local',isLocal:true,eventCount:2,models:data.models,billing:split};
+    const peer={memberId:'peer',nickname:'Peer',isLocal:false,eventCount:1,models:rows(1e6),
+      billing:{included:rows(1e6),credits:[],unknown:[],planSlices:[],unpricedTokens:1e6}};
+    const group=data.interval.group={enabled:true,members:[self,peer],combined:{models:rows(3e6)}};
+    const {start,end}=data.interval;
+    data.interval.account={status:'partial',usedPercent:8,sampledStartAt:start,sampledEndAt:end,crossReset:true,earlyReset:true,
+      segments:[{startAt:start,endAt:'2026-12-29T07:18:00+08:00',usedPercent:3},
+        {startAt:'2026-12-29T09:04:00+08:00',endAt:end,usedPercent:5}]};
+    const primary=page.locator('.cq-local-primary-estimate'), total=page.locator('.cq-member-estimate-total');
+    // An old Pro price must be bound to this window, independently of the currently selected tier.
+    for (const plan of [undefined,'pro200']) {
+      split.planSlices=[{...first,plan},second];
+      await updateLocalUsage(page,data,id);
+      assert.equal(await primary.textContent(),'≈ 1%部分');
+      assert.match(await primary.getAttribute('title'),/1M tokens 未计入估算/);
+    }
+    split.planSlices=[first,second];
+    await updateLocalUsage(page,data,id);
+    assert.equal(await primary.textContent(),'≈ 3%');
+    assert.equal(await page.locator('.cq-local-recent-account').innerText(),'部分实测 +8 pp');
+    assert.equal(await total.innerText(),'3%');
+    assert.match(await total.getAttribute('title'),/未计入估算/);
+    await page.locator('.cq-group-usage > summary').click();
+    assert.equal(await page.locator('[data-self] .cq-billing-plan').innerText(),'3%');
+    assert.match(await page.locator('.cq-group-member:not([data-self]) .cq-member-billing').getAttribute('title'),/未计入估算/);
+    await page.clock.fastForward(60001);
+    const refresh=await localUsageRequest(page);
+    peer.billing.planSlices=[first];
+    delete peer.billing.unpricedTokens;
+    await updateLocalUsage(page,{interval:{start,end,group}},refresh.id);
+    assert.equal(await total.innerText(),'5%');
+    assert.equal(await total.getAttribute('data-partial'),null);
+    assert.equal(await primary.textContent(),'≈ 3%');
+    assert.deepEqual(await page.locator('.cq-group-track > i').evaluateAll(bars=>bars.map(b=>b.style.width)),['60%','40%']);
+    await page.keyboard.press('Escape');
+    await settle(page);
+    await page.locator('#codex-quota-trigger').hover();
+    assert.match(await page.locator('#cq-refresh-message[data-cq-summary]').innerText(),/今日 2M · 周额度等值 ≈ 3%/);
+  } finally { await close(page); }
+});
+
+test('cross-cycle slices cannot duplicate a window or replace another model or tier with equal tokens', async () => {
+  const page=await pageFor();
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const model='gpt-6.3-astra', row=fixture.sparkbarModel(1e6,model);
+    const counts={inputTokens:1e6,cachedInputTokens:0,outputTokens:0,totalTokens:1e6};
+    const fast={...row,tiers:{fast:counts}};
+    const models=[{...fixture.sparkbarModel(2e6,model),tiers:{default:counts,fast:counts}}];
+    const reference={planName:'plus',selectedPlan:'plus',basis:'cycle',status:'ok',apiModels:{[model]:800,'gpt-6.2-sol':200}};
+    const data=localUsagePayload(range,{models,reference});
+    const first={window:0,models:[row],reference},second={window:1,models:[fast],reference};
+    const split=data.interval.billing={included:models,credits:[],unknown:[],planSlices:[first,second]};
+    data.interval.group={enabled:true,members:[{isLocal:true,memberId:'self',nickname:'Local',models,eventCount:2,billing:split}],combined:{models}};
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-group-usage > summary').click();
+    const primary=page.locator('.cq-local-primary-estimate'),total=page.locator('.cq-member-estimate-total');
+    assert.equal(await primary.textContent(),'≈ 3%');
+    const half={...fixture.sparkbarModel(5e5,model),tiers:{fast:{...counts,inputTokens:5e5,totalTokens:5e5}}};
+    for (const invalid of [{...second,window:0},{...second,models:[row]},{...second,models:[half,half]},
+        {...second,models:[fixture.sparkbarModel(1e6,'gpt-6.2-sol')]}]) {
+      split.planSlices=[first,invalid];
+      await updateLocalUsage(page,data,id);
+      assert.doesNotMatch(await primary.textContent(),/%/);
+      assert.equal(await total.innerText(),'—');
+      assert.equal(await page.locator('.cq-group-seg').count(),0);
+      assert.ok(await page.locator('.cq-local-estimate-methods').isHidden());
+    }
+    Object.assign(split,{planSlices:[second],unpricedTokens:1e6,boundaryTokens:1e6});
+    await updateLocalUsage(page,data,id);
+    assert.match(await primary.textContent(),/^≈ 2%/);
+    assert.match(await primary.getAttribute('title'),/跨界/);
+    assert.match(await total.getAttribute('title'),/跨界/);
+    assert.equal(await page.locator('.cq-member-partial').innerText(),'部分');
+    Object.assign(split,{planSlices:[],unpricedTokens:2e6,boundaryTokens:0});
+    await updateLocalUsage(page,data,id);
+    assert.doesNotMatch(await primary.textContent(),/%/);
+    assert.equal(await total.innerText(),'—');
+    assert.match(await page.locator('.cq-billing-split-plan').getAttribute('title'),/2M tokens 未计入估算/);
+    assert.equal(await page.locator('.cq-group-seg').count(),0);
+  } finally { await close(page); }
+});
+
 test('billing transitions during an outstanding query coalesce and discard stale replies',async()=>{
   for (const initial of [100,99]) {
     const official=officialPayload(),week=official.windows.find(w=>w.label==='Weekly');

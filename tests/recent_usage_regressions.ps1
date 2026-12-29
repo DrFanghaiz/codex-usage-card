@@ -28,6 +28,125 @@ public static class RecentUsageRegressions
     }
     private static void S(string account,int minutes,double used) {Sample(account,account+"-session",Now.AddMinutes(minutes),used,Reset);}
     private static Dictionary<string,object> Read(string account,DateTimeOffset from,DateTimeOffset to) {return RecentUsage.Read(Root,Key(account),from,to);}
+    private static void CutInsideConflict() {
+        // Same sequence as the reported Plus failure, relative to the test clock.
+        var start=Now.AddHours(-1);
+        var deadline=start.AddDays(7).ToUnixTimeSeconds();
+        var conflict=start.AddTicks(17813740);
+        var stable=start.AddMinutes(3);
+        Sample("cut","s",start.AddMinutes(-5),0,deadline-379);
+        Sample("cut","s",conflict,0,deadline-48);
+        Sample("cut","s",stable,0,deadline);
+        Sample("cut","s",Now,2,deadline);
+        var key=Key("cut");
+        var id=RecentUsage.CurrentCycle(Root,key,Now);
+        Check((string)id["kind"]=="early" && DateTimeOffset.Parse((string)id["startAt"])==start,"Expected confirmed reset identity");
+        var all=Read("cut",start.AddMinutes(-10),Now);
+        Check((bool)all["crossReset"] && (double)all["usedPercent"]==2,"True cross-cycle usage must survive clipping");
+        foreach(var left in new[]{start,conflict.AddTicks(-1),conflict,conflict.AddTicks(1),stable}) {
+            var window=Read("cut",left,Now);
+            Check(!(bool)window["crossReset"] && (double)window["usedPercent"]==2 &&
+                DateTimeOffset.Parse((string)window["sampledStartAt"])==stable,
+                "Clipping a conflicting reading cannot manufacture a second reset or change the measured endpoints");
+            if (left<=conflict) Check((bool)window["hasGaps"],"The conflict must remain visible");
+        }
+        var cuts=RecentUsage.QuoteCycles(Root,key,start.AddMinutes(-10),Now,Now,null);
+        Check(cuts.Count==2 && cuts[0].Until==start && cuts[1].Start==start && cuts[1].From==stable,
+            "An old price must end at the new cycle identity, even when its safe pricing starts later");
+        Check(RecentUsage.QuoteCycles(Root,key,start,stable,Now,null).Count==0,"No price inside the disputed prefix");
+        Check(Read("cut",stable.AddTicks(1),Now)["usedPercent"]==null,"Outside observations classify but do not contribute to a delta");
+        var fixedInput=new RecentUsage.Timeline(Root,key,start.AddDays(-1),Now);
+        foreach (var end in new[]{conflict,stable,Now.AddTicks(-1),Now}) {
+            var range=fixedInput.Measure(start,end);
+            Check((bool)range["hasGaps"] && !(bool)range["crossReset"] &&
+                (end==Now ? (double)range["usedPercent"]==2 : range["usedPercent"]==null),
+                "Right clipping must not reclassify the prefix or borrow later usage");
+        }
+        var closed=RecentUsage.ClosedCycles(Root,key,start,Now.AddTicks(1),Now);
+        Check(closed.Count==1 && closed[0].Count==2 && closed[0][0].At==stable,
+            "History replay must not train the disputed prefix as an independent cycle");
+        foreach(var row in RecentUsage.SharedSamples(Root,key,Now))
+            Check((long)row[0]!=conflict.ToUnixTimeSeconds(),"The disputed reading is never broadcast as confirmed");
+        Pass("stable classifications and no price in disputed prefix");
+        // The last tick of a second can round up via TotalSeconds. The v3
+        // echo also carries the confirmed deadline, not this raw +1s value.
+        var edge=Now.AddTicks(-1);
+        var wireKey=Key("wire-cut");
+        Sample("wire-cut","s",Now.AddMinutes(-10),1,Reset);
+        Sample("wire-cut","s",edge,2,Reset+1);
+        var echo=RecentUsage.SharedSamples(Root,wireKey,Now);
+        Check(echo.Length==2 && (long)echo[1][0]==edge.ToUnixTimeSeconds() && (long)echo[1][2]==(long)Reset,
+            "The wire timestamp must stay in the same second with the confirmed deadline");
+        var second=DateTimeOffset.FromUnixTimeSeconds(edge.ToUnixTimeSeconds());
+        var joined=new RecentUsage.Timeline(Root,wireKey,second,Now,echo);
+        Check(joined.Measure(second,Now,true)["usedPercent"]==null &&
+            joined.Measure(second,edge.AddTicks(-1),true)["sampledStartAt"]==null,
+            "The rounded copy cannot measure zero or leak into a cut before the original sample");
+        foreach (var other in new[]{new object[]{edge.ToUnixTimeSeconds(),1,Reset},new object[]{edge.ToUnixTimeSeconds(),2,Reset+2}})
+            Check(!new RecentUsage.Timeline(Root,wireKey,second,Now,new[]{other}).IsWireCopy(second.UtcTicks),
+                "Different usage or a nearby third deadline must not be deduplicated");
+        Pass("v3 echoes use exact seconds and the same confirmed deadline as the sender");
+    }
+    private static void QuoteWindows() {
+        var first=Now.AddHours(-4);
+        var second=Now.AddHours(-2).AddSeconds(17);
+        var card=Now.AddMinutes(-45).AddTicks(1234);
+        long oldReset=first.ToUnixTimeSeconds(), deadline=first.AddDays(7).ToUnixTimeSeconds(), next=second.AddDays(7).ToUnixTimeSeconds();
+        Sample("windows","s",first.AddHours(-1),91,oldReset);
+        Sample("windows","s",first.AddMinutes(25),4,deadline);
+        Sample("windows","s",first.AddMinutes(50),43,deadline);
+        Sample("windows","s",second.AddMinutes(12),0,next);
+        Sample("windows","s",second.AddMinutes(42),31,next+1);
+        Sample("windows","s",card,0,next);
+        Sample("windows","s",Now,4,next);
+        var cuts=RecentUsage.QuoteCycles(Root,Key("windows"),first.AddHours(-2),Now,Now,null);
+        Check(cuts.Count==4,"A whole-day estimate needs the old, natural, early and reset-card quotes");
+        Check(cuts[0].Kind=="weekly" && cuts[0].Start==first.AddDays(-7) && cuts[0].Until==first &&
+            cuts[1].Start==first && cuts[1].From==first && cuts[1].Reset==deadline && cuts[1].Until==second &&
+            cuts[2].Kind=="early" && cuts[2].Start==second && cuts[2].From==second && cuts[2].Until==card &&
+            cuts[3].Kind=="in_cycle" && cuts[3].Start==card && cuts[3].From==card && cuts[3].Reset==next &&
+            cuts[2].Reset==next && cuts[3].Until==second.AddDays(7),
+            "Delayed samples retain true starts, old deadlines and the exact reset-card cut");
+        var selected=RecentUsage.QuoteCycles(Root,Key("windows"),second,card,Now,null);
+        Check(selected.Count==1 && selected[0].Start==second && selected[0].Until==card,
+            "The quote at an exclusive end must not enter a historical selection");
+        var inside=RecentUsage.QuoteCycles(Root,Key("windows"),second.AddSeconds(2),second.AddMinutes(1),Now,null);
+        Check(inside.Count==1 && inside[0].Start==second && inside[0].Until==card,
+            "Historical queries before the first reading keep actual cycle bounds, not request bounds");
+        Pass("quote windows, same-day resets, delayed readings and exclusive edges");
+        var month=Now.AddDays(-42);
+        for (int i=0;i<6;i++) {
+            if (i==2) continue;
+            var week=month.AddDays(7*i);
+            Sample("long-range","s",week.AddHours(1),4,week.AddDays(7).ToUnixTimeSeconds());
+        }
+        var historical=RecentUsage.QuoteCycles(Root,Key("long-range"),month,Now,Now,null);
+        Check(historical.Count==5 && historical[0].From==month && historical[1].Until==month.AddDays(14) &&
+            historical[2].From==month.AddDays(21) && historical[4].Until==Now,
+            "Long selections retain old quotes and leave an entirely unobserved week unpriced");
+        Pass("multiweek history never fabricates a missing cycle");
+        var before=Now.AddDays(-2);
+        Sample("damaged","s",before,10,Reset);
+        Sample("damaged","s",Now.AddHours(-2),20,Reset);
+        File.WriteAllText(Day("damaged",Now.AddDays(-1)),"{torn",new UTF8Encoding(false));
+        var after=RecentUsage.QuoteCycles(Root,Key("damaged"),before,Now,Now,
+            new object[][] {new object[]{Now.AddDays(-1).ToUnixTimeSeconds(),15,Reset}});
+        Check(after.Count==2 && after[0].Until==Now.AddDays(-1).AddHours(-12) && after[1].From==Now.AddHours(-2),
+            "No local or remote quote crosses a damaged UTC day before the next confirmed sample");
+        var peers=new object[][] {
+            new object[]{Now.AddMinutes(-5).ToUnixTimeSeconds(),0,Reset},
+            new object[]{Now.AddMinutes(-12).ToUnixTimeSeconds(),80,Reset},
+            new object[]{Now.AddMinutes(-5).ToUnixTimeSeconds(),0,Reset}
+        };
+        var remote=RecentUsage.QuoteCycles(Root,Key("peer-only"),Now.AddHours(-1),Now,Now,peers);
+        Check(remote.Count==2 && remote[0].Until==Now.AddMinutes(-5) && remote[1].Kind=="in_cycle" &&
+            remote[1].From==remote[0].Until,"Unordered peer-only samples can identify one genuine same-deadline reset");
+        peers[2][1]=80;
+        var conflict=RecentUsage.QuoteCycles(Root,Key("peer-only"),Now.AddHours(-1),Now,Now,peers);
+        Check(conflict.Count==1 && conflict[0].Until==Now.AddMinutes(-5),
+            "Conflicting copies at the same instant must not invent a reset or silently extend an old quote");
+        Pass("quote windows respect damaged samples, peer-only resets and conflicting copies");
+    }
     public static void Main(string[] args) {try{Root=args[0];if(args.Length>1)Restart(args[1]);else Run();}catch(Exception error){Console.WriteLine(error.GetType().Name+": "+error.Message);Environment.ExitCode=1;}}
     private static void Restart(string phase) {
         if(phase=="seed") {
@@ -55,6 +174,8 @@ public static class RecentUsageRegressions
         Console.WriteLine("PASS cold tail read failure retries after a real share lock is released");
     }
     public static void Run() {
+        CutInsideConflict();
+        QuoteWindows();
         var unknown=Read("empty",Now.AddDays(-1),Now);Check(unknown["usedPercent"]==null && (string)unknown["status"]=="insufficient_history" && !Directory.Exists(Folder("empty")),"Unknown stays unknown and reads do not create history");Pass("empty history is read-only and unavailable");
         foreach(var offset in new[]{-10,0}) {
             var windows=new List<object>{
@@ -183,6 +304,10 @@ public static class RecentUsageRegressions
         Sample("clock","clock-session",Now.AddMinutes(-20),30,Reset,true);
         Sample("clock","clock-session",Now,33,Reset,true);
         var clippedClock=Read("clock",Now.AddHours(-1),Now);
+        var clockQuotes=RecentUsage.QuoteCycles(Root,Key("clock"),Now.AddHours(-1),Now,Now,
+            new object[][]{new object[]{Now.AddMinutes(-10).ToUnixTimeSeconds(),0,Reset}});
+        Check(clockQuotes.Count==1 && clockQuotes[0].From==Now.AddMinutes(-20) && clockQuotes[0].Until==Now.AddDays(2),
+            "Old clock and peer readings cannot reprice the post-rollback timeline");
         Check((double)clippedClock["usedPercent"]==3 && (bool)clippedClock["clockChanged"] && (bool)clippedClock["hasGaps"] && !(bool)clippedClock["fullWindow"],"A rollback never combines the old and the new observations");
         Check((double)Read("clock",Now.AddMinutes(-60),Now.AddMinutes(-50))["usedPercent"]==1 && File.ReadAllText(Day("clock",Now))==previousClockFile,"Earlier history and source files remain valid");
         Check((bool)Read("clock",Now.AddMinutes(-20),Now)["fullWindow"],"A fully observed range after the rollback can be measured");Pass("clock rollback preserves old files and resumes from a new boundary");
@@ -309,6 +434,11 @@ public static class RecentUsageRegressions
             (double)incCycleAtRecovery["resetAt"]==incReset,
             "Real incident: isolated +2s peer drift must keep weekly cycle starting 12/20 07:30:34 CST, not early 19:02:47");
         var incCycleAtTail=RecentUsage.CurrentCycle(Root,Key("inc"),t190237,incReset+2,incPeers);
+        var tail=RecentUsage.QuoteCycles(Root,Key("inc"),t185709,t190237,t190237,incPeers);
+        var healed=RecentUsage.QuoteCycles(Root,Key("inc"),t185709,t190739,t190739,incPeers);
+        Check(tail.Count==1 && tail[0].Start==incStart && tail[0].Until==t190237 &&
+            healed.Count==1 && healed[0].Start==incStart && healed[0].Until==incEnd && healed[0].Kind=="weekly",
+            "A pending peer shift cuts off the usable tail and recovery rejoins it under its original quote");
         Check(incCycleAtTail!=null && (string)incCycleAtTail["kind"]=="weekly" &&
             (string)incCycleAtTail["startAt"]==incStart.ToString("o") &&
             (double)incCycleAtTail["resetAt"]==incReset,
@@ -386,6 +516,10 @@ public static class RecentUsageRegressions
         Sample("disputed-dip","s",Now.AddMinutes(-10),50,Reset+2);
         Sample("disputed-dip","s",Now,85,Reset);
         var disputedRead=RecentUsage.Read(Root,Key("disputed-dip"),Now.AddMinutes(-30),Now);
+        var disputedQuotes=RecentUsage.QuoteCycles(Root,Key("disputed-dip"),Now.AddMinutes(-30),Now.AddMinutes(2),Now.AddMinutes(2),null);
+        Check(disputedQuotes.Count==2 && disputedQuotes[0].Until==Now.AddMinutes(-10) &&
+            disputedQuotes[1].Start==disputedQuotes[0].Start && disputedQuotes[1].From==Now,
+            "An unresolved cut leaves a gap and resumes the original quote only with confirmed evidence");
         Check((bool)disputedRead["hasGaps"] && !(bool)disputedRead["crossReset"] && (double)disputedRead["usedPercent"]==10,
             "Non-continuous progress during +2s drift must not auto-resolve or bridge across the dispute");
         // Same-timestamp local vs drifted peer must not abort Read or corrupt cycle

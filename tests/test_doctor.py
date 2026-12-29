@@ -73,7 +73,7 @@ ConvertTo-Json -Compress -InputObject $results
                 forecasts = [forecast, cold, dict(forecast,Day=today,Start=start-3600,Days=4),
                              dict(forecast,Day=today,Reset=reset-3600,Days=5),dict(forecast,Day=today+1,Days=6)]
                 zone = subprocess.check_output(['pwsh','-NoProfile','-Command','[TimeZoneInfo]::Local.Id'],text=True).strip()
-                book = dict(Zone=zone, CycleStart=start,CycleReset=reset,Days=days,Forecasts=forecasts,Rejections=dict(small=7,private=5))
+                book = dict(Zone=zone, CycleStart=start,CycleReset=reset,Days=days,Forecasts=forecasts,Rejections=dict(small=7,unattributed=3,private=5))
                 (base/'rolling-v1.json').write_text(json.dumps(book))
                 flagged = base.parent/'pro500'
                 flagged.mkdir()
@@ -96,7 +96,7 @@ ConvertTo-Json -Compress -InputObject $results
                 self.assertEqual([row["Models"] for row in report[:2]], [[],[]])
                 self.assertEqual(len(report),4)
                 report[2]["Models"].sort(key=lambda m: m["Model"],reverse=True)
-                self.assertEqual(report[2],dict(Plan="pro200",Rejections=dict(small=7),Models=[
+                self.assertEqual(report[2],dict(Plan="pro200",Rejections=dict(small=7,unattributed=3),Models=[
                     dict(Model=model,ValidDays=2,FitDays=2,CarriedDays=1,Recent=95,History=0,ModelDial=5),
                     dict(Model='gpt-6.2-sol',ValidDays=0,FitDays=0,CarriedDays=0,Recent=0,History=0,ModelDial=100)]))
                 study = report[3]['TokenExperiment']

@@ -14,6 +14,7 @@
 | 保存和重算 | `LedgerSqlite.cs` 访问 SQLite。`MachineLedger.cs` 保存来源、观测与可重算的事件。`UsageWorker.cs` 运行扫描、上传准备及校准子进程 | 区分已提交、暂存、缺少原文件。重算失败不得发布部分结果 |
 | 多人同步 | `UsageSync.cs` 生成和校验快照、回执、成员状态。`SyncProviders.cs` 定义[同步方式接口](sync-providers.md)，`RelaySyncProvider.cs` 处理现有 HTTP 中继。服务端由 `handler.mjs` 对接内存或 D1 存储 | 用量快照、已验证的扫描时间、在线心跳各有独立用途。心跳不能证明数据完整 |
 | 估算与校准 | `JsonHelpers.cs` 含周期识别。`ModelDialReferences.cs` 读取并缓存各档网站参考价。`AccountCalibration.cs` 合并成员、周期和团队报价。`RollingCalibration.cs` 训练并验证滑动估算。`TokenCalibration.cs` 做本地对照实验 | 保留预测当时的价格与日期。分开验证训练样本、验证样本和当前展示的误差 |
+| 跨周期估算 | `RecentUsage.Timeline` 先判断采样状态及周期，再按查询范围提取实测和可计价时段。`IntervalQuotes.cs` 按周期、档位与日期选价。`UsageWorker.cs` 将实际展示的每日报价单独保存在档位目录的 `prices-<周期起点>.json` 中 | 新周期起点即为旧报价截止点。若冲突尚未解除，新报价从首个可信时刻开始。区间外读数只供分类，不能补进实测增量。核对已计价与未计价用量之和 |
 | 界面 | `index.js` 组装模块。`official-layout.js`、`official-quota.js`、`turns.js` 管理入口和会话。`local-usage.js`、`pricing.js`、`calendar.js`、`usage-charts.js` 展示统计 | 未确认、暂不可用和已确认零用量必须区分。已保存的档位决定估算 |
 | 设置与刷新 | `config.js`、`settings.js`、`sync-settings.js`、`sync-members.js`、`release.js` 和 `alerts.js` 管理设置及提示。`motion.js` 和 `styles/` 处理交互与布局 | 区分用户草稿、提交中的请求和已落盘的设置。跨窗口回执可能乱序 |
 | 更新与安装 | `Network.cs`、`ReleaseUpdates.cs`、`SelfUpdates.cs` 负责线路、版本与校验。根目录安装器校验发布包，[Skill 安装器](../skills/codex-usage-card/scripts/install.ps1) 部署并负责失败恢复 | 下载来源、允许安装的版本、文件清单及摘要分别校验。回滚必须能用旧程序打开账本 |
@@ -60,6 +61,14 @@ Doctor 的 `SyncDiagnostics[].UsageQuality` 中，`openBaselineGaps` 和 `bounde
 
 中继可独立部署。旧 D1 表需要新字段时按需补列，已有快照沿用原缓存标识直至再次上传。支持条件写入的中继在同一事务中验证旧摘要并提交。旧中继只能在上传前复核，两台设备恰好在复核和写入之间同时修改时仍有竞争风险。
 
+### 规则 24 的证据复核
+
+规则 23 升级到 24 时，使用已保存的账本观测重新计算事件归属和缺口，沿用第 23 版分页坐标。较早的未知来源已经单独受保护，且同会话后续有可信的连续累计读数时，允许收窄后续缺口。前序读数和末笔都必须通过最终投影复核。遇到冲突仍保留保护。缺口有多份副本时，合并所有保护区间，只统计一次金额。
+
+本机 `baseline_diag` 表随对应来源一起更新，记录剩余的累计缺口、时间范围及原因。校准账本的 `PauseReason` 说明旧样本为何暂停。遇到 `hard-gap` 需要追溯实际缺口，遇到 `official-missing` 需要复核原采样端点，遇到 `proof-missing` 需要完整重扫。每次补证都使用核验当时的真实覆盖时间，早期未证明的日期不能追溯补签。已被替换的初始报价不能为新的预测提供验证样本。
+
+使用[独立 Plus 测试](../tests/rule24_calibration_regressions.ps1)核对每个阶段。需要调查真实机器时，在原机用[离线工具](../scripts/diagnostics/diagnose_plus.py)处理单独的 SQLite 在线备份和对应的官方历史、Plus 档位记录及本地参考缓存。保留本机时区，快照不得包含登录文件或同步配置。工具在独立目录中用候选 Worker 重算副本，核对认证证据，再用程序集中的校准和提交入口及打包 JS 分别检查全天和官方采样覆盖段。报告含用量与时间，对外分享前请复核。仅凭单机数据不能确定其他设备的用量。
+
 ### 2026-12-26 隔离验收
 
 - 基线 `6cbe18b` 的 35 个套件全部通过。补充故障用例、发布包检查和同步方式接口后，完整回归通过 36 个套件，零失败、零跳过。其中包括 7,303 项多人同步断言、148 个 Edge 界面用例、43 个中继与更新策略用例、27 个 Python 用例和 11 个账本回滚场景。
@@ -86,4 +95,4 @@ Doctor 的 `SyncDiagnostics[].UsageQuality` 中，`openBaselineGaps` 和 `bounde
 git diff --check
 ```
 
-第一条命令更新仓库内生成文件和 Skill 镜像。只读核对已有产物可加 `-Check`。完整套件包含浏览器交互、Windows 进程、SQLite 和本地中继。单独运行 `npm run test:ci` 不能覆盖这些路径。额外的历史版本重放可向 [Worker 回归脚本](../tests/usage_worker_regressions.ps1) 传入 `-PreviousHelper`、`-Rule15Helper`、`-Rule16Helper`、`-Rule19Helper` 和 `-Rule21Helper`，分别使用 v3.7.3、v3.7.4、v3.7.5、v3.7.8 和 v3.7.11 的发布程序副本。
+第一条命令更新仓库内生成文件和 Skill 镜像。只读核对已有产物可加 `-Check`。完整套件包含浏览器交互、Windows 进程、SQLite 和本地中继。单独运行 `npm run test:ci` 不能覆盖这些路径。指定旧版程序进行回滚验证可执行 `./scripts/test_all.ps1 -Only ledger_rollback_regressions -RollbackHelper <旧版程序路径>`。额外的历史版本重放可向 [Worker 回归脚本](../tests/usage_worker_regressions.ps1) 传入 `-PreviousHelper`、`-Rule15Helper`、`-Rule16Helper`、`-Rule19Helper` 和 `-Rule21Helper`，分别使用 v3.7.3、v3.7.4、v3.7.5、v3.7.8 和 v3.7.11 的发布程序副本。

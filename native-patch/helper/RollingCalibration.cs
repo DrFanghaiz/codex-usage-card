@@ -44,6 +44,17 @@ internal static partial class CodexNativeQuotaPatch
             public long Start, Reset, First, Last;
             public string Model;
             public bool Recovered, CoverageOnly;
+            public string PauseReason;
+            // Diagnostic only. A label must never supply missing proof or
+            // change the price carry decision, and old books may omit it.
+            public MeterDay Reviewed(string reason, bool coverageOnly=false)
+            {
+                if (reason==PauseReason && coverageOnly==CoverageOnly) return this;
+                var d=Copy();
+                d.PauseReason=reason;
+                d.CoverageOnly=coverageOnly;
+                return d;
+            }
             public double Points, Cost, LowerCost, UpperCost, EffectivePoints, EffectiveCost;
             public SampleProof Proof;
             public MeterDay Copy()
@@ -152,8 +163,10 @@ internal static partial class CodexNativeQuotaPatch
             DateTimeOffset from,DateTimeOffset until,DateTimeOffset now,List<PlanChange> changes,string plan,out List<ClosedPeriod> periods)
         {
             periods=null;
-            var cycles=RecentUsage.ClosedCycles(root,key,from,until,now);
+            var timeline=new RecentUsage.Timeline(root,key,from,now);
+            var cycles=timeline.Closed(from,until);
             if (cycles==null) return false;
+            var quotes=view.ConfigData==null ? timeline.Prices(from,until) : null;
             periods=new List<ClosedPeriod>();
             foreach (var cycle in cycles)
             {
@@ -161,7 +174,7 @@ internal static partial class CodexNativeQuotaPatch
                 var first=cycle[0].At;
                 var last=cycle.Last().At;
                 long reset=Convert.ToInt64(cycle.Last().Reset);
-                var billing=new LocalUsage.Billing();
+                var billing=new LocalUsage.Billing { WeekDecisions=cycle.ToDictionary(p=>p.At.UtcTicks,p=>p.State) };
                 string segment=null;
                 foreach (var p in cycle)
                 {
@@ -178,7 +191,29 @@ internal static partial class CodexNativeQuotaPatch
                 if (rows==null) return false;
                 var samples=billing.Points;
                 billing.Resolve(first,last);
-                trial.Through=MergeCharges(rows,view.Members,partial,first.UtcTicks,last.UtcTicks,ref trial.Complete);
+                // Re-evaluate against this period's own pin, never today's catalog.
+                var quote=quotes?.FirstOrDefault(q=>Math.Abs(q.Reset-reset)<=1 && q.From<=first && first<q.Until);
+                Map original=null;
+                if (quote!=null)
+                {
+                    var dir=Path.Combine(root,"account-calibration",AccountHash(key),plan);
+                    try { original=Field(ReadCyclePin(dir,plan,quote),"reference") as Map; }
+                    catch (Exception e) when (e is IOException || e is UnauthorizedAccessException ||
+                        e is ArgumentException || e is InvalidOperationException || e is InvalidDataException ||
+                        e is FormatException || e is OverflowException || e is KeyNotFoundException)
+                    {
+                        // Freeze the comparison until history is readable. The live
+                        // cycle can still use its own independent locked price.
+                        LogStartup("calibration-archive-unavailable",0,e);
+                        return false;
+                    }
+                }
+                if (StandaloneQuote(view.ConfigData,original))
+                {
+                    var measured=Measure(samples,billing,rows,view.Members,true,reset,partial,trial);
+                    ScreenStandalone(trial,original,rows,measured);
+                }
+                else trial.Through=MergeCharges(rows,view.Members,partial,first.UtcTicks,last.UtcTicks,ref trial.Complete);
                 if (!trial.Complete) return false;
                 periods.Add(new ClosedPeriod { Trial=trial, Samples=samples, Billing=billing, Rows=rows, Partial=partial, Reset=reset });
             }
@@ -192,6 +227,17 @@ internal static partial class CodexNativeQuotaPatch
             return cut;
         }
 
+        private static int FirstReadingAtOrAfter(List<LocalUsage.WeeklyLogSample> official, long ticks)
+        {
+            int lo=0,hi=official.Count;
+            while (lo<hi)
+            {
+                int mid=(lo+hi)/2;
+                if (official[mid].UtcTicks<ticks) lo=mid+1; else hi=mid;
+            }
+            return lo;
+        }
+
         private static bool ConflictingReading(LocalUsage.WeeklyLogSample p, LocalUsage.Billing billing, long reset,
             List<LocalUsage.WeeklyLogSample> official)
         {
@@ -200,12 +246,7 @@ internal static partial class CodexNativeQuotaPatch
             if (!(p.Reset>0) || Math.Abs(p.Reset-reset)<=1) return false;
             // Only secondary countdowns can drift. Never merge official reset segments.
             if (p.Official || Math.Abs(p.Reset-reset)>3 || Math.Min(p.Reset,reset)<=at+3) return true;
-            int lo=0,hi=official.Count;
-            while (lo<hi)
-            {
-                int mid=(lo+hi)/2;
-                if (official[mid].UtcTicks<p.UtcTicks) lo=mid+1; else hi=mid;
-            }
+            int lo=FirstReadingAtOrAfter(official,p.UtcTicks);
             if (lo==0 || lo==official.Count) return true;
             var a=official[lo-1]; var z=official[lo];
             return Math.Abs(a.Reset-reset)>1 || !ContinuesRun(a,z,reset) || !(p.Used>=a.Used && p.Used<=z.Used);
@@ -246,13 +287,7 @@ internal static partial class CodexNativeQuotaPatch
             var official=period.Trial.Official;
             if (official[0].UtcTicks<=d.First && official.Last().UtcTicks>=d.Last)
             {
-                int first=0, stop=official.Count;
-                while (first<stop)
-                {
-                    int mid=(first+stop)/2;
-                    if (official[mid].UtcTicks<d.First) first=mid+1;
-                    else stop=mid;
-                }
+                int first=FirstReadingAtOrAfter(official,d.First);
                 var a=official[first];
                 if (a.UtcTicks!=d.First || !(a.Used>=0 && a.Used<100) || Math.Abs(a.Reset-period.Reset)>1) return true;
                 int last=first;
@@ -333,6 +368,7 @@ internal static partial class CodexNativeQuotaPatch
                     badSample++;
                 }
                 if (billing.OverlapsPaid(start+1,end) || billing.ReportedPaid(start+1,end)) return "paid";
+                if (trial.Unexplained(start,end)) return "unattributed";
                 return null;
             };
             for (int i = 0; i < official.Count; )
@@ -1200,28 +1236,45 @@ internal static partial class CodexNativeQuotaPatch
                                     (trial.Owns == null || (trial.Owns(d.First) && trial.Owns(end))) &&
                                     InitialSlotsSafeForProof(partialDays, d.Proof, d.First, end))
                                 {
-                                    if (d.CoverageOnly) { d=d.Copy(); d.CoverageOnly=false; }
-                                    active.Add(d);
+                                    active.Add(d.Reviewed(null));
                                 }
-                                else (veto || missing ? suspended : active).Add(d);
+                                else if (veto) suspended.Add(d);
+                                else if (missing) suspended.Add(d.Reviewed(hardLive ? "hard-gap" : "proof-unverified",d.CoverageOnly));
+                                else active.Add(d);
                                 continue;
                             }
-                            var scan=scans.FirstOrDefault(p=>Math.Abs(p.Period.Reset-d.Reset)<=1 && p.First<=end && p.Last>=d.First);
+                            // A closed week can span a missing day or endpoint.
+                            // Rebuilding a run needs both official readings. A
+                            // frozen prior roster uses InvalidFrozenInterval's
+                            // own plateau and reinstatement checks below.
+                            bool rebuild = end>=trial.MembershipFrom;
+                            var scan=scans.FirstOrDefault(p=>Math.Abs(p.Period.Reset-d.Reset)<=1 &&
+                                p.First<=end && p.Last>=d.First && (!rebuild ||
+                                d.First<=end && p.First<=d.First && p.Last>=end &&
+                                p.Period.Trial.Official[FirstReadingAtOrAfter(p.Period.Trial.Official,d.First)].UtcTicks==d.First &&
+                                p.Period.Trial.Official[FirstReadingAtOrAfter(p.Period.Trial.Official,end)].UtcTicks==end));
                             bool hardScan=scan!=null && scan.Period!=live && MissingHardUsage(scan.Period.Partial,d.First,end);
                             bool anyScan=hardScan || scan!=null && scan.Period!=live && MissingUsage(scan.Period.Partial,d.First,end);
                             bool hardMissing=hardLive || hardScan;
+                            if (!hardMissing && scan!=null && scan.Period.Trial.Unexplained(d.First,end))
+                            {
+                                suspended.Add(d.Reviewed("unattributed"));
+                                continue;
+                            }
                             // Missing coverage disqualifies unproven intervals for training.
                             // Independently proven intervals survive unrelated pure initial
                             // balances only when scope, roster, official readings and member
                             // contributions all re-verify cleanly without hard gaps.
-                            if (missing || anyScan)
+                            // A missing official segment cannot be reconstructed by DailyWork.
+                            // Keep its original proof for a later recheck, without allowing
+                            // the absent measurements to qualify for training, scoring or carry.
+                            if (scan==null || missing || anyScan)
                             {
                                 bool dataChanged = false;
                                 if (!hardMissing && scan != null &&
                                     VerifySampleProof(d, proofCtx, scan.Period, scan.WeeklyOnly, partialDays, end, trial.Owns, out dataChanged))
                                 {
-                                    if (d.CoverageOnly) { d=d.Copy(); d.CoverageOnly=false; }
-                                    active.Add(d);
+                                    active.Add(d.Reviewed(null));
                                     continue;
                                 }
                                 bool coverageOnly = !dataChanged && scan!=null && scan.First<=d.First && scan.Last>=end &&
@@ -1259,25 +1312,19 @@ internal static partial class CodexNativeQuotaPatch
                                         }
                                     }
                                 }
-                                if (d.CoverageOnly!=coverageOnly) { d=d.Copy(); d.CoverageOnly=coverageOnly; }
-                                suspended.Add(d);
+                                string reason = hardMissing ? "hard-gap" : scan==null ? "official-missing" :
+                                    dataChanged ? "evidence-changed" : d.Proof==null ? "proof-missing" : "proof-unverified";
+                                suspended.Add(d.Reviewed(reason,coverageOnly));
                                 continue;
                             }
-                            if (end>=trial.MembershipFrom) continue;
-                            if (d.CoverageOnly) { d=d.Copy(); d.CoverageOnly=false; }
-                            // Live history is read every time, even when an unchanged
-                            // closed-cycle scan is skipped. Both must cover the saved run.
-                            if ((end>=from.UtcTicks || periods!=null) && (scan==null || scan.First>d.First || scan.Last<end))
-                                veto=true;
-                            else if (scan!=null)
-                            {
-                                var p=scan.Period;
-                                var ownsPlan = scan.Period == live ? planOwns : p.Trial.Owns;
-                                if ((ownsPlan != null && (!ownsPlan(d.First) || !ownsPlan(end))) || InvalidFrozenInterval(d,p,scan.WeeklyOnly,veto)) veto=true;
-                                else if (scan.First<=d.First && scan.Last>=end && p.Trial.Through>=end) veto=false;
-                            }
-                            else if (billing.OverlapsPaid(d.First+1,end) || billing.ReportedPaid(d.First+1,end)) veto=true;
-                            (veto ? suspended : active).Add(d);
+                            if (rebuild) continue;
+                            var period=scan.Period;
+                            var ownsPlan = period==live ? planOwns : period.Trial.Owns;
+                            if (scan.First>d.First || scan.Last<end ||
+                                ownsPlan!=null && (!ownsPlan(d.First) || !ownsPlan(end)) ||
+                                InvalidFrozenInterval(d,period,scan.WeeklyOnly,veto)) veto=true;
+                            else if (period.Trial.Through>=end) veto=false;
+                            (veto ? suspended : active).Add(d.Reviewed(veto ? "frozen-unverified" : null));
                         }
                         return active;
                     };
@@ -1320,7 +1367,7 @@ internal static partial class CodexNativeQuotaPatch
                     foreach (var d in IncompleteSteps(retained))
                     {
                         retained.Remove(d);
-                        suspendedDays.Add(d);
+                        suspendedDays.Add(d.Reviewed("small"));
                     }
                     // Temporary catalog prices are display-only. Keep using this plan's own history.
                     var rates=Field(original,"provisional")!=null ? new Map() : Field(original,"apiModels") as Map ?? new Map();
@@ -1390,6 +1437,7 @@ internal static partial class CodexNativeQuotaPatch
                                 if (candidate.Weekly<=0 && (existing.Recent>0 || existing.History>0)) continue;
                                 forecasts.Remove(existing);
                                 holdouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
+                                suspendedHoldouts.RemoveAll(d=>d.Day==today && d.Model==name && SameCycle(existing,d.Start,d.Reset));
                             }
                             forecasts.Add(candidate);
                         }
@@ -1471,7 +1519,7 @@ internal static partial class CodexNativeQuotaPatch
                 // A later idle reading with unchanged points and cost does not
                 // invalidate the earlier measured endpoint or require a disk write,
                 // unless its verification proof changed.
-                return a.Recovered==b.Recovered && a.CoverageOnly==b.CoverageOnly && a.Day==b.Day && a.Model==b.Model && a.First==b.First &&
+                return a.PauseReason==b.PauseReason && a.Recovered==b.Recovered && a.CoverageOnly==b.CoverageOnly && a.Day==b.Day && a.Model==b.Model && a.First==b.First &&
                     ((a.Proof==null && b.Proof==null) || a.Last==b.Last) &&
                     Math.Abs(a.Start-b.Start)<=1 && Math.Abs(a.Reset-b.Reset)<=1 &&
                     a.Points==b.Points && Math.Abs(a.LowerCost-b.LowerCost)<1e-9 && Math.Abs(a.UpperCost-b.UpperCost)<1e-9 &&

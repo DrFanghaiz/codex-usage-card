@@ -1355,7 +1355,7 @@ function Test-WorkerForkInheritanceAndRecovery([string]$tmp) {
     try {
         $stmt=$dbCheck.Prepare('SELECT rules FROM meta')
         try {
-            if (!$stmt.Step() -or $stmt.Int(0) -ne 23) { throw 'F4 ledger did not upgrade from rules 17 to 23' }
+            if (!$stmt.Step() -or $stmt.Int(0) -ne 24) { throw 'F4 ledger did not upgrade from rules 17 to 24' }
         } finally { $stmt.Dispose() }
     } finally { $dbCheck.Dispose() }
     $r18Wrap=Wrap-ForkV3 $f4Run2.snapshot $scanAt $r17Wrap.Wire.contentHash
@@ -1648,7 +1648,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'R19 P1 expected rules=23' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 24) { throw 'R19 P1 expected rules=24' } } finally { $st.Dispose() }
         $evKey='th-r19/'+$p2At.ToString('o')+'/738137/646883/2359'
         $evSt=$dbCheck.Prepare('SELECT payload FROM events WHERE k=?').Bind($evKey)
         try {
@@ -1718,7 +1718,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
     $dbVerify=[Activator]::CreateInstance($ledgerDbType,@($db1,$true))
     try {
         $st=$dbVerify.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'R19 P5 ledger did not upgrade from rules 18 to 23' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 24) { throw 'R19 P5 ledger did not upgrade from rules 18 to 24' } } finally { $st.Dispose() }
     } finally { $dbVerify.Dispose() }
     $r19Wrap=Wrap-R19V3 $upUpg.snapshot $scanAt $r18Wrap.Wire.contentHash
     if ($null -eq $r19Wrap.Wire -or $r19Wrap.Wire.contentHash -eq $r18Wrap.Wire.contentHash -or
@@ -1910,7 +1910,7 @@ function Test-WorkerPaginatedSegmentReconciliation([string]$tmp) {
         $st=$db.Prepare('SELECT payload,owner,(SELECT rules FROM meta) FROM events ORDER BY at')
         try {
             foreach ($tokens in '164422/163792/2864','328638967/325053355/642244','95960/95178/98','96575/95957/118','98836/95872/84') {
-                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 23) { throw 'Rule 23 lost usage or owner' }
+                if (!$st.Step() -or $st.Text(1) -cne $acctKey -or $st.Int(2) -ne 24) { throw 'Rule 24 lost usage or owner' }
                 $entry=$ledgerEntryFn.Invoke($null,@(,[byte[]]$st.Blob(0)))
                 if (!$entry.Response -or $entry.Usage.Key -ne $tokens -or $entry.Model -ne 'gpt-6.3-astra' -or
                     $entry.ServiceTier -ne 0 -or ($entry.At -eq $p2At -and $entry.HasBaseline)) {
@@ -2190,12 +2190,12 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
         $w1Recv.gapInfo.slots.Count -ne 1 -or $w1Recv.partialDays.Count -ne 1) {
         throw "W1 6-page 4082-response chain failed: sum=$(Sum-R21Tokens $w1Recv) exp=$expectedW1Total partial=$($w1Recv.partialDays.Count) open=$($w1Recv.gapInfo.openUntil)"
     }
-    # Verify rules=23, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
+    # Verify rules=24, Page 6 opening HasBaseline=false, 10-30 stays reason=source, 11-22 is reason=turn in SQLite!
     $w1Db=(Get-ChildItem -LiteralPath $w1Dir -Filter 'machine-usage.*.v1.sqlite' | Select-Object -First 1).FullName
     $dbCheck=[Activator]::CreateInstance($ledgerDbType,@($w1Db,$true))
     try {
         $st=$dbCheck.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'W1 expected rules=23' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 24) { throw 'W1 expected rules=24' } } finally { $st.Dispose() }
         $st=$dbCheck.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
         try {
             if (!$st.Step()) { throw 'W1 missing first event on page 6' }
@@ -2470,7 +2470,7 @@ function Test-WorkerRule21MultiPageAndForkRegressions([string]$baseDir) {
     $dbCheck5=[Activator]::CreateInstance($ledgerDbType,@($w5Db,$true))
     try {
         $st=$dbCheck5.Prepare('SELECT rules FROM meta')
-        try { if (!$st.Step() -or $st.Int(0) -ne 23) { throw 'W5 expected rules=23' } } finally { $st.Dispose() }
+        try { if (!$st.Step() -or $st.Int(0) -ne 24) { throw 'W5 expected rules=24' } } finally { $st.Dispose() }
         $st=$dbCheck5.Prepare('SELECT payload FROM events WHERE at=?').Bind((New-R21Bjt 12 15 13 14 24 957).UtcTicks)
         try {
             if (!$st.Step()) { throw 'W5 missing E1 opening event' }

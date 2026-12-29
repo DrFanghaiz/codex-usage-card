@@ -274,7 +274,7 @@ $getCalibrationFiles = {
       foreach ($item in [IO.DirectoryInfo]::new($dir).EnumerateFiles()) {
         if ($plan) {
           $name = if ($newPlan) { $item.Name -creplace '\.[0-9a-f]{32}\.(?:tmp|bak)$', '' } else { $item.Name }
-          if ($name -cnotmatch '^(?:rolling(?:-legacy)?-v1|(?:weekly|early|in_cycle)-[0-9]+)\.json$') { continue }
+          if ($name -cnotmatch '^(?:rolling(?:-legacy)?-v1|(?:weekly|early|in_cycle|prices)-[0-9]+)\.json$') { continue }
         } elseif ($item.Name -cnotin @('team-rates.json', 'plan-changes.json')) { continue }
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Calibration file is linked.' }
         $item.FullName.Substring($calibrationRoot.Length + 1)

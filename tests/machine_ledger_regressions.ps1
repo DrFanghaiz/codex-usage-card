@@ -346,6 +346,15 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             using (var db=new LedgerDb(LedgerPath(root)))
                 db.Exec("UPDATE meta SET rules="+rules+"; UPDATE events SET owner=NULL,reason='no-confirmation'");
         }
+        public static int GapDecisions(string root,string kind)
+        {
+            using (var db=new LedgerDb(LedgerPath(root),true))
+            using (var q=db.Prepare("SELECT count(*) FROM baseline_diag WHERE kind=? AND length(reason)>0 AND length(attribution)>0").Bind(kind))
+            {
+                if(!q.Step()) throw new Exception("Missing gap diagnostics");
+                return (int)q.Int(0);
+            }
+        }
         public static long LedgerRulesVersion(string root)
         {
             CloseLedgerQuery();
@@ -429,7 +438,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                     stalePage.FrameExtVersion=5;
                     st.Run(staleId,r.Int(1),r.Int(2),r.Int(3),-1L,LedgerBytes(stalePage));
                 }
-                db.Exec("UPDATE meta SET rules=22; PRAGMA user_version=23;");
+                db.Exec("UPDATE meta SET rules=22; PRAGMA user_version=24;");
                 db.Exec("COMMIT");
             }
         }
@@ -748,10 +757,62 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Expect(Sum(turn),9,"Verified turn includes tail");
         Expect((string)turn["status"]=="complete"?1:0,1,"Complete status persisted in tail");
     }
+    private static void IsolatedSourceBeforeAnchor()
+    {
+        foreach (var variant in new[]{"isolated","same-count","catchup","api","later","wrong-account","counter-conflict","response-match","response-conflict"})
+        {
+            string id="plain-"+variant;
+            var files=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,id,"sessions"));
+            var head=Meta(id)+Point(10,Tokens(50),Tokens(50),A)+
+                Point(300,Tokens(100),Tokens(variant=="catchup" ? 20 : 50),0,variant=="api" ? "api" : null);
+            var anchor=Point(600,Tokens(500),Tokens(400),A);
+            if (variant=="response-match" || variant=="response-conflict")
+            {
+                head+=Line("event_msg",598,new {type="task_started",root_turn_id="anchor",turn_id="anchor"})+
+                    Line("token_usage_record",599,new {thread_id=id,root_turn_id="anchor",
+                    response_id="anchor-first",model="gpt-6.3-astra",usage=Tokens(400)});
+                var copy=variant=="response-match" ? head : head.Replace("anchor-first","anchor-other");
+                File.WriteAllText(Path.Combine(files.FullName,"duplicate.jsonl"),copy+anchor);
+            }
+            head+=anchor;
+            if (variant=="later") head+=Point(820,Tokens(700),Tokens(200),0,null);
+            File.WriteAllText(Path.Combine(files.FullName,"head.jsonl"),head);
+            File.WriteAllText(Path.Combine(files.FullName,"tail.jsonl"),
+                Meta(id)+Point(960,Tokens(variant=="same-count" ? 600 : 1000),Tokens(100),A));
+            if (variant=="wrong-account" || variant=="counter-conflict")
+                File.WriteAllText(Path.Combine(files.FullName,"other.jsonl"),
+                    variant=="wrong-account" ? Meta(id,"fixture-b")+Point(300,Tokens(100),Tokens(100),B) :
+                    Meta(id)+Point(600,Tokens(510),Tokens(510),A));
+            var folder=files.Parent.FullName;
+            if (!LocalUsage.Prewarm(folder,false)) throw new Exception("Plain continuation scan failed");
+            var quality=new Map();
+            var view=LocalUsage.ReadSyncBuckets(folder,Now,KeyA,quality:quality);
+            bool narrow=variant=="isolated" || variant=="same-count" || variant=="response-match";
+            Expect(Convert.ToInt64(quality["openBaselineGaps"]),narrow ? 0 : 1,
+                "An isolated earlier source cannot erase the time bound of a plain continuation: "+variant);
+            if (!narrow) continue;
+            Expect(Convert.ToInt64(quality["sourceTokens"]),50,"Keep independent earlier unknown source");
+            Expect(Convert.ToInt64(quality["boundedBaselineGaps"]),1,"Do not discharge the later baseline");
+            Expect(((List<long[]>)view["buckets"]).Sum(r=>r[2]+r[6]),550,"Retain each owned event exactly once");
+            var expected=new[]{300,600,960}.Select(sec=>Start.AddSeconds(sec).ToUnixTimeSeconds()/300*300);
+            Expect(((long[])view["gapSlots"]).SequenceEqual(expected) ? 1 : 0,1,"Protect unknown slot and exact bounded range");
+
+            // A later copy can contradict just the origin of the isolated event
+            // or just the anchor's final response while leaving the totals intact.
+            var other=variant=="isolated"
+                ? Meta(id)+Point(10,Tokens(50),Tokens(50),A)+Point(300,Tokens(100),Tokens(50),A)
+                : Meta(id)+Point(600,Tokens(500),Tokens(500),A);
+            File.WriteAllText(Path.Combine(files.FullName,"late-copy.jsonl"),other);
+            if (!LocalUsage.Prewarm(folder,false)) throw new Exception("Late conflicting copy scan failed");
+            LocalUsage.ReadSyncBuckets(folder,Now,KeyA,quality:quality);
+            Expect(Convert.ToInt64(quality["openBaselineGaps"]),1,"Conflicting copy revokes a plain time bound");
+        }
+    }
     private static void CrossPageBaseline()
     {
         Anchor(KeyA,0,A,"base");
         Anchor(KeyA,1200,A,"base");
+        IsolatedSourceBeforeAnchor();
         foreach (var source in new[]{"api","apikey","unknown","missing-file"})
         {
             var sparse=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"sparse-"+source,"sessions"));
@@ -769,7 +830,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 var reply=LocalUsage.ReadSyncBuckets(folder,Now,KeyA);
                 Expect(((string[])reply["partialDays"]).Length,source=="api" || source=="apikey" ? 0 : 91,
                     "Require positive evidence to exclude a rule 12 gap on " + source);
-                Expect(LocalUsage.LedgerRulesVersion(folder),23,"Sparse page upgrade");
+                Expect(LocalUsage.LedgerRulesVersion(folder),24,"Sparse page upgrade");
             }
         }
         var tailPath=Path.Combine(sessions,"tail.jsonl");
@@ -782,6 +843,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Scan();
         Verify(110,110,0);
         var s1=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(LocalUsage.GapDecisions(home,"initial")+LocalUsage.GapDecisions(home,"open"),1,"Unbounded baseline must explain its decision");
         var midnight=new DateTimeOffset(Start.UtcDateTime.Date,TimeSpan.Zero);
         var prefix=Enumerable.Range(0,(int)(Start.AddSeconds(960)-midnight).TotalMinutes/5+1)
             .Select(i=>midnight.AddMinutes(i*5).ToUnixTimeSeconds()).ToArray();
@@ -793,6 +855,8 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Scan();
         Verify(630,630,0);
         var s2=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
+        Expect(LocalUsage.GapDecisions(home,"bounded"),1,"Late anchor explains the bounded gap");
+        Expect(LocalUsage.GapDecisions(home,"open")+LocalUsage.GapDecisions(home,"initial"),0,"Old open diagnostics must be removed");
         var expectedSlots=new[]{
             Start.AddSeconds(600).ToUnixTimeSeconds()/300*300,
             Start.AddSeconds(900).ToUnixTimeSeconds()/300*300,
@@ -809,7 +873,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         var beforeUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])beforeUpgrade["partialDays"]).Length,91,"Simulated RulesVersion 11 gap is initially unbounded");
         Scan();
-        Expect(LocalUsage.LedgerRulesVersion(home),23,"Ledger upgrades RulesVersion from 11 to 23");
+        Expect(LocalUsage.LedgerRulesVersion(home),24,"Ledger upgrades RulesVersion from 11 to 24");
         var afterUpgrade=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])afterUpgrade["partialDays"]).Length,1,"Reprojection bounds gap from stored ledger observations");
         Expect(afterUpgrade.ContainsKey("gapSlots") && ((long[])afterUpgrade["gapSlots"]).SequenceEqual(expectedSlots)?1:0,1,
@@ -821,6 +885,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         Verify(1050,1050,0);
         var s4=LocalUsage.ReadSyncBuckets(home,Now,KeyA);
         Expect(((string[])s4["partialDays"]).Length,0,"Late exact predecessor clears partialDays");
+        Expect(LocalUsage.GapDecisions(home,"bounded"),0,"Resolved gap leaves no stale diagnostics");
         Expect(s4.ContainsKey("gapSlots")?1:0,0,"Late exact predecessor clears gapSlots");
 
         // 5. Conflicting page withdraws recovered baseline and Since bound.
@@ -883,6 +948,16 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
         checkDates(1);
         var betweenB=LocalUsage.ReadSyncBuckets(between.Parent.FullName,Now,KeyB);
         Expect(((string[])betweenB["partialDays"]).Length,1,"Intervening account B sees bounded cross-page gap via scope=NULL");
+        var isolated=Directory.CreateDirectory(Path.Combine(TestIndexDirectory,"isolated-switch","sessions"));
+        File.WriteAllText(Path.Combine(isolated.FullName,"head.jsonl"),Meta("plain-switch")+
+            Point(10,Tokens(50),Tokens(50),A)+Point(300,Tokens(100),Tokens(50),0,null)+
+            Point(600,Tokens(500),Tokens(400),A));
+        File.WriteAllText(Path.Combine(isolated.FullName,"tail.jsonl"),Meta("plain-switch")+Point(960,Tokens(1000),Tokens(100),A));
+        if (!LocalUsage.Prewarm(isolated.Parent.FullName,false)) throw new Exception("Isolated source login switch scan failed");
+        var isolatedB=new Map();
+        var guarded=LocalUsage.ReadSyncBuckets(isolated.Parent.FullName,Now,KeyB,quality:isolatedB);
+        Expect(Convert.ToInt64(isolatedB["boundedBaselineGaps"]),1,"Independent time bound still protects the intervening login");
+        Expect(((List<long[]>)guarded["buckets"]).Count,0,"An intervening login cannot acquire the other account's tokens");
         Expect(((List<long[]>)betweenB["buckets"]).Sum(row=>row[2]+row[6]),0,"Intervening account B is not billed A's usage");
         File.WriteAllText(Path.Combine(between.FullName,"b.jsonl"),Meta("between")+Point(960,Tokens(150),Tokens(60),A));
         checkDates(1);
@@ -981,7 +1056,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(upgHome,"detached");
             if (!keepFile) File.Move(upgFile,detached);
             if (!LocalUsage.Prewarm(upgHome,false)) throw new Exception("Upgrade 13->14 scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(upgHome),23,"Upgraded ledger to RulesVersion 23");
+            Expect(LocalUsage.LedgerRulesVersion(upgHome),24,"Upgraded ledger to RulesVersion 24");
             var sUpg=LocalUsage.ReadSyncBuckets(upgHome,Now,KeyA);
             Expect(((string[])sUpg["partialDays"]).Length,keepFile ? 1 : 91,
                 keepFile ? "Rules 13->15 upgrade re-reads original log and narrows gap" :
@@ -1021,7 +1096,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detached=Path.Combine(u14Home,"detached14");
             if (!keepFile) File.Move(u14File,detached);
             if (!LocalUsage.Prewarm(u14Home,false)) throw new Exception("Rules 14->15 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u14Home),23,"Upgraded ledger from RulesVersion 14 to 23");
+            Expect(LocalUsage.LedgerRulesVersion(u14Home),24,"Upgraded ledger from RulesVersion 14 to 24");
             var after14=LocalUsage.ReadSyncBuckets(u14Home,Now,KeyA);
             Expect(((string[])after14["partialDays"]).Length,1,"Rules 14->16 narrows late-auth gap ("+(keepFile?"present":"missing")+")");
             Expect(((List<long[]>)after14["buckets"]).Sum(r=>r[2]+r[6]),110,"Rules 14->16 preserves confirmed final response only");
@@ -1698,7 +1773,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.Delete(pFile);
             File.Delete(cFile);
             if (!LocalUsage.Prewarm(u17Home,false)) throw new Exception("Rule 17->18 upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(u17Home),23,"Upgraded ledger from RulesVersion 17 to 23 without raw logs");
+            Expect(LocalUsage.LedgerRulesVersion(u17Home),24,"Upgraded ledger from RulesVersion 17 to 24 without raw logs");
             var s18=LocalUsage.ReadSyncBuckets(u17Home,Now,KeyA);
             var g18=s18["gapInfo"] as Dictionary<string,object>;
             Expect(((string[])s18["partialDays"]).Length,1,"Rule 17->19 resolves fork baseline from stored extVersion=3 frames");
@@ -1821,7 +1896,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
                 File.Delete(p1Path);
                 File.Delete(p2Path);
                 if (!LocalUsage.Prewarm(rHome,false)) throw new Exception("Rule 18->19 absent-files upgrade failed");
-                Expect(LocalUsage.LedgerRulesVersion(rHome),23,"Upgraded Rule 18 ledger to Rule 23 without raw logs");
+                Expect(LocalUsage.LedgerRulesVersion(rHome),24,"Upgraded Rule 18 ledger to Rule 24 without raw logs");
                 var u19=LocalUsage.ReadSyncBuckets(rHome,r19Now,KeyA);
                 Expect(((string[])u19["partialDays"]).Length,0,"Rule 18->19 clears paginated gap from committed extVersion=3 frames");
                 Expect(((List<long[]>)u19["buckets"]).Sum(r=>r[2]+r[6]),750596,"Rule 18->19 keeps total 750596 unchanged");
@@ -2234,7 +2309,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.WriteAllText(p3Path,p3Text);
 
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21 multipage scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 23 sets meta.rules=23");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Rule 24 sets meta.rules=24");
             var view=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
             var gInfo=view["gapInfo"] as Dictionary<string,object>;
             Expect(gInfo!=null && !gInfo.ContainsKey("openUntil") && !gInfo.ContainsKey("ranges") && gInfo.ContainsKey("slots") ? 1 : 0,1,
@@ -2275,7 +2350,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detZst=Path.Combine(mHome,"p2.zst.off"), detPlain=Path.Combine(mHome,"p2.plain.off");
             File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 20->23 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 20->23 upgraded to 23 with Page 2 offline");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Rule 20->24 upgraded to 24 with Page 2 offline");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath)==-1 ? 1 : 0,1,
                 "Offline Page 2 frames retain verify=-1 for rescan on return");
             Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
@@ -2297,7 +2372,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             LocalUsage.SimulatePriorRules(mHome,21);
             File.Move(p2ZstPath,detZst); File.Move(p2PlainPath,detPlain);
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 21->23 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 21 is reprojected while both copies are offline");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Rule 21 is reprojected while both copies are offline");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)==-1 && LocalUsage.SourceVerify(mHome,p2PlainPath,p2Id)==-1 ? 1 : 0,1,
                 "Rule 21->23 marks offline sources verify=-1 for rescan on return");
             var upgraded=LocalUsage.ReadSyncBuckets(mHome,r21Now,KeyA);
@@ -2602,7 +2677,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             File.WriteAllText(p3Path,p3Text);
 
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 23 double-UUID clean scan failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 23 clean scan sets meta.rules=23");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Rule 24 clean scan sets meta.rules=24");
             Expect(LocalUsage.UserVersion(mHome),0,"Committed Rule 23 scan resets PRAGMA user_version=0");
             var qClean=new Map();
             var viewClean=LocalUsage.ReadSyncBuckets(mHome,r23Now,KeyA,quality:qClean);
@@ -2626,7 +2701,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             string detP2=Path.Combine(mHome,"p2.zst.off");
             File.Move(p2ZstPath,detP2);
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Rule 22->23 offline upgrade failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Rule 22->23 upgraded to 23");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Rule 22->24 upgraded to 24");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath),-1,"Offline double-UUID Page 2 retains verify=-1");
             Expect(LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
                 "Stale Rule 22 extV5 staging with LineEnds and null PageId was NOT skipped; Page 3 rebuilt PageId");
@@ -2650,7 +2725,7 @@ $code = (Get-HelperUsings) + "public static class MachineLedgerTests {" +
             // Interrupted Rule 23 upgrade resume: fresh staged Rule 23 row (verify=0) reused, stale row (verify=-1) rescanned!
             LocalUsage.SimulateInterruptedRule23Upgrade(mHome,freshFile:p2ZstPath,staleFile:p3Path);
             if (!LocalUsage.Prewarm(mHome,false)) throw new Exception("Interrupted Rule 23 resume failed");
-            Expect(LocalUsage.LedgerRulesVersion(mHome),23,"Interrupted Rule 23 upgrade finished to rules=23");
+            Expect(LocalUsage.LedgerRulesVersion(mHome),24,"Interrupted Rule 24 upgrade finished to rules=24");
             Expect(LocalUsage.UserVersion(mHome),0,"Interrupted Rule 23 resume resets PRAGMA user_version=0");
             Expect(LocalUsage.SourceVerify(mHome,p2ZstPath,p2Id)>=0 && LocalUsage.SourceVerify(mHome,p3Path,p3Id)>=0 ? 1 : 0,1,
                 "Interrupted Rule 23 resume preserved fresh Page 2 and rescanned stale Page 3");

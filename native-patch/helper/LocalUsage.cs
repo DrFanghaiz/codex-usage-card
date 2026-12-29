@@ -194,6 +194,8 @@ internal static partial class CodexNativeQuotaPatch
         {
             public DateTime? Day;
             public string Code, Key, Session, BaselineKey, RootTurn;
+            // Derived on merge, never taken from an old scanner frame.
+            public string BaselineReason;
             public DateTimeOffset At;
             public long? Missing;
             public DateTimeOffset? Since;
@@ -219,6 +221,7 @@ internal static partial class CodexNativeQuotaPatch
                 if (InitialBalance == initial) return this;
                 var copy = (Issue)MemberwiseClone();
                 copy.InitialBalance = initial;
+                if (!initial) copy.BaselineReason="conflicting-response";
                 return copy;
             }
         }
@@ -378,6 +381,11 @@ internal static partial class CodexNativeQuotaPatch
             public Action<DateTimeOffset, DateTimeOffset> LoadHistory;
             public long FirstIncluded = Int64.MaxValue, PlanReferenceStart = 0;
             public readonly List<Tuple<long,long,Dictionary<string,object>>> PlanWindows = new List<Tuple<long,long,Dictionary<string,object>>>();
+            // An empty resolved interval has no usable price. It must never fall
+            // through to the legacy whole-interval rate in the renderer.
+            public bool ResolvedPrices { get; set; }
+            public string PriceError { get; set; }
+            public readonly List<Tuple<long,long>> ConfirmedPeriods = new List<Tuple<long,long>>();
             internal readonly List<Entry> PlanEvents = new List<Entry>();
             internal readonly List<Entry> PlanBuckets = new List<Entry>();
 
@@ -385,30 +393,71 @@ internal static partial class CodexNativeQuotaPatch
             // buckets must fit in one window, even if the sender knew their phase.
             public int PlanWindow(long first, long duration)
             {
-                for (int i=0; i<PlanWindows.Count; i++)
-                    if (first>=PlanWindows[i].Item1 && first+duration<=PlanWindows[i].Item2) return i;
+                bool ignored;
+                return PlanWindow(first,duration,out ignored);
+            }
+
+            public int PlanWindow(long first, long duration, out bool boundary)
+            {
+                int lo=0, hi=PlanWindows.Count;
+                while (lo<hi)
+                {
+                    int mid=lo+(hi-lo)/2;
+                    if (PlanWindows[mid].Item2<=first) lo=mid+1; else hi=mid;
+                }
+                boundary=false;
+                if (lo==PlanWindows.Count) return -1;
+                var window=PlanWindows[lo];
+                if (first>=window.Item1 && first+duration<=window.Item2) return lo;
+                boundary=first+duration>window.Item1;
                 return -1;
+            }
+
+            public Dictionary<string,object> Slice(int index,object models)
+            {
+                var reference=PlanWindows[index].Item3;
+                var slice=new Dictionary<string,object> { {"window",index},{"models",models},{"reference",reference} };
+                object plan;
+                if (reference.TryGetValue("selectedPlan",out plan)) slice["plan"]=plan;
+                return slice;
+            }
+
+            public void Coverage(Dictionary<string,object> summary,long unpriced,long boundary,long missingAt)
+            {
+                if (unpriced==0) return;
+                summary["unpricedTokens"]=unpriced;
+                if (boundary>0) summary["boundaryTokens"]=boundary;
+                summary["estimateReason"]=boundary==unpriced ? "boundary" : PriceError ??
+                    (ConfirmedPeriods.Any(p=>p.Item1<=missingAt && missingAt<p.Item2) ? "quote_missing" : "cycle_pending");
             }
 
             public void ApplyPlanWindows()
             {
-                if (PlanWindows.Count>0 && !Summary.ContainsKey("planSlices"))
+                if ((ResolvedPrices || PlanWindows.Count>0) && !Summary.ContainsKey("planSlices"))
                 {
                     var groups=new Bucket[PlanWindows.Count];
+                    long unpriced=0,boundary=0,missingAt=long.MaxValue;
                     foreach (var list in new[]{PlanEvents,PlanBuckets})
                     {
                         long duration=list==PlanEvents ? 1 : 300*TimeSpan.TicksPerSecond;
                         foreach (var entry in list)
                         {
-                            int i=PlanWindow(entry.At.UtcTicks,duration);
-                            if (i<0) continue;
+                            bool crosses;
+                            int i=PlanWindow(entry.At.UtcTicks,duration,out crosses);
+                            if (i<0)
+                            {
+                                unpriced+=entry.Usage.Total;
+                                if (crosses) boundary+=entry.Usage.Total;
+                                else missingAt=Math.Min(missingAt,entry.At.UtcTicks);
+                                continue;
+                            }
                             if (groups[i]==null) groups[i]=new Bucket();
                             groups[i].Add(entry);
                         }
                     }
-                    Summary["planSlices"]=groups.Select((group,i)=>group==null ? null : new Dictionary<string,object> {
-                        {"models",group.Payload()["models"]},{"reference",PlanWindows[i].Item3}
-                    }).Where(slice=>slice!=null).ToArray();
+                    Summary["planSlices"]=groups.Select((group,i)=>group==null ? null : Slice(i,group.Payload()["models"]))
+                        .Where(slice=>slice!=null).ToArray();
+                    Coverage(Summary,unpriced,boundary,missingAt);
                 }
                 PlanEvents.Clear();
                 PlanBuckets.Clear();
@@ -418,6 +467,7 @@ internal static partial class CodexNativeQuotaPatch
             public DateTimeOffset? ContextEnd { get; set; }
             public List<WeeklyLogSample> Points = new List<WeeklyLogSample>();
             public readonly Dictionary<string, object> Summary = new Dictionary<string, object>();
+            public Dictionary<long,WeeklyClassification> WeekDecisions { get; set; }
             public long StateExpiresTicks { get; private set; }
             public bool ClockChanged { get; set; }
             private sealed class Span { public long First, Last; public int Kind; }
@@ -582,6 +632,40 @@ internal static partial class CodexNativeQuotaPatch
                 public int WeeklyIndex;
             }
 
+            private WeeklyClassification[] ResolveWeeks(List<WeeklyObservation> observations)
+            {
+                if (WeekDecisions==null || WeekDecisions.Count==0) return WeeklyCycleEngine.Analyze(observations);
+                // A ledger can add local balance/5h observations and more weekly
+                // evidence. Keep those checks, but never bootstrap a new week from
+                // a clipped conflict or let it anchor the following log readings.
+                var projected=new WeeklyClassification[observations.Count];
+                bool extra=false;
+                for (int i=0;i<observations.Count;i++)
+                {
+                    var p=observations[i];
+                    if (p.SameTimeConflict || !WeekDecisions.TryGetValue(p.UtcTicks,out projected[i]))
+                    { extra=true; continue; }
+                    var status=projected[i].Status;
+                    if (status==WeeklySampleStatus.Pending || status==WeeklySampleStatus.Conflict || status==WeeklySampleStatus.Expired)
+                    {
+                        p.SameTimeConflict=true;
+                        observations[i]=p;
+                    }
+                }
+                if (!extra) return projected;
+                var combined=WeeklyCycleEngine.Analyze(observations);
+                for (int i=0;i<observations.Count;i++)
+                {
+                    var p=observations[i];
+                    if (!WeekDecisions.ContainsKey(p.UtcTicks)) continue;
+                    var state=projected[i];
+                    if (state.Status==WeeklySampleStatus.Pending || state.Status==WeeklySampleStatus.Conflict ||
+                        !p.SameTimeConflict && combined[i].Status==WeeklySampleStatus.Confirmed)
+                        combined[i]=state;
+                }
+                return combined;
+            }
+
             public void Resolve(DateTimeOffset start, DateTimeOffset end)
             {
                 if (ClockChanged) { Points.Clear(); reported.Clear(); }
@@ -712,7 +796,8 @@ internal static partial class CodexNativeQuotaPatch
                         BalanceConflict = balanceConflict, PeerResetDrift = peerResetDrift, WeeklyIndex = weeklyIndex
                     });
                 }
-                var weeklyAnalysis = WeeklyCycleEngine.Analyze(weeklyObs);
+                var weeklyAnalysis = ResolveWeeks(weeklyObs);
+                WeekDecisions=null;
                 long? first = null, last = null, stateAt = null;
                 double opening = 0, closing = 0, previousBalance = 0, shortReset = 0, deadline = 0;
                 double weekDeadline = 0, weekUsed = Double.NaN, stateDeadline = 0, stateWeekDeadline = 0;
@@ -1870,7 +1955,8 @@ internal static partial class CodexNativeQuotaPatch
                 var issueLastDay = syncBuckets ? now.UtcDateTime.Date : last;
                 foreach (var issue in queryIssues)
                 {
-                    if (issue.NeedsBaseline && baselines[issue.Key] != issue) continue;
+                    bool representative = !issue.NeedsBaseline || baselines[issue.Key]==issue;
+                    if (!representative && !syncBuckets) continue;
                     var issueDay = issue.At != default(DateTimeOffset) ? TimeZoneInfo.ConvertTime(issue.At, issueZone).Date : issue.Day;
                     var lowerDay = issue.Since.HasValue ? TimeZoneInfo.ConvertTime(issue.Since.Value, issueZone).Date : issue.Before ? (DateTime?)null : issueDay;
                     bool inInterval = hasInterval && (!issueDay.HasValue || issue.At > selectedStart &&
@@ -1883,7 +1969,7 @@ internal static partial class CodexNativeQuotaPatch
                     if (ResolvedIssue(issue, key)) continue;
                     // Count a copied event once, but merge coverage from every
                     // copy: the same total may follow different observed counters.
-                    bool firstIssue=issueKeys.Add(issue.Code + "/" + key);
+                    bool firstIssue=representative && issueKeys.Add(issue.Code + "/" + key);
                     if (!firstIssue && !syncBuckets) continue;
                     if (syncBuckets)
                     {
@@ -2309,20 +2395,28 @@ internal static partial class CodexNativeQuotaPatch
         // predecessor leaves the left edge open, never the right edge. Encode
         // entire UTC dates once instead of sending 288 slots per interior day.
         private static bool ProjectGap(Issue issue, DateTimeOffset windowStart, DateTimeOffset windowEnd,
-            Action<DateTime> wholeDay, Action<long> addSlot, Action<long,long,bool,bool> recordRange=null)
+            Action<DateTime> wholeDay, Action<long> addSlot, Action<long,long,bool,bool> recordRange=null,
+            Action<long,bool> openPrefix=null)
         {
             if (issue.At==default(DateTimeOffset) || (issue.Code!="BASELINE_MISSING" &&
                 issue.Code!="ACCOUNT_UNCONFIRMED" && issue.Code!="SOURCE_UNCONFIRMED")) return false;
             const long width=5*TimeSpan.TicksPerMinute;
             const long perDay=TimeSpan.TicksPerDay/width;
             if (issue.At<windowStart) return true;
+            bool open=issue.Before && (!issue.Since.HasValue || issue.Since.Value>issue.At);
+            // Retain the real endpoint for proof checks. Only the legacy
+            // wire calendar needs the prefix expanded to dates and slots.
+            if (open && openPrefix!=null)
+            {
+                openPrefix(issue.At.UtcTicks/width,issue.InitialBalance);
+                return true;
+            }
             long from=issue.At.UtcTicks;
             if (issue.Before)
-                from=issue.Since.HasValue && issue.Since.Value<=issue.At
-                    ? Math.Max(issue.Since.Value.UtcTicks,windowStart.UtcTicks) : windowStart.UtcDateTime.Date.Ticks;
+                from=open ? windowStart.UtcDateTime.Date.Ticks : Math.Max(issue.Since.Value.UtcTicks,windowStart.UtcTicks);
             if (from>windowEnd.UtcTicks) return true;
             long last=Math.Min(issue.At.UtcTicks,windowEnd.UtcTicks)/width;
-            if (recordRange!=null) recordRange(from/width,last,issue.Before,!issue.Since.HasValue || issue.Since.Value>issue.At);
+            if (recordRange!=null) recordRange(from/width,last,issue.Before,open);
             for (long slot=from/width; slot<=last;)
             {
                 if (slot%perDay==0 && last-slot>=perDay-1)
@@ -3135,6 +3229,7 @@ internal static partial class CodexNativeQuotaPatch
             public DateTimeOffset PriorAt;
             public string ExpectedOwner;
             public List<Entry> PriorUnknowns;
+            public Entry[] PlainEndpoints;
         }
 
         private sealed class PaginatedReconciliationCandidate
@@ -4612,6 +4707,7 @@ internal static partial class CodexNativeQuotaPatch
                     bool timeChainValid = chainValid && prior!=null && timeAnchored && (!lastBadAt.HasValue || prior.At>lastBadAt.Value);
                     List<Entry> priorUnknowns = null;
                     bool hasPriorUnknown = false;
+                    Entry[] plainEndpoints = null;
                     string paginationOwner = null;
                     string consistentBoundOwner = null;
                     bool allowIsolatedPriorUnknown = positioned && !fork && predecessor != null && prior == cutAnchor &&
@@ -4628,8 +4724,23 @@ internal static partial class CodexNativeQuotaPatch
                             hasPriorUnknown = priorUnknowns.Count > 0;
                             if (hasPriorUnknown && !allowIsolatedPriorUnknown)
                             {
+                                // On a linear, same-session continuation an exact official
+                                // count after the isolated source is still a time anchor.
+                                // It cannot authorize retiring either missing amount.
                                 authChainValid = false;
-                                timeChainValid = false;
+                                var anchor = SnapshotEntry(priorPage, prior);
+                                timeChainValid = timeChainValid && !fork && !inheritedPage && !rejectedAncestor &&
+                                    !lastBadAt.HasValue && first.HistoryKey == null && prior.HistoryKey == null &&
+                                    log.AccountKey != null && pages.Count == allSessionPages.Count &&
+                                    prior.ConfirmedConsumption && anchor != null && anchor.HasBaseline &&
+                                    anchor.Origin == OfficialOrigin && anchor.LastKey == anchor.Usage.Key &&
+                                    verifiedEntry != null && verifiedEntry.LastKey == verifiedEntry.Usage.Key &&
+                                    baseline != null && baseline.Minus(priorCounts) != null &&
+                                    !pages.Concat(new[]{log}).Any(p => p.HistoryBaseThread != null || p.ForkedFrom != null ||
+                                        p.Parent != null || p.Subagent || p.PrefixCorrupt || p.LineageConflict || p.PageId == "" ||
+                                        p.Entries.Any(e => e.Key == anchor.Key && !SamePaginatedEntryDetail(e,anchor) ||
+                                            e.Key == verifiedEntry.Key && !SamePaginatedEntryDetail(e,verifiedEntry)));
+                                if (timeChainValid) plainEndpoints = new[]{anchor,verifiedEntry};
                             }
                         }
                     }
@@ -4771,6 +4882,7 @@ internal static partial class CodexNativeQuotaPatch
                     {
                         boundedUnknowns[pending] = new BoundedPriorUnknownCheck {
                             PriorAt = prior.At,
+                            PlainEndpoints = plainEndpoints,
                             ExpectedOwner = consistentBoundOwner ?? paginationOwner ?? log.AccountKey,
                             PriorUnknowns = priorUnknowns
                         };
@@ -4796,26 +4908,37 @@ internal static partial class CodexNativeQuotaPatch
                                      bad.Code == "COUNTER_RESET" || bad.Code == "MALFORMED_LINE") &&
                                     (bad.Line > 0 && bad.Line < issue.Line || bad.At == default(DateTimeOffset) || bad.At <= issue.At))
                                 { hasBadOnLog = true; break; }
-                        bool structuralCandidate = !rejectedAncestor &&
-                            pending.Code == "BASELINE_MISSING" && pending.Before && pending.NeedsBaseline &&
-                            !pending.Excluded &&
-                            firstCounts != null && baseline != null && baseline.Total > 0 && baseline.Cached <= baseline.Input &&
-                            pending.Missing.HasValue && pending.Missing.Value == baseline.Total &&
-                            !first.Startup && first.HistoryKey == null &&
-                            log.Provider == "openai" && (log.AccountKey != null || log.LegacyOwner) &&
-                            !log.LineageConflict && !log.PrefixCorrupt && log.BaselineRecords == null &&
-                            !splitPages.Contains(log) && !hasBadOnLog && !hasUntimedBad && !lastBadAt.HasValue &&
-                            sessionMonotonic && !PageHasNonOfficialBefore(log, issue.At);
-                        if (structuralCandidate && machine && fork && inheritedPage && firstOrigin == OfficialOrigin)
+                        // Keep the diagnosis on the actual eligibility path: the
+                        // first failed prerequisite determines the local reason.
+                        string barrier = rejectedAncestor ? "ancestor-conflict" :
+                            pending.Code!="BASELINE_MISSING" || !pending.Before || !pending.NeedsBaseline ||
+                            pending.Excluded ? "excluded" :
+                            firstCounts==null || baseline==null || !pending.Missing.HasValue ? "missing-counters" :
+                            baseline.Total<=0 || baseline.Cached>baseline.Input ||
+                            pending.Missing.Value!=baseline.Total ? "inconsistent-counters" :
+                            first.Startup || first.HistoryKey!=null ? "replayed-history" :
+                            log.Provider!="openai" ? "unknown-source" :
+                            log.AccountKey==null && !log.LegacyOwner ? "unknown-owner" :
+                            log.LineageConflict ? "lineage-conflict" : log.PrefixCorrupt ? "prefix-corrupt" :
+                            log.BaselineRecords!=null ? "incomplete-responses" :
+                            splitPages.Contains(log) ? "unresolved-seam" :
+                            hasBadOnLog || hasUntimedBad || lastBadAt.HasValue ? "damaged-prefix" :
+                            !sessionMonotonic ? "counter-regression" :
+                            PageHasNonOfficialBefore(log,issue.At) ? "unknown-source" : null;
+                        if (barrier==null && machine && fork && inheritedPage && firstOrigin == OfficialOrigin)
                         {
                             var candidate = TryBuildForkInheritanceCandidate(log, pending, first, firstCounts, entry,
                                 verifiedEntry, baseline, accountKey, allSessionPages, sessionTimeline, overlaps, responseEntries);
                             if (candidate != null) forkCandidates.Add(candidate);
                         }
-                        bool initialCandidate = structuralCandidate && !pending.Since.HasValue;
-                        bool pureInitial = initialCandidate && !inheritedPage && sessionPrior == null &&
-                            (allSessionPages == null || !allSessionPages.Any(p => p.LineageConflict || p.PrefixCorrupt || PageHasNonOfficialBefore(p, issue.At) ||
-                                p.Snapshots.Any(s => s.At >= issue.At && (Entry.Counter(s.Key) == null || Entry.Counter(s.Key).Minus(firstCounts) == null))));
+                        if (barrier==null && !pending.Since.HasValue)
+                            barrier=inheritedPage ? "unverified-inheritance" :
+                                sessionPrior!=null ? "unverified-prior" :
+                                allSessionPages!=null && allSessionPages.Any(p => p.LineageConflict || p.PrefixCorrupt ||
+                                    PageHasNonOfficialBefore(p,issue.At) || p.Snapshots.Any(s => s.At>=issue.At &&
+                                    (Entry.Counter(s.Key)==null || Entry.Counter(s.Key).Minus(firstCounts)==null)))
+                                    ? "conflicting-copy" : null;
+                        bool pureInitial=barrier==null && !pending.Since.HasValue;
                         if (pureInitial)
                         {
                             if (entry != null)
@@ -4834,6 +4957,8 @@ internal static partial class CodexNativeQuotaPatch
                             }
                         }
                         if (pureInitial) pending = pending.WithInitialBalance(true);
+                        else if (machine && !pending.Since.HasValue)
+                            pending.BaselineReason = barrier ?? (entry==null ? "unverified-zero-last" : "unverified-response");
                     }
                     // Track sparse copies even if all other pages belong to different sessions.
                     if (log.Thread!=null && shared.ContainsKey(log.Thread)) pageOwners[pending]=log;

@@ -278,6 +278,7 @@ internal static partial class CodexNativeQuotaPatch
                             activeBook=null;
                             activeSuspect=null;
                             activePreviewFingerprint=null;
+                            activePreviewWindows=null;
                             Interlocked.Increment(ref calibrationEpoch);
                             Interlocked.Increment(ref workerRevision);
                         }
@@ -303,10 +304,30 @@ internal static partial class CodexNativeQuotaPatch
                     var nextReset=Count(result["reset"]);
                     var nextSuspect=new HashSet<string>(ArrayField(result,"suspect").Cast<string>());
                     var nextReference=(Map)result["reference"];
-                    var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference);
+                    var windows=Field(result,"priceWindows")==null ? null : Json.ConvertToType<long[][]>(result["priceWindows"]);
+                    var nextFingerprint=PreviewFingerprint(targetDir,nextStart,nextReset,nextSuspect,snapshot,nextReference,windows);
                     bool visibleChanged=activePreviewFingerprint!=nextFingerprint;
-                    var latest=current.ConfigData;
-                    if (Str(latest,"role")=="admin" && Object.Equals(Field(latest,"enabled"),true))
+                    var latest=Object.Equals(Field(current.ConfigData,"enabled"),true) ? current.ConfigData : null;
+                    var group=Str(latest,"groupId");
+                    var owner=Str(latest,"memberId");
+                    var account=AccountHash(key);
+                    // Keep the actual display prices outside the immutable feed pin
+                    // and the rolling training file. Publish in the same transaction.
+                    bool receiving=Str(latest,"role")=="member";
+                    var offer=receiving ? current.TeamRates :
+                        CycleRates(key,group,source,now,current.ConfigData,nextStart,nextReset,snapshot,nextReference,nextSuspect,windows);
+                    if (Str(offer,"plan")==selectedPlan && RatePeriod(offer,out long first,out long deadline) &&
+                        Math.Abs(first-nextStart.ToUnixTimeSeconds())<=1 && Math.Abs(deadline-nextReset)<=1)
+                    {
+                        var prices=new Map(offer);
+                        prices.Remove("history");
+                        var file=CyclePin(targetDir,"prices",first);
+                        var content=Json.Serialize(prices);
+                        if (!File.Exists(file) || File.ReadAllText(file,Utf8)!=content)
+                            writes=writes.Concat(new[]{new Map { ["path"]=Path.Combine(selectedPlan,Path.GetFileName(file)),
+                                ["json"]=content }}).ToArray();
+                    }
+                    if (Str(latest,"role")=="admin")
                     {
                         // The caller captures 'now' before entering CalibrationGate.
                         // Never replace a later day's selection, even if the worker
@@ -314,9 +335,9 @@ internal static partial class CodexNativeQuotaPatch
                         var modes=Field(latest,"estimateModes") as Map;
                         var through=now.LocalDateTime.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
                         if (modes!=null && modes.Keys.Any(day=>String.CompareOrdinal(day,through)>0)) return false;
-                        var offer=CycleRates(key,Str(latest,"groupId"),source,now,latest,nextStart,nextReset,snapshot,nextReference,nextSuspect);
+                        offer=WithRateHistory(offer,ReadOffer(root,account,group,owner),account,group,owner,now);
                         var json=Json.Serialize(offer);
-                        var path=OfferPath(root,AccountHash(key));
+                        var path=OfferPath(root,account);
                         if (!File.Exists(path) || File.ReadAllText(path,Utf8)!=json)
                             writes=writes.Concat(new[]{new Map { ["path"]="team-rates.json", ["json"]=json }}).ToArray();
                     }
@@ -332,6 +353,7 @@ internal static partial class CodexNativeQuotaPatch
                     activeBook=snapshot;
                     activeReference=nextReference;
                     activePreviewFingerprint=nextFingerprint;
+                    activePreviewWindows=windows;
                     Interlocked.Increment(ref calibrationEpoch);
                     if (visibleChanged) Interlocked.Increment(ref workerRevision);
 
@@ -358,6 +380,7 @@ internal static partial class CodexNativeQuotaPatch
                 // Hover needs the dated forecasts, never the full training history.
                 reply["reference"]=activeReference;
                 reply["start"]=activeStart.UtcTicks;
+                if (activePreviewWindows!=null) reply["priceWindows"]=activePreviewWindows;
                 reply["reset"]=activeReset;
                 reply["suspect"]=activeSuspect.ToArray();
                 reply["preview"]=new Map { {"Zone",activeBook.Zone},{"Forecasts",activeBook.Forecasts},

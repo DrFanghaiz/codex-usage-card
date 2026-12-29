@@ -5,11 +5,29 @@ export const localPercent = value => value>0 && value<.01 ? "<0.01" : decimalTex
 
 export const moneyText = value => value > 0 && value < .01 ? "<$0.01" : formatUsd(value);
 
+function quoteIssue(words, code) {
+  if (code === "cycle_pending") return words("当前周期待确认", "Cycle pending confirmation");
+  if (code === "history_unavailable") return words("官方历史不可用", "Official history unavailable");
+  if (code === "boundary") return words("跨界用量待确认", "Unconfirmed boundary");
+  if (code === "quote_missing") return words("缺少适用报价", "No applicable quote");
+}
+
+export function unpricedHint(words, {excluded, boundary, reasons}) {
+  if (!excluded) return "";
+  const amount = compactLocalTokens(excluded).text;
+  let note = words(`套餐内 ${amount} tokens 未计入估算`, `${amount} plan tokens excluded from estimate`);
+  if (boundary && boundary < excluded) {
+    const across = compactLocalTokens(boundary).text;
+    note += words(`（含跨界用量 ${across}）`, ` (including ${across} across pricing boundaries)`);
+  }
+  return [note, ...reasons].join(" · ");
+}
+
 export function weeklyBasisText(words, estimate) {
   const {basis, suspect} = estimate;
-  if (basis === "unverified") return words("缺少周期基准", "Cycle reference unavailable");
+  if (basis === "unverified") return estimate.reasons?.[0] || words("缺少周期基准", "Cycle reference unavailable");
   if (basis === "blocked") return words("基准偏差大 · 暂停估算", "Reference mismatch · Estimate paused");
-  if (basis === "missing") return words("暂无可用基准", "Reference unavailable");
+  if (basis === "missing") return words("模型暂无可用基准", "Reference unavailable for this model");
   const label = basis === "rolling" && estimate.carried ? words("沿用上次校准", "Previous calibration") :
     estimate.carried ? words("含上次校准值", "Includes previous calibration") :
     basis === "rolling" ? words("滑动校准", "Rolling calibration") :
@@ -26,8 +44,9 @@ export function billingEstimate(ui, billing, total, planMaps, quotaByModel) {
   const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
   const phases = [billing?.included, billing?.credits, billing?.unknown];
   const tokens = rows => rows.reduce((sum, row) => sum + row.totalTokens, 0);
+  const unavailable = {status:words("计费数据不足", "Billing unavailable"), breakdown:[]};
   if (!phases.every(validLocalModels) || phases.reduce((sum, rows) => sum + tokens(rows), 0) !== total)
-    return {status:words("计费数据不足", "Billing unavailable"), breakdown:[]};
+    return unavailable;
   const [included, credits, unknown] = phases.map(rows => rows.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0));
   const planTokens = tokens(included);
   const creditsTokens = tokens(credits);
@@ -36,22 +55,67 @@ export function billingEstimate(ui, billing, total, planMaps, quotaByModel) {
     sum + rows.reduce((part, row) => part + (row.model === quotaExemptModel && row.totalTokens > 0 ? row.totalTokens : 0), 0), 0);
   let plan = "", estimate = null;
   if (included.length) {
-    if (Array.isArray(billing.planSlices)) {
-      // Price each day at its own pinned rates. Round only the final total.
+    const reasons = new Set();
+    const modelIssues = item => {
+      if (item.blocked) reasons.add(words("模型基准偏差大", "Model reference mismatch"));
+      if (item.missingModel) reasons.add(words("模型缺少周额度参考", "Model has no weekly reference"));
+      if (item.missingSpeed) reasons.add(words("缺少速度档倍率", "Speed multiplier unavailable"));
+    };
+    if (billing.planSlices !== undefined || billing.unpricedTokens != null) {
+      if (!Array.isArray(billing.planSlices)) return unavailable;
+      // Identical totals can mask duplicated windows or a different mix of speeds and cached input.
+      const windows = new Set(), remaining = new Map();
+      const counts = r => [r.inputTokens - r.cachedInputTokens - (r.cacheWriteInputTokens || 0),
+        r.cachedInputTokens, r.cacheWriteInputTokens || 0, r.outputTokens];
+      for (const row of included) for (const tier of ui.pricing.rowTierSlices(row))
+        remaining.set(tier.tier + ":" + row.model, counts(tier));
+      let unsliced = planTokens;
+      for (const slice of billing.planSlices) {
+        if (!validLocalModels(slice?.models) || new Set(slice.models.map(row => row.model)).size !== slice.models.length)
+          return unavailable;
+        if (slice.window !== undefined) {
+          if (!Number.isSafeInteger(slice.window) || slice.window < 0 || windows.has(slice.window)) return unavailable;
+          windows.add(slice.window);
+        }
+        for (const row of slice.models) {
+          if (row.model === quotaExemptModel || !row.totalTokens) continue;
+          unsliced -= row.totalTokens;
+          for (const tier of ui.pricing.rowTierSlices(row)) {
+            const left = remaining.get(tier.tier + ":" + row.model);
+            if (!left) return unavailable;
+            const amounts = counts(tier);
+            for (let i=0; i<amounts.length; i++) {
+              if (amounts[i] > left[i]) return unavailable;
+              left[i] -= amounts[i];
+            }
+          }
+        }
+      }
+      const boundary = billing.boundaryTokens ?? 0;
+      if ((billing.unpricedTokens != null && billing.unpricedTokens !== unsliced) ||
+          !Number.isSafeInteger(boundary) || boundary < 0 || boundary > unsliced) return unavailable;
+      // A missing-window reason does not apply to models inside a priced window.
+      if (unsliced) reasons.add(quoteIssue(words, boundary === unsliced ? "boundary" : billing.estimateReason) ||
+        quoteIssue(words, "quote_missing"));
+      // Price each window at its pinned rate, even after switching tiers. Round only the final total.
       const range = [0, 0], bases = new Set();
       let assigned = 0, partial = false, suspect = false, blocked = false, proxy = false, carried = false;
       let api = [0, 0], token = 0;
       for (const slice of billing.planSlices) {
-        if (!slice?.reference || !validLocalModels(slice.models)) continue;
-        const maps = ui.pricing.usageReferenceBaselines(slice.reference, ui.pricing.turnPlan());
-        if (!maps) continue;
         const rows = slice.models.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0);
         if (!rows.length) continue;
+        const matched = slice.plan === undefined || slice.plan && slice.plan === slice.reference?.selectedPlan;
+        const maps = matched && ui.pricing.usageReferenceBaselines(slice.reference, slice.plan ?? ui.pricing.turnPlan());
+        if (!maps || maps[2]?.basis === "unverified") {
+          reasons.add(quoteIssue(words, "quote_missing"));
+          continue;
+        }
         const day = localQuotaEstimate(rows, maps, quotaByModel);
+        modelIssues(day);
         blocked ||= day.blocked;
         suspect ||= day.suspect;
         if (!day.range) continue;
-        assigned += tokens(rows);
+        assigned += tokens(rows) - day.excluded;
         partial ||= day.partial;
         carried ||= day.carried;
         proxy ||= day.proxy;
@@ -61,13 +125,19 @@ export function billingEstimate(ui, billing, total, planMaps, quotaByModel) {
         range[0] += day.range[0];
         range[1] += day.range[1];
       }
-      if (assigned > planTokens) return {status:words("计费数据不足", "Billing unavailable"), breakdown:[]};
       estimate = {
         range:assigned ? range : null, partial:partial || assigned < planTokens, blocked, suspect, api, token, proxy, carried,
+        excluded:planTokens - assigned, boundary,
         accelerated:ui.pricing.speedTierSummary(included),
         basis:!assigned ? (blocked ? "blocked" : "unverified") : bases.size===1 ? [...bases][0] : "mixed",
       };
-    } else estimate = localQuotaEstimate(included, planMaps, quotaByModel);
+    } else {
+      estimate = localQuotaEstimate(included, planMaps, quotaByModel);
+      if (estimate.basis === "unverified")
+        reasons.add(quoteIssue(words, billing.estimateReason) || weeklyBasisText(words, estimate));
+      else modelIssues(estimate);
+    }
+    estimate.reasons = [...reasons];
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
     plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(planTokens).text + " tokens";
   }
@@ -193,6 +263,7 @@ export function createPricing() {
     let tokenTotal = 0, api = [0, 0], range = [0, 0];
     let hasToken = false, hasApi = false;
     let calibrated = 0, rolling = 0, suspect = false, blocked = false, carried = false;
+    let missingModel = false, missingSpeed = false;
     for (const row of models) {
       if (row.model === quotaExemptModel) continue;
       const matched = policy?.calibrated.has(row.model);
@@ -205,6 +276,7 @@ export function createPricing() {
         }
       }
       const {cost, weightedTokens, unsupported, missingWrites} = apiPricing([row]);
+      if (unsupported) missingSpeed = true;
       if (unsupported && !weightedTokens) { excluded += row.totalTokens; continue; }
       const hasDirect = baselines.has(row.model) || apiBaselines.has(row.model);
       let tokenPct = null, apiPct = null;
@@ -225,7 +297,7 @@ export function createPricing() {
         }
         apiPct = cost && basis ? [cost[0] / basis[0] * 100, cost[1] / basis[1] * 100] : null;
       }
-      if (!apiPct && tokenPct === null) { excluded += row.totalTokens; continue; }
+      if (!apiPct && tokenPct === null) { missingModel = true; excluded += row.totalTokens; continue; }
       if (hasDirect) {
         directCount++;
         if (matched) calibrated++;
@@ -258,7 +330,7 @@ export function createPricing() {
       !calibrated ? (policy.website ? "modeldial" : "cycle") : calibrated !== counted - exempt.length ? "mixed" :
       rolling === calibrated ? "rolling" : "account";
     return {
-      basis, suspect, blocked, carried,
+      basis, suspect, blocked, carried, missingModel, missingSpeed,
       token: estimated && hasToken ? tokenTotal : null,
       api: estimated && hasApi ? api : null,
       range: estimated || exemptOnly ? range : null,

@@ -1,5 +1,5 @@
 import { compactLocalTokens, numberText, validLocalModels } from "./config.js";
-import { billingEstimate, localPercent } from "./pricing.js";
+import { billingEstimate, localPercent, unpricedHint } from "./pricing.js";
 
 export function renderSyncMembers(ui, {
   panel, result, foldStates, shares, hasBaselines, addText, row, inset, memberTotal, planMaps,
@@ -48,7 +48,8 @@ export function renderSyncMembers(ui, {
     if (memberTotal) {
       let range = combinedQuota?.range;
       let partial = Boolean(combined.partial || combined.staleMembers > 0 || combinedQuota?.partial);
-      let pending = false;
+      let pending = false, excluded = 0, boundary = 0;
+      const reasons = new Set();
       if (splitBilling) {
         // Sum unrounded weekly equivalents, preserving each member's daily rates.
         for (const {member, count, split} of sorted) {
@@ -56,6 +57,11 @@ export function renderSyncMembers(ui, {
           partial ||= Boolean(member.stale || member.partial);
           if (!count) continue;
           pending ||= Boolean(split.pending);
+          if (split.estimate?.excluded) {
+            excluded += split.estimate.excluded;
+            boundary += split.estimate.boundary || 0;
+            for (const reason of split.estimate.reasons) reasons.add(reason);
+          }
           if (split.pending || split.plan === undefined || split.estimate?.partial)
             partial = true;
           if (!split.estimate?.range) {
@@ -80,17 +86,18 @@ export function renderSyncMembers(ui, {
           addText("span", "", high, value);
         }
         addText("span", "cq-member-total-unit", "%", value);
-        if (partial) memberTotal.dataset.partial = "";
       } else {
         value.textContent = "—";
         memberTotal.dataset.unavailable = "";
       }
+      if (partial && (range || excluded)) memberTotal.dataset.partial = "";
       const label = words("成员合计 ", "Members ") + localEstimateText({range}) +
         (range && partial ? words("（部分）", " (partial)") : "");
       const desc = words("成员合计 · 所选时段内所有成员（含本机）的周额度估算，不含 Credits",
         "Members total · Estimated weekly quota used by all members in this interval, including this device and excluding Credits") +
+        (excluded ? " · " + unpricedHint(words, {excluded, boundary, reasons}) : "") +
         (range && pending ? words("（有待确认用量）", " (some usage pending)") :
-          range && partial ? words("（部分数据未完整）", " (partial coverage)") : "");
+          range && partial && !excluded ? words("（部分数据未完整）", " (partial coverage)") : "");
       memberTotal.setAttribute("aria-label", label);
       memberTotal.title = desc;
       memberTotal.setAttribute("aria-description", desc);
@@ -400,6 +407,7 @@ export function renderSyncMembers(ui, {
       const quotaShare = words(`占全组估算额度 ${localPercent(width)}%`, `${localPercent(width)}% of estimated group quota used`);
       if (hasEvents && (estimate?.range || split?.breakdown?.length)) {
         const description = (split?.breakdown || []).map(part => `${part.label} ${part.text}`);
+        if (split?.estimate?.excluded) description.push(unpricedHint(words, split.estimate));
         if (quota) description.unshift(quotaShare);
         if (estimate?.range) description.unshift(words("周额度估算", "Estimated weekly quota"));
         amounts.title = description.join(" · ");

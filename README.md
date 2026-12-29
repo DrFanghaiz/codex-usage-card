@@ -14,14 +14,14 @@ Track token usage and weekly quota changes in the Codex sidebar on Windows.
 
 ## 一键安装
 
-这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.16，支持 Windows PowerShell 5.1 和 PowerShell 7。
+这是第三方桌面工具，需要 Windows 11 和 Codex 桌面端。以下安装命令对应 v3.7.17，支持 Windows PowerShell 5.1 和 PowerShell 7。
 
 安装器会为当前用户注册登录任务，为匹配的 Codex 快捷方式启用仅限本机的调试端口。后台助手会检查更新，自动安装必更版本。当前版本尚未签名，安装前请阅读[隐私政策](PRIVACY.md)和[签名说明](#code-signing-policy)。
 
 **Windows 11** · Install Codex Desktop first, then run the command below in Windows PowerShell 5.1 or PowerShell 7. The current release is unsigned. See the [code signing policy](#code-signing-policy).
 
 ```powershell
-$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.16/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
+$installer = Join-Path $env:TEMP 'install-codex-usage-card.ps1'; Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/DrFanghaiz/codex-usage-card/v3.7.17/install.ps1' -OutFile $installer; Unblock-File -LiteralPath $installer; & $installer
 ```
 
 <img align="right" src="docs/screenshots/entry-zh.png" width="164" alt="侧栏入口，圆环左边的小柱状图 / Sidebar chart next to the usage ring">
@@ -49,11 +49,15 @@ The card hides and pauses tracking and sync during API login, custom provider us
 
 本机与成员合计并排时共用一个「≈」。百分比后的 `*` 表示该项只有部分用量可估算，悬停可查看原因。成员合计可独立于账号实测显示。「部分实测」指账号采样未覆盖整个时段，点击可查看采样详情。
 
+「今日」从所选时区的零点算起，「本周期」从本次额度重置算起。今日、近 10 分钟或自选时段跨越重置时，卡片按各段当时的档位和报价分别计算，再汇总本机和各成员的周额度等值。缺少历史报价或五分钟汇总横跨无法确定的边界时，Token 仍保留，悬停可查看未计入估算的用量。
+
 侧栏入口悬停时显示今日和近五日的 Token 数量。有可靠的今日套餐分类与报价时，入口复用「今日」面板的额度估算。只有每日汇总时，入口显示 Token 和可用的 API 等值。
 
 选择「本周期」后，点任意一天的柱子查看当天用量，展开「用量明细」按模型查看并导出 CSV 或 JSON。「自选」可以精确到秒，适合核对一次任务的消耗。
 
-多人同步按需开启，需[配置中继](sync-relay/README.md)或通过邀请加入已有组。会话正文和原始日志保留在本机。
+**独立使用**的 Plus 和 Pro 默认按 ModelDial 分模型周参考估算。已锁价的周期沿用原选择，下个新周期才应用新默认值。账号实测可能包括其他客户端的消耗。无法用本机记录解释的增量会从后台校准中排除，卡片仍按本机可计价用量估算。周期未确认或基准有明确异常时，相关部分仍会暂停估算。
+
+多人同步按需开启，需[配置中继](sync-relay/README.md)或通过邀请加入已有组。会话正文和原始日志保留在本机。暂停同步或暂时离线不会切换到独立账号的默认设置。
 
 组主可以在同步设置的「全组周额度估算」中选择「滑动估计」（默认）或 ModelDial 网站参考。切换从组主本地的当天起生效，成员同步到新报价后跟随，之前日期的报价保持不变。切换不影响官方读数、原始用量或后台校准。
 
@@ -64,12 +68,14 @@ The card hides and pauses tracking and sync during API login, custom provider us
 Codex Usage Card is a third-party desktop tool for Windows 11. It reads local Codex session logs and adds a usage chart to the sidebar. The bundled Skill helps Codex install, diagnose, and remove the tool. Installing the Skill alone will not start the card.
 
 1. **Install.** Review the [privacy policy](PRIVACY.md) and [code signing policy](#code-signing-policy), then run the [PowerShell command](#一键安装). The installer verifies the ZIP’s SHA-256, registers a per-user logon task, and enables a loopback-only debugging port on matching Codex shortcuts. The helper checks for updates even when Codex is closed and installs mandatory releases automatically.
-2. **Open the card.** Click the bar chart at the bottom of the sidebar to inspect the last 10 minutes, today, the current cycle, or a custom time range. Select a day to see its usage. Open **Details** to compare models or export CSV and JSON.
+2. **Open the card.** Click the bar chart at the bottom of the sidebar to inspect the last 10 minutes, today, the current cycle, or a custom time range. Today starts at midnight in the selected time zone. If a range spans a reset, each part uses its own historical price. Hover over a partial estimate to see how much usage could not be priced. Select a day to see its usage. Open **Details** to compare models or export CSV and JSON.
 3. **Read the numbers.** In the dark screenshot, this device used an estimated **4.52%** of the weekly allowance. The **6.99%** group estimate includes this device. **Week +7 pp** means the account’s measured usage rose by seven percentage points. The dollar figure estimates what the same usage would cost at API rates.
 
 Device sync is optional. Group members share encrypted usage summaries through a [relay](sync-relay/README.md). Conversations and raw session logs stay on the device. To remove the tool, use the [uninstall command](#命令行自检代理配置与卸载).
 
-Under **Group weekly estimate** in sync settings, the owner can choose **Rolling** (default) or **ModelDial**. The change applies from the owner's current local day and reaches members on sync. Earlier days keep their prices. Both methods continue to be evaluated against the same official readings over the previous 14 complete days, with at most one sample per model per day. Lower mean absolute error in percentage points (pp) is better. If a temporary coverage gap leaves no current 14-day samples, the last valid dated comparison is shown until revoked or superseded; if there have never been comparable predictions made before measured usage (or prior ones were invalidated), no score is shown.
+**Standalone Plus and Pro** use ModelDial for newly priced cycles. Existing cycles keep their selected rates. Account usage may include activity on other clients. The local estimate covers eligible work on this device. Background calibration excludes intervals with unexplained account usage.
+
+Under **Group weekly estimate** in sync settings, the owner can choose **Rolling** (default) or **ModelDial**. The change applies from the owner's current local day and reaches members on sync. Earlier days keep their prices. Both methods continue to be evaluated against the same official readings over the previous 14 complete days, with at most one sample per model per day. Lower mean absolute error in percentage points (pp) is better. If a temporary coverage gap leaves no current 14-day samples, the last valid dated comparison is shown until revoked or superseded. Without valid predictions made before measured usage, no score is shown.
 
 ## 命令行自检、代理配置与卸载
 
@@ -111,7 +117,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - **局部作用域注入 UI**：界面由 Tailwind（`cq:` 前缀、无全局 Preflight）、Lucide 图标与 Motion/WAAPI 构建为单文件零依赖脚本 `native_patch.js`，继承宿主自定义主题、强调色与字体，绝不修改或隐藏官方额度入口。
 - **本机统计与参考周额度估算**：
   - 仅在本地读取 `sessions` 与 `archived_sessions` 日志并按累计增量与子代理继承指纹去重，会话正文与原始日志绝不上传；支持按当前登录账号隔离统计、逐条回复与对话累计用量估算、按日与模型下钻以及摘要复制 / CSV / JSON 导出。
-  - 周额度估算默认优先使用本机与同步组的滑动校准基准，样本不足或冷启动时采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)（Plus 自动匹配，Pro `$100 / $200 / $500` 按账号保存在本机；组主也可切换全组使用 ModelDial 参考），无直接基准的模型按明确标注的间接锚点换算，参考数据维护见 [ModelDial 参考源](docs/modeldial-reference-feed.md)。
+  - 独立使用时默认采用 [ModelDial 每周参考](https://modeldial.com/subscriptions?period=week&view=insights)，同步组默认使用滑动校准，组主可以切换。Plus 自动匹配，Pro `$100 / $200 / $500` 按账号保存在本机。无直接基准的模型如能间接换算，会明确标注。参考数据维护见 [周参考与多来源核对](docs/modeldial-reference-feed.md)。
   - 账号实测仅记录桌面或后台的官方成功响应至安装目录 `native-patch/account-usage-history/<匿名账号摘要>/UTC日期.jsonl`，支持周自动重置、官方提前重置与同周期重置卡自动切段，时钟回拨自动另起一段。
 - **端到端加密合用同步与在线状态**：同一账号成员可通过管理员邀请码加入合用组，仅同步加密的当前账号用量汇总与设备在线状态；支持后台定时同步与成员横条模型分段展示。
 - **网络连接与代理**：额度请求由独立 Helper 发出（不共享 Electron 网络会话），支持系统网络与 DPAPI 加密的 HTTP 代理（HTTPS 目标走 CONNECT），可在设置页切换或使用 `scripts/configure_network.ps1` 管理。
@@ -125,6 +131,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 - 跨页累计用量与末笔用量重叠时，暂不计入有冲突的末笔。已上传的历史值需要充分证据才能更正，旧回执不会因升级被清空。Pro 档位按成功保存的时间分段，后台校准延迟不改变归属。
 - 缺口按实际可能影响的五分钟时段排除，并在同步附加数据中区分精确槽、已定界区间、未知起点前缀、已确认上传保留槽与独立整日缺口。累计记录缺少起点时，只有在存在经验证的同计数链前驱、独立计数零点或完整逐笔 `token_usage_record` 对账证明时才会消除或收窄范围，否则保留此前的不确定状态并保护到该笔记录所在时段结束。其他独立缺口仍然生效。
 - 首次累计中无法定位的历史余额继续等待核销。已独立核实的末笔和之后的连续增量照常统计。校准在本机为训练和验证区间保存官方读数、成员贡献的摘要及扫描覆盖时间。后来出现的历史余额只有在对应五分钟槽完全晚于原扫描、原证据仍一致、区间内没有其他缺口时，才允许继续使用旧样本。旧版没有证据的样本需要重新核实。诊断里的缺口拒绝次数统计本次扫描未采纳的候选区间，不能用它推算暂停的样本数。
+- 某段官方读数暂时缺失时，助手会在校准窗口内暂停相应样本并保留原有核对依据。读数或可信前序记录补齐后再自动复核。若缺失用量仍然无法定位，受影响的旧样本继续暂停，已确认的实际用量保留。
 - 缺口造成样本不足时，同账号、同档位、同一额度周期可沿用上次可靠的模型校准值，并在未发生真实撤销时保留带日期的上次可信误差对比。基准详情显示原日期，沿用期间不会凭空增加样本。补齐后可在当天重新校准，付费纠正、成员变化、切档和额度重置会阻止或撤销沿用旧值。
 - 安装器在替换程序前备份账本及相关事务日志、校准样本、周期参考和团队报价。安装失败时配套恢复，失败启动期间新增的校准文件隔离在备份目录中。手动降级也需要恢复对应版本的数据备份，只换回旧程序可能导致扫描和上传失败。
 - 连续 10 分钟没有可归属的新增用量，暂停后台额度采样和定时用量上传，释放历史缓存。休眠期间只检查变化的日志。手动查询重新加载的历史缓存会在最后一次查询约 2 分钟后释放。
@@ -149,7 +156,7 @@ Codex Usage Card is applying for code signing. Current releases are unsigned. Th
 如果只需要让 Codex 获取维护说明和脚本，可运行以下命令。
 
 ```powershell
-python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.16'
+python "$env:USERPROFILE\.codex\skills\.system\skill-installer\scripts\install-skill-from-github.py" --repo 'DrFanghaiz/codex-usage-card' --path 'skills/codex-usage-card' --ref 'v3.7.17'
 ```
 
 安装后重新启动 Codex，使新 Skill 出现在可用 Skill 列表中。
