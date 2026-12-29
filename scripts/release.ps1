@@ -4,11 +4,27 @@ param(
   [string]$OutputDir,
   [switch]$UpdatePins,
   [switch]$Check,
-  [string]$CompilerPath
+  [string]$CompilerPath,
+  [string]$ManifestOut,
+  [long]$ManifestRevision = 0,
+  [string]$PreviousManifestPath,
+  [switch]$ManifestRequired,
+  [switch]$SignManifest,
+  [ValidatePattern('\A[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z')][string]$SigningKeyId = 'release-key-2026-01'
 )
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+if ($SignManifest) {
+  if ($Check -or !$UpdatePins) { throw 'Signed packaging requires -UpdatePins and cannot run with -Check.' }
+  $signingStore = Join-Path $env:LOCALAPPDATA "CodexUsageCard-Signing/$SigningKeyId"
+  $keyPath = Join-Path $signingStore 'private.dpapi'
+  $publicKey = [IO.File]::ReadAllText((Join-Path $signingStore 'public.txt')).Trim()
+  if (![IO.File]::Exists($keyPath)) { throw 'Signing key not configured for the current user.' }
+  if (!$PreviousManifestPath -and !$ManifestRevision) {
+    $ManifestRevision = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  }
+}
 $helperCore = Join-Path $projectRoot 'native-patch\helper\CodexNativeQuotaPatch.Core.cs'
 $helperSingle = Join-Path $projectRoot 'native-patch\CodexNativeQuotaPatch.cs'
 $versionSource = if (Test-Path -LiteralPath $helperCore -PathType Leaf) { $helperCore } else { $helperSingle }
@@ -54,6 +70,11 @@ if (-not $OutputDir) {
   $OutputDir = Join-Path ([IO.Path]::GetTempPath()) ("codex-usage-card-release-v" + $targetVersion)
 }
 $OutputDir = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
+if ($SignManifest) {
+  if (!$ManifestOut) { $ManifestOut = Join-Path $OutputDir 'codex-usage-card.update-manifest.json' }
+  $ManifestOut = [IO.Path]::GetFullPath($ManifestOut)
+  if (Test-Path -LiteralPath $ManifestOut) { throw 'Choose a fresh manifest output path. The existing signed file was preserved.' }
+}
 
 # Read the standalone installer's literal file list without executing the installer.
 $installerPath = Join-Path $projectRoot 'install.ps1'
@@ -176,13 +197,57 @@ try {
     }
   }
 
+  $installerSha = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+  if ($ManifestOut) {
+    $manifestTool = Join-Path $projectRoot 'scripts\update_manifest.ps1'
+    $genArgs = @{
+      Action = 'Generate'
+      LatestVersion = $targetVersion
+      LatestArchivePath = $zipPath
+      LatestInstallerPath = $installerPath
+      OutputPath = $ManifestOut
+    }
+    if ($ManifestRevision -gt 0) { $genArgs.Revision = $ManifestRevision }
+    if ($PreviousManifestPath) { $genArgs.PreviousManifestPath = $PreviousManifestPath }
+    if ($ManifestRequired) { $genArgs.LatestRequired = $true }
+    if (!$SignManifest) {
+      & $manifestTool @genArgs | Out-Null
+    } else {
+      $stage = Join-Path $OutputDir ([guid]::NewGuid().ToString('N'))
+      $unsigned = "$stage.unsigned.json"
+      $signed = "$stage.signed.json"
+      try {
+        $genArgs.OutputPath = $unsigned
+        & $manifestTool @genArgs | Out-Null
+        & $manifestTool -Action Sign -ManifestPath $unsigned -PrivateKeyPath $keyPath -KeyId $SigningKeyId -OutputPath $signed | Out-Null
+        $verified = & $manifestTool -Action Verify -SignedManifestPath $signed -PublicKeySpkiBase64 $publicKey
+        if ($verified.LatestVersion -cne $targetVersion -or $verified.VerifiedKeyId -cne $SigningKeyId -or
+            $verified.Payload.latest.archiveSha256 -cne $zipSha -or $verified.Payload.latest.installerSha256 -cne $installerSha) {
+          throw 'Signed manifest does not match release files.'
+        }
+        $verifier = Join-Path $PSScriptRoot 'verify_manifest_helper.ps1'
+        $helper = Join-Path $skillSource 'assets\native-patch\CodexNativeQuotaPatch.next.exe'
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $verifier -Helper $helper -Manifest $signed
+        if ($LASTEXITCODE -ne 0) { throw 'The release Helper rejected this manifest.' }
+        [IO.File]::Copy($signed, $ManifestOut, $false)
+        Write-Output "Manifest signed by $SigningKeyId, revision $($verified.Revision), expires $($verified.Payload.expiresAt)"
+      } finally {
+        [IO.File]::Delete($unsigned)
+        [IO.File]::Delete($signed)
+      }
+    }
+  }
+
   [PSCustomObject]@{
     Version      = $targetVersion
     ArchivePath  = $zipPath
     ArchiveBytes = $zipInfo.Length
     ArchiveSha   = $zipSha
+    InstallerSha = $installerSha
     HelperSha    = $helperSha
     PinsUpdated  = [bool]$UpdatePins
+    ManifestOut  = if ($ManifestOut) { [IO.Path]::GetFullPath($ManifestOut) } else { $null }
   } | Format-List
 } finally {
   Pop-Location

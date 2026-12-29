@@ -548,6 +548,49 @@ test('daily models and report downloads use the applied interval data without an
  }finally{await close(page);}
 });
 
+test('cache hit summary uses input while the composition keeps total token shares',async()=>{
+ for(const locale of ['zh-CN','en-US']){
+  const page=await pageFor(officialPayload(),{width:252,height:680},{locale});
+  try{
+   await showLocalUsage(page);
+   const {range,id}=await localUsageRequest(page);
+   const models=['gpt-6.3-astra','gpt-6.1-sol'].map(model=>({model,inputTokens:500000,cachedInputTokens:450000,outputTokens:250000,totalTokens:750000}));
+   await updateLocalUsage(page,localUsagePayload(range,{models}),id);
+   const summary=page.locator('.cq-local-details-action');
+   assert.match(await summary.innerText(),locale==='zh-CN'?/缓存命中 90%/:/Cache hit 90%/);
+   assert.match(await summary.getAttribute('title'),/90%/);
+   assert.ok(await page.locator('.cq-local-highlights').evaluate(n=>n.scrollWidth<=n.clientWidth));
+   await summary.click();
+   assert.equal(await page.locator('[data-composition-kind=cache] dd').innerText(),'60%');
+   const many=Array.from({length:12},(_,i)=>({...models[0],model:'gpt-6.'+i+'-sol',cachedInputTokens:462950}));
+   await updateLocalUsage(page,localUsagePayload(range,{models:many}),id);
+   assert.match(await summary.innerText(),/92\.59%.*12/);
+   assert.ok(await page.locator('.cq-local-highlights').evaluate(n=>[...n.children].every(child=>child.getBoundingClientRect().height<20)));
+   await updateLocalUsage(page,localUsagePayload(range,{models:[{...models[0],inputTokens:0,cachedInputTokens:0,totalTokens:250000}]}),id);
+   assert.match(await summary.innerText(),/—/);
+  }finally{await close(page);}
+ }
+});
+
+test('daily scale stays fixed across pages and small positive days keep distinct heights',async()=>{
+ const page=await pageFor();
+ try{
+  const {range,id}=await customDailyRange(page);
+  const model=n=>({model:'gpt-6.1-sol',inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n});
+  const daily=[1000000,40000,1000,0,0,0,0,100000].flatMap((n,i)=>n?[{
+    date:'2026-10-0'+(i+1),models:[model(n)],eventCount:1,partial:false,issues:[]}]:[]);
+  await updateLocalUsage(page,localUsagePayload(range,{models:[model(1141000)],eventCount:4,daily}),id);
+  const peak=page.locator('.cq-local-chart-scale'), bars=page.locator('.cq-local-day-bar');
+  assert.equal(await peak.innerText(),'峰值 1M');
+  const smallPage=(await bars.first().boundingBox()).height;
+  await page.getByRole('button',{name:'查看更早日期'}).click();
+  assert.equal(await peak.innerText(),'峰值 1M');
+  const [high,medium,tiny]=await bars.evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().height));
+  assert.ok(Math.abs(smallPage/high-.1)<.001 && Math.abs(medium/high-.04)<.001);
+  assert.ok(tiny>=1 && tiny<medium);
+ }finally{await close(page);}
+});
+
 test('composition and model folds preserve precise quantities and semantic shares without duplicate primary values',async()=>{
  const page=await pageFor();try{
   await showLocalUsage(page);const {range,id}=await localUsageRequest(page);await updateLocalUsage(page,localUsagePayload(range),id);
@@ -915,6 +958,12 @@ test('narrow cycle summary aligns both estimates and distinguishes incomplete sa
    assert.match(await local.ariaSnapshot(),/部分|Partial/);
    assert.match(await local.getAttribute('aria-description'),/仅计已确认|Confirmed plan usage only/);
    assert.match(await total.getAttribute('aria-label'),/83\.17%.*(部分|partial)/);
+   data.reference.apiModels['gpt-6.3-astra']=7.5;
+   await updateLocalUsage(page,data,id);
+   assert.match(await local.innerText(),/131\.63%/);
+   assert.match(await total.innerText(),/443\.57%/);
+   const large=await local.boundingBox(), sum=await total.boundingBox();
+   assert.ok(large.x+large.width<sum.x && sum.y+sum.height<=large.y+large.height+1,'three-digit estimates with two coverage marks fit');
    await badge.click();
    assert.match(await page.locator('.cq-account-coverage').innerText(),/采样有间断|Sampling gaps/);
   }finally{await close(page);}

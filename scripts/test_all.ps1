@@ -95,6 +95,7 @@ $windowsRegressions = @(
   'release_package_regressions.ps1',
   'release_update_regressions.ps1',
   'self_update_regressions.ps1',
+  'update_manifest_and_diagnostics_regressions.ps1',
   'shortcut_monitor_regressions.ps1',
   'startup_window_regressions.ps1',
   'calibration_gap_regressions.ps1',
@@ -163,6 +164,12 @@ try {
   }
 
   if ($isWindowsHost -and -not $Quick -and -not $SkipWindowsRegressions) {
+    Invoke-Suite 'ps7:manifest_local_key' {
+      $global:LASTEXITCODE = 0
+      $testPath = Join-Path $projectRoot 'tests\manifest_local_key.ps1'
+      if ($PSVersionTable.PSVersion.Major -ge 7) { & $testPath }
+      else { & pwsh.exe -NoProfile -ExecutionPolicy Bypass -File $testPath }
+    }
     Invoke-Suite 'ps7:ledger_host_login_transitions' {
       $global:LASTEXITCODE = 0
       $hostTest = Join-Path $projectRoot 'tests\ledger_host_benchmark.ps1'

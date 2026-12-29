@@ -161,6 +161,11 @@ export function createUsageCharts(ui) {
     let selected=selectedDay && selectedDay>=data.start && selectedDay<=data.end ? selectedDay : data.end;
     let pageIndex=Math.floor((localDayIndex(selected)-first)/pageSize), shown=false;
     const dailyTotal = day => day?.models.reduce((sum,row)=>sum+row.totalTokens,0) || 0;
+    const maximum = data.daily.reduce((max, day) => Math.max(max, dailyTotal(day)), 0);
+    peak.hidden = !maximum;
+    peakGuide.hidden = peak.hidden;
+    peak.textContent = words(`峰值 ${compactLocalTokens(maximum).text}`,`Peak ${compactLocalTokens(maximum).text}`);
+    peak.title = `${numberText(maximum)} token`;
     const showDay = date => {
       const changed = shown && selected !== date;
       selected = date;
@@ -207,11 +212,6 @@ export function createUsageCharts(ui) {
       plot.replaceChildren();
       const visible = [];
       for (let index=pageStart;index<=displayEnd;index++) visible.push(localDayKey(index));
-      const maximum = Math.max(0,...visible.map(date=>dailyTotal(days.get(date))));
-      peak.hidden = !visible.some(date=>days.get(date)?.eventCount);
-      peakGuide.hidden = peak.hidden;
-      peak.textContent = words(`峰值 ${compactLocalTokens(maximum).text}`,`Peak ${compactLocalTokens(maximum).text}`);
-      peak.title = `${numberText(maximum)} token`;
       plot.style.gridTemplateColumns = `repeat(${visible.length},minmax(0,1fr))`;
       if (!peakGuide.hidden) plot.append(peakGuide);
       const bars=[];
@@ -229,7 +229,7 @@ export function createUsageCharts(ui) {
         button.setAttribute("aria-label",button.title.replaceAll("\n"," · "));
         const rail = addText("span", "cq-local-day-rail", "", button);
         const bar = addText("span", "cq-local-day-bar", "", rail);
-        bar.style.height = total ? Math.max(8, total/maximum*100) + "%" : "2px";
+        bar.style.height = total ? total/maximum*100 + "%" : "2px";
         bars.push({bar,slot});
         if (day?.partial) {button.dataset.partial="";addText("span","cq-local-day-incomplete","?",rail);}
         addText("span", "cq-local-day-label", weekly ? narrowWeekday.format(new Date(localDayIndex(date)*86400000)) : date.slice(8), button);

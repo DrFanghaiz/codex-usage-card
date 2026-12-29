@@ -74,7 +74,7 @@ export function createLocalUsage(ui) {
     } else if (gauge.firstChild !== fallback) gauge.replaceChildren(fallback);
     if (trigger.hasAttribute("aria-describedby")) showSparkbarSummary(trigger);
   };
-  const mergeSparkbarDays = (data, requestPlan, interval, includesToday) => {
+  const mergeSparkbarDays = (data, requestPlan, interval, includesToday, todayEstimate) => {
     const dates = sparkbarDays(), today = dates.at(-1);
     const unknownDayPartial = Boolean(data.issues?.some(issue => issue.dateUnknown && issue.affectsTotals)) ||
       Boolean(data.partial && !data.daily.some(row => row.partial));
@@ -96,17 +96,12 @@ export function createLocalUsage(ui) {
       const entry = {tokens, partial, price};
       if (date === today) {
         mergedToday = true;
-        const officialPlan = sparkbarOfficialPlan();
-        const reference = data.todayReference ?? data.reference;
-        const baselines = !partial && !localOnly && tokens && (officialPlan === "plus" || officialPlan === "pro") &&
-          reference?.planName === officialPlan &&
-          (officialPlan !== "plus" || reference.selectedPlan === "plus") ? usageReferenceBaselines(reference, turnPlan()) : null;
-        if (baselines) {
-          const estimate = localQuotaEstimate(day.models, baselines);
-          entry.plan = sparkbarPlanKey();
-          entry.basis = weeklyBasisText(words, estimate);
-          if (estimate.range && (!estimate.partial || estimate.blocked))
-            entry.estimate = localEstimateText(estimate) + (estimate.partial ? words("（部分）", " (partial)") : "");
+        // Calendar-only reads have no billing split. Never infer plan usage from all tokens.
+        if (!partial && tokens && todayEstimate) {
+          entry.plan = requestPlan;
+          entry.basis = weeklyBasisText(words, todayEstimate);
+          if (todayEstimate.range && (!todayEstimate.partial || todayEstimate.blocked))
+            entry.estimate = localEstimateText(todayEstimate) + (todayEstimate.partial ? words("（部分）", " (partial)") : "");
         }
       }
       sparkbar.days.set(date, entry);
@@ -417,8 +412,6 @@ export function createLocalUsage(ui) {
     const selectedDay = sameChart && result.querySelector(".cq-local-day[aria-pressed=true]")?.dataset.date;
     displayedUsage = {id:requestId,period,range:actual,plan,scope,zone};
     globalThis.__codexQuotaLocalUsageRange = {...actual};
-    if (validCalendarDays(reply, actual)) mergeSparkbarDays(reply, plan);
-    else if (Array.isArray(data.daily)) mergeSparkbarDays(data, plan, reply.interval, ["today", "week"].includes(period));
     const activeEl = document.activeElement;
     const memberFocus = activeEl?.closest(".cq-group-usage") ? activeEl : null;
     let resultFocus = null;
@@ -669,6 +662,13 @@ export function createLocalUsage(ui) {
     syncLocalClock();
     const needsProTier = !localOnly && !ui.pricing.localReferencePlan && (data.reference?.status === "needs_plan" ||
       globalThis.__codexQuotaOfficialPayload?.planName?.toLowerCase() === "pro");
+    if (period === "today" && Array.isArray(data.daily)) {
+      const official = sparkbarOfficialPlan();
+      const matched = !needsProTier && data.reference?.planName === official &&
+        (official === "plus" ? data.reference.selectedPlan === "plus" : official === "pro" && data.reference.selectedPlan === turnPlan());
+      mergeSparkbarDays(data, plan, row, true, matched && !split?.pending ? planEstimate : null);
+    } else if (validCalendarDays(reply, actual)) mergeSparkbarDays(reply, plan);
+    else if (Array.isArray(data.daily)) mergeSparkbarDays(data, plan, row, period === "week");
     const heroRow=addText("div","cq-local-hero-row","",recent);
     const intervalValue=addText("strong","cq-local-primary-estimate","",heroRow);
     intervalValue.hidden=localOnly && Boolean(data.eventCount);
@@ -712,7 +712,7 @@ export function createLocalUsage(ui) {
           (data.partial ? words(" · 日志不完整"," · Incomplete logs") : "")
         : words("统计不完整","Incomplete");
       intervalValue.title=note;
-      if(partialEstimate || split?.pending) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
+      if(partialEstimate || split?.pending || data.partial) addText("small","cq-mini-tag",words("部分","Partial"),intervalValue).title=note;
     }
     if(intervalValue.title)intervalValue.setAttribute("aria-description",intervalValue.title);
     const account = row.account?.mergedFromSync && (row.group?.enabled !== true || row.group.lastError === "SYNC_AUTH_FAILED")
@@ -739,7 +739,8 @@ export function createLocalUsage(ui) {
     const peers = billing && row.group?.enabled === true && row.group.lastError !== "SYNC_AUTH_FAILED" &&
       Array.isArray(row.group.members) && validLocalModels(row.group.combined?.models)
       ? row.group.members.filter(member=>member?.isLocal === false && validLocalModels(member.models)) : [];
-    let memberTotal;
+    const memberTotal=addText("div","cq-member-estimate-total","",heroRow);
+    memberTotal.setAttribute("role","img");
     const renderSampling = showWeekly => {
       const label = lastState === "credits" ? "Credits" :
         lastState === "capped" ? words("已达限额","Limit reached") : "";
@@ -765,8 +766,6 @@ export function createLocalUsage(ui) {
         change+(billing ? " pp" : "%");
       accountRow.dataset.coverage = account.hasGaps || account.clockChanged ? "gap" : account.status;
       addText("strong","",measurement,accountRow).dataset.cqMeasured="";
-      memberTotal=addText("div","cq-member-estimate-total","",heroRow);
-      memberTotal.setAttribute("role","img");
       const sameDay = localDate(new Date(sampledStart)) === localDate(new Date(sampledEnd));
       const sampleTimes=addText("span","","",sampling);
       const notes=[];
@@ -839,7 +838,6 @@ export function createLocalUsage(ui) {
     if(estimate.proxy)addText("p","cq-local-method-note",words("部分模型按官方额度比例与 API 等值间接换算","Some models use indirect estimates from official allowance ratios and API equivalents"),methods);
     if(estimate.exemptOnly)addText("p","cq-local-method-note",words("自动审核不占周额度","Automatic review uses no weekly quota"),methods);
     const cacheRate = totals.input ? totals.cache / totals.input * 100 : null;
-    const cacheShare = totals.tokens ? Math.round(totals.cache / totals.tokens * 100) + "%" : "—";
     const cacheLabel = cacheRate === null ? "—" : `${localPercent(cacheRate)}%`;
     let costRow;
     if (data.eventCount && (billing || !needsProTier)) {
@@ -910,7 +908,7 @@ export function createLocalUsage(ui) {
       const highlights=addText("summary","cq-local-highlights","",usageDetails);
       addText("span","",words("用量明细","Details"),highlights);
       const modelCount = data.models.length > 1 ? words(` · ${data.models.length} 个模型`,` · ${data.models.length} models`) : "";
-      const detailSummary=addText("span","cq-local-details-action",words(`缓存 ${cacheShare}`,`${cacheShare} cached`) + modelCount,highlights);
+      const detailSummary=addText("span","cq-local-details-action",words(`缓存命中 ${cacheLabel}`,`Cache hit ${cacheLabel}`) + modelCount,highlights);
       detailSummary.append(toolIcon("chevron","cq-local-detail-arrow"));
       const usageGroup=addText("div","cq-local-usage-group","",usageDetails);
       renderLocalComposition(totals,usageGroup,addText);
@@ -1077,7 +1075,7 @@ export function createLocalUsage(ui) {
         if (!inset.childElementCount) rows.remove();
         scheduleMembers();
       }
-      memberTotal?.remove();
+      memberTotal.remove();
       if (account?.mergedFromSync === true) {
         recent.querySelector(".cq-account-sampling")?.remove();
         renderSampling(false);

@@ -55,18 +55,20 @@ internal static partial class CodexNativeQuotaPatch
 
         public static void QueueRequired(string runtime, string target, Func<Map> fetch,
             Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null,
-            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null,
+            ReleaseUpdates.CheckOptions checkOptions = null)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0) return;
             var taskId = Guid.NewGuid().ToString("N");
             lock (StatusGate) { activeTaskId = taskId; }
             RecordStatus(Progress(target, "checking", taskId: taskId), null);
-            Task.Run(() => RunClaimed(runtime, target, taskId, null, fetch, readProxy, install, loopback, false, proxyOverrides, readTag));
+            Task.Run(() => RunClaimed(runtime, target, taskId, null, fetch, readProxy, install, loopback, false, proxyOverrides, readTag, true, checkOptions));
         }
 
         public static void Run(string runtime, string target, Action<Map> publish, Func<Map> fetch,
             Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback = null, bool retry = false,
-            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null,
+            ReleaseUpdates.CheckOptions checkOptions = null)
         {
             if (Interlocked.CompareExchange(ref running, 1, 0) != 0)
             {
@@ -76,7 +78,7 @@ internal static partial class CodexNativeQuotaPatch
 
             var taskId = Guid.NewGuid().ToString("N");
             lock (StatusGate) { activeTaskId = taskId; }
-            RunClaimed(runtime, target, taskId, publish, fetch, readProxy, install, loopback, retry, proxyOverrides, readTag);
+            RunClaimed(runtime, target, taskId, publish, fetch, readProxy, install, loopback, retry, proxyOverrides, readTag, false, checkOptions);
         }
 
         private static string ComputeSha256(string filePath)
@@ -95,7 +97,8 @@ internal static partial class CodexNativeQuotaPatch
 
         private static void RunClaimed(string runtime, string target, string taskId, Action<Map> publish, Func<Map> fetch,
             Func<IWebProxy> readProxy, Action<string, string, string, Action<Map>> install, Uri loopback, bool retry = false,
-            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null)
+            System.Collections.Generic.List<Uri> proxyOverrides = null, Func<string, Map> readTag = null,
+            bool isRequired = false, ReleaseUpdates.CheckOptions checkOptions = null)
         {
             string staging = null;
             var failureCode = "SELF_UPDATE_DOWNLOAD_FAILED";
@@ -117,23 +120,37 @@ internal static partial class CodexNativeQuotaPatch
                 }
                 if (!ReleaseUpdates.ValidVersion(target) || new Version(target).CompareTo(new Version(ProductVersion)) <= 0)
                     throw new Rejected("SELF_UPDATE_INVALID_VERSION");
+                if (!ReleaseUpdates.IsStateWritable(runtime))
+                    throw new Rejected("SELF_UPDATE_STATE_UNWRITABLE");
+                if (ReleaseUpdates.InstallationBlocked(runtime))
+                    throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
                 if (InstallerRunning()) throw new Rejected("SELF_UPDATE_IN_PROGRESS");
 
                 emit(Progress(target, "checking", taskId: taskId));
                 string apiDigest = null;
+                string expectedInstallerDigest = null;
+                string authSource = null;
                 try
                 {
                     bool confirmed;
-                    if (retry) confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, readTag);
-                    else if (ReleaseUpdates.IsConfirmed(runtime, target, out apiDigest) &&
+                    if (retry || isRequired)
+                    {
+                        confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, out expectedInstallerDigest, out authSource, readTag, checkOptions, isRequired, runtime);
+                    }
+                    else if (ReleaseUpdates.IsConfirmed(runtime, target, out apiDigest, out expectedInstallerDigest, out authSource) &&
                         !String.IsNullOrEmpty(ReleaseUpdates.ValidSha256(apiDigest)))
+                    {
                         confirmed = true;
+                    }
                     else
-                        confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, readTag);
+                    {
+                        confirmed = ReleaseUpdates.ConfirmRetry(target, fetch, out apiDigest, out expectedInstallerDigest, out authSource, readTag, checkOptions, isRequired, runtime);
+                    }
                     if (!confirmed) throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE");
                 }
                 catch (InvalidDataException) { throw new Rejected("SELF_UPDATE_UNCONFIRMED_RELEASE"); }
                 apiDigest = ReleaseUpdates.ValidSha256(apiDigest);
+                expectedInstallerDigest = ReleaseUpdates.ValidSha256(expectedInstallerDigest);
                 if (String.IsNullOrEmpty(apiDigest)) throw new Rejected("SELF_UPDATE_HASH_MISMATCH");
 
                 var proxy = readProxy();
@@ -167,6 +184,10 @@ internal static partial class CodexNativeQuotaPatch
                     Download(secondUri, installer, 256 * 1024, IoDeadlineMilliseconds, 0, proxy, loopback,
                         accept: secondIsApi ? "application/vnd.github.raw+json" : null, allowApi: secondIsApi);
                 }
+
+                if (!String.IsNullOrEmpty(expectedInstallerDigest) &&
+                    !String.Equals(ComputeSha256(installer), expectedInstallerDigest, StringComparison.OrdinalIgnoreCase))
+                    throw new Rejected("SELF_UPDATE_INVALID_INSTALLER");
 
                 var script = File.ReadAllText(installer, Encoding.UTF8);
                 var digest = ReleaseUpdates.ValidSha256(Pin(script, "expectedSha256"));

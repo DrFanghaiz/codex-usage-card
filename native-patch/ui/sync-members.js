@@ -25,23 +25,37 @@ export function renderSyncMembers(ui, {
     const tokens = models => models.reduce((sum, model) => sum + model.totalTokens, 0);
     const total = tokens(combined.models);
     const splitBilling = row.billing != null || members.some(member => member.billing != null);
+    const volumes = new Map();
     const sorted = members.map(member => {
       const count = tokens(member.models);
-      const split = splitBilling && count ? billingEstimate(ui, member.billing, count, member.billing?.currentPlan === true ? planMaps : undefined) : null;
-      return {member, count, split};
-    }).sort((a, b) => b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
+      const byModel = new Map();
+      const split = splitBilling && count ? billingEstimate(ui, member.billing, count,
+        member.billing?.currentPlan === true ? planMaps : undefined, byModel) : null;
+      const estimate = member.eventCount === 0 ? null : split ? split.estimate : localQuotaEstimate(member.models, undefined, byModel);
+      // A rejected set of daily slices must contribute neither a bar nor a legend entry.
+      const rows = estimate?.range ? Array.from(byModel, ([model, weight]) => ({model, weight})) : [];
+      let quota = 0;
+      for (const {model, weight} of rows) {
+        quota += weight;
+        volumes.set(model, (volumes.get(model) || 0) + weight);
+      }
+      return {member, count, split, estimate, rows, quota};
+    }).sort((a, b) => b.quota - a.quota || b.count - a.count || Number(b.member.isLocal === true) - Number(a.member.isLocal === true));
+    const groupQuota = sorted.reduce((sum, item) => sum + item.quota, 0);
     // Only share a unit when every non-empty row uses it.
     const combinedQuota = splitBilling ? null : localQuotaEstimate(combined.models);
     const combinedEstimate = splitBilling ? compactLocalTokens(total).text + " tokens" : localEstimateText(combinedQuota);
     if (memberTotal) {
       let range = combinedQuota?.range;
       let partial = Boolean(combined.partial || combined.staleMembers > 0 || combinedQuota?.partial);
+      let pending = false;
       if (splitBilling) {
         // Sum unrounded weekly equivalents, preserving each member's daily rates.
         for (const {member, count, split} of sorted) {
           // Coverage is interval-specific. A current sync error can postdate this range.
           partial ||= Boolean(member.stale || member.partial);
           if (!count) continue;
+          pending ||= Boolean(split.pending);
           if (split.pending || split.plan === undefined || split.estimate?.partial)
             partial = true;
           if (!split.estimate?.range) {
@@ -75,7 +89,8 @@ export function renderSyncMembers(ui, {
         (range && partial ? words("（部分）", " (partial)") : "");
       const desc = words("成员合计 · 所选时段内所有成员（含本机）的周额度估算，不含 Credits",
         "Members total · Estimated weekly quota used by all members in this interval, including this device and excluding Credits") +
-        (range && partial ? words("（部分数据未完整）", " (partial coverage)") : "");
+        (range && pending ? words("（有待确认用量）", " (some usage pending)") :
+          range && partial ? words("（部分数据未完整）", " (partial coverage)") : "");
       memberTotal.setAttribute("aria-label", label);
       memberTotal.title = desc;
       memberTotal.setAttribute("aria-description", desc);
@@ -84,7 +99,7 @@ export function renderSyncMembers(ui, {
     fold.open = foldStates.get("cq-group-usage") ?? false;
     const summary = addText("summary", "", "", fold);
     const label = addText("span", "", words(`成员 · ${members.length}`, `${members.length} member${members.length===1 ? "" : "s"}`), summary);
-    if (combined.partial || combined.staleMembers > 0 || hasBaselines && combinedQuota?.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
+    if (combined.partial || combined.staleMembers > 0 || memberTotal?.hasAttribute("data-partial") || hasBaselines && combinedQuota?.partial) addText("small", "cq-mini-tag", words("部分", "Partial"), label);
     const activeCount = members.filter(m => syncPresence(m.presence) === "active").length;
     const onlineCount = members.filter(m => { const s = syncPresence(m.presence); return s === "active" || s === "online"; }).length;
     const unknownCount = members.filter(m => syncPresence(m.presence) === "unknown").length;
@@ -97,10 +112,6 @@ export function renderSyncMembers(ui, {
     const totalLabel=addText("span","cq-group-total",splitBilling ? combinedEstimate : words("合计 ","Total ")+combinedEstimate,summary);
     totalLabel.append(toolIcon("chevron","cq-local-detail-arrow"));
     const drawer = addText("div", "cq-group-drawer", "", fold);
-    const volumes = new Map();
-    for (const {models} of members) for (const {model, totalTokens} of models) {
-      if (totalTokens > 0) volumes.set(model, (volumes.get(model) || 0) + totalTokens);
-    }
     const modelOrder = [...volumes.keys()].sort((a, b) => volumes.get(b) - volumes.get(a) || (a < b ? -1 : 1));
     const shortName = model => model === "unknown" ? words("未知", "Unknown") :
       model === quotaExemptModel ? "auto-review" : model.replace(/^gpt-/, "");
@@ -124,17 +135,21 @@ export function renderSyncMembers(ui, {
     const featuredModels = modelOrder.length > 5 ? modelOrder.slice(0, 4) : modelOrder;
     const otherModels = modelOrder.length > 5 ? modelOrder.slice(4) : [];
     const otherSet = new Set(otherModels);
-    const groupTotalTokens = [...volumes.values()].reduce((sum, n) => sum + n, 0);
     const tipColor = model => otherSet.has(model) ? otherColor[1] : palette.get(model)[1];
-    const capTipRows = (list, totalBase, mapItem) => {
+    const quotaTips = (list, base, group = false) => {
+      const value = weight => {
+        const percent = localPercent(weight / base * 100) + "%";
+        return group ? words(`占全组估算 ${percent}`, `${percent} of group estimate`) :
+          words(`占个人估算 ${percent}`, `${percent} of member estimate`);
+      };
+      const mapItem = ({model, weight}) => ({color:tipColor(model), label:shortName(model), value:value(weight)});
       if (list.length <= 8) return list.map(mapItem);
       const head = list.slice(0, 7).map(mapItem);
       const rest = list.slice(7);
-      const restTokens = rest.reduce((sum, item) => sum + item.totalTokens, 0);
       head.push({
         color: otherColor[1],
         label: words(`其余 ${rest.length} 个模型`, `${rest.length} more`),
-        value: `${totalBase ? localPercent(restTokens / totalBase * 100) + "%" : "0%"} · ${compactLocalTokens(restTokens).text}`,
+        value: value(rest.reduce((sum, item) => sum + item.weight, 0)),
       });
       return head;
     };
@@ -162,15 +177,7 @@ export function renderSyncMembers(ui, {
         key.onpointerleave = key.onblur = () => highlight(null);
         legendKeys.push(key);
       }
-      const groupTipItems = models => capTipRows(
-        models.map(model => ({model, totalTokens: volumes.get(model) || 0})),
-        groupTotalTokens,
-        item => ({
-          color: tipColor(item.model),
-          label: shortName(item.model),
-          value: `${groupTotalTokens ? localPercent(item.totalTokens / groupTotalTokens * 100) + "%" : "0%"} · ${compactLocalTokens(item.totalTokens).text}`,
-        })
-      );
+      const groupTipItems = models => quotaTips(models.map(model => ({model, weight:volumes.get(model)})), groupQuota, true);
       let otherKey = null;
       if (otherModels.length) {
         otherKey = addText("button", "cq-group-legend-other", words(`其他 +${otherModels.length}`, `Other +${otherModels.length}`), legend);
@@ -317,10 +324,6 @@ export function renderSyncMembers(ui, {
         }
       };
     }
-    const memberEstimate = models => {
-      const estimate = localQuotaEstimate(models);
-      return localEstimateText(estimate) + (estimate.range && estimate.partial ? words("（部分）", " (partial)") : "");
-    };
     const limit = 4;
     if (sorted.length <= limit) delete result.dataset.cqGroupAll;
     const expanded = result.dataset.cqGroupAll === "true";
@@ -333,7 +336,7 @@ export function renderSyncMembers(ui, {
     }
     const extraEntries = [];
     for (const item of sorted) {
-      const {member, count, split} = item;
+      const {member, count, split, estimate, rows, quota} = item;
       const entry = addText("div", "cq-group-member", "", drawer);
       const hasEvents = member.eventCount !== 0;
       entry.toggleAttribute("data-self", member.isLocal === true);
@@ -377,7 +380,6 @@ export function renderSyncMembers(ui, {
         else if (presence) status.dataset.presence = presence;
         continue;
       }
-      const estimate = !hasEvents ? null : split ? split.estimate : localQuotaEstimate(member.models);
       const amounts = addText("strong", split && hasEvents ? "cq-member-billing" : "", "", header);
       const partial = estimate?.range && estimate.partial;
       if (partial || boundary.length) {
@@ -394,8 +396,11 @@ export function renderSyncMembers(ui, {
         if (split.hasPaid && split.pending) addText("span","cq-member-billing-sep"," · ",amounts).setAttribute("aria-hidden","true");
         if (split.pending) addText("span","cq-billing-phase-pending",words("待确认", "Pending"),amounts);
       }
+      const width = groupQuota ? quota / groupQuota * 100 : 0;
+      const quotaShare = words(`占全组估算额度 ${localPercent(width)}%`, `${localPercent(width)}% of estimated group quota used`);
       if (hasEvents && (estimate?.range || split?.breakdown?.length)) {
         const description = (split?.breakdown || []).map(part => `${part.label} ${part.text}`);
+        if (quota) description.unshift(quotaShare);
         if (estimate?.range) description.unshift(words("周额度估算", "Estimated weekly quota"));
         amounts.title = description.join(" · ");
         amounts.setAttribute("aria-description", amounts.title);
@@ -404,46 +409,35 @@ export function renderSyncMembers(ui, {
       const track = addText("div", "cq-group-track", "", entry);
       const fill = addText("i", "", "", track);
       fill.dataset.member = member.memberId;
-      const width = Math.min(share, 100);
       fill.style.width = width + "%";
-      if (count > 0) {
-        const rows = member.models.filter(row => row.totalTokens > 0)
-          .sort((a, b) => modelOrder.indexOf(a.model) - modelOrder.indexOf(b.model));
-        const percent = row => localPercent(row.totalTokens / count * 100) + "%";
-        const breakdown = rows.map(row => `${shortName(row.model)} ${percent(row)}`).join(" · ");
+      if (quota > 0) {
+        rows.sort((a, b) => modelOrder.indexOf(a.model) - modelOrder.indexOf(b.model));
+        const percent = weight => weight / quota * 100;
+        const breakdown = rows.map(row => `${shortName(row.model)} ${localPercent(percent(row.weight))}%`).join(" · ");
         const heading = nickname + " · " + words(`${rows.length} 模型`, `${rows.length} model${rows.length === 1 ? "" : "s"}`);
         track.tabIndex = 0;
         track.setAttribute("role", "img");
-        track.setAttribute("aria-label", heading + " · " + breakdown);
+        track.setAttribute("aria-label", quotaShare + " · " + heading + " · " + breakdown);
         const featuredRows = otherModels.length ? rows.filter(row => !otherSet.has(row.model)) : rows;
         const tailRows = otherModels.length ? rows.filter(row => otherSet.has(row.model)) : [];
         for (const row of featuredRows) {
           const segment = addText("span", "cq-group-seg", "", fill);
           segment.dataset.model = row.model;
           segment.style.setProperty("--cq-model-color", palette.get(row.model)[0]);
-          segment.style.flexGrow = String(row.totalTokens);
+          segment.style.flexGrow = String(percent(row.weight));
         }
         if (tailRows.length) {
           const tailSegment = addText("span", "cq-group-seg", "", fill);
           tailSegment.dataset.model = "__other__";
           tailSegment.style.setProperty("--cq-model-color", otherColor[0]);
-          tailSegment.style.flexGrow = String(tailRows.reduce((sum, row) => sum + row.totalTokens, 0));
+          tailSegment.style.flexGrow = String(percent(tailRows.reduce((sum, row) => sum + row.weight, 0)));
         }
-        const tipItem = (row, includeEstimate) => {
-          const estimate = includeEstimate && !splitBilling ? memberEstimate([row]) : null;
-          return {
-            color: tipColor(row.model),
-            label: shortName(row.model),
-            value: `${percent(row)} · ${compactLocalTokens(row.totalTokens).text}` +
-              (estimate && estimate !== "—" ? ` · ${estimate}` : ""),
-          };
-        };
-        const memberTipList = list => capTipRows(list, count, row => tipItem(row, list.length === 1));
+        const memberTipList = list => quotaTips(list, quota);
         track.onpointerover = event => {
           const segModel = event.target.dataset.model;
           if (segModel === "__other__") return showBreakdownHint(track, event.target, memberTipList(tailRows));
           const row = featuredRows.find(row => row.model === segModel);
-          if (row) return showBreakdownHint(track, event.target, [tipItem(row, true)]);
+          if (row) return showBreakdownHint(track, event.target, memberTipList([row]));
           showBreakdownHint(track, track, memberTipList(rows));
         };
         track.onfocus = () => showBreakdownHint(track, track, memberTipList(rows), true);
@@ -455,8 +449,13 @@ export function renderSyncMembers(ui, {
         move(fill, {transform:[`scaleX(${ratio})`, "scaleX(1)"]}, {duration:.22,ease:[.22,1,.36,1]}, () => fill.style.removeProperty("transform"));
       }
       const meta = addText("div", "cq-group-meta", "", entry);
-      const volume = addText("span", "", total ? `${localPercent(share)}% · ` : "— · ", meta);
-      addText("span", "", compactLocalTokens(count).text, volume).title = `${numberText(count)} token`;
+      const tokenShare = total ? localPercent(share) + "%" : "—";
+      const volume = addText("span", "", `${tokenShare} · ${compactLocalTokens(count).text}`, meta);
+      volume.title = words("Token 占比 ", "Token share ") + tokenShare + " · " + numberText(count) + " tokens";
+      if (member.models.length > 1) {
+        for (const model of member.models) if (model.totalTokens)
+          volume.title += `\n${shortName(model.model)} · ${numberText(model.totalTokens)}`;
+      }
       if (member.isLocal) addText("small", "cq-mini-tag", words("本机", "You"), meta);
       const age = addText("span", "", text, meta);
       // A stale usage interval says nothing about the current heartbeat.

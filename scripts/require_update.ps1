@@ -1,10 +1,31 @@
 [CmdletBinding(SupportsShouldProcess)]
-param([string]$ExistingTag)
+param(
+  [string]$ExistingTag,
+  [string]$SignedManifestPath,
+  [string[]]$PublicKeySpkiBase64,
+  [switch]$Withdraw
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = 'DrFanghaiz/codex-usage-card'
 $marker = 'codex-usage-card.required-update.txt'
 $policy = 'required-policy'
+$manifestTool = Join-Path $PSScriptRoot 'update_manifest.ps1'
+
+if ($Withdraw) {
+  $withdrawTag = $ExistingTag
+  if (-not $withdrawTag) {
+    $latestJson = & gh api "repos/$repo/releases/latest"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the latest GitHub release.' }
+    $withdrawTag = [string]($latestJson | ConvertFrom-Json).tag_name
+  }
+  $wArgs = @{ Action = 'Withdraw'; Tag = $withdrawTag; Repo = $repo; WhatIf = [bool]$WhatIfPreference }
+  if ($SignedManifestPath) { $wArgs.SignedManifestPath = $SignedManifestPath }
+  if ($PublicKeySpkiBase64) { $wArgs.PublicKeySpkiBase64 = $PublicKeySpkiBase64 }
+  & $manifestTool @wArgs
+  return
+}
+
 $endpoint = 'latest'
 if ($ExistingTag) {
   if ($ExistingTag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') { throw 'Invalid existing tag.' }
@@ -72,9 +93,34 @@ try {
   [IO.Directory]::Delete($verifyStage)
 }
 
+if ($SignedManifestPath) {
+  $verifyArgs = @{ Action = 'Verify'; SignedManifestPath = $SignedManifestPath; Repo = $repo }
+  if ($PublicKeySpkiBase64) { $verifyArgs.PublicKeySpkiBase64 = $PublicKeySpkiBase64 }
+  $verifiedManifest = & $manifestTool @verifyArgs
+  $verNoV = $tag -creplace '^v', ''
+  $manifestMatches =
+    ($verifiedManifest.LatestVersion -ceq $verNoV -and $verifiedManifest.LatestRequired -and
+      [string]$verifiedManifest.Payload.latest.archiveSha256 -ceq $actualSha256) -or
+    ($verifiedManifest.MinimumRequiredVersion -ceq $verNoV -and
+      [string]$verifiedManifest.Payload.minimumRequired.archiveSha256 -ceq $actualSha256)
+  if (-not $manifestMatches) {
+    throw "Signed manifest at $SignedManifestPath does not authorize $tag with archive SHA-256 $actualSha256."
+  }
+}
+
 $tags = & gh release list --repo $repo --limit 1000 --json tagName --jq '.[].tagName'
 if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the minimum-version policy.' }
 if (-not $PSCmdlet.ShouldProcess($releaseUrl, "Set the minimum required version to $tag")) { return }
+
+# Publish and read back both signed routes before exposing a mandatory marker to older clients.
+if ($SignedManifestPath) {
+  $pubArgs = @{ Action = 'Publish'; SignedManifestPath = $SignedManifestPath; Repo = $repo; PublicKeySpkiBase64 = $PublicKeySpkiBase64 }
+  $published = & $manifestTool @pubArgs
+  if (-not $published.RawReadbackVerified -or -not $published.ReleaseAssetReadbackVerified -or
+      (Get-FileHash -LiteralPath $SignedManifestPath -Algorithm SHA256).Hash -cne $verifiedManifest.EnvelopeSha256) {
+    throw 'The verified signed policy was not confirmed on both routes.'
+  }
+}
 
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('codex-usage-card-required-' + [guid]::NewGuid().ToString('N'))
 $path = Join-Path $stage $marker
@@ -87,7 +133,7 @@ try {
   }
   # Clients read the asset label via the API, while the relay reads only the tiny public file.
   $asset = "$path#$tag"
-  if ($tags -ccontains $policy) {
+  if ($SignedManifestPath -or $tags -ccontains $policy) {
     & gh release upload $policy $asset --repo $repo --clobber
   } else {
     & gh release create $policy $asset --repo $repo --prerelease --latest=false --title 'Required update policy' --notes 'Minimum version pointer for Codex Usage Card. Not an installer.'

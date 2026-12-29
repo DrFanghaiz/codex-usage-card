@@ -3,7 +3,7 @@ param([switch]$DevelopmentBuild)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib/helper_harness.ps1')
 $source = Get-HelperModuleBody CodexNativeQuotaPatch.Core
-$methods = Get-HelperModuleBody ReleaseUpdates
+$methods = Get-IsolatedReleaseBody
 $loop = Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Update checks'
 $methods += $loop.Replace('Task.Delay(', 'HintDelay(').Replace('DateTimeOffset.UtcNow', 'Clock').Replace('ReleaseUpdates.Fetch', 'BackgroundFetch').Replace('UpdateDeadlineChanged.WaitAsync(delay)', 'Advance(delay)').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'Online')
 $version = [regex]::Match($source, '\bconst string ProductVersion = "([^"]+)";').Groups[1].Value
@@ -111,7 +111,7 @@ public static class ReleaseUpdateRegressions
         Online=true;
         Tick(TimeSpan.FromMinutes(15));
         Check(backgroundCalls==1 && queued==0,"Failed connection cannot install");
-        Tick(TimeSpan.FromMinutes(15));
+        Tick(TimeSpan.FromMinutes(2));
         Check(backgroundCalls==2 && queued==1,"Headless recovery installs a fresh required update");
         CheckForUpdates(unattended,false);
         Check(backgroundCalls==2 && queued==1,"Desktop shares the background check without installing twice");
@@ -123,16 +123,16 @@ public static class ReleaseUpdateRegressions
         BackgroundFetch=()=>{backgroundCalls++;throw new WebException("deadline",WebExceptionStatus.RequestCanceled);};
         var manual=CheckForUpdates(unattended,true);
         Check((string)manual["errorCode"]=="UPDATE_OFFLINE" && SpinWait.SpinUntil(()=>waits>beforeManual,3000) &&
-            delaySeen==TimeSpan.FromMinutes(15) && backgroundCalls==4,"Manual deadline promptly reschedules background without another fetch");
+            delaySeen==TimeSpan.FromMinutes(2) && backgroundCalls==4,"Manual deadline promptly reschedules background without another fetch");
         BackgroundFetch=()=>{backgroundCalls++;return Release("broken");};
-        Tick(TimeSpan.FromMinutes(15));
+        Tick(TimeSpan.FromMinutes(2));
         var malformed=CheckForUpdates(unattended,false);
         Check(backgroundCalls==5 && queued==1 && errors==0 && (string)malformed["errorCode"]=="UPDATE_CHECK_FAILED" &&
             (string)malformed["latestVersion"]=="99.1.0","Malformed release keeps last success and cannot install");
         Console.WriteLine("PASS manual timeout reschedules background, invalid release preserves cache");
         string requiredTarget;
         BackgroundFetch=()=>{backgroundCalls++;return Release("99.0.0");};
-        Tick(TimeSpan.FromHours(1));
+        Tick(TimeSpan.FromMinutes(5));
         var seen=waits;
         foreach(var text in new[]{null, "", "v99.0.0", "99.0.0-rc", "99.0.0,100.0.0", "https://example.com", "1.0.0", ProductVersion})
             NotifyUpdateHint(text);
@@ -255,8 +255,8 @@ public static class ReleaseUpdateRegressions
             url=>{throw new WebException("policy", WebExceptionStatus.Timeout);});
         Check(requiredTarget==null && (string)partial["errorCode"]=="UPDATE_OFFLINE" &&
             (string)partial["latestVersion"]=="99.1.0" && ReleaseUpdates.IsConfirmed(partialRoot,"99.1.0") &&
-            (string)partial["nextCheckAt"]==now.AddMinutes(15).ToString("o"),"Policy timeout retains latest without auto-install");
-        ReleaseUpdates.Check(partialRoot,now.AddMinutes(15),()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
+            (string)partial["nextCheckAt"]==now.AddMinutes(2).ToString("o"),"Policy timeout retains latest without auto-install");
+        ReleaseUpdates.Check(partialRoot,now.AddMinutes(2),()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
         Check(requiredTarget=="99.0.0","Recovered policy queues the verified minimum");
         var optional = ReleaseUpdates.Check(policyRoot,now,()=>Release("99.1.0"),false,out requiredTarget,false,readTag);
         Check(requiredTarget=="99.0.0" && (string)optional["latestVersion"]=="99.1.0" &&
@@ -290,7 +290,7 @@ public static class ReleaseUpdateRegressions
         var oldSuccess=(string)state["lastSuccessAt"];
         state=ReleaseUpdates.Check(root,now.AddDays(2),()=>{calls++;throw new WebException("fixture offline");});
         Check((string)state["latestVersion"]=="2.10.0" && state["lastSuccessAt"]!=null && (string)state["errorCode"]=="UPDATE_CHECK_FAILED","Offline preserves confirmed release");
-        var failedCalls=calls;ReleaseUpdates.Check(root,now.AddDays(2).AddMinutes(59),fetch);Check(calls==failedCalls,"Failures cannot bypass hourly limit");
+        var failedCalls=calls;ReleaseUpdates.Check(root,now.AddDays(2).AddMinutes(1),fetch);Check(calls==failedCalls,"Failures cannot bypass backoff window");
         Console.WriteLine("PASS failure cache and no fake latest");
         var offline = Path.Combine(root,"offline"); Directory.CreateDirectory(offline);
         foreach (var reason in new[] { WebExceptionStatus.ProxyNameResolutionFailure, WebExceptionStatus.ConnectionClosed,
@@ -298,30 +298,35 @@ public static class ReleaseUpdateRegressions
         {
             var folder=Directory.CreateDirectory(Path.Combine(offline,reason.ToString()));
             var retry=ReleaseUpdates.Check(folder.FullName,now,()=>{throw new WebException("connection interrupted",reason);});
-            Check((string)retry["errorCode"]=="UPDATE_OFFLINE" && (string)retry["nextCheckAt"]==now.AddMinutes(15).ToString("o"),
-                "Connection failure retries at fifteen minutes: "+reason);
+            Check((string)retry["errorCode"]=="UPDATE_OFFLINE" && (string)retry["nextCheckAt"]==now.AddMinutes(2).ToString("o"),
+                "First connection failure retries at two minutes: "+reason);
         }
         var attempts = 0;
         var offlineState = ReleaseUpdates.Check(offline,now,()=>{attempts++;throw new WebException("fixture disconnected",WebExceptionStatus.ConnectFailure);});
-        Check((string)offlineState["errorCode"]=="UPDATE_OFFLINE" && (string)offlineState["nextCheckAt"]==now.AddMinutes(15).ToString("o"),"Offline retry is short and durable");
-        ReleaseUpdates.Check(offline,now.AddMinutes(14),()=>{attempts++;return Release("9.1.0");});
+        Check((string)offlineState["errorCode"]=="UPDATE_OFFLINE" && (string)offlineState["nextCheckAt"]==now.AddMinutes(2).ToString("o"),"Offline retry starts at 2m and is durable");
+        ReleaseUpdates.Check(offline,now.AddMinutes(1),()=>{attempts++;return Release("9.1.0");});
         Check(attempts==1,"Offline backoff survives a later read");
-        var reconnected = ReleaseUpdates.Check(offline,now.AddMinutes(15),()=>{attempts++;return Release("9.1.0");});
-        Check(attempts==2 && (string)reconnected["latestVersion"]=="9.1.0" && reconnected["errorCode"]==null,"Offline retry becomes eligible after fifteen minutes");
+        var reconnected = ReleaseUpdates.Check(offline,now.AddMinutes(2),()=>{attempts++;return Release("9.1.0");});
+        Check(attempts==2 && (string)reconnected["latestVersion"]=="9.1.0" && reconnected["errorCode"]==null,"Offline retry becomes eligible after backoff");
         var first=Path.Combine(root,"first-failure");Directory.CreateDirectory(first);
         state=ReleaseUpdates.Check(first,now,()=>{throw new WebException("fixture offline");});
         Check(state["latestVersion"]==null && state["lastSuccessAt"]==null && (string)state["errorCode"]=="UPDATE_CHECK_FAILED","Unknown remains unknown");
         File.WriteAllText(Path.Combine(first,"release-state.json"),"{broken");
+        File.WriteAllText(Path.Combine(first,"update-failure.json"),"{broken");
         state=ReleaseUpdates.Check(first,now,fetch);Check((string)state["latestVersion"]=="2.10.0","Corrupt disposable cache recovers");
         Console.WriteLine("PASS first failure and corrupt cache recovery");
         var malformedProxy=Path.Combine(root,"malformed-proxy");Directory.CreateDirectory(malformedProxy);
         state=ReleaseUpdates.Check(malformedProxy,now,()=>{throw new FormatException("Invalid protected proxy fixture");});
         Check((string)state["errorCode"]=="UPDATE_CHECK_FAILED" && state["latestVersion"]==null,"Malformed proxy produces a stable failure reply");
         Console.WriteLine("PASS malformed proxy failure reply");
-        int deniedCalls=0;
-        state=ReleaseUpdates.Check(Path.Combine(root,"missing","directory"),now,()=>{deniedCalls++;return Release("2.10.0");});
-        Check(deniedCalls==0 && (string)state["errorCode"]=="UPDATE_CHECK_FAILED","No HTTP when attempt cannot be persisted");
-        Console.WriteLine("PASS persist-before-network limit");
+        int roCalls=0;
+        string roRequired;
+        state=ReleaseUpdates.Check(Path.Combine(root,"missing","directory"),now,()=>{roCalls++;return Release("2.10.0");},false,out roRequired);
+        Check(roCalls==1 && roRequired==null && (string)state["latestVersion"]=="2.10.0" && Object.Equals(state["stateWritable"],false) && Object.Equals(state["readOnly"],true),
+            "Unwritable state allows read-only version query and forbids auto-install");
+        ReleaseUpdates.Check(Path.Combine(root,"missing","directory"),now.AddSeconds(3),()=>{roCalls++;return Release("2.10.0");},true,out roRequired);
+        Check(roCalls==1,"Unwritable state still enforces short debounce in memory");
+        Console.WriteLine("PASS read-only version query on unwritable state");
         var parallel=Path.Combine(root,"parallel");Directory.CreateDirectory(parallel);int parallelCalls=0;
         Func<Dictionary<string,object>> concurrent=()=>{Interlocked.Increment(ref parallelCalls);Thread.Sleep(40);return Release("2.10.0");};
         var tasks=new Task[6];for(int i=0;i<tasks.Length;i++)tasks[i]=Task.Run(()=>ReleaseUpdates.Check(parallel,now,concurrent));Task.WaitAll(tasks);
@@ -349,8 +354,8 @@ public static class ReleaseUpdateRegressions
         var clock=System.Diagnostics.Stopwatch.StartNew();
         try {state=ReleaseUpdates.Check(slow,now,ReleaseUpdates.Fetch);}
         finally {server.Wait();listener.Stop();}
-        Check((string)state["errorCode"]=="UPDATE_OFFLINE" && (string)state["nextCheckAt"]==now.AddMinutes(15).ToString("o") &&
-              clock.ElapsedMilliseconds<2000,"Whole response deadline aborts stalled bodies and retries in 15 minutes");
+        Check((string)state["errorCode"]=="UPDATE_OFFLINE" && (string)state["nextCheckAt"]==now.AddMinutes(2).ToString("o") &&
+              clock.ElapsedMilliseconds<2000,"Whole response deadline aborts stalled bodies and retries in 2 minutes");
         Console.WriteLine("PASS whole-body HTTP deadline");
 
         // Item 1: Explicit direct survives lock, corruption, oversize, unknown version, deletion, and write failure without contacting mirrors.

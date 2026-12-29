@@ -54,6 +54,14 @@
 #cq-settings .cq-release-row:has(.cq-self-update:not([hidden])) .cq-release-link { padding-inline-end:6px; }
 #cq-settings .cq-self-update-status { margin:0; padding:0 10px 8px; color:var(--cq-muted); overflow-wrap:anywhere; }
 #cq-settings .cq-self-update-status:empty { display:none; }
+#cq-settings .cq-update-diag { border-top:1px solid var(--cq-s6); font-size:10px; line-height:1.45; }
+#cq-settings .cq-update-diag > summary { display:flex; align-items:center; gap:6px; min-height:28px; padding:4px 10px; color:var(--cq-warning); list-style:none; cursor:pointer; }
+#cq-settings .cq-update-diag > summary::-webkit-details-marker { display:none; }
+#cq-settings .cq-update-diag-summary { min-width:0; overflow-wrap:anywhere; }
+#cq-settings .cq-update-diag > .cq-local-detail-body { padding:6px 10px 8px; border-top:1px solid var(--cq-s6); }
+#cq-settings .cq-update-diag-body { margin:0 0 6px; padding:0; background:transparent; border-radius:0; font:10px/1.45 var(--cq-code-font); color:var(--cq-muted); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+#cq-settings .cq-update-diag-copy { display:inline-flex; align-items:center; justify-content:center; width:auto; min-height:22px; height:22px; padding:0 8px; border:1px solid var(--cq-s6); border-radius:6px; background:var(--cq-solid); color:var(--cq-ink); font-size:10px; }
+#cq-settings .cq-update-diag-copy:hover { background:var(--cq-hover); }
 #cq-settings .cq-self-update-progress:not([hidden]) + .cq-self-update-status {
   position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0;
 }

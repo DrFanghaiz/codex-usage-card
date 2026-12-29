@@ -21,7 +21,7 @@ export function weeklyBasisText(words, estimate) {
   return suspect ? label + words(" · 第三方基准偏差大", " · Third-party mismatch") : label;
 }
 
-export function billingEstimate(ui, billing, total, planMaps) {
+export function billingEstimate(ui, billing, total, planMaps, quotaByModel) {
   const {words} = ui.config;
   const {quotaExemptModel, localQuotaEstimate, localEstimateText} = ui.pricing;
   const phases = [billing?.included, billing?.credits, billing?.unknown];
@@ -47,7 +47,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
         if (!maps) continue;
         const rows = slice.models.filter(row => row.model !== quotaExemptModel && row.totalTokens > 0);
         if (!rows.length) continue;
-        const day = localQuotaEstimate(rows, maps);
+        const day = localQuotaEstimate(rows, maps, quotaByModel);
         blocked ||= day.blocked;
         suspect ||= day.suspect;
         if (!day.range) continue;
@@ -67,7 +67,7 @@ export function billingEstimate(ui, billing, total, planMaps) {
         accelerated:ui.pricing.speedTierSummary(included),
         basis:!assigned ? (blocked ? "blocked" : "unverified") : bases.size===1 ? [...bases][0] : "mixed",
       };
-    } else estimate = localQuotaEstimate(included, planMaps);
+    } else estimate = localQuotaEstimate(included, planMaps, quotaByModel);
     const partial = estimate.range && estimate.partial ? words("（部分）", " (partial)") : "";
     plan = estimate.range ? localEstimateText(estimate) + partial : compactLocalTokens(planTokens).text + " tokens";
   }
@@ -182,7 +182,7 @@ export function createPricing() {
   const apiEquivalent = row => apiPricing([row]).cost;
   const apiEquivalentStandard = row => apiPricing([row], false).cost;
   const quotaExemptModel = 'codex-auto-review';
-  const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps) => {
+  const localQuotaEstimate = (models, [baselines, apiBaselines, policy] = localMaps, quotaByModel) => {
     const exempt = models.filter(row => row.model === quotaExemptModel);
     // Calibration belongs to one model. Never use it to extrapolate another model's allowance.
     const proxyAnchor = name => !policy?.calibrated.has(name) && apiBaselines.get(name);
@@ -239,6 +239,11 @@ export function createPricing() {
       const primary = apiPct || [tokenPct, tokenPct];
       range[0] += primary[0];
       range[1] += primary[1];
+      // Only the member chart needs a scalar. Keep the full range for every readout.
+      if (quotaByModel) {
+        const weight = (primary[0] + primary[1]) / 2;
+        if (weight > 0) quotaByModel.set(row.model, (quotaByModel.get(row.model) || 0) + weight);
+      }
       // Only display method totals when that method covers every estimated row.
       tokenTotal = tokenPct !== null && tokenTotal !== null ? tokenTotal + tokenPct : null;
       api = apiPct && api ? [api[0] + apiPct[0], api[1] + apiPct[1]] : null;

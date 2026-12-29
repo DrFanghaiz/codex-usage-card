@@ -190,6 +190,58 @@ ConvertTo-Json -Compress -InputObject $results
         self.assertEqual(ROOT_DOCTOR, SKILL_DOCTOR)
 
     @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('pwsh'), 'Both PowerShell versions required')
+    def test_update_diagnosis_reads_separate_stores_and_redacts_secrets_and_paths(self):
+        start = ROOT_DOCTOR.index('function Get-UpdateDiagnosis')
+        end = ROOT_DOCTOR.index('$liveSnapshot =', start)
+        helper = ROOT_DOCTOR[start:end]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'release-state.json').write_text(json.dumps({
+                'currentVersion': '3.7.15', 'latestVersion': '3.8.0',
+                'lastSuccessAt': '2026-12-28T10:00:00Z', 'source': 'github-raw-manifest'
+            }))
+            (root / 'update-failure.json').write_text(json.dumps({
+                'lastAttemptAt': '2026-12-28T11:00:00Z', 'nextCheckAt': '2026-12-28T11:05:00Z',
+                'consecutiveFailures': 2, 'errorCode': 'UPDATE_CHECK_FAILED',
+                'diagnosis': {
+                    'stage': 'manifest_raw', 'route': 'direct_raw', 'source': 'none',
+                    'category': 'RATE_LIMITED', 'detailCode': 'HTTP_429', 'httpStatus': 429,
+                    'durationMs': 245, 'stateWritable': False, 'manifestTrustConfigured': True,
+                    'secretPath': r'C:\Users\private\secret.pem'
+                }
+            }))
+            (root / 'update-policy.json').write_text(json.dumps({
+                'manifestRevision': 7, 'minimumRequiredVersion': '3.7.16'
+            }))
+            (root / 'update-settings.json').write_text(json.dumps({
+                'version': 1, 'route': 'proxy', 'proxy': 'custom',
+                'customProxy': 'https://private-mirror.invalid/secret-token', 'revision': 3
+            }))
+            (root / 'self-update-status.json').write_text(json.dumps({
+                'status': 'failed', 'errorCode': 'SELF_UPDATE_STATE_UNWRITABLE'
+            }))
+            command = "$ErrorActionPreference='Stop'\n$jsonReadOptions=@{}\n" + helper + \
+                "Get-UpdateDiagnosis '" + folder.replace("'", "''") + "' | ConvertTo-Json -Depth 4 -Compress"
+            for shell in ('powershell.exe', 'pwsh'):
+                output = subprocess.check_output([shell, '-NoProfile', '-Command', command], text=True, timeout=15)
+                self.assertNotIn('private-mirror', output)
+                self.assertNotIn('secret-token', output)
+                self.assertNotIn('secret.pem', output)
+                report = json.loads(output)
+                self.assertEqual(report['CurrentVersion'], '3.7.15')
+                self.assertEqual(report['LatestVersion'], '3.8.0')
+                self.assertEqual(report['MinimumRequiredVersion'], '3.7.16')
+                self.assertEqual(report['ManifestRevision'], 7)
+                self.assertEqual(report['Route'], 'proxy')
+                self.assertEqual(report['Proxy'], 'custom')
+                self.assertEqual(report['Category'], 'RATE_LIMITED')
+                self.assertEqual(report['DetailCode'], 'HTTP_429')
+                self.assertEqual(report['HttpStatus'], 429)
+                self.assertEqual(report['DurationMs'], 245)
+                self.assertEqual(report['StateWritable'], False)
+                self.assertEqual(report['SelfUpdateErrorCode'], 'SELF_UPDATE_STATE_UNWRITABLE')
+
+    @unittest.skipUnless(shutil.which('powershell.exe') and shutil.which('pwsh'), 'Both PowerShell versions required')
     def test_unreported_ports_are_owned_loopback_candidates_and_provider_failure_is_optional(self):
         start = ROOT_DOCTOR.index('function Get-CodexUnreportedPorts')
         end = ROOT_DOCTOR.index('function Test-StartupPromptWindow', start)

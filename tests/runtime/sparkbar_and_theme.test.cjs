@@ -236,6 +236,40 @@ test('same-account login starts a fresh sparkbar read only after official sessio
  }finally{await close(page);}
 });
 
+test('sparkbar reuses only today’s verified plan estimate and never prices Credits as quota',async()=>{
+ const page=await sparkbarPage({footer:true,locale:'en-US'});
+ try {
+  const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
+  const reference={planName:'plus',selectedPlan:'plus',status:'ok',models:{'gpt-6.2-sol':1e8}};
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const data=localUsagePayload(range,{models:[sparkbarModel(1500000)],reference});
+  data.interval.billing={included:[sparkbarModel(500000)],credits:[sparkbarModel(1000000)],unknown:[],
+    state:'included',stateAt:Math.floor(Date.parse(range.intervalEnd)/1000)};
+  await updateLocalUsage(page,data,id);
+  assert.match(await page.locator('.cq-local-primary-estimate').innerText(),/0\.5%/);
+  await collapse(page);await page.locator('#chat').hover();await trigger.hover();
+  assert.match(await tip.innerText(),/Today 1\.5M · Weekly equiv. ≈ 0\.5%/);
+  await page.clock.fastForward(61000);
+  await page.locator('#chat').hover();await trigger.hover();await page.clock.runFor(250);
+  const [,warm,query]=(await sparkbarCalls(page)).at(-1);
+  await updateLocalUsage(page,{...sparkbarPayload(JSON.parse(query),[0,0,0,0,1500000]),reference},warm);
+  assert.match(await tip.innerText(),/Today 1\.5M · ≈ \$3\.00/);
+  assert.doesNotMatch(await tip.innerText(),/%/);
+ }finally{await close(page);}
+});
+
+async function showVerifiedToday(page,data) {
+  await showLocalUsage(page);
+  const {range,id}=await localUsageRequest(page);
+  const models=data.daily.at(-1).models;
+  const today=localUsagePayload(range,{models,reference:data.reference});
+  today.interval.billing={included:models,credits:[],unknown:[]};
+  await updateLocalUsage(page,today,id);
+  await collapse(page);
+  await page.locator('#chat').hover();
+}
+
 test('sparkbar preserves usage but suppresses proxy percentages for a suspect model',async()=>{
  const page=await sparkbarPage({footer:true,locale:'en-US'});try{
   const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
@@ -243,6 +277,7 @@ test('sparkbar preserves usage but suppresses proxy percentages for a suspect mo
   data.reference={status:'ok',planName:'plus',selectedPlan:'plus',basis:'cycle',suspect:['gpt-6.3-astra'],
     models:{'gpt-6-astra':10000000,'gpt-6.1-sol':20000000},apiModels:{'gpt-6-astra':1000,'gpt-6.1-sol':200}};
   await updateLocalUsage(page,data,id);
+  await showVerifiedToday(page,data);
   await page.locator('#codex-quota-trigger').hover();
   const tip=await page.locator('#cq-refresh-message[data-cq-summary]').innerText();
   assert.doesNotMatch(tip,/%/);
@@ -290,6 +325,7 @@ test('unknown cache writes hide API prices and API-based estimates while preserv
       data.reference.apiModels={'gpt-6.2-astra':100};
     }
     await updateLocalUsage(page,data,id);
+    await showVerifiedToday(page,data);
     await page.locator('#codex-quota-trigger').hover();
     const tip=page.locator('#cq-refresh-message[data-cq-summary]');
     assert.equal(await tip.locator(':scope > div').first().innerText(),mode==='tokens'?'Today 1M · Weekly equiv. ≈ 1%':'Today 1M');
@@ -313,6 +349,7 @@ test('6.3 Astra hover uses calibrated estimates and prefers direct references',a
       data.eventCount=data.daily[0].eventCount=2;
     }
     await updateLocalUsage(page,data,id);
+    await showVerifiedToday(page,data);
     await page.locator('#codex-quota-trigger').hover();
     const tip=page.locator('#cq-refresh-message[data-cq-summary]');
     assert.equal(await tip.locator(':scope > div').first().innerText(),expected);
@@ -321,7 +358,7 @@ test('6.3 Astra hover uses calibrated estimates and prefers direct references',a
  }
 });
 
-test('sparkbar summary adds weekly estimates from matching references and refreshes on plan and tier changes',async()=>{
+test('calendar-only sparkbar reads never infer quota from references and refresh on plan and tier changes',async()=>{
  const page=await sparkbarPage({footer:true,locale:'en-US',viewport:{width:390,height:260}});try{
   const trigger=page.locator('#codex-quota-trigger'),tip=page.locator('#cq-refresh-message[data-cq-summary]');
   const lines=()=>tip.locator(':scope > div').allTextContents();
@@ -330,10 +367,10 @@ test('sparkbar summary adds weekly estimates from matching references and refres
   const [[,id,inline]]=await sparkbarCalls(page),range=JSON.parse(inline);
   await trigger.hover();
   await updateLocalUsage(page,{...sparkbarPayload(range,counts),reference:plus},id);
-  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.36%','≈ $21.40 · Last 5 days 30.7M']);
+  assert.deepEqual(await lines(),['Today 10.7M · ≈ $21.40','Last 5 days 30.7M']);
   const releaseId=await page.evaluate(()=>usageCalls.find(([name])=>name==='__codexQuotaReleaseRequest__')[1]);
   await replyRelease(page,releasePayload(),releaseId);
-  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.36%','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  assert.deepEqual(await lines(),['Today 10.7M · ≈ $21.40','Last 5 days 30.7M · Update available']);
   const box=await tip.boundingBox();
   assert.ok(box.x>=8 && box.x+box.width<=382);
 
@@ -362,7 +399,7 @@ test('sparkbar summary adds weekly estimates from matching references and refres
   await collapse(page);
   await page.locator('#chat').hover();
   await trigger.hover();
-  assert.deepEqual(await lines(),['Today 10.7M · Weekly equiv. ≈ 0.2%','≈ $21.40 · Last 5 days 30.7M · Update available']);
+  assert.deepEqual(await lines(),['Today 10.7M · ≈ $21.40','Last 5 days 30.7M · Update available']);
   assert.equal((await sparkbarCalls(page)).length,2,'the panel supplied the new reference and calendar data');
  }finally{await close(page);}
 });

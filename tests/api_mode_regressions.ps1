@@ -196,6 +196,7 @@ public static class ApiModeRegressions
         {
             return new Map { { "version", 1 }, { "route", "auto" }, { "proxy", "gh-proxy.com" }, { "customProxy", null }, { "revision", 1L } };
         }
+        public static Map ReadDiagnosisSnapshot(string root) { return null; }
         public static Map SaveSettings(string root, Map query)
         {
             Interlocked.Increment(ref UpdateSettingsSaveCalls);

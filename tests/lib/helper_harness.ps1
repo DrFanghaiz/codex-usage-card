@@ -14,6 +14,14 @@ function Get-HelperModuleBody {
 }
 
 # Use named, non-nested C# regions only when the fixture substitutes siblings.
+# Keep synthetic checks offline even after production update keys are provisioned.
+function Get-IsolatedReleaseBody {
+    $body = Get-HelperModuleBody ReleaseUpdates
+    $pattern = '(?s)(private static readonly TrustedManifestKey\[\] TrustedManifestKeys\s*=\s*).*?;'
+    if ($body -notmatch $pattern) { throw 'Missing manifest key declaration in release fixture' }
+    return ($body -creplace $pattern, '${1}new TrustedManifestKey[0];')
+}
+
 function Get-HelperModuleSection {
     param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][string[]]$Region)
 

@@ -1132,3 +1132,101 @@ test('window reopen resumes manual update via background status and shows legacy
     assert.equal(await page.locator('.cq-sync-leave').isVisible(),true);
   } finally {await close(page);}
 });
+
+test('sanitized update diagnostics stay concise when normal, expand cleanly on failure/read-only, and appear in copyable doctor report',async()=>{
+  for (const locale of ['zh-CN', 'en-US']) {
+    const page = await pageFor(officialPayload(), {width: 252, height: 720}, {locale});
+    try {
+      await page.evaluate(() => {
+        const debug = console.debug;
+        console.debug = (event, id, ...rest) => { if (event === '__codexQuotaDoctorRequest__') globalThis.doctorId = id; debug(event, id, ...rest); };
+        globalThis.copiedTexts = [];
+        Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+          writeText: async text => { globalThis.copiedTexts.push(text); }
+        }});
+      });
+      const id = await releaseProbe(page);
+      // 1. Healthy release check keeps update diagnostics hidden/concise
+      await replyRelease(page, {
+        ...releasePayload(),
+        stateWritable: true,
+        readOnly: false,
+        diagnosis: {
+          stage: 'github_api', route: 'direct_api', source: 'github-api', category: 'OK',
+          httpStatus: 200, durationMs: 85, stateWritable: true, manifestTrustConfigured: false, attempts: []
+        }
+      }, id);
+      await openMaintenance(page);
+      assert.equal(await page.locator('.cq-update-diag').isVisible(), false, 'Normal state stays concise without clutter');
+      assert.equal(await page.locator('.cq-self-update').isVisible(), true);
+
+      // 2. Abnormal rate-limit + manifest rollback diagnosis shows expandable details without overflow and copies sanitized text
+      await page.locator('.cq-check-release').click();
+      const id2 = await page.evaluate(() => __releaseRequests.at(-1));
+      await replyRelease(page, {
+        ...releasePayload({errorCode: 'UPDATE_CHECK_FAILED'}),
+        stateWritable: false,
+        readOnly: true,
+        storageWarning: 'UPDATE_STATE_UNWRITABLE',
+        diagnosis: {
+          stage: 'manifest_raw', route: 'direct_raw', source: 'none', category: 'MANIFEST_SIGNATURE_INVALID',
+          detailCode: 'MANIFEST_ROLLBACK', httpStatus: 200, durationMs: 312,
+          nextRetryAt: new Date(Date.now() + 300000).toISOString(),
+          stateWritable: false, manifestTrustConfigured: true,
+          attempts: [
+            {stage: 'github_api', route: 'direct_api', category: 'RATE_LIMITED', httpStatus: 403, durationMs: 120},
+            {stage: 'manifest_raw', route: 'direct_raw', category: 'MANIFEST_SIGNATURE_INVALID', detailCode: 'MANIFEST_ROLLBACK', httpStatus: 200, durationMs: 192}
+          ]
+        }
+      }, id2);
+      // Unwritable state forbids one-click install even when latestVersion > currentVersion
+      assert.equal(await page.locator('.cq-self-update').isVisible(), false, 'Unwritable state hides one-click install button');
+      const diagBox = page.locator('.cq-update-diag');
+      assert.equal(await diagBox.isVisible(), true);
+      assert.equal(await diagBox.evaluate(el => el.open), false, 'Collapsed by default');
+      await diagBox.locator('summary').click();
+      assert.equal(await diagBox.evaluate(el => el.open), true);
+      const bodyText = await diagBox.locator('.cq-update-diag-body').innerText();
+      assert.match(bodyText, /312 ms/);
+      assert.match(bodyText, /HTTP.*200/);
+      assert.ok(await diagBox.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `${locale} expanded update diag fits narrow popover`);
+      await diagBox.locator('.cq-update-diag-copy').click();
+      await settle(page);
+      assert.equal(await page.evaluate(() => globalThis.copiedTexts.at(-1)), await diagBox.locator('.cq-update-diag-body').textContent());
+
+      // 3. Doctor report renders concise UpdateDiagnostics when OK, detailed trace when abnormal, and drops arbitrary untrusted fields
+      await page.locator('.cq-doctor').click();
+      await page.evaluate(() => __codexQuotaUpdateDiagnosis({
+        CardVisible: true,
+        UpdateDiagnostics: {
+          CurrentVersion: '3.7.15', LatestVersion: '3.7.15', Source: 'github-api', Route: 'direct',
+          StateWritable: true, Category: 'OK', DurationMs: 64,
+          CustomProxy: 'https://secret-token@mirror.invalid/private-path'
+        }
+      }, doctorId));
+      await settle(page);
+      const okReport = await page.locator('#cq-diagnosis').innerText();
+      assert.match(okReport, locale === 'zh-CN' ? /更新检查: 正常/ : /Update check: OK/);
+      assert.doesNotMatch(okReport, /secret-token|private-path/);
+
+      await page.locator('.cq-doctor').click();
+      await page.evaluate(() => __codexQuotaUpdateDiagnosis({
+        CardVisible: true,
+        UpdateDiagnostics: {
+          CurrentVersion: '3.7.15', LatestVersion: '3.8.0', MinimumRequiredVersion: '3.7.16',
+          Source: 'none', Route: 'auto', StateWritable: false, ErrorCode: 'UPDATE_OFFLINE',
+          Stage: 'github_api', Category: 'DNS_FAILED', DetailCode: 'UPDATE_STATE_UNWRITABLE',
+          DurationMs: 420, NextCheckAt: new Date(Date.now() + 120000).toISOString(),
+          Attempts: [{stage: 'github_api', route: 'direct_api', category: 'DNS_FAILED', durationMs: 420}]
+        }
+      }, doctorId));
+      await settle(page);
+      const errReport = await page.locator('#cq-diagnosis').innerText();
+      assert.match(errReport, locale === 'zh-CN' ? /域名解析失败/ : /DNS lookup failed/);
+      assert.match(errReport, /420 ms/);
+      await page.locator('.cq-copy').click();
+      await settle(page);
+      assert.equal(await page.evaluate(() => globalThis.copiedTexts.at(-1)), await page.locator('#cq-diagnosis').textContent());
+    } finally { await close(page); }
+  }
+});

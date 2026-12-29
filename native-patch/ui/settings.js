@@ -1,6 +1,6 @@
-import { releaseVersion, builtinUpdateProxies, normalizeCustomUpdateProxy } from "./release.js";
+import { releaseVersion, builtinUpdateProxies, normalizeCustomUpdateProxy, sanitizeUpdateDiagnosis } from "./release.js";
 import { moneyText } from "./pricing.js";
-import { compactLocalTokens } from "./config.js";
+import { compactLocalTokens, releaseDate } from "./config.js";
 
 export function createSettings(ui) {
   const {localOnly, uiRevision, requestEpoch} = ui;
@@ -71,14 +71,65 @@ export function createSettings(ui) {
       [words("版本一致性", "Build match"), data.UiBuildMatches === true ? words("匹配", "Matched") :
         data.UiBuildMatches === false ? words("不匹配", "Mismatch") : words("无法核对", "Unverified")],
     ].map(([label, value]) => `${label}: ${value}`).join("\n") : "";
+    const formatUpdateReport = raw => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+      const {diagStageLabels, diagRouteLabels, diagSourceLabels, diagCategoryLabels, formatDiagDetail} = ui.release;
+      const routeNames = {auto: words("自动", "Auto"), direct: words("仅 GitHub", "GitHub only"), proxy: words("加速代理", "Mirror proxy")};
+      const curVer = releaseVersion(raw.CurrentVersion) ? `v${raw.CurrentVersion}` : null;
+      const latVer = releaseVersion(raw.LatestVersion) ? `v${raw.LatestVersion}` : null;
+      const minVer = releaseVersion(raw.MinimumRequiredVersion) ? `v${raw.MinimumRequiredVersion}` : null;
+      const srcLabel = typeof raw.Source === "string" && Object.hasOwn(diagSourceLabels, raw.Source) ? diagSourceLabels[raw.Source] : null;
+      const routeLabel = typeof raw.Route === "string" && Object.hasOwn(routeNames, raw.Route) ? routeNames[raw.Route] : null;
+      const cat = typeof raw.Category === "string" && Object.hasOwn(diagCategoryLabels, raw.Category) ? raw.Category : null;
+      const stage = typeof raw.Stage === "string" && Object.hasOwn(diagStageLabels, raw.Stage) ? raw.Stage : null;
+      const detail = typeof raw.DetailCode === "string" ? formatDiagDetail(raw.DetailCode) : "";
+      const writable = raw.StateWritable !== false;
+      const healthy = !raw.ErrorCode && writable && (!cat || cat === "OK") && !raw.SelfUpdateErrorCode;
+      if (healthy) {
+        const parts = [
+          words("正常", "OK"),
+          latVer ? (curVer && latVer !== curVer ? `${curVer} → ${latVer}` : latVer) : curVer,
+          srcLabel,
+          routeLabel ? `${words("线路", "Route")} ${routeLabel}` : null,
+          Number.isInteger(raw.DurationMs) && raw.DurationMs >= 0 && raw.DurationMs <= 600000 ? `${raw.DurationMs} ms` : null,
+        ].filter(Boolean);
+        return parts.length ? `${words("更新检查", "Update check")}: ${parts.join(" · ")}` : "";
+      }
+      const lines = [
+        `${words("更新检查", "Update check")}: ${cat ? diagCategoryLabels[cat] : words("异常", "Attention")}${detail ? ` (${detail})` : ""}`,
+      ];
+      const meta = [
+        stage ? `${words("阶段", "Stage")} ${diagStageLabels[stage]}` : null,
+        routeLabel ? `${words("下载线路", "Download route")} ${routeLabel}` : null,
+        Number.isInteger(raw.HttpStatus) && raw.HttpStatus >= 100 && raw.HttpStatus <= 599 ? `HTTP ${raw.HttpStatus}` : null,
+        Number.isInteger(raw.DurationMs) && raw.DurationMs >= 0 && raw.DurationMs <= 600000 ? `${raw.DurationMs} ms` : null,
+      ].filter(Boolean);
+      if (meta.length) lines.push(`${words("更新详情", "Update detail")}: ${meta.join(" · ")}`);
+      if (latVer || minVer) {
+        const vers = [latVer ? `${words("最近确认", "Last verified")} ${latVer}` : null, minVer ? `${words("最低必更", "Min required")} ${minVer}` : null].filter(Boolean);
+        lines.push(`${words("版本状态", "Version state")}: ${vers.join(" · ")}`);
+      }
+      if (!writable) lines.push(`${words("更新存储", "Update storage")}: ${words("不可写（仅只读查询，已禁止安装）", "Unwritable (read-only, install blocked)")}`);
+      if (releaseDate(raw.NextCheckAt)) {
+        lines.push(`${words("下次更新重试", "Next update retry")}: ${new Date(raw.NextCheckAt).toLocaleString(navigator.language, {hour12: ui.config.preferences.hour12})}`);
+      }
+      const cleanAttempts = sanitizeUpdateDiagnosis({attempts: raw.Attempts})?.attempts || [];
+      if (cleanAttempts.length > 0) {
+        lines.push(`${words("更新链路", "Update trace")}: ` + cleanAttempts.map(a =>
+          `${diagStageLabels[a.stage] || a.stage} [${diagRouteLabels[a.route] || a.route}, ${diagCategoryLabels[a.category] || a.category}${a.httpStatus ? ` ${a.httpStatus}` : ""}, ${a.durationMs}ms]`
+        ).join(" → "));
+      }
+      return lines.join("\n");
+    };
+    const updateLines = formatUpdateReport(data?.UpdateDiagnostics);
     const showDiagnosis = text => settingsLayout(output.parentElement, () => {
-      output.closest("#cq-settings").querySelector(".cq-copy").hidden=Boolean(data.errorCode && !buildLines);
+      output.closest("#cq-settings").querySelector(".cq-copy").hidden=Boolean(data.errorCode && !buildLines && !updateLines);
       output.textContent=text;
     });
     if (data?.errorCode) {
       const message = data.errorCode === "PWSH7_NOT_FOUND" ? words("请安装 PowerShell 7 或将 pwsh.exe 加入 PATH，再运行自检。", "Install PowerShell 7 or add pwsh.exe to PATH, then retry.") :
         words("自检未完成，请重试或运行 doctor.ps1。", "Diagnosis unavailable. Retry or run doctor.ps1.");
-      showDiagnosis([message, buildLines].filter(Boolean).join("\n"));
+      showDiagnosis([message, updateLines, buildLines].filter(Boolean).join("\n"));
       return;
     }
     const labels = {TaskActionMatches: words("启动任务", "Startup task"), HelperWindowless: words("无窗口 Helper", "Windowless helper"),
@@ -145,6 +196,7 @@ export function createSettings(ui) {
       (Number.isInteger(data.WindowCount) ? `\n${words("可见入口／主窗口", "Visible entries / main windows")}: ${data.VisibleCardCount} / ${data.WindowCount}${data.UninspectedWindowCount ? ` (${words("未检查", "not checked")}: ${data.UninspectedWindowCount})` : ""}` : "") +
       (Array.isArray(data.StageCodes) && data.StageCodes.length ? "\n" + data.StageCodes.join(", ") : "") +
       "\n" + networkLines.map(([label, value]) => `${label}: ${value}`).join("\n") +
+      (updateLines ? "\n" + updateLines : "") +
       (buildLines ? "\n" + buildLines : ""));
   };
 
@@ -184,7 +236,8 @@ export function createSettings(ui) {
             <div class="cq-self-update-track" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div class="cq-self-update-fill"></div></div>
             <div class="cq-self-update-steps" aria-hidden="true">${updateSteps.map(key=>`<span>${selfUpdateStages[key].step}</span>`).join("")}</div>
           </div>
-          <p class="cq-self-update-status" role="status"></p></div>
+          <p class="cq-self-update-status" role="status"></p>
+          <details class="cq-update-diag" hidden><summary><span class="cq-update-diag-summary"></span></summary><div class="cq-local-detail-body"><div class="cq-update-diag-body"></div><button type="button" class="cq-update-diag-copy"></button></div></details></div>
       </div>
       <p class="cq-settings-feedback" role="status"></p>
       <pre id="cq-diagnosis" role="status"></pre></form>`;
@@ -641,7 +694,7 @@ export function createSettings(ui) {
       }
     };
     renderUpdateRoute(ui.release.updateSettings, null);
-    tools.append(release, updateRouteCard, reference, panel.querySelector(".cq-tools"), panel.querySelector("pre"));
+    tools.append(release, updateRouteCard, reference, panel.querySelector(".cq-tools"), panel.querySelector("#cq-diagnosis"));
     reference.hidden = false;
     displayOptions.prepend(host.cqReferenceRow, host.cqPlanStatus);
     const quotaRetry = document.createElement("p");
@@ -653,6 +706,22 @@ export function createSettings(ui) {
     checkRelease.className = "cq-check-release";
     checkRelease.onclick = () => requestReleaseCheck(true);
     release.querySelector(".cq-release-row").append(checkRelease);
+    const updateDiagSummary = release.querySelector(".cq-update-diag > summary");
+    if (updateDiagSummary) updateDiagSummary.append(toolIcon("chevron", "cq-local-detail-arrow"));
+    const updateDiagCopy = release.querySelector(".cq-update-diag-copy");
+    if (updateDiagCopy) {
+      updateDiagCopy.textContent = words("复制更新诊断", "Copy update diagnostics");
+      updateDiagCopy.onclick = async () => {
+        const revision = ++feedbackRevision, scope = globalThis.__codexQuotaSessionScope;
+        let copied = false;
+        try { await navigator.clipboard.writeText(release.querySelector(".cq-update-diag-body").textContent); copied = true; }
+        catch { /* Clipboard permission may be unavailable. */ }
+        if (revision !== feedbackRevision || scope !== globalThis.__codexQuotaSessionScope ||
+            ui.disposed || !panel.isConnected || panel.inert || !popup.matches(":popover-open")) return;
+        showFeedback(release, copied ? words("已复制更新诊断", "Update diagnostics copied") :
+          words("复制失败，请选中文字手动复制。", "Copy failed. Select the text to copy manually."), !copied);
+      };
+    }
     tools.querySelector(".cq-self-update").onclick = requestSelfUpdate;
     const connectionCard=document.createElement("div");
     connectionCard.className="cq-connection-card";

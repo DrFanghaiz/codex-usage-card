@@ -2,6 +2,10 @@
 
 [返回首页](README.md) · [全部发布版本](https://github.com/DrFanghaiz/codex-usage-card/releases) · [Code signing policy](README.md#code-signing-policy)
 
+## v3.7.16 成员额度对比与签名更新（必更）
+
+成员排序、横条和模型分段统一按估算额度显示。改进缓存命中率、跨页日图和部分估算提示。新增两条官方签名清单备用线路、自动重试和可复制的更新诊断。详见 [v3.7.16 发布记录](docs/releases/v3.7.16.md)。
+
 ## v3.7.15 分页日志识别与旧账本修复（必更）
 
 修复分页文件和压缩归档无法匹配前页、导致历史训练样本暂停的问题。账本升级至规则 23 时自动重扫本机日志，保留离线记录。Doctor 新增本机分页诊断。详见 [v3.7.15 发布记录](docs/releases/v3.7.15.md)。

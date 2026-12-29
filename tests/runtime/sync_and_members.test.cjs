@@ -170,6 +170,8 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       await updateLocalUsage(page,data,id);
       assert.match(await memberTotal.innerText(),/2\.5%/);
       assert.equal(await peerPlan.textContent(),'1%');
+      const barWidths = () => page.locator('.cq-group-track > i').evaluateAll(bars => bars.map(bar => bar.style.width));
+      assert.deepEqual(await barWidths(), ['60%', '40%']);
       const marker = page.locator('.cq-group-member:not([data-self]) .cq-member-billing small');
       assert.equal(await marker.innerText(),zh ? '部分' : 'Partial');
       assert.ok(await marker.evaluate(el => parseFloat(getComputedStyle(el).fontSize) < parseFloat(getComputedStyle(el.parentElement).fontSize)));
@@ -182,6 +184,7 @@ test('billing keeps sampled account changes separate from plan, paid and unassig
       peer.billing={included:[],credits:[],unknown:peer.models,planSlices:[]};
       await updateLocalUsage(page,data,id);
       assert.equal(await page.locator('.cq-group-member:not([data-self]) .cq-member-billing').textContent(),zh ? '待确认' : 'Pending');
+      assert.deepEqual(await barWidths(), ['100%', '0%']);
       billing.lastAt = end+1;
       await updateLocalUsage(page,data,id);
       assert.equal(await balance.count(),0);
@@ -392,7 +395,8 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
       assert.equal(await entries.nth(1).locator('.cq-mini-tag').innerText(), zh ? '本机' : 'You');
       assert.deepEqual(await entries.nth(2).locator('.cq-group-meta > span').allTextContents(),
         zh ? ['25% · 1M','6分钟前'] : ['25% · 1M','6 min ago']);
-      assert.equal(await entries.nth(2).locator('.cq-group-meta [title]').first().getAttribute('title'), '1,000,000 token');
+      assert.equal(await entries.nth(2).locator('.cq-group-meta [title]').first().getAttribute('title'),
+        zh ? 'Token 占比 25% · 1,000,000 tokens' : 'Token share 25% · 1,000,000 tokens');
       assert.equal(await entries.nth(2).locator('.cq-group-meta [title]').nth(1).getAttribute('title'), other.updatedAt);
       assert.equal(await entries.nth(2).locator('[data-cq-warning]').count(), 1);
       assert.equal(await entries.last().locator('strong').getAttribute('title'), zh ? '无记录' : 'No records');
@@ -442,13 +446,130 @@ test('shared members reconcile real estimates, shares, freshness and sample boun
   }
 });
 
+test('quota ranking keeps the largest consumer and self visible and falls back to tokens when unpriced',async()=>{
+  const page=await pageFor();
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page), data=localUsagePayload(range);
+    const models=n=>[{model:'gpt-6-astra',inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n}];
+    const members=[12,11,10,9,8,7].map((n,i)=>({
+      nickname:'Device'+i, memberId:String(i),isLocal:i===5,eventCount:2,models:models(n*1e6),
+      billing:{included:models(i===4?8e6:1e6),credits:i===4?[]:models((n-1)*1e6),unknown:[]}
+    }));
+    data.interval.group={enabled:true,members,combined:{models:models(57e6)}};
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-group-usage > summary').click();
+    const order=()=>page.locator('.cq-group-member:visible .cq-member-nickname').allTextContents();
+    assert.deepEqual(await order(),['Device4','Device0','Device1','Device5']);
+    for(const member of members)member.billing={included:[],credits:member.models,unknown:[]};
+    await updateLocalUsage(page,data,id);
+    assert.deepEqual(await order(),['Device0','Device1','Device2','Device5']);
+  }finally{await close(page);}
+});
+
+test('member estimate survives missing samples and marks pending coverage independently of local usage', async()=>{
+  const page=await pageFor(officialPayload(),{width:252,height:720});
+  try {
+    await showLocalUsage(page);
+    const {range,id}=await localUsageRequest(page);
+    const models=n=>[{model:'gpt-6-astra',inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n}];
+    const data=localUsagePayload(range,{models:models(1e6)}), row=data.interval;
+    data.reference.models={'gpt-6-astra':1e8};
+    row.billing={included:data.models,credits:[],unknown:[]};
+    const peer={memberId:'b',nickname:'Peer',isLocal:false,eventCount:2,models:models(4e6),
+      billing:{included:models(1e6),credits:[],unknown:models(3e6)}};
+    row.group={enabled:true,combined:{models:models(5e6)},members:[
+      {memberId:'a',nickname:'Local',isLocal:true,eventCount:1,models:data.models,billing:row.billing},peer]};
+    await updateLocalUsage(page,data,id);
+    const total=page.locator('.cq-member-estimate-total');
+    assert.ok(await total.isVisible());
+    assert.match(await total.innerText(),/2%/);
+    assert.match(await total.getAttribute('title'),/待确认/);
+    const mark=()=>total.locator('.cq-member-total-unit').evaluate(n=>getComputedStyle(n,'::after').content);
+    assert.match(await mark(),/\*/);
+    assert.equal(await page.locator('.cq-local-primary-estimate .cq-mini-tag,.cq-account-sampling').count(),0);
+    peer.billing={included:peer.models,credits:[],unknown:[]};
+    await updateLocalUsage(page,data,id);
+    assert.match(await total.innerText(),/5%/);
+    assert.doesNotMatch(await mark(),/\*/);
+    assert.ok(await page.locator('.cq-local-hero-row').evaluate(n=>n.scrollWidth<=n.clientWidth));
+  }finally{await close(page);}
+});
+
+test('member bars use estimated group quota even when token shares rank the members differently', async () => {
+  const page = await pageFor(officialPayload(),{width:252,height:850},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range,id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const model = 'gpt-6.3-astra';
+    const row = (n,fast=false) => {
+      const counts = {inputTokens:n,cachedInputTokens:0,outputTokens:0,totalTokens:n};
+      return {model,...counts,...(fast ? {tiers:{fast:counts}} : {})};
+    };
+    const member = (name,total,included,fast=false) => ({
+      memberId:name,nickname:name,eventCount:2,models:[row(total)],
+      billing:{included:[row(included,fast)],credits:[row(total-included)],unknown:[]},
+    });
+    data.reference.models = {[model]:2e9};
+    const members = [member('A',1035300000,303600000),member('B',292700000,119000000),
+      member('C',197600000,112100000,true),member('D',111900000,42800000)];
+    data.interval.group = {enabled:true,members,combined:{models:[row(1637500000)]}};
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-group-usage > summary').click();
+    const drawer = page.locator('.cq-group-drawer');
+    assert.deepEqual(await drawer.locator('.cq-billing-plan').allTextContents(),['15.18%','11.21%','5.95%','2.14%']);
+    const widths = await drawer.locator('.cq-group-track > i').evaluateAll(bars => bars.map(bar => parseFloat(bar.style.width)));
+    assert.match(await drawer.locator('.cq-member-billing').nth(1).getAttribute('title'),/占全组估算额度 32\.51%/);
+    for (const [i,amount] of [15.18,11.21,5.95,2.14].entries())
+      assert.ok(Math.abs(widths[i]-amount/34.48*100)<0.001, JSON.stringify(widths));
+    assert.equal(await drawer.locator('.cq-group-meta > span:first-child').nth(1).textContent(),'12.07% · 197.6M');
+    assert.ok(await drawer.evaluate(el => el.scrollWidth <= el.clientWidth));
+    for (const m of members) m.billing = {included:[],credits:m.models,unknown:[]};
+    await updateLocalUsage(page,data,id);
+    assert.equal(await drawer.locator('.cq-group-seg,.cq-group-legend').count(),0);
+    assert.equal(await drawer.locator('.cq-group-track[tabindex]').count(),0);
+    assert.equal(await drawer.locator('.cq-member-billing').nth(2).textContent(),'Credits');
+    assert.equal(await drawer.locator('.cq-group-meta > span:first-child').nth(2).textContent(),'12.07% · 197.6M');
+  } finally { await close(page); }
+});
+
+test('quota bars keep ranges intact, include folded members and discard rejected daily estimates', async () => {
+  const page = await pageFor(officialPayload(),{width:252,height:850},{locale:'zh-CN'});
+  try {
+    await showLocalUsage(page);
+    const {range,id} = await localUsageRequest(page), data = localUsagePayload(range);
+    const model = 'gpt-6.3-astra';
+    const row = {model,inputTokens:1e6,cachedInputTokens:0,outputTokens:0,totalTokens:1e6};
+    const reference = {...data.reference,planName:'plus',selectedPlan:'plus',apiModels:{[model]:1000}};
+    const members = Array.from('ABCDE', (name,i) => {
+      const models = [{...row,cacheWriteInputTokens:i ? 0 : 1e6,cacheWriteKnown:true}];
+      return {memberId:name,nickname:name,eventCount:1,models,
+        billing:{included:models,credits:[],unknown:[],planSlices:[{models,reference}]}};
+    });
+    data.interval.group = {enabled:true,members,combined:{models:[{...row,inputTokens:5e6,totalTokens:5e6,cacheWriteInputTokens:1e6}]}};
+    await updateLocalUsage(page,data,id);
+    await page.locator('.cq-group-usage > summary').click();
+    const bars = page.locator('.cq-group-track > i');
+    assert.equal(await page.locator('.cq-group-member:visible').count(),4);
+    assert.equal(await page.locator('.cq-member-billing').first().textContent(),'1–2%');
+    const width = () => bars.first().evaluate(bar => parseFloat(bar.style.width));
+    assert.ok(Math.abs(await width() - 100*1.5/4.7)<0.001);
+    await page.locator('.cq-group-more').click();
+    assert.ok(Math.abs(await width() - 100*1.5/4.7)<0.001);
+    members[0].billing.planSlices.push(members[0].billing.planSlices[0]);
+    await updateLocalUsage(page,data,id);
+    assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => n.style.width)),['25%','25%','25%','25%','0%']);
+    assert.equal(await bars.last().locator('.cq-group-seg').count(),0);
+  } finally { await close(page); }
+});
+
 async function showSegmentedMembers(page) {
   await showLocalUsage(page);
   const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
   const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
   const astra = 'gpt-6.3-astra', sol = 'gpt-6.2-sol';
-  const other = [row('unknown',1.5), row('gpt-6.2-astra',.5), row('gpt-6.1-terra',1.5), row('codex-auto-review',1.5)];
-  data.reference.models = {[astra]:1e9, [sol]:2e9};
+  const other = [row('gpt-6.2-terra',1.5), row('gpt-6.2-astra',.5), row('gpt-6.1-terra',1.5), row('gpt-6-luna',1.5)];
+  data.reference.models = {[astra]:1e9, [sol]:2e9, ...Object.fromEntries(other.map(r => [r.model,1.25e9]))};
   data.interval.group = {enabled:true, members:[
     {memberId:'a',nickname:'Ada',presence:'active',eventCount:2,models:[row(sol,6),row(astra,4)]},
     {memberId:'b',nickname:'Ben',presence:'online',eventCount:1,models:[row(astra,5)]},
@@ -462,7 +583,7 @@ async function showSegmentedMembers(page) {
 }
 
 test('group model segments keep member shares and use one ordered palette at compact widths', async () => {
-  const featured = ['gpt-6.3-astra','gpt-6.2-sol','codex-auto-review','gpt-6.1-terra'];
+  const featured = ['gpt-6.3-astra','gpt-6.2-sol','gpt-6-luna','gpt-6.1-terra'];
   for (const locale of ['zh-CN','en-US']) for (const width of [228,252]) {
     const page = await pageFor(officialPayload(), {width:width+24,height:850}, {locale});
     try {
@@ -475,17 +596,18 @@ test('group model segments keep member shares and use one ordered palette at com
       assert.match(await more.textContent(), /^\+\d+$/);
       assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => [n.dataset.member,n.style.width,
         [...n.children].map(s => s.dataset.model)])), [
-        ['a','50%',featured.slice(0,2)], ['b','25%',featured.slice(0,1)], ['c','25%',[...featured.slice(2),'__other__']]]);
+        ['a','43.75%',featured.slice(0,2)], ['b','31.25%',featured.slice(0,1)], ['c','25%',[...featured.slice(2),'__other__']]]);
       assert.equal(await drawer.locator('.cq-group-track[tabindex="0"]').count(),3);
       assert.equal(await drawer.locator('.cq-group-track[title],.cq-group-track [title]').count(),0);
+      assert.match(await drawer.locator('.cq-group-meta > span').first().getAttribute('title'),/6\.2-sol · 6,000,000\n6\.3-astra · 4,000,000/);
       assert.deepEqual(await bars.evaluateAll(nodes => nodes.map(n => getComputedStyle(n).opacity)),['1','1','0.72']);
-      assert.deepEqual(await bars.first().evaluate(bar => [...bar.children].map(s => [
-        Number(s.style.flexGrow), Math.round(s.getBoundingClientRect().width / (bar.getBoundingClientRect().width-1)*100)
-      ])), [[4e6,40],[6e6,60]]);
+      assert.deepEqual(await bars.first().evaluate(bar => [...bar.children].map(s =>
+        Math.round(s.getBoundingClientRect().width / (bar.getBoundingClientRect().width-1)*100)
+      )), [57,43]);
       await more.click();
       await settle(page);
       assert.deepEqual(await legend.locator('button:not([hidden])').allTextContents(),
-        ['6.3-astra','6.2-sol','auto-review','6.1-terra',locale==='zh-CN'?'其他 +2':'Other +2',locale==='zh-CN'?'收起':'Less']);
+        ['6.3-astra','6.2-sol','6-luna','6.1-terra',locale==='zh-CN'?'其他 +2':'Other +2',locale==='zh-CN'?'收起':'Less']);
       let light;
       for (const mode of ['light','dark','forced']) {
         if (mode==='dark') await page.evaluate(() => document.documentElement.style.colorScheme='dark');
@@ -531,7 +653,7 @@ test('group legend highlights across members and bar hints follow pointer, keybo
     await page.mouse.move(0,0);
     assert.equal(await drawer.getAttribute('data-highlight-model'),null);
     await more.hover();
-    assert.ok((await tipRows()).some(([label]) => label === 'Unknown'));
+    assert.ok((await tipRows()).some(([label,value]) => label === '6.2-terra' && value === '7.5% of group estimate'));
     assert.ok((await tipRows()).some(([label]) => label === '6.2-astra'));
     await page.mouse.move(0,0);
     assert.equal(await hint.count(),0);
@@ -539,29 +661,30 @@ test('group legend highlights across members and bar hints follow pointer, keybo
     assert.equal(await drawer.getAttribute('data-highlight-model'),'gpt-6.3-astra');
     await key.blur();
     assert.equal(await drawer.getAttribute('data-highlight-model'),null);
-    const breakdown = '6.3-astra 40% · 6.2-sol 60%';
+    const breakdown = '6.3-astra 57.14% · 6.2-sol 42.86%';
+    const memberRows = [['6.3-astra','57.14% of member estimate'],['6.2-sol','42.86% of member estimate']];
     await track.locator('.cq-group-seg').first().hover();
     assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
-    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M · ≈ 0.4%']]);
+    assert.deepEqual(await tipRows(),memberRows.slice(0,1));
     const hintBox = await hint.boundingBox(), popBox = await page.locator('#codex-quota-popover').boundingBox(), trackBox = await track.boundingBox();
     assert.ok(hintBox.x >= popBox.x - 1 && hintBox.x + hintBox.width <= popBox.x + popBox.width + 1 && hintBox.y >= trackBox.y + trackBox.height && hintBox.height <= 26, JSON.stringify({hintBox,popBox,trackBox}));
     await track.hover({position:{x:150,y:2}});
     assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
-    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    assert.deepEqual(await tipRows(),memberRows);
     await page.mouse.move(0,0);
     assert.equal(await hint.count(),0);
     await tracks.nth(2).locator('.cq-group-seg[data-model=__other__]').hover();
     assert.equal(await hint.getAttribute('data-cq-breakdown'),'list');
-    assert.deepEqual(await tipRows(),[['Unknown','30% · 1.5M'],['6.2-astra','10% · 500K']]);
+    assert.deepEqual(await tipRows(),[['6.2-terra','30% of member estimate'],['6.2-astra','10% of member estimate']]);
     await page.mouse.move(0,0);
     await tracks.nth(1).locator('.cq-group-seg').hover();
     assert.equal(await hint.getAttribute('data-cq-breakdown'),'single');
-    assert.deepEqual(await tipRows(),[['6.3-astra','100% · 5M · ≈ 0.5%']]);
+    assert.deepEqual(await tipRows(),[['6.3-astra','100% of member estimate']]);
     await page.mouse.move(0,0);
     await more.focus();
     await page.keyboard.press('Tab');
-    assert.equal(await track.getAttribute('aria-label'),'Ada · 2 models · '+breakdown);
-    assert.deepEqual(await tipRows(),[['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+    assert.equal(await track.getAttribute('aria-label'),'43.75% of estimated group quota used · Ada · 2 models · '+breakdown);
+    assert.deepEqual(await tipRows(),memberRows);
     await track.blur();
     assert.equal(await hint.count(),0);
     await track.focus();
@@ -593,19 +716,21 @@ test('group hints close on refresh and cleanup, with no quota guessed for unknow
     const track = page.locator('.cq-group-track').first(), hint = page.locator('#cq-refresh-message[data-cq-breakdown]');
     await track.focus();
     assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
-      [['6.3-astra','40% · 4M'],['6.2-sol','60% · 6M']]);
+      [['6.3-astra','占个人估算 57.14%'],['6.2-sol','占个人估算 42.86%']]);
     const tiny = {model:'unknown',inputTokens:1,cachedInputTokens:0,outputTokens:0,totalTokens:1};
-    data.interval.group.members[0].models.push(tiny);
-    const unknown = data.interval.group.combined.models.find(row => row.model==='unknown');
-    unknown.inputTokens++;
-    unknown.totalTokens++;
+    data.interval.group.members[0].models.push(tiny,{...tiny,model:'codex-auto-review'},{...tiny,model:'gpt-6-luna'});
+    data.interval.group.combined.models.push(tiny,{...tiny,model:'codex-auto-review'});
+    const luna = data.interval.group.combined.models.find(row => row.model==='gpt-6-luna');
+    luna.inputTokens++;
+    luna.totalTokens++;
     await updateLocalUsage(page,data,id);
     assert.equal(await hint.count(),0);
-    const segment = track.locator('.cq-group-seg[data-model=unknown]');
+    assert.equal(await page.locator('.cq-group-drawer :is([data-model=unknown],[data-model=codex-auto-review])').count(),0);
+    const segment = track.locator('.cq-group-seg[data-model=gpt-6-luna]');
     assert.equal((await segment.boundingBox()).width,2);
     await segment.hover();
     assert.deepEqual(await hint.locator('.cq-tip-row').evaluateAll(rows => rows.map(r => [r.querySelector('.cq-tip-name').textContent, r.querySelector('.cq-tip-val').textContent])),
-      [['未知','<0.01% · 1']]);
+      [['6-luna','占个人估算 <0.01%']]);
     await page.evaluate(() => __codexQuotaLocalUsageCleanup());
     assert.equal(await hint.count(),0);
   } finally { await close(page); }
@@ -619,9 +744,10 @@ test('group legend stays single-line and caps expanded chips and tooltips with 1
     const row = (model, millions) => ({model, inputTokens:millions*1e6, cachedInputTokens:0, outputTokens:0, totalTokens:millions*1e6});
     const twelve = [
       row('gpt-6.3-astra', 30), row('gpt-6.2-sol', 22), row('gpt-6.2-astra', 15), row('gpt-6.1-terra', 10),
-      row('gpt-6.1-sol', 6), row('gpt-6-luna', 5), row('codex-auto-review', 4), row('gpt-5.6-terra', 3),
+      row('gpt-6.1-sol', 6), row('gpt-6-luna', 5), row('gpt-6-sol', 4), row('gpt-5.6-terra', 3),
       row('gpt-5.6-luna', 2), row('gpt-5.5-codex', 1.5), row('gpt-5.4-mini', 1), row('gpt-5.3-codex', 0.5),
     ];
+    data.reference.models = Object.fromEntries(twelve.map(r => [r.model,1e9]));
     data.interval.group = {enabled:true, members:[
       {memberId:'a',nickname:'Alice',presence:'active',eventCount:6,models:twelve.slice(0,6)},
       {memberId:'b',nickname:'Bob',presence:'online',eventCount:8,models:[twelve[0],...twelve.slice(4)]},
@@ -660,6 +786,7 @@ test('group legend handles ultra-long names, keeps keyboard focus, survives focu
   try {
     await showLocalUsage(narrow);
     const {range, id} = await localUsageRequest(narrow), data = localUsagePayload(range);
+    data.reference.models = {[longModel]:1e9,'gpt-6.2-sol':1e9,'gpt-6.1-terra':1e9};
     data.interval.group = {enabled:true, members:[
       {memberId:'a',nickname:'Alice',presence:'active',eventCount:1,models:[row(longModel,10)]},
     ], combined:{models:[row(longModel,10)]}};
@@ -691,7 +818,8 @@ test('group legend handles ultra-long names, keeps keyboard focus, survives focu
     await page.evaluate(() => { document.body.style.zoom = '1.25'; document.body.style.height = (innerHeight / 1.25) + 'px'; });
     await showLocalUsage(page);
     const {range, id} = await localUsageRequest(page), data = localUsagePayload(range);
-    const five = [row('gpt-6.3-astra',0.2),row('gpt-6.2-sol',0.2),row('gpt-6.2-astra',0.2),row('gpt-6.1-terra',0.2),row('codex-auto-review',0.2)];
+    const five = [row('gpt-6.3-astra',0.2),row('gpt-6.2-sol',0.2),row('gpt-6.2-astra',0.2),row('gpt-6.1-terra',0.2),row('gpt-6-luna',0.2)];
+    data.reference.models = Object.fromEntries(five.map(r => [r.model,1e9]));
     const heavy = [row('gpt-6.3-astra',99)];
     data.interval.group = {enabled:true, members:[
       {memberId:'a',nickname:'Heavy',presence:'active',eventCount:1,models:heavy},

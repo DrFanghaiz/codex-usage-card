@@ -20,6 +20,7 @@ internal static partial class CodexNativeQuotaPatch
     private static int NetworkGeneration;
     private static volatile Dictionary<string, string> LastPlan;
     private static Action<LoginSession, string, double?> OnPlanConfirmed { get; set; }
+    private static Action OnNetworkConfigChanged { get; set; }
     private static DateTimeOffset CachedPayloadExpiresAt;
 
     private static FileSystemWatcher WatchNetworkConfiguration(Action<int> changed)
@@ -35,6 +36,8 @@ internal static partial class CodexNativeQuotaPatch
                 generation = NetworkGeneration;
             }
             changed(generation);
+            var onUpdateNet = OnNetworkConfigChanged;
+            if (onUpdateNet != null) onUpdateNet();
         };
         watcher.Changed += change;
         watcher.Created += change;

@@ -22,6 +22,11 @@
   - **全量发布验收**：改动后先执行 `./scripts/sync_and_verify.ps1` 更新镜像，发布前须全量通过 `./scripts/test_all.ps1`（零失败、零跳过，含 Markdown 相对链接检查），标必更前由 `scripts/require_update.ps1` 核验对应 tag 的安装脚本 `$releaseTag`、`$expectedSha256`、GitHub API 资产摘要与实际 ZIP 摘要三者一致。
 - 复核委派结果时，主代理独立检查最终差异，重跑原始失败场景，检查对相邻套餐和同步的影响。把真实账号实测、隔离测试和静态推断分开报告。
 
+## 更新清单签名
+
+- 正式发布时遵循 [签名与回退流程](docs/update-manifest-signing.md)。使用 `scripts/release.ps1 -UpdatePins -SignManifest` 生成签名清单，必更版再加 `-ManifestRequired`，通过 `scripts/require_update.ps1` 传入已签名清单和对应公钥。普通版若保留旧的最低必更版本，按文档分步生成并核对最低版本。
+- 不输出私钥或恢复码。签名及恢复测试只用隔离密钥。修改签名流程时覆盖 `ps7:manifest_local_key` 和 `ps51:update_manifest_and_diagnostics_regressions`，确认签名、备份恢复和打包 Helper 实际验签通过。
+
 ## Windows 验证入口
 
 改动源码后运行 `./scripts/sync_and_verify.ps1` 更新仓库镜像。共享路径的本地回归可在 PowerShell 7 执行以下命令，另加受影响的专项套件。

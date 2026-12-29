@@ -743,6 +743,79 @@ function Get-LedgerDiagnosis($Directory) {
   } catch { return [pscustomobject]@{ State='Incomplete' } }
 }
 
+function Get-UpdateDiagnosis($Directory) {
+  function SafeVer($v) {
+    if ($v -is [string] -and $v -cmatch '\A(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){2}\z') { return $v }
+    return $null
+  }
+  function SafeIso($v) {
+    if ($v -isnot [string] -or $v.Length -gt 40) { return $null }
+    $dt = [DateTimeOffset]::MinValue
+    if ([DateTimeOffset]::TryParse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dt)) {
+      return $dt.UtcDateTime.ToString('o', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return $null
+  }
+  function ReadJsonBounded($path) {
+    if (![IO.File]::Exists($path)) { return $null }
+    try {
+      if ((Get-Item -LiteralPath $path).Length -gt 262144) { return $null }
+      return ConvertFrom-Json @jsonReadOptions -InputObject ([IO.File]::ReadAllText($path))
+    } catch { return $null }
+  }
+  $success = ReadJsonBounded (Join-Path $Directory 'release-state.json')
+  $failure = ReadJsonBounded (Join-Path $Directory 'update-failure.json')
+  $policy = ReadJsonBounded (Join-Path $Directory 'update-policy.json')
+  $settings = ReadJsonBounded (Join-Path $Directory 'update-settings.json')
+  $selfUp = ReadJsonBounded (Join-Path $Directory 'self-update-status.json')
+
+  $route = if ($settings -and $settings.route -in @('auto','direct','proxy')) { $settings.route } else { $null }
+  $proxy = if ($settings -and $settings.proxy -in @('gh-proxy.com','gh-proxy.org','ghfast.top','custom')) { $settings.proxy } else { $null }
+  $diag = if ($failure -and $failure.diagnosis) { $failure.diagnosis } else { $null }
+  $allowedStages = @('idle','github_api','policy_api','tag_api','manifest_raw','manifest_release','required_reverify','local_state','installer_download','archive_download','verify','install')
+  $allowedCats = @('OK','DNS_FAILED','TLS_FAILED','TIMEOUT','CONNECTION_FAILED','PROXY_ERROR','RATE_LIMITED','INVALID_RESPONSE','MANIFEST_SIGNATURE_INVALID','LOCAL_IO_ERROR','REQUIRED_REVERIFY_FAILED')
+  $allowedSources = @('github-api','github-raw-manifest','github-release-manifest','cache','none')
+  $allowedDetails = @('MANIFEST_TRUST_UNCONFIGURED','MANIFEST_SIGNATURE_INVALID','MANIFEST_KEY_REVOKED','MANIFEST_KEY_EXPIRED','MANIFEST_ROLLBACK','MANIFEST_EXPIRED','MANIFEST_CONFLICT','MANIFEST_INVALID','SOURCE_CONFLICT','REQUIRED_WITHDRAWN','REQUIRED_REVERIFY_FAILED','UPDATE_STATE_UNWRITABLE','PROXY_AUTH_REQUIRED','PROXY_DNS_FAILED','NETWORK_CONFIG_INVALID')
+  function SafeDetail($d) {
+    if ($d -isnot [string]) { return $null }
+    if ($allowedDetails -ccontains $d -or $d -cmatch '\AHTTP_[1-5][0-9]{2}\z') { return $d }
+    return $null
+  }
+  $source = if ($success -and $allowedSources -ccontains $success.source) { $success.source } elseif ($diag -and $allowedSources -ccontains $diag.source) { $diag.source } else { $null }
+  $errSource = if ($failure) { $failure } else { $success }
+  $errCode = if ($errSource -and $errSource.errorCode -in @('UPDATE_CHECK_FAILED','UPDATE_OFFLINE')) { $errSource.errorCode } else { $null }
+  $failures = if ($failure -and ($failure.consecutiveFailures -is [int] -or $failure.consecutiveFailures -is [long]) -and $failure.consecutiveFailures -ge 0 -and $failure.consecutiveFailures -le 100) { [int]$failure.consecutiveFailures } else { 0 }
+  $httpStatus = if ($diag -and ($diag.httpStatus -is [int] -or $diag.httpStatus -is [long]) -and $diag.httpStatus -ge 100 -and $diag.httpStatus -le 599) { [int]$diag.httpStatus } else { $null }
+  $durationMs = if ($diag -and ($diag.durationMs -is [int] -or $diag.durationMs -is [long]) -and $diag.durationMs -ge 0 -and $diag.durationMs -le 600000) { [int]$diag.durationMs } else { $null }
+  $manifestRev = if ($policy -and ($policy.manifestRevision -is [int] -or $policy.manifestRevision -is [long]) -and $policy.manifestRevision -gt 0) { [long]$policy.manifestRevision } else { $null }
+  $suStatus = if ($selfUp -and $selfUp.status -in @('checking','downloading','verifying','installing','succeeded','failed')) { $selfUp.status } else { $null }
+  $suErr = if ($selfUp -and $selfUp.errorCode -is [string] -and $selfUp.errorCode -cmatch '\ASELF_UPDATE_[A-Z_]{3,40}\z') { $selfUp.errorCode } else { $null }
+  $out = [ordered]@{
+    CurrentVersion = SafeVer $(if ($success) { $success.currentVersion } else { $null })
+    LatestVersion = SafeVer $(if ($success) { $success.latestVersion } else { $null })
+    MinimumRequiredVersion = SafeVer $(if ($policy) { $policy.minimumRequiredVersion } else { $null })
+    LastSuccessAt = SafeIso $(if ($success) { $success.lastSuccessAt } else { $null })
+    LastAttemptAt = SafeIso $(if ($errSource) { $errSource.lastAttemptAt } else { $null })
+    NextCheckAt = SafeIso $(if ($failure) { $failure.nextCheckAt } else { $null })
+    Source = $source
+    Route = $route
+    Proxy = $proxy
+    StateWritable = if ($diag -and $diag.stateWritable -is [bool]) { $diag.stateWritable } else { $null }
+    ManifestTrustConfigured = if ($diag -and $diag.manifestTrustConfigured -is [bool]) { $diag.manifestTrustConfigured } else { $null }
+    ManifestRevision = $manifestRev
+    ErrorCode = $errCode
+    ConsecutiveFailures = $failures
+    Stage = if ($diag -and $allowedStages -ccontains $diag.stage) { $diag.stage } else { $null }
+    Category = if ($diag -and $allowedCats -ccontains $diag.category) { $diag.category } else { $null }
+    DetailCode = if ($diag) { SafeDetail $diag.detailCode } else { $null }
+    HttpStatus = $httpStatus
+    DurationMs = $durationMs
+    SelfUpdateStatus = $suStatus
+    SelfUpdateErrorCode = $suErr
+  }
+  return [pscustomobject]$out
+}
+
 $liveSnapshot = if ($SyncSnapshot) { ConvertFrom-Json @jsonReadOptions -InputObject $SyncSnapshot }
 $syncDiagnostics = @(Get-SyncDiagnosis $installDirectory $liveSnapshot)
 $calibration = @(if (!$SyncSnapshot -or $liveSnapshot.account) { Get-CalibrationDiagnosis $installDirectory $liveSnapshot.account })
@@ -767,6 +840,7 @@ $ledgerStatus = if ($helperVersion -and [version]$helperVersion -ge [version]'3.
   HelperVersion = $helperVersion
   LedgerShadow = Get-LedgerDiagnosis $installDirectory
   Ledger = $ledgerStatus
+  UpdateDiagnostics = Get-UpdateDiagnosis $installDirectory
   SyncDiagnostics = $syncDiagnostics
   Calibration = $calibration
   ActivationState = $activationState

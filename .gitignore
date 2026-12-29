@@ -1,10 +1,16 @@
 __pycache__/
+*.dpapi
+*.p8
+*.pk8
+*.pem
 .pytest_cache/
 *.py[cod]
 native-patch/*.exe
 native-patch/api-proxy.dat
 native-patch/network-settings.json
 native-patch/release-state.json*
+native-patch/update-policy.json*
+native-patch/update-failure.json*
 native-patch/self-update-status.json*
 native-patch/update-settings.json*
 native-patch/update-settings.state.json*

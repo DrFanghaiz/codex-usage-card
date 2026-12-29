@@ -15,7 +15,7 @@ internal static partial class CodexNativeQuotaPatch
     private static string NativeScript;
 
     private const int IoDeadlineMilliseconds = 15000;
-    internal const string ProductVersion = "3.7.15";
+    internal const string ProductVersion = "3.7.16";
 
     private static readonly HashSet<string> ObservedCodexRoots = new HashSet<string>();
 
@@ -69,6 +69,7 @@ internal static partial class CodexNativeQuotaPatch
     #region Update checks
     private static readonly SemaphoreSlim UpdateDeadlineChanged = new SemaphoreSlim(0);
     private static int updateHintPending;
+    private static int updateNetworkRecoveryPending;
     private static long nextHintTicks;
 
     // A relay may wake the update loop. It cannot select an installer or authorize
@@ -80,10 +81,19 @@ internal static partial class CodexNativeQuotaPatch
         if (Interlocked.Exchange(ref updateHintPending, 1) == 0) UpdateDeadlineChanged.Release();
     }
 
-    private static Dictionary<string, object> CheckForUpdates(string root, bool force, bool hinted = false)
+    // Trigger at most one expedited check when connectivity or network configuration recovers
+    // after a transport failure (never bypassing server rate-limit cooldowns).
+    private static void NotifyUpdateNetworkRecovered()
+    {
+        if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) return;
+        if (!ReleaseUpdates.ShouldTriggerNetworkRecovery(DateTimeOffset.UtcNow)) return;
+        if (Interlocked.Exchange(ref updateNetworkRecoveryPending, 1) == 0) UpdateDeadlineChanged.Release();
+    }
+
+    private static Dictionary<string, object> CheckForUpdates(string root, bool force, bool hinted = false, bool networkRecovered = false)
     {
         string requiredTarget;
-        var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget, hinted);
+        var payload = ReleaseUpdates.Check(root, DateTimeOffset.UtcNow, ReleaseUpdates.Fetch, force, out requiredTarget, hinted, networkRecovered: networkRecovered);
         // A manual check can shorten the persisted retry window even if the page closes.
         if (force) UpdateDeadlineChanged.Release();
         if (requiredTarget != null)
@@ -123,29 +133,50 @@ internal static partial class CodexNativeQuotaPatch
     private static async Task RunGithubChecksAsync(string root)
     {
         var delay = TimeSpan.FromSeconds(15);
-        while (true)
+        System.Net.NetworkInformation.NetworkAvailabilityChangedEventHandler availHandler = (sender, args) => {
+            if (args != null && args.IsAvailable) NotifyUpdateNetworkRecovered();
+        };
+        System.Net.NetworkInformation.NetworkAddressChangedEventHandler addrHandler = (sender, args) => {
+            NotifyUpdateNetworkRecovered();
+        };
+        System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged += availHandler;
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += addrHandler;
+        try
         {
-            await UpdateDeadlineChanged.WaitAsync(delay);
-            delay = TimeSpan.FromMinutes(15);
-            try
+            while (true)
             {
-                if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()) continue;
-                bool hinted = Interlocked.Exchange(ref updateHintPending, 0) != 0;
-                var state = CheckForUpdates(root, false, hinted);
-                if (hinted && state.ContainsKey("lastHintAt"))
+                await UpdateDeadlineChanged.WaitAsync(delay);
+                delay = TimeSpan.FromMinutes(2);
+                try
                 {
-                    var last = DateTimeOffset.ParseExact((string)state["lastHintAt"], "o", CultureInfo.InvariantCulture);
-                    Interlocked.Exchange(ref nextHintTicks, last.Add(ReleaseUpdates.HintInterval).UtcTicks);
+                    if (!System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable())
+                    {
+                        delay = TimeSpan.FromMinutes(15);
+                        continue;
+                    }
+                    bool hinted = Interlocked.Exchange(ref updateHintPending, 0) != 0;
+                    bool recovered = Interlocked.Exchange(ref updateNetworkRecoveryPending, 0) != 0;
+                    var state = CheckForUpdates(root, false, hinted, recovered);
+                    if (hinted && state.ContainsKey("lastHintAt"))
+                    {
+                        var last = DateTimeOffset.ParseExact((string)state["lastHintAt"], "o", CultureInfo.InvariantCulture);
+                        Interlocked.Exchange(ref nextHintTicks, last.Add(ReleaseUpdates.HintInterval).UtcTicks);
+                    }
+                    var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
+                    var remaining = due - DateTimeOffset.UtcNow;
+                    // An unwritable state file can leave an expired deadline. Never spin on it.
+                    if (remaining > TimeSpan.Zero) delay = remaining > TimeSpan.FromHours(1) ? TimeSpan.FromHours(1) : remaining;
                 }
-                var due = DateTimeOffset.ParseExact((string)state["nextCheckAt"], "o", CultureInfo.InvariantCulture);
-                var remaining = due - DateTimeOffset.UtcNow;
-                // An unwritable state file can leave an expired deadline. Never spin on it.
-                if (remaining > TimeSpan.Zero) delay = remaining > TimeSpan.FromHours(1) ? TimeSpan.FromHours(1) : remaining;
+                catch (Exception error)
+                {
+                    LogStartup("background-update-check-failed", 0, error);
+                }
             }
-            catch (Exception error)
-            {
-                LogStartup("background-update-check-failed", 0, error);
-            }
+        }
+        finally
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAvailabilityChanged -= availHandler;
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= addrHandler;
         }
     }
     #endregion
@@ -156,6 +187,7 @@ internal static partial class CodexNativeQuotaPatch
         ModelDialReferences.Warm(baseDir);
         ModelDialReferences.OnFirstSuccess = () => OnModelDialFirstSuccess(baseDir);
         OnPlanConfirmed = SchedulePreviewPreload;
+        OnNetworkConfigChanged = NotifyUpdateNetworkRecovered;
         SelfUpdates.OnStatusChanged = status => {
             var sessions = ActivePageSessions;
             if (sessions != null) sessions.SelfUpdateStatusChanged(status);

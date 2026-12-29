@@ -1094,7 +1094,122 @@ internal static partial class CodexNativeQuotaPatch
             result["Calibration"]=checks;
         }
         foreach (var entry in SanitizeNetworkDiagnosis(raw)) result[entry.Key] = entry.Value;
+        var updateDiag = raw.ContainsKey("UpdateDiagnostics") ? raw["UpdateDiagnostics"] as Dictionary<string, object> : null;
+        if (updateDiag != null) result["UpdateDiagnostics"] = SanitizeUpdateDiagnosticsReport(updateDiag);
         return result;
+    }
+
+    private static Dictionary<string, object> SanitizeUpdateDiagnosticsReport(Dictionary<string, object> raw)
+    {
+        if (raw == null) return null;
+        var safe = new Dictionary<string, object>();
+        var cur = StringValue(raw, "CurrentVersion");
+        if (ReleaseUpdates.ValidVersion(cur)) safe["CurrentVersion"] = cur;
+        var latest = StringValue(raw, "LatestVersion");
+        if (ReleaseUpdates.ValidVersion(latest)) safe["LatestVersion"] = latest;
+        var minReq = StringValue(raw, "MinimumRequiredVersion");
+        if (ReleaseUpdates.ValidVersion(minReq)) safe["MinimumRequiredVersion"] = minReq;
+        foreach (var key in new[] { "LastSuccessAt", "LastAttemptAt", "NextCheckAt" })
+        {
+            var rawStamp = StringValue(raw, key);
+            DateTimeOffset dt;
+            if (!String.IsNullOrEmpty(rawStamp) && rawStamp.Length <= 40 &&
+                DateTimeOffset.TryParseExact(rawStamp, new[] { "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz", "yyyy-MM-dd'T'HH:mm:sszzz" },
+                    CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out dt))
+                safe[key] = dt.UtcDateTime.ToString("o", CultureInfo.InvariantCulture);
+        }
+        var src = StringValue(raw, "Source");
+        if (src == "github-api" || src == "github-raw-manifest" || src == "github-release-manifest" || src == "cache" || src == "none")
+            safe["Source"] = src;
+        var route = StringValue(raw, "Route");
+        if (route == "auto" || route == "direct" || route == "proxy") safe["Route"] = route;
+        var proxy = StringValue(raw, "Proxy");
+        if (proxy == "custom" || Array.IndexOf(new[] { "gh-proxy.com", "gh-proxy.org", "ghfast.top" }, proxy) >= 0)
+            safe["Proxy"] = proxy;
+        object obj;
+        if (raw.TryGetValue("StateWritable", out obj) && obj is bool) safe["StateWritable"] = obj;
+        if (raw.TryGetValue("ManifestTrustConfigured", out obj) && obj is bool) safe["ManifestTrustConfigured"] = obj;
+        if (raw.TryGetValue("ManifestRevision", out obj) && (obj is int || obj is long))
+        {
+            var rev = Convert.ToInt64(obj, CultureInfo.InvariantCulture);
+            if (rev > 0) safe["ManifestRevision"] = rev;
+        }
+        var err = StringValue(raw, "ErrorCode");
+        if (err == "UPDATE_CHECK_FAILED" || err == "UPDATE_OFFLINE") safe["ErrorCode"] = err;
+        if (raw.TryGetValue("ConsecutiveFailures", out obj) && (obj is int || obj is long))
+        {
+            var n = Convert.ToInt32(obj, CultureInfo.InvariantCulture);
+            if (n >= 0 && n <= 100) safe["ConsecutiveFailures"] = n;
+        }
+        var stage = StringValue(raw, "Stage");
+        if (Array.IndexOf(new[] { "idle", "github_api", "policy_api", "tag_api", "manifest_raw", "manifest_release", "required_reverify", "local_state", "installer_download", "archive_download", "verify", "install" }, stage) >= 0)
+            safe["Stage"] = stage;
+        var cat = StringValue(raw, "Category");
+        if (Array.IndexOf(new[] { "OK", "DNS_FAILED", "TLS_FAILED", "TIMEOUT", "CONNECTION_FAILED", "PROXY_ERROR", "RATE_LIMITED", "INVALID_RESPONSE", "MANIFEST_SIGNATURE_INVALID", "LOCAL_IO_ERROR", "REQUIRED_REVERIFY_FAILED" }, cat) >= 0)
+            safe["Category"] = cat;
+        var det = StringValue(raw, "DetailCode");
+        if (!String.IsNullOrEmpty(det) && (Regex.IsMatch(det, @"\AHTTP_[1-5][0-9]{2}\z") ||
+            Array.IndexOf(new[] { "MANIFEST_TRUST_UNCONFIGURED", "MANIFEST_SIGNATURE_INVALID", "MANIFEST_KEY_REVOKED",
+                "MANIFEST_KEY_EXPIRED", "MANIFEST_ROLLBACK", "MANIFEST_EXPIRED", "MANIFEST_CONFLICT", "MANIFEST_INVALID",
+                "SOURCE_CONFLICT", "REQUIRED_WITHDRAWN", "REQUIRED_REVERIFY_FAILED", "UPDATE_STATE_UNWRITABLE",
+                "PROXY_AUTH_REQUIRED", "PROXY_DNS_FAILED", "NETWORK_CONFIG_INVALID" }, det) >= 0))
+            safe["DetailCode"] = det;
+        if (raw.TryGetValue("HttpStatus", out obj) && (obj is int || obj is long))
+        {
+            var code = Convert.ToInt32(obj, CultureInfo.InvariantCulture);
+            if (code >= 100 && code <= 599) safe["HttpStatus"] = code;
+        }
+        if (raw.TryGetValue("DurationMs", out obj) && (obj is int || obj is long))
+        {
+            var ms = Convert.ToInt32(obj, CultureInfo.InvariantCulture);
+            if (ms >= 0 && ms <= 600000) safe["DurationMs"] = ms;
+        }
+        var suStatus = StringValue(raw, "SelfUpdateStatus");
+        if (Array.IndexOf(new[] { "checking", "downloading", "verifying", "installing", "succeeded", "failed" }, suStatus) >= 0)
+            safe["SelfUpdateStatus"] = suStatus;
+        var suErr = StringValue(raw, "SelfUpdateErrorCode");
+        if (!String.IsNullOrEmpty(suErr) && Regex.IsMatch(suErr, @"\ASELF_UPDATE_[A-Z_]{3,40}\z"))
+            safe["SelfUpdateErrorCode"] = suErr;
+        if (raw.TryGetValue("Attempts", out obj) && obj is System.Collections.IEnumerable && !(obj is string))
+        {
+            var list = new List<Dictionary<string, object>>();
+            foreach (var item in (System.Collections.IEnumerable)obj)
+            {
+                if (list.Count >= 6) break;
+                var m = item as Dictionary<string, object>;
+                if (m == null) continue;
+                var aStage = StringValue(m, "stage");
+                var aRoute = StringValue(m, "route");
+                var aCat = StringValue(m, "category");
+                if (String.IsNullOrEmpty(aStage) || String.IsNullOrEmpty(aCat)) continue;
+                var row = new Dictionary<string, object> {
+                    { "stage", aStage },
+                    { "route", Array.IndexOf(new[] { "direct_api", "direct_raw", "direct_release", "direct_github", "proxy_builtin", "proxy_custom", "none" }, aRoute) >= 0 ? aRoute : "none" },
+                    { "category", aCat }
+                };
+                var aDet = StringValue(m, "detailCode");
+                if (!String.IsNullOrEmpty(aDet) && (Regex.IsMatch(aDet, @"\AHTTP_[1-5][0-9]{2}\z") ||
+                    Array.IndexOf(new[] { "MANIFEST_TRUST_UNCONFIGURED", "MANIFEST_SIGNATURE_INVALID", "MANIFEST_KEY_REVOKED",
+                        "MANIFEST_KEY_EXPIRED", "MANIFEST_ROLLBACK", "MANIFEST_EXPIRED", "MANIFEST_CONFLICT", "MANIFEST_INVALID",
+                        "SOURCE_CONFLICT", "REQUIRED_WITHDRAWN", "REQUIRED_REVERIFY_FAILED", "UPDATE_STATE_UNWRITABLE",
+                        "PROXY_AUTH_REQUIRED", "PROXY_DNS_FAILED", "NETWORK_CONFIG_INVALID" }, aDet) >= 0))
+                    row["detailCode"] = aDet;
+                object aObj;
+                if (m.TryGetValue("httpStatus", out aObj) && (aObj is int || aObj is long))
+                {
+                    var st = Convert.ToInt32(aObj, CultureInfo.InvariantCulture);
+                    if (st >= 100 && st <= 599) row["httpStatus"] = st;
+                }
+                if (m.TryGetValue("durationMs", out aObj) && (aObj is int || aObj is long))
+                {
+                    var dur = Convert.ToInt32(aObj, CultureInfo.InvariantCulture);
+                    if (dur >= 0 && dur <= 600000) row["durationMs"] = dur;
+                }
+                list.Add(row);
+            }
+            if (list.Count > 0) safe["Attempts"] = list;
+        }
+        return safe;
     }
 
     private static void DescribeUiBuild(Dictionary<string, object> payload, string bundle, Dictionary<string, object> active, string helperVersion)
@@ -1185,6 +1300,19 @@ internal static partial class CodexNativeQuotaPatch
         var remote = response.ContainsKey("result") ? response["result"] as Dictionary<string, object> : null;
         var active = remote != null && remote.ContainsKey("value") ? remote["value"] as Dictionary<string, object> : null;
         DescribeUiBuild(payload, NativeScript, active, ProductVersion);
+        var liveUpdate = ReleaseUpdates.ReadDiagnosisSnapshot(AppDomain.CurrentDomain.BaseDirectory);
+        if (liveUpdate != null)
+        {
+            var su = SelfUpdates.ReadStatus(AppDomain.CurrentDomain.BaseDirectory);
+            if (su != null)
+            {
+                var st = StringValue(su, "status");
+                if (!String.IsNullOrEmpty(st)) liveUpdate["SelfUpdateStatus"] = st;
+                var ec = StringValue(su, "errorCode");
+                if (!String.IsNullOrEmpty(ec)) liveUpdate["SelfUpdateErrorCode"] = ec;
+            }
+            payload["UpdateDiagnostics"] = SanitizeUpdateDiagnosticsReport(liveUpdate);
+        }
         if (CurrentLogin == socket.Login && !socket.Login.Dormant)
             Evaluate(socket, "if(globalThis.__codexQuotaSessionScope===" + Json.Serialize(socket.Scope) +
                 "&&typeof globalThis.__codexQuotaUpdateDiagnosis==='function')globalThis.__codexQuotaUpdateDiagnosis(" +

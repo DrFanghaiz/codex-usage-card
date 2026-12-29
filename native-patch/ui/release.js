@@ -34,6 +34,51 @@ export const normalizeUpdateSettings = raw => {
   return {route, proxy, customProxy, revision, warningCode, fallbackDirect, trustedFallback};
 };
 
+export const sanitizeUpdateDiagnosis = raw => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const stages = new Set(["idle", "github_api", "policy_api", "tag_api", "manifest_raw", "manifest_release",
+    "required_reverify", "local_state", "installer_download", "archive_download", "verify", "install"]);
+  const routes = new Set(["direct_api", "direct_raw", "direct_release", "direct_github", "proxy_builtin", "proxy_custom", "none"]);
+  const sources = new Set(["github-api", "github-raw-manifest", "github-release-manifest", "cache", "none"]);
+  const categories = new Set(["OK", "DNS_FAILED", "TLS_FAILED", "TIMEOUT", "CONNECTION_FAILED", "PROXY_ERROR",
+    "RATE_LIMITED", "INVALID_RESPONSE", "MANIFEST_SIGNATURE_INVALID", "LOCAL_IO_ERROR", "REQUIRED_REVERIFY_FAILED"]);
+  const details = new Set(["MANIFEST_TRUST_UNCONFIGURED", "MANIFEST_SIGNATURE_INVALID", "MANIFEST_KEY_REVOKED",
+    "MANIFEST_KEY_EXPIRED", "MANIFEST_ROLLBACK", "MANIFEST_EXPIRED", "MANIFEST_CONFLICT", "MANIFEST_INVALID",
+    "SOURCE_CONFLICT", "REQUIRED_WITHDRAWN", "REQUIRED_REVERIFY_FAILED", "UPDATE_STATE_UNWRITABLE",
+    "PROXY_AUTH_REQUIRED", "PROXY_DNS_FAILED", "NETWORK_CONFIG_INVALID"]);
+  const safeDetail = v => typeof v === "string" && (details.has(v) || /^HTTP_[1-5]\d{2}$/.test(v)) ? v : null;
+  const safeStatus = v => Number.isInteger(v) && v >= 100 && v <= 599 ? v : null;
+  const safeMs = v => Number.isInteger(v) && v >= 0 && v <= 600000 ? v : null;
+  const attempts = Array.isArray(raw.attempts) ? raw.attempts.slice(0, 6).map(item => {
+    if (!item || typeof item !== "object") return null;
+    if (!stages.has(item.stage) || !categories.has(item.category)) return null;
+    return {
+      stage: item.stage,
+      route: routes.has(item.route) ? item.route : "none",
+      category: item.category,
+      detailCode: safeDetail(item.detailCode),
+      httpStatus: safeStatus(item.httpStatus),
+      durationMs: safeMs(item.durationMs) ?? 0,
+    };
+  }).filter(Boolean) : [];
+  return {
+    stage: stages.has(raw.stage) ? raw.stage : "idle",
+    route: routes.has(raw.route) ? raw.route : "none",
+    source: sources.has(raw.source) ? raw.source : "none",
+    category: categories.has(raw.category) ? raw.category : "INVALID_RESPONSE",
+    detailCode: safeDetail(raw.detailCode),
+    httpStatus: safeStatus(raw.httpStatus),
+    durationMs: safeMs(raw.durationMs) ?? 0,
+    checkedAt: releaseDate(raw.checkedAt) ? raw.checkedAt : null,
+    nextRetryAt: releaseDate(raw.nextRetryAt) ? raw.nextRetryAt : null,
+    consecutiveFailures: Number.isInteger(raw.consecutiveFailures) && raw.consecutiveFailures >= 0 && raw.consecutiveFailures <= 100 ? raw.consecutiveFailures : 0,
+    stateWritable: raw.stateWritable !== false,
+    manifestTrustConfigured: raw.manifestTrustConfigured === true,
+    manifestRevision: Number.isSafeInteger(raw.manifestRevision) && raw.manifestRevision > 0 ? raw.manifestRevision : null,
+    attempts,
+  };
+};
+
 export function createRelease(ui) {
   const {uiRevision, requestEpoch} = ui;
   const {words} = ui.config;
@@ -79,8 +124,92 @@ export function createRelease(ui) {
     SELF_UPDATE_HASH_MISMATCH: words("安装包校验失败。", "Archive checksum mismatch."),
     SELF_UPDATE_DOWNLOAD_FAILED: words("下载失败，请重试。", "Download failed. Try again."),
     SELF_UPDATE_INSTALL_FAILED: words("安装失败，请重试。", "Installation failed. Try again."),
+    SELF_UPDATE_STATE_UNWRITABLE: words("本地状态不可写，仅支持只读检查，已禁止安装。", "Local state is unwritable; read-only check only, installation blocked."),
     SELF_UPDATE_IN_PROGRESS: words("另一个窗口正在更新。", "An update is already running."),
     SELF_UPDATE_TIMEOUT: words("更新响应超时，请重试。", "Update timed out. Try again.")
+  };
+  const diagStageLabels = {
+    idle: words("空闲", "Idle"),
+    github_api: words("GitHub 接口", "GitHub API"),
+    policy_api: words("必更策略接口", "Policy API"),
+    tag_api: words("版本标签接口", "Release tag API"),
+    manifest_raw: words("官方 Raw 清单", "Official Raw manifest"),
+    manifest_release: words("官方 Releases 策略清单", "Official Releases manifest"),
+    required_reverify: words("必更标记直连复核", "Direct required-marker check"),
+    local_state: words("本地状态存储", "Local state storage"),
+    installer_download: words("安装脚本下载", "Installer download"),
+    archive_download: words("安装包下载", "Archive download"),
+    verify: words("校验", "Verification"),
+    install: words("安装", "Install"),
+  };
+  const diagRouteLabels = {
+    direct_api: words("官方 API 直连", "Direct GitHub API"),
+    direct_raw: words("官方 Raw 分支直连", "Direct GitHub Raw"),
+    direct_release: words("官方 Releases 附件直连", "Direct GitHub Releases"),
+    direct_github: words("GitHub 直连", "Direct GitHub"),
+    proxy_builtin: words("内置加速代理", "Built-in mirror"),
+    proxy_custom: words("自定义加速代理", "Custom mirror"),
+    none: words("无", "None"),
+  };
+  const diagSourceLabels = {
+    "github-api": words("官方 API", "GitHub API"),
+    "github-raw-manifest": words("官方 Raw 签名清单", "Signed Raw manifest"),
+    "github-release-manifest": words("官方 Releases 签名清单", "Signed Releases manifest"),
+    cache: words("本地缓存", "Cache"),
+    none: words("未确认", "None"),
+  };
+  const diagCategoryLabels = {
+    OK: words("正常", "OK"),
+    DNS_FAILED: words("域名解析失败", "DNS lookup failed"),
+    TLS_FAILED: words("TLS 安全连接失败", "TLS handshake failed"),
+    TIMEOUT: words("请求超时", "Request timed out"),
+    CONNECTION_FAILED: words("网络连接失败", "Connection failed"),
+    PROXY_ERROR: words("代理连接或配置异常", "Proxy connection or config error"),
+    RATE_LIMITED: words("GitHub 接口限流", "GitHub API rate limited"),
+    INVALID_RESPONSE: words("服务端响应异常", "Unexpected server response"),
+    MANIFEST_SIGNATURE_INVALID: words("清单签名或校验失败", "Manifest verification failed"),
+    LOCAL_IO_ERROR: words("本地状态不可写（只读）", "Local state unwritable (read-only)"),
+    REQUIRED_REVERIFY_FAILED: words("必更标记复核未通过（只读）", "Required marker unverified (read-only)"),
+  };
+  const diagDetailLabels = {
+    MANIFEST_TRUST_UNCONFIGURED: words("未配置签名信任根", "Manifest trust root unconfigured"),
+    MANIFEST_SIGNATURE_INVALID: words("签名无效", "Invalid signature"),
+    MANIFEST_KEY_REVOKED: words("签名密钥已撤销", "Signing key revoked"),
+    MANIFEST_KEY_EXPIRED: words("签名密钥已过期", "Signing key expired"),
+    MANIFEST_ROLLBACK: words("清单版本回滚被拦截", "Manifest rollback blocked"),
+    MANIFEST_EXPIRED: words("清单已过期或尚未生效", "Manifest expired or not yet valid"),
+    MANIFEST_CONFLICT: words("清单内容冲突", "Manifest content conflict"),
+    MANIFEST_INVALID: words("清单格式无效", "Malformed manifest"),
+    SOURCE_CONFLICT: words("多源摘要冲突，已禁止安装", "Source digest conflict; install blocked"),
+    REQUIRED_WITHDRAWN: words("必更标记已撤回", "Required marker withdrawn"),
+    REQUIRED_REVERIFY_FAILED: words("直连复核失败，已降级只读", "Direct re-verification failed; read-only"),
+    UPDATE_STATE_UNWRITABLE: words("状态目录不可写，已禁止安装", "State unwritable; install blocked"),
+    PROXY_AUTH_REQUIRED: words("代理要求身份验证", "Proxy auth required"),
+    PROXY_DNS_FAILED: words("代理域名解析失败", "Proxy DNS lookup failed"),
+    NETWORK_CONFIG_INVALID: words("代理配置无效", "Invalid proxy configuration"),
+  };
+  const formatDiagDetail = code => !code ? "" : diagDetailLabels[code] || (/^HTTP_[1-5]\d{2}$/.test(code) ? `HTTP ${code.slice(5)}` : "");
+  const formatUpdateDiagText = (diag, state = releaseState) => {
+    const clean = sanitizeUpdateDiagnosis(diag);
+    if (!clean) return "";
+    const lines = [
+      `${words("阶段", "Stage")}: ${diagStageLabels[clean.stage] || clean.stage}`,
+      `${words("线路", "Route")}: ${diagRouteLabels[clean.route] || clean.route}`,
+      `${words("类别", "Category")}: ${diagCategoryLabels[clean.category] || clean.category}${clean.detailCode ? ` (${formatDiagDetail(clean.detailCode)})` : ""}`,
+    ];
+    if (clean.httpStatus) lines.push(`${words("HTTP 状态", "HTTP status")}: ${clean.httpStatus}`);
+    lines.push(`${words("耗时", "Duration")}: ${clean.durationMs} ms`);
+    const nextIso = clean.nextRetryAt || state?.nextCheckAt;
+    if (releaseDate(nextIso)) {
+      lines.push(`${words("下次重试", "Next retry")}: ${new Date(nextIso).toLocaleString(navigator.language, {hour12: ui.config.preferences.hour12})}`);
+    }
+    if (!clean.stateWritable) lines.push(`${words("本地状态", "Local state")}: ${words("不可写（仅只读查询）", "Unwritable (read-only)")}`);
+    if (clean.attempts.length > 1) {
+      lines.push(`${words("尝试记录", "Attempts")}: ` + clean.attempts.map(a =>
+        `${diagStageLabels[a.stage] || a.stage} [${diagCategoryLabels[a.category] || a.category}${a.httpStatus ? ` ${a.httpStatus}` : ""}, ${a.durationMs}ms]`
+      ).join(" → "));
+    }
+    return lines.join("\n");
   };
   let dismissedFailureAt=0;
   let selfUpdate=null, selfUpdateId=null, selfUpdateDeadline=null, selfUpdateNotice=null;
@@ -143,7 +272,9 @@ export function createRelease(ui) {
     selfUpdate=null;
   };
   const installedVersion = () => releaseState?.currentVersion || globalThis.__codexQuotaInstalledVersion;
-  const selfUpdateTarget = () => selfUpdate?.stage ? selfUpdate.targetVersion :
+  const isStateUnwritable = () => releaseState?.stateWritable === false || releaseState?.storageWarning === "UPDATE_STATE_UNWRITABLE";
+  const selfUpdateTarget = () => isStateUnwritable() || releaseState?.readOnly === true ? null :
+    selfUpdate?.stage ? selfUpdate.targetVersion :
     selfUpdate?.status==="succeeded" && (!hasNewRelease() || !newerRelease(releaseState.latestVersion,selfUpdate.targetVersion)) ? null :
     selfUpdate?.errorCode==="SELF_UPDATE_UNCONFIRMED_RELEASE" ? null :
     selfUpdate?.status==="failed" && newerRelease(selfUpdate.targetVersion,installedVersion()) ? selfUpdate.targetVersion :
@@ -262,14 +393,28 @@ export function createRelease(ui) {
       if (trigger.hasAttribute("aria-describedby")) ui.usage.showSparkbarSummary(trigger);
     }
     if(link) {
+      const diag = sanitizeUpdateDiagnosis(releaseState?.diagnosis);
+      const diagSummary = diag && diag.category !== "OK" ? diagCategoryLabels[diag.category] : "";
       link.href=available?releaseBase+"tag/v"+releaseState.latestVersion:releaseBase+"latest";
       link.firstElementChild.textContent=releaseVersion(installedVersion()) ? `v${installedVersion()}` : words("版本更新","Updates");
-      link.lastElementChild.textContent=checkResult && releaseCheckFailed ? checkResult : available ? words(`发现新版本 v${releaseState.latestVersion}`, `New version v${releaseState.latestVersion}`) : checkResult || words("版本说明","Release notes");
-      link.title=releaseCheckFailed?words("更新检查未完成，显示最近确认的版本。","Check incomplete. Showing the last verified release.")
+      link.lastElementChild.textContent=checkResult && releaseCheckFailed ? checkResult : available ? words(`发现新版本 v${releaseState.latestVersion}`, `New version v${releaseState.latestVersion}`) : checkResult || (releaseCheckFailed && diagSummary) || words("版本说明","Release notes");
+      link.title=isStateUnwritable() ? words("本地状态不可写，仅支持只读版本查询，已禁止安装。","Local state is unwritable; read-only version query only, installation disabled.")
+        : releaseCheckFailed?words("更新检查未完成，显示最近确认的版本。","Check incomplete. Showing the last verified release.")
         :releaseState?.lastSuccessAt && Date.now()<Date.parse(releaseState.nextCheckAt)?available?words("查看更新说明与安装方式","View release notes and installation instructions")
         :newerRelease(releaseState.currentVersion,releaseState.latestVersion)?words("当前版本较新","Current version is newer")
         :words("已是最新稳定版","Latest stable version"):words("暂未确认最新版本","Latest version not confirmed");
       link.setAttribute("aria-label",`${link.firstElementChild.textContent} · ${link.lastElementChild.textContent} · ${link.title}`);
+    }
+    const diagBox = panel?.querySelector(".cq-update-diag");
+    if (diagBox) {
+      const diag = sanitizeUpdateDiagnosis(releaseState?.diagnosis);
+      const abnormal = Boolean(diag && (releaseCheckFailed || isStateUnwritable() || diag.category !== "OK"));
+      diagBox.hidden = !abnormal;
+      if (abnormal) {
+        const title = diagCategoryLabels[diag.category] || words("更新检查异常", "Update check issue");
+        diagBox.querySelector(".cq-update-diag-summary").textContent = title;
+        diagBox.querySelector(".cq-update-diag-body").textContent = formatUpdateDiagText(diag, releaseState);
+      }
     }
     const check = panel?.querySelector(".cq-check-release");
     if (check) {
@@ -361,12 +506,16 @@ export function createRelease(ui) {
     if(data.errorCode && releaseState?.latestVersion && (!data.lastSuccessAt || Date.parse(data.lastSuccessAt)<Date.parse(releaseState.lastSuccessAt)))
       data={...data,latestVersion:releaseState.latestVersion,releaseUrl:releaseState.releaseUrl,lastSuccessAt:releaseState.lastSuccessAt};
     releaseState={...data};globalThis.__codexQuotaReleasePayload=releaseState;
-    releaseCheckFailed=Boolean(data.errorCode);releaseDue=Math.max(Date.now()+60000,Date.parse(data.nextCheckAt));
-    if(manualCheck)checkResult=data.errorCode==="UPDATE_OFFLINE" ? words("网络连接失败","Connection failed")
-      : data.errorCode || !data.lastSuccessAt ? words("检查失败，请重试","Check failed")
+    releaseCheckFailed=Boolean(data.errorCode || data.readOnly || isStateUnwritable());releaseDue=Math.max(Date.now()+60000,Date.parse(data.nextCheckAt));
+    if(manualCheck) {
+      const diag = sanitizeUpdateDiagnosis(data.diagnosis);
+      checkResult = releaseCheckFailed ? (diag && diag.category !== "OK" && diagCategoryLabels[diag.category]) ||
+        (data.errorCode==="UPDATE_OFFLINE" ? words("网络连接失败","Connection failed") : words("检查失败，请重试","Check failed"))
+      : !data.lastSuccessAt ? words("检查失败，请重试","Check failed")
       : data.cachedCheck===true ? words("刚刚已检查","Just checked")
       : newerRelease(data.currentVersion,data.latestVersion) ? words("当前版本较新","Current version is newer")
       : words("已是最新版","Up to date");
+    }
     if(manualCheck && !data.errorCode && !data.cachedCheck && selfUpdate?.errorCode==="SELF_UPDATE_UNCONFIRMED_RELEASE"){
       dismissedFailureAt=Date.parse(selfUpdate.completedAt) || Date.now();
       selfUpdate=null;
@@ -460,6 +609,7 @@ export function createRelease(ui) {
   return {
     hasNewRelease, selfUpdateStages, updateSteps, dismissSeenUpdate, syncReleaseUI,
     scheduleReleaseCheck, requestReleaseCheck, requestSelfUpdate, saveUpdateSettings,
+    diagStageLabels, diagRouteLabels, diagSourceLabels, diagCategoryLabels, formatDiagDetail,
     get updateSettings() { return updateSettings; },
     get hasPendingUpdateSettings() { return Boolean(updateSettingsRequest || updateSettingsQueue.length); },
     get selfUpdate() { return selfUpdate; },

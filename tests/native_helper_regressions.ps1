@@ -19,7 +19,9 @@ $network = (Get-HelperModuleBody Network).
     Replace('AppDomain.CurrentDomain.BaseDirectory', 'TestNetworkRoot')
 $logging = (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Startup logging').
     Replace('Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)', 'TestRoot')
-$production = $login + $network + $logging +
+$versionValidator = [regex]::Match((Get-HelperModuleBody ReleaseUpdates), '(?ms)^        public static bool ValidVersion\(.+?^        \}').Value
+if (-not $versionValidator) { throw 'Missing release version validator' }
+$production = "private static class ReleaseUpdates { $versionValidator }" + $login + $network + $logging +
     (Get-HelperModuleSection CodexNativeQuotaPatch.Core 'Background refresh').Replace('System.Net.NetworkInformation.NetworkInterface.GetIsNetworkAvailable()', 'TestOnline').
         Replace('Task.Delay(TimeSpan.FromMinutes(15))', 'Task.Delay(100)') +
     (Get-HelperModuleSection JsonHelpers 'Value readers') +
